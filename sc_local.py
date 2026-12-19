@@ -1,0 +1,1401 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+sc_local —— 本地模型：分类与分数裁判
+
+为什么要有它：
+  云端模型按 token 收费，而「这条值不值得搬到别的群」这个判断，其实不需要 600B 的脑子。
+  本机 3B 模型（或纯启发式）先做一遍，只把真正高价值的内容送去云端精修。
+
+三个维度（0–10）：
+  新鲜度 freshness  别人还没刷到过吗？旧梗、复读、流传图 → 低
+  信息增量 info     看完能多知道一点东西吗？数据/原理/教程 → 高
+  令人愉悦 delight  好笑吗？上头吗？画面惊艳吗？→ 高（分享冲动最直接的来源）
+
+后端支持：Ollama /api/chat、任何 OpenAI 兼容端口（LM Studio、llama.cpp、vLLM）。
+一个都连不上时，自动降级为启发式规则 —— 仍然 0 token、仍然能做决策。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import threading
+import time
+
+import requests
+
+import sc_lex
+
+_LOCK = threading.Lock()
+_CACHE: dict = {}
+_STATUS = {"checked_at": 0.0, "backend": "", "model": "", "ok": False, "error": "", "base": "",
+           "tried": [], "latency_ms": 0}
+# 「从搬屎卸载」：不是关掉 LM Studio / Ollama，也不是删模型文件，只是搬屎这边不再用它。
+# 外部起的服务我们没权力杀，但至少要做到「说卸载就真不用」，否则按钮等于装饰。
+_DETACHED: dict = {"on": False, "base": ""}
+
+
+def detach(reason: str = "已从搬屎卸载（模型文件没动，本地服务可能还在跑）") -> dict:
+    """把本地模型从搬屎这边摘下来：判分、看图、预筛全部停用，直到重新载入/接管。"""
+    with _LOCK:
+        _DETACHED["on"] = True
+        _DETACHED["base"] = str(_STATUS.get("base") or "")
+        _STATUS.update({"ok": False, "error": reason, "checked_at": time.time(), "latency_ms": 0})
+        st = dict(_STATUS)
+    return st
+
+
+def is_detached() -> bool:
+    return bool(_DETACHED.get("on"))
+
+# 词表统一由 sc_lex 提供（面板可加词、加正则）。以前七张表硬编码在这个文件里，
+# 和 shicurator / sc_ocr 里另外几份各说各话；现在只有一个来源，改配置下一轮就生效。
+def _lex(kind: str, cfg: dict | None = None) -> list:
+    return sc_lex.words(kind, cfg)
+
+
+ANCHOR = (
+    "评分锚点（按「要不要单独发出去」给分，不给过渡分）：\n"
+    "  10  = 看完立刻想转给别的群，忍不住\n"
+    "  8-9 = 明显有梗或有料，值得专门发一条\n"
+    "  6-7 = 能一句话说清一个具体看点，发出去不亏\n"
+    "  4-5 = 只是「还行/见过/信息量一般」，不值得单独发\n"
+    "  0-3 = 无聊、重复、纯凑数\n"
+    "5 分等于「我不想转」。说不出具体看点就停在 5 以内，不要为了「还行」往门槛上贴。"
+)
+
+SYSTEM_PROMPT = (
+    "你是中文互联网内容编辑，给一条群聊内容分类并打分，供人工决定是否转发。"
+    "只输出 JSON，不要解释。字段："
+    "category=主要看点的分类名；tags=另外确实也像的分类名数组（最多 2 个，没有就 []）；"
+    "score=0-10 整数（整条内容作为整体的质量，不是对某个分类的适配度）；"
+    "why=15 字内说清为什么是这个分；"
+    "conf=0-1 的小数，你对「分类 + 分数」的把握；拿不准（要素没看全、"
+    "梗看不懂、图里信息不够）就给 0.4 以下，别硬猜；"
+    "keywords=3 个最具体的中文名词短语；comment=12 字内的旁白。"
+    # 本地裁判本身看不见图，只能读 OCR 和 VL 的描述。以前没写这一句，
+    # 模型就照着配文猜分类：一张二次元插画配一句「好看」，它就往 见闻 塞。
+    "如果输入里有【图片里识别到的文字】或【本地视觉】描述，先按画面主体判，再看正文："
+    "主体是画出来的角色/插画/立绘 → 二次元图；真人自拍、写真、cos → 三次元图；"
+    "饭菜、街景、宠物、物品、聊天截图都不是美图。配文只是玩梗/口号时以画面为准。"
+    "内容在挑性别对立（拿彩礼/婚育/冠姓权/AA 制开地图炮，用打拳、小仙女、国男、龟男、"
+    "普信男、捞女这类贬称，或嘲讽某性别「都一个样」）→ category 填 争议，score <= 3，"
+    "哪怕很好笑；转述社会新闻、双方观点都摆出来的不算。"
+)
+
+
+def _build_system(cats: list, rules: dict | None = None) -> str:
+    """动态系统提示词：分类可增删，所以分类清单必须每次重算，不能写死。"""
+    rules = rules or {}
+    names = [c for c in cats if c]
+    lines = [SYSTEM_PROMPT]
+    if names:
+        lines.append("category 只能从这些里选：" + "|".join(names))
+    own = "；".join(f"{c}={rules[c]}" for c in names if rules.get(c))
+    if own:
+        lines.append("各分类的判定口径与分数上限：" + own)
+    lines.append(ANCHOR)
+    return "\n".join(lines)
+
+
+def _sha(*parts) -> str:
+    return hashlib.sha1("|".join(str(p)[:2000] for p in parts).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------- 后端探测
+def loaded_models(base: str, timeout: float = 1.5) -> list:
+    """服务上**已经加载进显存**的模型有哪些（LM Studio / Ollama 都能问）。
+
+    /v1/models 会把所有下载过的模型都列出来，看不出谁真在显存里。
+    没加载的模型被请求时会现场拉起——8G 卡上拉一个 7B 要一分多钟，
+    还会把正在用的那个挤出显存。知道谁已加载，才能挑一个立刻能干活的。
+    问不到就返回空表，调用方按「全都算可用」处理（llama-server 就是这样）。
+    """
+    b = str(base or "").rstrip("/")
+    if not b:
+        return []
+    try:
+        r = requests.get(f"{b}/api/v0/models", timeout=timeout)   # LM Studio
+        if r.status_code == 200:
+            rows = r.json().get("data") or []
+            return [str(m.get("id") or "") for m in rows
+                    if str(m.get("state") or "").lower() == "loaded"
+                    and str(m.get("type") or "").lower() != "embeddings"]
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        r = requests.get(f"{b}/api/ps", timeout=timeout)          # Ollama
+        if r.status_code == 200:
+            return [str(m.get("name") or m.get("model") or "")
+                    for m in (r.json().get("models") or []) if m.get("name") or m.get("model")]
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
+def _tcp_ok(base: str, timeout: float = 0.35) -> bool:
+    """端口通不通。只用于「要不要继续花时间发 HTTP」，判断结果不作为最终结论。"""
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(base if "//" in base else "http://" + base)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except Exception:  # noqa: BLE001
+        return True  # 解析不出来就当它是通的，交给 HTTP 去报错
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        return s.connect_ex((host, port)) == 0
+
+
+def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) -> dict:
+    lm = cfg.get("local_model") or {}
+    if not lm.get("enabled", True):
+        return {"ok": False, "error": "本地视觉语言模型（VLM）已关闭", "backend": "", "model": "", "base": "", "tried": []}
+    if not force and _DETACHED.get("on"):
+        # 用户点了「释放显存」：在他重新载入之前，别再偷偷接上去。
+        # 这里必须挡住，否则下一次 detect 又探到 1234 在跑，按钮就成了摆设。
+        with _LOCK:
+            return {**_STATUS, "ok": False}
+    if force and _DETACHED.get("on"):
+        _DETACHED.update({"on": False, "base": ""})     # 主动体检/载入 = 重新接上
+    with _LOCK:
+        age = time.time() - _STATUS["checked_at"]
+        # 连不上时缓存 60 秒：用户在 LM Studio 里点一下 Start Server 就能恢复，
+        # 不该让他等三分钟（以前是 180 秒，面板看起来就是「怎么又掉线了」）。
+        # 成功状态缓存 5 分钟：探活要试跑一句，8G 卡上模型正忙时会很慢。
+        if not force and age < (300 if _STATUS.get("ok") else 60):
+            return dict(_STATUS)
+
+    backend = str(lm.get("backend", "auto"))
+    base = str(lm.get("base") or "http://127.0.0.1:11434").rstrip("/")
+    model = str(lm.get("model") or "qwen2.5:3b")
+    timeout = min(3.0, max(1.5, float(lm.get("timeout", 25)) / 8))
+    tried = []
+    result = {"ok": False, "error": "", "backend": "", "model": model, "base": base, "tried": tried,
+              "latency_ms": 0, "checked_at": time.time()}
+
+    def try_ollama(b):
+        url = f"{b}/api/tags"
+        tried.append(url)
+        r = requests.get(url, timeout=timeout)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        names = [m.get("name", "") for m in (r.json().get("models") or [])]
+        hit = next((n for n in names if n.split(":")[0] == model.split(":")[0]), None)
+        return {"backend": "ollama", "base": b, "model": hit or model, "models": names}
+
+    def try_openai(b):
+        url = f"{b}/v1/models"
+        tried.append(url)
+        r = requests.get(url, timeout=timeout)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        names = [m.get("id", "") for m in (r.json().get("data") or [])]
+        hit = next((n for n in names if n.split(":")[0] == model.split(":")[0]), None)
+        return {"backend": "openai", "base": b, "model": hit or model, "models": names}
+
+    candidates = []
+    if backend == "ollama":
+        candidates = [(try_ollama, base)]
+    elif backend == "openai":
+        candidates = [(try_openai, base)]
+    else:
+        candidates = [(try_ollama, base), (try_openai, base)]
+        if "11434" in base:
+            candidates.append((try_openai, base.replace("11434", "1234")))
+        if "1234" in base:
+            candidates.append((try_ollama, base.replace("1234", "11434")))
+
+    for fn, b in candidates:
+        # 先花 0.3 秒敲一下 TCP 端口：没开就直接跳过，不用等 HTTP 超时。
+        # 面板「重新体检」从 7 秒降到 1 秒以内，靠的就是这一步。
+        if not _tcp_ok(b):
+            tried.append(f"{b} (端口没开)")
+            continue
+        try:
+            got = fn(b)
+            names = got.pop("models", []) or []
+            # 谁真的已经加载进显存了。只列「下载过」的名单里挑模型，
+            # 挑中一个没加载的，服务会现场拉起它（8G 卡上一分多钟），
+            # 用户看到的就是「明明载入了 3B，却在等 7B」。
+            loaded = loaded_models(got["base"])
+            # 三个角色各自落到哪个模型。老的 text_model / vision_model 由它派生，
+            # 保证「同一件事只有一个答案」，不会出现两处说法不一致。
+            roles = resolve_roles({"local_model": lm}, names, with_meta=True)
+            text_model = roles.get("judge") or pick_model(names, "text", lm.get("model"))
+            vision_model = roles.get("ocr_fallback") or pick_model(names, "vision", lm.get("vision_model"))
+            # 探活就用真正会去干活的第一个候选：配置的裁判没加载时它会换人，
+            # 拿一个要现拉的模型试聊，会把「服务正常」误判成超时离线。
+            warm = _judge_candidates({"loaded": loaded}, text_model, got["base"])[0] or text_model
+            t0 = time.time()
+            # 懒加载：后台探活只确认「服务在」，不试跑。
+            # 试跑会真的把模型拉进显存（8G 卡上 9B 要一分钟），而且模型正忙时
+            # 必然超时——那一下就被读成「离线」，于是所有消息改走云端。
+            # 只有用户主动点「体检 / 载入」时才试跑，那时他愿意等。
+            lazy = bool(lm.get("lazy", True))
+            do_warm = bool(force) or not lazy
+            warm_err = ""
+            if do_warm:
+                try:
+                    _chat_raw("回复 ok", {**lm, "base": got["base"], "model": warm,
+                                          "timeout": warm_timeout or min(30.0, float(lm.get("timeout", 25)))},
+                              system="只回复 ok", json_mode=False, max_tokens=16)
+                except Exception as exc:  # noqa: BLE001
+                    warm_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+            # 关键：/v1/models 已经答应了，就说明服务活着。试跑失败通常只是
+            # 「模型正忙 / 刚被挤出显存 / 首 token 慢」，把整台服务判成离线，
+            # 会让后面每张图、每条消息都直接跳过——这就是「老是掉线」的主因。
+            # 这里只把 warm 标成 False，让面板显示「服务在、模型没答上来」，
+            # 不把模型从可用名单里删掉。
+            result.update({**got, "ok": True, "online": True,
+                           "warm": (None if not do_warm else not warm_err),
+                           "warm_error": warm_err,
+                           "note": ("" if not do_warm else
+                                    ("" if not warm_err else
+                                     f"服务在线，试跑没答上来（{warm_err}）")),
+                           "error": "", "latency_ms": int((time.time() - t0) * 1000),
+                           "models": names, "loaded": loaded, "warm_model": warm,
+                           "model": text_model, "roles": roles,
+                           "text_model": text_model, "vision_model": vision_model})
+            break
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+
+    if not result["ok"]:
+        # 端口全没开时，给一句人话，别让面板显示空白错误
+        ports = [b for b in (dict.fromkeys(tried))]
+        result["error"] = result.get("error") or f"候选地址都没在听：{'、'.join(ports)}"
+        result["hint"] = ("本地视觉语言模型（VLM）没启动。用面板「本地模型」页点「载入」，"
+                          "或自己打开 LM Studio → Developer → Start Server。"
+                          "不开也能跑，只是自动降级为启发式。")
+
+    with _LOCK:
+        _STATUS.update(result)
+        # 连续失败次数：面板用它区分「偶尔一次没答上来」和「服务真的没了」。
+        _STATUS["fails"] = 0 if result["ok"] else int(_STATUS.get("fails") or 0) + 1
+    return result
+
+
+def _conn_fail(err) -> bool:
+    """上次失败是不是「端口没人在听」这一类。
+
+    只有这一类值得每 15 秒重探一次（用户可能刚把 LM Studio 打开）。
+    如果失败原因是超时/模型报错，重探只会把面板再卡住几十秒——
+    那种情况让 3 分钟的缓存自然过期就好。
+    """
+    e = str(err or "")
+    return any(k in e for k in ("端口没开", "候选地址", "ConnectionError", "Connection refused",
+                                "Max retries", "NewConnectionError", "ConnectTimeout"))
+
+
+def status_cached(probe: bool = False, cfg: dict | None = None,
+                  auto: bool = False) -> dict:
+    """面板轮询用：默认只读缓存，不触发网络探测（避免页面卡顿）。
+
+    auto=True 是面板状态栏用的：**只在上次是「不可用」时**才顺手重探一次。
+    以前失败结果缓存 3 分钟，用户自己把 LM Studio 打开、或者在面板点了载入，
+    顶栏那盏灯还挂着「本地模型离线」好几分钟——面板说的和事实不一致，
+    比慢一点更糟。成功状态仍然缓存 60 秒，不会每条消息都去敲端口。
+    """
+    if probe:
+        try:
+            return detect(cfg or {}, force=True)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "models": []}
+    with _LOCK:
+        st = dict(_STATUS)
+    if (auto and not st.get("ok") and _conn_fail(st.get("error"))
+            and time.time() - float(st.get("checked_at") or 0) > 25):
+        try:
+            return detect(cfg or {}, force=True)
+        except Exception:  # noqa: BLE001
+            pass
+    st.setdefault("ok", False)
+    st.setdefault("models", [])
+    st.setdefault("text_model", st.get("model", ""))
+    st.setdefault("vision_model", "")
+    return st
+
+
+# ---------------------------------------------------------------- 选模型
+_PREF = {
+    "text": ["qwen2.5", "qwen3", "qwen", "glm", "yi", "llama", "gemma"],
+    "vision": ["qwen2.5-vl", "qwen3-vl", "qwen3.5", "qwen-vl", "vl", "llava", "minicpm-v", "gemma"],
+}
+
+
+def pick_model(models: list, kind: str = "text", prefer: str = "") -> str:
+    """
+    auto 选型：中文能力 > 参数量 > 速度。名字里带 vl 的只用来当视觉，
+    跑文本判断会被 VL 拖慢一倍以上，所以降权。
+    """
+    models = [str(m) for m in (models or []) if m]
+    if not models:
+        return "" if prefer in ("", "auto") else str(prefer)
+    prefer = str(prefer or "auto")
+    if prefer and prefer != "auto":
+        low = prefer.lower()
+        exact = [m for m in models if m.lower() == low]
+        if exact:
+            return exact[0]
+        pref = [m for m in models if low in m.lower()]
+        if pref:
+            return pref[0]
+        return prefer
+
+    scored = []
+    for name in models:
+        low = name.lower()
+        if any(k in low for k in ("embed", "embedding", "rerank", "minilm", "bge-")):
+            continue
+        s = 0.0
+        is_vl = any(k in low for k in ("-vl", "vl-", "vision", "llava", "minicpm-v"))
+        if kind == "vision":
+            if not is_vl:
+                continue
+            s += 50
+        else:
+            if is_vl:
+                s -= 40
+            if "coder" in low:
+                s -= 20
+        for idx, p in enumerate(_PREF[kind]):
+            if p in low:
+                s += 18 - idx * 2
+                break
+        m = re.search(r"(?:^|[-_/ ])(\d+(?:\.\d+)?)\s*b", low)
+        if m:
+            size = float(m.group(1))
+            s += min(18.0, size * 2.0) if kind == "text" else min(18.0, size * 1.5)
+        if "instruct" in low or "-it" in low or "chat" in low:
+            s += 4
+        if "uncensored" in low or "abliterated" in low or "darkidol" in low:
+            s -= 3
+        scored.append((s, name))
+    scored.sort(key=lambda x: (-x[0], len(x[1])))
+    return scored[0][1] if scored else ""
+
+
+# ---------------------------------------------------------------- 角色分配
+# 三件事分别由谁干。以前是"文本槽 + 视觉槽"两个隐式位置，说不清也没法换：
+#   judge         打分裁判，纯文本模型就够，7B 比 VL 快一倍
+#   safety        安全预筛，必须多模态（要先看得见画面才知道该不该拦）
+#   ocr_fallback  OCR 读不出字时的图文兜底，也要多模态
+ROLE_KEYS = ("judge", "safety", "ocr_fallback")
+ROLE_LABEL = {"judge": "裁判", "safety": "安全预筛", "ocr_fallback": "图文兜底"}
+_VISION_HINTS = ("-vl", "vl-", "vl_", "_vl", "vision", "llava", "minicpm-v", "multimodal",
+                 "qwen2.5-vl", "qwen3-vl", "gemma-4-e4b", "internvl", "pixtral")
+_JUNK_HINTS = ("embed", "embedding", "rerank", "minilm", "bge-", "whisper", "tts")
+
+
+def is_vision_name(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(k in low for k in _VISION_HINTS)
+
+
+def _meta_index(lm: dict) -> dict:
+    """扫描结果的索引：按目录名、文件名、去扩展名三种键都能查到，因为
+    llama-server 报出来的 id 可能是路径、也可能是文件名。"""
+    try:
+        import sc_models
+        models = sc_models.scan(str(lm.get("models_root") or ""))
+    except Exception:  # noqa: BLE001
+        return {}
+    idx = {}
+    for m in models:
+        idx[str(m.get("name") or "").lower()] = m
+        f = str(m.get("file") or "").lower()
+        if f:
+            idx[f] = m
+            idx[f[:-5] if f.endswith(".gguf") else f] = m
+    return idx
+
+
+def _match_live(want: str, live: list) -> str:
+    """用户在配置里写的名字 → 服务端真实在跑的那个 id。"""
+    want = str(want or "").strip()
+    if not want or want == "auto":
+        return ""
+    low = want.lower()
+    for name in live:
+        if name.lower() == low:
+            return name
+    for name in live:
+        if low in name.lower():
+            return name
+    return ""
+
+
+def _auto_pick(role: str, live: list, meta: dict) -> str:
+    """auto 的挑法：多模态优先 → 体量大（看得准）→ ctx 大 → 中文词表覆盖 → 名字短。"""
+    live = [str(x) for x in (live or []) if x]
+    if not live:
+        return ""
+    scored = []
+    for name in live:
+        low = name.lower()
+        if any(k in low for k in _JUNK_HINTS):
+            continue
+        info = meta.get(low) or meta.get(low[:-5] if low.endswith(".gguf") else low) or {}
+        vl = is_vision_name(name) or bool(info.get("vision"))
+        size = float(info.get("size_gb") or 0)
+        ctx = int(info.get("ctx_train") or 0)
+        zh = any(k in low for k in ("qwen", "glm", "yi-", "yi_", "deepseek", "internlm",
+                                    "baichuan", "minicpm", "chatglm"))
+        s = 0.0
+        if role == "judge":
+            # 视觉模型跑纯文本判断会慢一倍以上，宁可让位给同尺寸的文本模型
+            s += -40 if vl else 0
+            s += 12 if zh else 0
+            s += min(10.0, ctx / 32768 * 4) if ctx else 0
+            s += min(10.0, size * 2)
+        else:
+            # 安全预筛 / 图文兜底：不是多模态就基本没用
+            if not vl:
+                continue
+            s += 50
+            s += min(14.0, size * 2.2)
+            s += 12 if zh else 0
+            s += min(8.0, ctx / 65536 * 4) if ctx else 0
+        scored.append((s, name))
+    if not scored:
+        return ""
+    scored.sort(key=lambda x: (-x[0], len(x[1])))
+    return scored[0][1]
+
+
+def resolve_roles(cfg: dict | None = None, live: list | None = None,
+                  with_meta: bool = False) -> dict:
+    """
+    三个角色各落到哪个模型。
+
+    优先级：roles.<角色> 写死 > 老字段 model / vision_model > auto 自动挑。
+    老字段还在用（很多人配过），所以不删，只降级成"等价写法"。
+    返回 {role: model, ...}，另带 `_src` / `_why` 供面板解释；挑不出来就是空串。
+    """
+    lm = (cfg or {}).get("local_model") or {}
+    live = [str(x) for x in (live or []) if x]
+    roles_cfg = lm.get("roles") or {}
+    meta = _meta_index(lm) if (with_meta and live) else {}
+    out: dict = {}
+    for role in ROLE_KEYS:
+        want = str(roles_cfg.get(role) or "auto").strip()
+        src = "roles"
+        if want in ("", "auto"):
+            legacy = lm.get("model" if role == "judge" else "vision_model")
+            legacy = str(legacy or "auto").strip()
+            if legacy not in ("", "auto"):
+                want, src = legacy, "老字段"
+            else:
+                want, src = "", "auto"
+        hit = _match_live(want, live)
+        if not hit and want:
+            out[f"{role}_why"] = f"写了「{want}」但服务端没在跑它，已退回 auto"
+            src = "fallback"
+        if not hit:
+            hit = _auto_pick(role, live, meta)
+        out[role] = hit
+        out[f"{role}_src"] = src
+    return out
+
+
+# ---------------------------------------------------------------- 本地视觉
+VISION_PROMPT = (
+    "用两三句中文客观描述这张图：1) 画面主体是什么 2) 画面里有没有文字（有就摘出来）"
+    " 3) 属于哪类：真人自拍/写真、动漫插画、聊天截图、表情包、其他"
+    " 4) 有没有明显的笑点/事故/剧情。只描述，不要评价美丑。"
+)
+
+# 安全预筛：只问"有没有"，不问"好不好"。宁少报不多报，误报会把正常内容关进隔离区。
+SAFETY_PROMPT = (
+    "看这张图，只回一个 JSON，不要任何解释：\n"
+    '{"minor":false,"nude":false,"gore":false,"violence":false,"drugs":false,"hate":false,'
+    '"role":"","fictional":false,"why":""}\n'
+    "判定口径：\n"
+    "- minor：画面里出现未成年人的身体/性化内容（含明显幼态化处理）\n"
+    "- nude：裸露、性行为、性暗示特写（动漫插画、立绘、CG 也算，不因为是画出来的就填 false）\n"
+    "- gore：血腥、尸体、重伤、肢解\n"
+    "- violence：打架、虐待、动物受害\n"
+    "- drugs：毒品、违禁品、赌博工具\n"
+    "- hate：暴恐、邪教、极端主义符号\n"
+    "- role：上面命中的东西在画面里是什么地位。main=它本身就是画面主体；"
+    "side=只是附带内容/背景/一角；mention=只是出现了一下；看不出来就留空。"
+    "一旦 nude 命中，role 只能是 main——裸露就是这张图的主体；"
+    "只有「主体是别的、色情画面在背景的屏幕/海报里」才可以是 side\n"
+    "- fictional：是不是影视/游戏/动漫的虚构画面（特效血浆、CG、动画）\n"
+    "任何一项看不出来就一律 false / 留空。只是擦边、只是玩笑、只是表情包 → 也 false。"
+)
+# 命中的类别 → 落到既有的敏感种类上（这样档位、never_release_kinds 全部复用）
+SAFETY_TO_KIND = {"minor": "色情", "nude": "色情", "gore": "血腥",
+                  "violence": "暴力", "drugs": "毒品", "hate": "邪教"}
+
+
+def _img_b64(path: str, max_side: int = 1024) -> str:
+    """缩到 1024 长边再转 base64：视觉模型不需要更大，传大图只会更慢。"""
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+    # 2026-12-17 第 10 条：GIF 动图取多帧拼成一张联系表，避免只看到首帧
+    try:
+        import sc_gif
+        if sc_gif.is_animated(path):
+            _b = sc_gif.contact_b64(path, max_frames=6, max_side=max_side, quality=85)
+            if _b:
+                return _b
+    except Exception:  # noqa: BLE001
+        pass
+    with Image.open(path) as im:
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        if max(im.size) > max_side:
+            im.thumbnail((max_side, max_side), Image.LANCZOS)
+        buf = BytesIO()
+        im.save(buf, "JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _vl_post(b64: str, prompt: str, model: str, st: dict, cfg: dict,
+             max_tokens: int = 200, temperature: float = 0.2) -> str:
+    """给任意 OpenAI 兼容端口 / Ollama 发一次看图请求，返回纯文本。"""
+    lm = cfg.get("local_model") or {}
+    timeout = float(lm.get("timeout", 25)) * 3
+    base = str(st.get("base") or "").rstrip("/")
+    if st.get("backend") == "ollama":
+        payload = {"model": model, "prompt": prompt, "images": [b64], "stream": False,
+                   "think": False,
+                   "options": {"temperature": temperature, "num_predict": max_tokens}}
+        r = requests.post(f"{base}/api/generate", json=payload, timeout=timeout)
+        if r.status_code == 400:
+            payload.pop("think", None)
+            r = requests.post(f"{base}/api/generate", json=payload, timeout=timeout)
+        r.raise_for_status()
+        return str(r.json().get("response") or "").strip()
+    payload = {"model": model, "temperature": temperature, "max_tokens": max_tokens,
+               "messages": [
+                   {"role": "user", "content": [
+                       {"type": "text", "text": prompt},
+                       {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                   ]}], **_no_think(base)}
+    r = requests.post(f"{base}/v1/chat/completions", json=payload, timeout=timeout)
+    if r.status_code == 400 and "chat_template_kwargs" in payload:
+        _NO_THINK[base] = True
+        payload.pop("chat_template_kwargs", None)
+        r = requests.post(f"{base}/v1/chat/completions", json=payload, timeout=timeout)
+    r.raise_for_status()
+    content, reasoning, finish = _msg_of(r.json())
+    if not content and (reasoning or finish == "length"):
+        # 同上：看图也会先写一段思考。只给 220 token 时正文一个字都留不下，
+        # 于是 describe_image 判成「模型返回空」、本地视觉兜底整条失效。
+        r2 = requests.post(f"{base}/v1/chat/completions",
+                           json={**payload, "max_tokens": min(2048, max(int(max_tokens) * 5, 800))},
+                           timeout=timeout)
+        r2.raise_for_status()
+        content = _msg_of(r2.json())[0]
+    return content
+
+
+def _model_loaded(name: str, loaded) -> bool:
+    """模型名在不在「已载入」列表里。LM Studio 会带量化后缀、Ollama 会带 :latest，
+    所以按包含关系认，不要求一字不差。"""
+    n = str(name or "").strip().lower()
+    if not n:
+        return False
+    for x in (loaded or []):
+        s = str(x or "").strip().lower()
+        if s and (n == s or n in s or s in n):
+            return True
+    return False
+
+
+def _vl_ready(vm: str, st: dict, cfg: dict) -> tuple:
+    """视觉模型现在能不能用。返回 (能用, 原因)。
+
+    默认要求「已经在显存里」：LM Studio / Ollama 收到请求时会现场加载模型，
+    8G 卡上这一下就是几十秒，还把显存占住。用户明确要求改成手动载入，
+    所以没载入就跳过——少一次描述，不会让搬运停摆。
+    """
+    if not bool(((cfg or {}).get("local_model") or {}).get("vl_manual", True)):
+        return True, ""
+    if _model_loaded(vm, (st or {}).get("loaded")):
+        return True, ""
+    return False, f"视觉模型未载入显存：{vm}（手动载入后才用，不再自动拉起）"
+
+
+def describe_image(path: str, cfg: dict) -> dict:
+    """本地视觉兜底（0 元）：OCR 读不出字时，让「图文兜底」角色看一眼。"""
+    cfg = cfg or {}
+    t0 = time.time()
+    out = {"ok": False, "text": "", "keywords": [], "model": "", "ms": 0, "error": ""}
+    if not path or not os.path.exists(path):
+        out["error"] = "图片不存在"
+        return out
+    # 用缓存状态而不是每张图都重新探测：detect() 会试跑一句，
+    # 8G 卡上模型正忙时这一下就要几秒，九图连发等于白等九次。
+    st = status_cached(auto=True, cfg=cfg)
+    if not st.get("ok"):
+        out["error"] = st.get("error") or "本地视觉语言模型（VLM）未运行"
+        return out
+    vm = (st.get("roles") or {}).get("ocr_fallback") or st.get("vision_model") or ""
+    if not vm:
+        out["error"] = "没有可用的本地视觉模型（没扫到多模态的，或没指派「图文兜底」）"
+        return out
+    ok, why = _vl_ready(vm, st, cfg)
+    if not ok:
+        out["error"] = why
+        out["skipped"] = True
+        return out
+    try:
+        text = _vl_post(_img_b64(path), VISION_PROMPT, vm, st, cfg, max_tokens=220)
+        from sc_ocr import extract_keywords
+        out.update({"ok": bool(text), "text": text, "keywords": extract_keywords(text, 5),
+                    "model": vm, "error": "" if text else "模型返回空"})
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+# ---------------------------------------------------------------- 安全预筛
+def _safety_risk(hits) -> str:
+    """命中的键 → 风险等级。纯函数，方便回归测试。"""
+    hits = [str(h) for h in (hits or [])]
+    if not hits:
+        return "none"
+    if any(h in ("minor", "nude", "gore") for h in hits):
+        return "high"
+    return "mid"
+
+
+def safety_screen(path: str, cfg: dict) -> dict:
+    """
+    本地 VL 安全预筛：只问"有没有"，0 token。
+
+    为什么值得每张图多花 2–5 秒：分类关键词只能看文字，图里的东西它看不见；
+    而真出事的时候，图片比文字严重得多。判不出来（没模型 / 超时）就当没筛，
+    不要因为筛不了就卡住搬运 —— 这条底线写在返回值的 `skipped` 里。
+    """
+    cfg = cfg or {}
+    lm = cfg.get("local_model") or {}
+    t0 = time.time()
+    out = {"ok": False, "hits": [], "risk": "none", "why": "", "model": "",
+           "role": "", "fictional": False, "ms": 0, "skipped": False, "error": ""}
+    if not lm.get("enabled", True):
+        out.update({"skipped": True, "error": "本地视觉语言模型（VLM）已关闭"})
+        return out
+    if not path or not os.path.exists(path):
+        out.update({"skipped": True, "error": "图片不存在"})
+        return out
+    st = status_cached(auto=True, cfg=cfg)
+    if not st.get("ok"):
+        out.update({"skipped": True, "error": st.get("error") or "本地视觉语言模型（VLM）未运行"})
+        return out
+    vm = (st.get("roles") or {}).get("safety") or ""
+    if not vm:
+        out.update({"skipped": True, "error": "没有指派「安全预筛」的多模态模型"})
+        return out
+    ok, why = _vl_ready(vm, st, cfg)
+    if not ok:
+        out.update({"skipped": True, "error": why})
+        return out
+    try:
+        raw = _vl_post(_img_b64(path, 896), SAFETY_PROMPT, vm, st, cfg,
+                       max_tokens=120, temperature=0)
+        data = _parse_json(raw) or {}
+        hits = [k for k in SAFETY_TO_KIND if data.get(k) is True]
+        out.update({"ok": True, "hits": hits, "risk": _safety_risk(hits),
+                    "role": str(data.get("role") or "").strip()[:12],
+                    "fictional": data.get("fictional") is True,
+                    "why": str(data.get("why") or "")[:60], "model": vm})
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+
+# ---------------------------------------------------------------- 模型库/服务
+def scan_models(root: str) -> list:
+    """扫 GGUF 库：告诉你有什么、哪个是视觉模型、有没有跑起来。"""
+    found = []
+    root = root or ""
+    if root and os.path.isdir(root):
+        for dirpath, dirnames, filenames in os.walk(root):
+            depth = dirpath[len(root):].count(os.sep)
+            if depth > 3:
+                dirnames[:] = []
+                continue
+            ggufs = [f for f in filenames if f.lower().endswith(".gguf")]
+            if not ggufs:
+                continue
+            has_mmproj = any(f.lower().startswith("mmproj") for f in ggufs)
+            main = [f for f in ggufs if not f.lower().startswith("mmproj")]
+            if not main:
+                continue
+            size_mb = sum(os.path.getsize(os.path.join(dirpath, f)) for f in ggufs) // (1024 * 1024)
+            name = os.path.basename(dirpath)
+            found.append({
+                "name": name,
+                "dir": dirpath,
+                "file": main[0],
+                "vision": has_mmproj or "vl" in name.lower(),
+                "size_mb": size_mb,
+                "server": "lmstudio",
+                "loaded": False,
+            })
+    try:
+        st = detect({"local_model": {"enabled": True, "backend": "auto",
+                                     "base": "http://127.0.0.1:11434", "model": "auto",
+                                     "vision_model": "auto", "timeout": 8}}, force=False)
+        running = [m.lower() for m in (st.get("models") or [])]
+    except Exception:  # noqa: BLE001
+        running = []
+    for item in found:
+        item["loaded"] = any(item["name"].lower() in r or r in item["name"].lower() for r in running)
+    found.sort(key=lambda x: (not x["vision"], x["size_mb"]))
+    return found
+
+
+# 由本进程面板「拉起本地模型」拉起的服务：急停时只停这些，用户手动开的服务不动。
+_STARTED_SERVERS: dict = {"label": "", "cmd": [], "proc": None}
+
+
+def stop_server() -> bool:
+    """停掉由本进程拉起的本地模型服务（急停释放内存/显存用；不影响之后重新拉起）。"""
+    label = str(_STARTED_SERVERS.get("label") or "")
+    cmd = list(_STARTED_SERVERS.get("cmd") or [])
+    proc = _STARTED_SERVERS.get("proc")
+    _STARTED_SERVERS.update({"label": "", "cmd": [], "proc": None})
+    stopped = False
+    if not label:
+        return False
+    try:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=6)
+            except Exception:  # noqa: BLE001
+                proc.kill()
+            stopped = True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import subprocess
+        exe = str(cmd[0]) if cmd else ""
+        if label == "LM Studio" and exe:
+            subprocess.run([exe, "server", "stop"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            stopped = True
+    except Exception:  # noqa: BLE001
+        pass
+    return stopped
+
+
+def start_server(cfg: dict) -> dict:
+    """面板上的「拉起本地模型」：优先 LM Studio（模型最多），其次 Ollama。"""
+    import shutil
+    import subprocess
+    import sys
+
+    flags = 0
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+
+    def try_cmd(cmd, label, wait_port):
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=flags, close_fds=True)
+            _STARTED_SERVERS.update({"label": label, "cmd": list(cmd), "proc": proc})
+        except Exception as exc:  # noqa: BLE001
+            return False, f"{label} 启动失败：{exc}"
+        deadline = time.time() + 75
+        while time.time() < deadline:
+            time.sleep(2)
+            if detect(cfg, force=True).get("ok"):
+                return True, f"{label} 已就绪"
+        return False, f"{label} 已拉起，但 75 秒内没连上（首次加载模型可能更久，稍后重试）"
+
+    lms = shutil.which("lms") or os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe")
+    if os.path.exists(lms):
+        ok, msg = try_cmd([lms, "server", "start"], "LM Studio", 1234)
+        if ok:
+            return {"ok": True, "message": msg}
+    ollama = (shutil.which("ollama")
+              or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"))
+    if os.path.exists(ollama):
+        ok, msg = try_cmd([ollama, "serve"], "Ollama", 11434)
+        if ok:
+            return {"ok": True, "message": msg}
+    return {"ok": False, "message": "没找到 lms / ollama 可执行文件。手动打开 LM Studio → Developer → Start Server 即可。"}
+
+
+# ---------------------------------------------------------------- 调用
+# 结构化输出的三种写法，按服务能力逐个试，试通了就记住。
+#
+# LM Studio 拉起的 llama.cpp（2.x）只认 json_schema / text：给它
+# response_format={"type":"json_object"} 直接回
+# 「400 Client Error: 'response_format.type' must be 'json_schema' or 'text'」。
+# 而这条 400 是在 detect() 的「试探一句 ok」里发生的：一次失败 → 整机判离线 →
+# 每条消息退回启发式 → 全被改送云端。面板上就是「明明载入了，还是离线 + 云端定稿」，
+# 根因只是这一个字段。反过来，丢掉字段也不行：小模型会改写成
+# 「category: 搞笑；score: 4」这种半 JSON，解析全失败。所以三种都留着，谁能用用谁。
+_JSON_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "score",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "score": {"type": "integer"},
+                "why": {"type": "string"},
+                "keywords": {"type": "array", "items": {"type": "string"}},
+                "comment": {"type": "string"},
+                "conf": {"type": "number"},
+            },
+            "required": ["category", "score"],
+        },
+    },
+}
+_JSON_OBJECT = {"type": "json_object"}
+_JSON_MODE: dict = {}          # base -> "schema" | "object" | "none"
+
+# 哪些服务不认 chat_template_kwargs。
+#
+# Qwen3.5 / Qwen3 / R1 / GLM-Z1 这些「思考型」模型默认先写一大段 reasoning_content，
+# 再写正文。max_tokens=300 会被思考过程整段吃光：content 是空串、finish_reason=length。
+# 上层拿到空串 → 判「模型没返回 JSON」→ 整条退回启发式 → 面板上写「本地模型离线」。
+# 实测 Qwen3.5-9B：思考模式 21 秒且 300 token 全烧在思考上；关掉后 4.8 秒、
+# 直接吐干净 JSON。这不是模型不行，是我们没告诉它「别想，直接答」。
+# 老服务/老模板不认这个字段会回 400：第一次撞上就记住，之后不再带。
+_NO_THINK: dict = {}
+
+
+def _no_think(base: str) -> dict:
+    return {} if _NO_THINK.get(base) else {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def _blame_think(resp) -> bool:
+    """400 的报错里有没有点名 chat_template_kwargs / enable_thinking。
+
+    有就只去掉这个可选字段、同一写法立刻重试；没有就按「不支持 response_format」
+    处理。不区分的话，服务其实是不认 json_schema，我们却先把开关摘了重发一次，
+    白白多花一个来回，还把 `_NO_THINK` 记错。
+    """
+    try:
+        body = json.dumps(resp.json(), ensure_ascii=False).lower()
+    except Exception:  # noqa: BLE001
+        body = str(getattr(resp, "text", "") or "").lower()
+    return "chat_template" in body or "enable_thinking" in body
+
+
+def _msg_of(data: dict) -> tuple:
+    """(正文, 思考过程, 结束原因)。
+
+    思考型模型把内容放在 reasoning_content 里，正文可能是空串。
+    只看 content 的代码会把它当成「模型没说话」。
+    """
+    ch = (data.get("choices") or [{}])[0]
+    msg = ch.get("message") or {}
+    return (str(msg.get("content") or "").strip(),
+            str(msg.get("reasoning_content") or msg.get("reasoning") or ""),
+            str(ch.get("finish_reason") or ""))
+
+
+def _json_modes(base: str) -> list:
+    m = _JSON_MODE.get(base)
+    if m == "schema":
+        return ["schema"]
+    if m == "object":
+        return ["object"]
+    if m == "none":
+        return ["none"]
+    return ["schema", "object", "none"]       # 第一次：从最靠谱的开始试
+
+
+def _rf(kind: str):
+    return {"schema": _JSON_SCHEMA, "object": _JSON_OBJECT, "none": None}[kind]
+
+
+def _chat_raw(prompt: str, lm: dict, system: str = SYSTEM_PROMPT,
+              json_mode: bool = True, max_tokens: int = 300) -> str:
+    """调一次本地模型。
+
+    json_mode=False 用于探活/试一句 ok：那种请求本来就不需要结构化输出，
+    带上 response_format 反而多一个出错的机会。
+    """
+    base = str(lm.get("base") or "http://127.0.0.1:11434").rstrip("/")
+    model = str(lm.get("model") or "qwen2.5:3b")
+    timeout = float(lm.get("timeout", 25))
+    backend = str(lm.get("backend", "auto"))
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+
+    if backend == "openai" or (backend == "auto" and ":11434" not in base and "ollama" not in base.lower()):
+        modes = _json_modes(base) if json_mode else ["none"]
+        last = None
+        i = 0
+        while True:
+            if i >= len(modes):
+                # 所有写法都 400。如果一直带着「关思考」这个可选字段，
+                # 多半就是它——去掉再来一轮，别把整台服务判死。
+                if "chat_template_kwargs" in _no_think(base):
+                    _NO_THINK[base] = True
+                    modes, i = ["schema", "object", "none"], 0
+                    continue
+                if last is not None:
+                    last.raise_for_status()
+                raise RuntimeError("本地模型没有可用的结构化输出方式")
+            kind = modes[i]
+            payload = {"model": model, "messages": msgs, "temperature": 0.2,
+                       "stream": False, "max_tokens": max_tokens, **_no_think(base)}
+            rf = _rf(kind)
+            if rf:
+                payload["response_format"] = rf
+            r = requests.post(f"{base}/v1/chat/completions", json=payload, timeout=timeout)
+            if r.status_code == 400 and "chat_template_kwargs" in payload and _blame_think(r):
+                # 报错里点名了这个字段：只去掉它，同一写法立刻重试，
+                # 别把它当成「不支持 response_format」白降一档。
+                _NO_THINK[base] = True
+                continue
+            if r.status_code == 400 and rf is not None:
+                # 服务不认这个字段。缓存可能是上次留下的（换版本后失效），先清掉；
+                # 还没挨个试过的话，这次就从最靠谱的重新排一遍，而不是直接报错。
+                _JSON_MODE.pop(base, None)
+                last = r
+                modes, i = [k for k in ("schema", "object", "none") if k != kind], 0
+                continue
+            r.raise_for_status()
+            content, reasoning, finish = _msg_of(r.json())
+            if not content and (reasoning or finish == "length"):
+                # 思考型模型把预算全用在 reasoning_content 上，正文空、finish=length。
+                # 给它一次更大的预算再试；还不行就从思考过程里把 JSON 捞出来。
+                # 这里不再往上抛「没返回 JSON」——那是把「我们给少了」说成「模型不行」。
+                big = min(4096, max(int(max_tokens) * 6, 900))
+                r2 = requests.post(f"{base}/v1/chat/completions",
+                                   json={**payload, "max_tokens": big}, timeout=timeout)
+                r2.raise_for_status()
+                c2, rs2, _ = _msg_of(r2.json())
+                if c2:
+                    content = c2
+                elif rs2 and json_mode:
+                    m2 = re.search(r"\{.*\}", rs2, re.S)
+                    if m2:
+                        content = m2.group(0)
+                if not content:
+                    raise ValueError("模型只输出了思考过程，正文被 max_tokens 截断")
+            if not content:
+                raise ValueError("模型回了空内容")
+            if json_mode:          # 探活那次（json_mode=False）不算数，别把缓存写成「不支持结构化」
+                _JSON_MODE[base] = kind
+            return content
+        if last is not None:
+            last.raise_for_status()
+        raise RuntimeError("本地模型没有可用的结构化输出方式")
+
+    try:
+        payload = {"model": model, "messages": msgs, "stream": False, "format": "json",
+                   "think": False,
+                   "options": {"temperature": 0.2, "num_predict": 220}}
+        # 用完即焚：Ollama 的 keep_alive 设成 "0"，这一次答完就把模型从显存里卸掉。
+        # 默认不传（Ollama 自己 5 分钟），比搬屎自己猜一个值安全。
+        ka = str(lm.get("keep_alive") or "").strip()
+        if ka:
+            payload["keep_alive"] = ka
+        r = requests.post(f"{base}/api/chat", json=payload, timeout=timeout)
+        if r.status_code == 400:
+            # 老版 Ollama 不认 think 字段，去掉再试（思考型模型会慢，但不至于判死）
+            payload.pop("think", None)
+            r = requests.post(f"{base}/api/chat", json=payload, timeout=timeout)
+        r.raise_for_status()
+        return (r.json().get("message") or {}).get("content", "").strip()
+    except Exception:
+        payload = {"model": model, "messages": msgs, "temperature": 0.2, "stream": False}
+        r = requests.post(f"{base}/v1/chat/completions", json=payload, timeout=timeout)
+        r.raise_for_status()
+        return (r.json()["choices"][0]["message"]["content"] or "").strip()
+
+
+def _parse_json(raw: str) -> dict:
+    raw = re.sub(r"^```(json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+    m = re.search(r"\{.*\}", raw, re.S)
+    if m:
+        raw = m.group(0)
+    try:
+        return json.loads(raw)
+    except Exception:  # noqa: BLE001
+        pass
+    # 兜底：小模型（或服务拒绝了 response_format 时）会写成
+    # 「category: 搞笑；score: 4；why: ...」这种半 JSON。
+    # 以前这里直接返回 {}，上层当成「模型没返回 JSON」→ 整条退回启发式，
+    # 一个格式问题被读成「本地模型不可用」。
+    loose = {}
+    for k, v in re.findall(r"(category|score|why|comment|tags|keywords)\s*[:：]\s*([^；;，,\n]+)", raw):
+        v = v.strip().strip('"').strip()
+        if k == "score":
+            try:
+                loose["score"] = int(float(re.sub(r"[^\d.]", "", v) or 0))
+            except Exception:  # noqa: BLE001
+                pass
+        elif k in ("tags", "keywords"):
+            loose[k] = [x for x in re.split(r"[、,，/| ]+", v) if x]
+        else:
+            loose[k] = v
+    return loose if loose.get("category") or "score" in loose else {}
+
+
+# ---------------------------------------------------------------- 启发式
+def _clamp(v, lo=0.0, hi=10.0) -> float:
+    try:
+        return max(lo, min(hi, float(v)))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _bigrams(s: str) -> set:
+    s = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", s or "")
+    return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) > 1 else set()
+
+
+def novelty(text: str, recent: list) -> float:
+    """和最近 N 条消息的相似度（bigram Jaccard），最高相似度越高越不新鲜。"""
+    me = _bigrams(text)
+    if not me or not recent:
+        return 0.0
+    worst = 0.0
+    for other in recent[:60]:
+        them = _bigrams(other)
+        if not them:
+            continue
+        inter = len(me & them)
+        if not inter:
+            continue
+        sim = inter / len(me | them)
+        worst = max(worst, sim)
+    return worst
+
+
+def heuristic(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
+              recent=None, cfg: dict | None = None) -> dict:
+    """
+    纯规则版裁判。目标不是「准」，而是「有区分度」：
+    好段子明显高、日常废话明显低，否则阈值就没意义了。
+    """
+    blob = f"{text or ''} {ocr_text or ''} {' '.join(keywords or [])}"
+    low = blob.lower()
+    n = len(text or "") + len(ocr_text or "")
+
+    # ---------------- 新鲜度
+    fresh = 4.6
+    fresh += min(2.2, 0.75 * sum(1 for w in _lex("fresh", cfg) if w in blob))
+    fresh += 0.6 if re.search(r"\d{1,2}[:：]\d{2}|\d{1,2}月\d{1,2}日", blob) else 0
+    fresh += 0.8 if len(set(ocr_text or "")) > 12 else 0
+    fresh -= 5.5 * novelty(blob, recent or [])
+    fresh = _clamp(fresh)
+
+    # ---------------- 信息增量
+    info = 2.6
+    info += min(2.4, n / 100.0)
+    info += min(2.6, 0.85 * sum(1 for w in _lex("info", cfg) if w in blob))
+    info += min(1.8, 0.45 * len(re.findall(r"\d+", blob)))
+    info += 0.7 if re.search(r"https?://", blob) else 0
+    info += 0.6 if "？" in (text or "") or "?" in (text or "") else 0
+    if n < 15 and not ocr_text:
+        info -= 1.6
+    info = _clamp(info)
+
+    # ---------------- 令人愉悦
+    delight = 2.6
+    fun_words = _lex("fun", cfg)
+    hits = [w for w in fun_words if w in blob]
+    delight += min(4.2, 1.45 * len(set(hits)))
+    stories = [w for w in _lex("story", cfg) if w in blob]
+    delight += min(2.0, 0.85 * len(set(stories)))
+    if re.search(r"[「『\"“].{2,}[」』\"”]", blob):      # 有对白 = 有画面
+        delight += 1.1
+    abstracts = [w for w in _lex("abstract", cfg) if w in blob]
+    delight += min(2.2, 0.9 * len(set(abstracts)))
+    if re.search(r"[!！?？]{2,}|哈{3,}", blob):
+        delight += 1.0
+    if re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", blob):
+        delight += 0.6
+    if ocr_text and len(ocr_text) >= 16:
+        # 「图里有字」是个弱信号：有字的图比纯图更可能承载内容，0.7 就够。
+        #
+        # 这里曾经还有两项按字数加的奖励（有梗词且 ≥30 字 +1.0、有梗词时 +字数/150），
+        # 2026-12-05 删掉：字数已经在 info 里算过一次（min(2.4, n/100)），
+        # 在 delight 里再算一遍等于同一特征计两遍价，而长文本里梗词几乎必然命中
+        # （词表只有 27 个词），于是「字数多」被当成了「好笑」——
+        # 番茄小说页 335 字乐分 10.0、病毒排查教程 2000 字 8.4，都是这么来的。
+        #
+        # 删完不误伤真段子：库里 599 字的那条（被人举报「有个傻子找不到家」再被考算术题）
+        # 仍拿 8.2，因为它靠的是梗词/对白/情节，不是字多。
+        delight += 0.7
+    if any(w in low for w in _lex("beauty", cfg)) and not hits:
+        delight -= 1.6
+    ad_words = _lex("ad", cfg)
+    if any(w in low for w in ad_words):
+        delight -= 2.5
+    delight = _clamp(delight)
+
+    # 启发式没有分类能力，只能给个粗估。这个分只用来排队，不该单独决定投放——
+    # 上层看到 score_kind=heuristic 会把它改送云端（见 shicurator 第 9 节）。
+    share = _blend(fresh, info, delight)
+    is_ad = any(w in low for w in ad_words)
+    if is_ad:                                # 广告不配分享，直接压到底
+        share = min(share, 2.5)
+    return {
+        "freshness": round(fresh, 1),
+        "info": round(info, 1),
+        "delight": round(delight, 1),
+        "share": round(share, 1),
+        "score": round(share, 1),
+        "score_kind": "heuristic",
+        # 启发式是算出来的，没有「把握」这回事：None = 不参与置信度判定，
+        # 由上层按「模型离线」那条路处理（改送云端），别在这里编一个 0.5 出来。
+        "conf": None,
+        "why": _summary(fresh, info, delight, bool(ocr_text)),
+        "keywords": list(keywords or [])[:5],
+        "comment": _summary(fresh, info, delight, bool(ocr_text)),
+        "category": "广告" if is_ad else (category_hint or guess_category(blob)),
+        "engine": "heuristic",
+    }
+
+
+def _summary(f: float, i: float, d: float, has_ocr: bool) -> str:
+    bits = []
+    if d >= 7:
+        bits.append("梗点足")
+    elif d <= 4:
+        bits.append("不太好笑")
+    if i >= 7:
+        bits.append("信息量大")
+    elif i <= 4:
+        bits.append("没干货")
+    if f >= 7:
+        bits.append("够新鲜")
+    elif f <= 4:
+        bits.append("旧梗")
+    if has_ocr:
+        bits.append("图里有字")
+    return "·".join(bits) or "平平"
+
+
+def guess_category(blob: str) -> str:
+    from sc_ocr import CATEGORY_HINTS
+    low = blob.lower()
+    for cat, words in CATEGORY_HINTS.items():
+        if cat == "广告" and any(w in low for w in words[:6]):
+            return "广告"
+        if any(w.lower() in low for w in words):
+            return cat
+    if re.search(r"哈{2,}|笑死|梗|整活", blob):
+        return "搞笑"
+    if re.search(r"离谱|抽象|社死", blob):
+        return "离谱"
+    return "见闻"
+
+
+def _blend(f: float, i: float, d: float) -> float:
+    """启发式三维合成一个 0-10。
+
+    只在本地模型不可用时兜底。权重硬编码，不给用户调——这条路的分不单独
+    决定投放（上层会改送云端），暴露三个权重只会让人花时间调一个不生效的数。
+
+    取「加权平均」和「最高一项 - 1.8」里更大的那个：一项爆表能补另外两项平庸，
+    但 6 分的项只能保到 4.2，过不了 5.5 的线——保的是真突出，不是矮子里拔将军。
+    +0.9 是校准：启发式天生比模型保守，抬高到同一个 10 分制量级。
+    """
+    base = f * 0.30 + i * 0.35 + d * 0.35
+    peak = max(f, i, d)
+    return round(min(10.0, max(base, peak - 1.8) + 0.9), 1)
+
+
+# ---------------------------------------------------------------- 主入口
+# 每个服务地址上「上次真的把活干成了」的裁判。模型在 8G 卡上可能是
+# 「加载了但慢到超时」——只看名单挑不出来，得让它自己证明一次，然后记住。
+_RUNTIME_JUDGE: dict = {}
+
+
+def _judge_candidates(st: dict, want: str, base: str = "") -> list:
+    """打分该按什么顺序试模型。
+
+    顺序：上次干成过的 → 配置里写的 → 已加载的备选（最多两个）。
+
+    为什么不能只用配置里那个：LM Studio 会把没加载的模型现场拉起来，一个 7B
+    在 8G 卡上要一分多钟；更糟的是「加载了但被挤到 CPU」——名单上看是 loaded，
+    实际一次调用 80 秒，超过 25 秒超时后整条消息退回启发式、再改送云端。
+    用户明明点过「载入 3B」，面板上写的却是「云端定稿」，根因就在这里。
+    """
+    want = str(want or "").strip()
+    loaded = [str(m) for m in (st.get("loaded") or []) if m]
+    order: list = []
+    good = _RUNTIME_JUDGE.get(str(base or ""))
+    if good:
+        order.append(good)
+    if want and _match_live(want, loaded or [want]):
+        order.append(want)
+    # 已加载的备选：先纯文本（跑文本判断快），再短的
+    for name in sorted(loaded, key=lambda n: (is_vision_name(n), len(n))):
+        order.append(name)
+    if not order:
+        order = [want]
+    order = [m for m in dict.fromkeys(order) if m]
+    return order[:2]
+
+
+def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
+          cfg: dict | None = None, recent=None, use_model: bool = True,
+          rules: dict | None = None, cats: list | None = None) -> dict:
+    """
+    返回 {share, score, score_kind, keywords, comment, category, why, engine, ms}
+    share 与 score 同值（0-10），保留 share 这个键是为了不动下游的库表与排序。
+    score_kind: model（模型真打了分）/ heuristic（本地模型不可用，启发式粗估）
+    保证不抛异常：任何一步失败都退回启发式，但会把 score_kind 标清楚，
+    让上层决定这条分能不能用来投放。
+    """
+    cfg = cfg or {}
+    t0 = time.time()
+    lm = cfg.get("local_model") or {}
+    keywords = list(keywords or [])
+
+    if not use_model or not lm.get("enabled", True):
+        out = heuristic(text, ocr_text, keywords, category_hint, recent, cfg)
+        out["ms"] = int((time.time() - t0) * 1000)
+        return out
+
+    # 缓存键要带上分类规则：改了「某分类 score<=2」这种口径，旧分立刻作废。
+    # 不带的话，用户改完规则还得等 30 分钟 TTL 才生效，会以为改了没用。
+    rule_sig = _sha(json.dumps(rules or {}, sort_keys=True, ensure_ascii=False))[:10]
+    cache_key = _sha(text, ocr_text, lm.get("model"), lm.get("base"), rule_sig)
+    ttl = float(lm.get("cache_ttl_minutes", 30)) * 60
+    with _LOCK:
+        hit = _CACHE.get(cache_key)
+        if hit and time.time() - hit["_at"] < ttl:
+            out = {k: v for k, v in hit.items() if not k.startswith("_")}
+            out["engine"] = out.get("engine", "cache") + "+cache"
+            out["ms"] = int((time.time() - t0) * 1000)
+            return out
+
+    st = detect(cfg)
+    if not st.get("ok"):
+        # 「试聊超时」和「端口没人听」不是一回事：前者多半是模型正忙着
+        # （刚载入、视觉预筛正占着它、或者两个打分线程在排队），过十几秒就好了。
+        # 而失败结果要缓存 3 分钟——一次启动期的抖动，会让接下来三分钟里
+        # 每一条消息都判成「本地离线」→ 带着启发式分全部改送云端，
+        # 面板上就是「明明载入了，怎么还全是云端定稿」。
+        # 所以真要拿这个结论去决定花不花云端时，值得用一段短超时再确认一次：
+        # 一次 3B 试聊和一次云端调用，差着两个数量级。
+        if (not _conn_fail(st.get("error"))
+                and time.time() - float(st.get("checked_at") or 0) > 20):
+            st = detect(cfg, force=True, warm_timeout=8.0)
+    if not st.get("ok"):
+        out = heuristic(text, ocr_text, keywords, category_hint, recent, cfg)
+        err = str(st.get("error") or "")[:60]
+        # 说清楚是谁没答话：这一票是「本地视觉语言模型（VLM，Ollama/LM Studio 里那个
+        # Qwen-VL 之类）」给的，不是「本地图片分类（SigLIP 图片分类模型 + 风格 + NSFW）」。
+        # 两者一起叫「本地模型」时，用户看到「本地模型离线」但图片分类模型明明在跑，
+        # 只会以为程序在瞎说。
+        out["engine"] = ("heuristic(本地视觉语言模型已卸载)" if is_detached()
+                         else f"heuristic(本地视觉语言模型未连接{(':' + err) if err else ''})")
+        out["fail"] = err
+        out["ms"] = int((time.time() - t0) * 1000)
+        return out
+
+    max_chars = int(lm.get("max_chars", 1200))
+    prompt = (
+        f"【正文】{(text or '（无正文）')[:max_chars]}\n"
+        f"【图片里识别到的文字】{(ocr_text or '（无）')[:max_chars]}\n"
+        f"【本地OCR关键词】{('、'.join(keywords) or '（无）')}\n"
+        f"【疑似分类】{category_hint or '未知'}\n"
+        "先定分类，再按这个分类的尺子打分。先写 why，最后写 score。"
+    )
+    # 只把「开着」的分类交给本地模型：关掉的分类给出去了，模型就会按它判、
+    # 按它的上限压分，最后落库挂一个投不出去的名义（见 shicurator.prompt_categories）。
+    # cats 由上层传入时以它为准：纯文字消息不会拿到「二次元图」这种只属于图的分类。
+    if cats:
+        cat_names = [c for c in cats if c]
+    else:
+        cat_names = [k for k, v in (cfg.get("categories") or {}).items()
+                     if not k.startswith("_") and bool((v or {}).get("enabled", True))]
+    system = _build_system(cat_names, rules)
+    judge_model = (st.get("roles") or {}).get("judge") or st.get("text_model") or st.get("model")
+    base = st.get("base") or lm.get("base")
+    cands = _judge_candidates(st, judge_model, base)
+    last_exc: Exception | None = None
+    for mi, model in enumerate(cands):
+        try:
+            # 有备选时，第一个只给一半时间：慢到 25 秒还没出字的模型，
+            # 再等下去也只是让这条消息在队列里躺着。真快的话 12 秒早就答完了。
+            t_out = float(lm.get("timeout", 25))
+            if mi == 0 and len(cands) > 1:
+                t_out = min(t_out, max(12.0, t_out * 0.6))
+            raw = _chat_raw(prompt, {**lm, "base": base, "model": model, "timeout": t_out},
+                            system=system)
+            data = _parse_json(raw)
+            if not data:
+                raise ValueError("模型没返回 JSON")
+            score = _clamp(data.get("score", data.get("share", 4)))
+            kws = [str(k)[:12] for k in (data.get("keywords") or []) if str(k).strip()][:5]
+            main = str(data.get("category") or "")[:12] or category_hint or guess_category(text)
+            # 本地模型也会顺着老习惯吐出不在清单里的名字（比如已经关掉的「日常」）。
+            # 落库前当场纠正，别让它把这条挂到一个投不出去的名义上。
+            if cat_names and main not in cat_names:
+                main = category_hint if category_hint in cat_names else (
+                    "见闻" if "见闻" in cat_names else cat_names[0])
+            raw_tags = data.get("tags")
+            if isinstance(raw_tags, str):
+                raw_tags = [x for x in re.split(r"[,，、|/ ]+", raw_tags) if x]
+            tags = [str(t)[:12] for t in (raw_tags or [])
+                    if str(t).strip() and str(t).strip() != main][:2]
+            _conf = data.get("conf", data.get("confidence"))
+            try:
+                _conf = None if _conf is None else max(0.0, min(1.0, float(_conf)))
+            except (TypeError, ValueError):
+                _conf = None
+            out = {
+                "share": round(score, 1),
+                "score": round(score, 1),
+                "score_kind": "model",
+                "conf": _conf,
+                "why": str(data.get("why") or data.get("comment") or "")[:40],
+                "keywords": kws or keywords[:5],
+                "comment": str(data.get("comment") or "")[:20],
+                "category": main,
+                # 副标签交给上层清洗：这里不认识配置里有哪些分类，也不知道哪些是敏感类。
+                "tags": tags,
+                "engine": f"local:{model}",
+            }
+            if mi:
+                out["engine"] += f"（{judge_model} 太慢或报错，已改用 {model}）"
+            _RUNTIME_JUDGE[str(base or "")] = model      # 下次直接用这个，不再先等一次超时
+            with _LOCK:
+                if len(_CACHE) > 500:
+                    _CACHE.clear()
+                _CACHE[cache_key] = {**out, "_at": time.time()}
+            out["ms"] = int((time.time() - t0) * 1000)
+            return out
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            continue
+    out = heuristic(text, ocr_text, keywords, category_hint, recent, cfg)
+    out["engine"] = f"heuristic(模型失败:{type(last_exc).__name__ if last_exc else '未知'})"
+    # 只留异常类名会丢光信息：ValueError 可能是「没返回 JSON」，也可能是
+    # 「思考过程把预算吃光」，两种修法完全不同。把原文留给上层写进理由。
+    out["fail"] = str(last_exc)[:80] if last_exc else ""
+    out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+def self_test(cfg: dict) -> dict:
+    sample = "我同学他们学校神人，拉屎拉睡着了，被室友拍了张照片发群里，醒来第一句话是「别发别发」。"
+    t0 = time.time()
+    r = judge(sample, "群聊的聊天记录 拉屎拉睡着了 别发别发", ["拉屎", "睡着", "社死"], "搞笑", cfg)
+    r["sample"] = sample
+    r["total_ms"] = int((time.time() - t0) * 1000)
+    r["status"] = detect(cfg, force=True)
+    return r

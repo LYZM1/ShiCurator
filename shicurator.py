@@ -1,0 +1,13659 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ShiCurator v2 —— 搬屎副官（旁路脚本，不碰 Aurabot / qq-bridge）
+
+链路：
+  SnowLuma(OneBot v11 WS) -> 采集源群 -> 0-token 预过滤 -> DeepSeek 打分 -> SQLite
+  -> 按信用分排序定时投放 -> reply 关联 /好活 /烂活 -> 源群信用 -> 每日屎报
+
+v2 相对 v1 的改动（功能只增不减）：
+  · 单实例锁：重复启动会直接退出，避免两条进程双投
+  · 反馈按 message_id 关联：/好活 若是「引用回复」那条投放，精确命中；否则回退到 6 小时窗口
+  · 源群信用分参与排序：score + credit/3，老出烂活的群自然沉底
+  · 0-token 预过滤：广告/引流词、纯表情、重复行、@ 清洗（省 API 钱）
+  · 图片：体积/边长上限、7 天自动清理、dHash 近重复
+  · 每源群每日限量，防一个群刷屏
+  · 实际消费不在这里算：面板只报 token 和调用次数，金额去控制台用量页看
+  · --dry-run 只看不发；--once 立刻投一条；--stats 看统计
+
+用法：
+  python shicurator.py               正常跑
+  python shicurator.py --once        立刻投放一次后退出
+  python shicurator.py --dry-run     只打印要投什么，不发
+  python shicurator.py --stats       统计
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import queue
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta
+from io import BytesIO
+
+import requests
+import websocket
+from PIL import Image
+
+# ---- v3 新增：本地优先链路 ----------------------------------------------
+import sc_aggregate
+import sc_bus
+import sc_config
+import sc_env
+import sc_guard
+import sc_lex
+import sc_local
+import sc_models
+import sc_ocr
+import sc_organ
+import sc_person
+import sc_panel
+import sc_pricing
+import sc_safety
+import sc_screen
+import sc_shop
+import sc_text
+import sc_vision
+import sc_vlmapi
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(ROOT, "config.yaml")
+# 急停状态落盘（2026-12-17）：/急停 写，/恢复 或 /重启 清。
+# 进程被重启（包括为了生效新配置）时读回并保持暂停——不然「急停」一重启就白点了。
+_PAUSE_FLAG = os.path.join(ROOT, "data", "emergency_stop.flag")
+
+_cfg: dict = {}
+_cfg_lock = threading.RLock()
+OB = None  # type: ignore[assignment]   # --panel-only 模式下保持 None
+_last_echo_cleanup = 0.0
+_group_name_cache: dict = {}   # 【新增】缓存群名称，方便日志显示
+_SESSION = {"started": time.time(), "api_ok": False, "api_error": "", "panel_port": 0}
+
+# 优雅停止：面板点「停止搬屎」时置位，调度器下一轮就收尾退出。
+# 用 Event 而不是直接 kill 进程，是为了让"正在发的那条"发完、状态落库、WS 正常断开。
+_STOP = threading.Event()
+_STOP_REASON = ""
+# 紧急停止（控制台 /急停）：跳过退出前的缓冲结清与面板动画，直接收尾。
+_EMERGENCY = threading.Event()
+# 急停（QQ 控制台 /急停）：只暂停业务（不采集入队/不判分/不聚合/不投放），
+# **不断开 OneBot WS、不退出进程**——协议端会话保持在线，重启或恢复后能马上补采。
+_PAUSED = threading.Event()
+# 控制台 /重启：走正常收尾（落库、关面板）后再拉起一个新进程；协议端不动。
+_RESTART = threading.Event()
+_LOCK_FH = None
+_SHOULD_EXIT = threading.Event()   # 置位后整个进程准备结束
+
+# 连发聚合器：按 (群, 发送者) 的时间窗缓冲。cfg 用 getter 传进去，
+# 这样面板改 gap_done / join_gap 之类的参数，下一轮 feed 就生效，不用重建对象。
+AGG = sc_aggregate.Aggregator(lambda: _cfg)
+
+# ---------------------------------------------------------------- 日志
+_LOG_FILE = None
+
+
+def _open_log(path: str) -> None:
+    global _LOG_FILE
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _LOG_FILE = open(path, "a", encoding="utf-8")
+    except Exception:
+        _LOG_FILE = None
+
+
+def log(msg: str) -> None:
+    line = f"{datetime.now():%m-%d %H:%M:%S} {msg}"
+    try:
+        # pythonw 静默启动时 sys.stdout 为 None，print 会直接抛异常
+        if sys.stdout is not None:
+            print(line, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+    if _LOG_FILE:
+        try:
+            _LOG_FILE.write(line + "\n")
+            _LOG_FILE.flush()
+        except Exception:
+            pass
+    try:
+        sc_bus.emit_log(msg)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------- 配置
+DEFAULTS = {
+    "snowluma_ws": "ws://127.0.0.1:3001",
+    "snowluma_token": "",
+    "source_groups": [],
+    "target_group": 0,
+    "min_interval_minutes": 120,
+    "score_threshold": 7,
+    "daily_report_time": "23:00",
+    "privacy": {"anonymize_sender": True, "strip_qq_number": True,
+                "keep_raw_source_text": False},
+    "max_publish_per_day": 8,
+    "max_per_source_per_day": 2,
+    "image_max_bytes": 8 * 1024 * 1024,
+    "image_max_side": 1600,
+    "retention_days": 30,
+    "candidate_retention_days": 7,
+    "db_path": "data/shicurator.db",
+    "image_dir": "data/images",
+    "log_file": "logs/shicurator.log",
+    "dry_run": False,
+    "categories": {
+        "搞笑": {"enabled": True, "weight": 1.0, "min_score": 5},
+        "离谱": {"enabled": True, "weight": 1.0, "min_score": 5},
+        "见闻": {"enabled": True, "weight": 1.0, "min_score": 5},
+        "知识": {"enabled": True, "weight": 1.0, "min_score": 5},
+        "争议": {"enabled": True, "weight": 0.0, "min_score": 6},
+        "日常": {"enabled": True, "weight": 0.0, "min_score": 6},
+        # 【三次元图】不要转发太多
+        "三次元图": {"enabled": True,  "weight": 0.4, "min_score": 7},  # 权重降低（少发），门槛拉高（必须7分以上极其好看才发）
+        # 【二次元图】适当发
+        "二次元图": {"enabled": True,  "weight": 1.0, "min_score": 7} , # 权重正常，门槛适中（精致就能发）,
+        "广告": {"enabled": False},
+        "色情": {"enabled": False},
+        "暴力": {"enabled": False},
+        "血腥": {"enabled": False},
+        "政治": {"enabled": False},
+        "敏感": {"enabled": False},
+        "_default": {"enabled": False, "weight": 0.0, "min_score": 6},
+        "表情包": {"enabled": False},  # 【新增】封杀纯表情包
+        
+    },
+}
+
+
+def parse_groups(value) -> list[int]:
+    """容忍多种写法：单个数字 / YAML 列表 / "1,2,3" / 中文逗号 / 顿号 / 空格。"""
+    if value is None:
+        return []
+    if isinstance(value, (int, float)):
+        return [int(value)]
+    if isinstance(value, str):
+        parts = re.split(r"[,，;；、\s]+", value.strip())
+        return [int(p) for p in parts if p.strip().isdigit()]
+    out = []
+    for item in value:
+        s = str(item).strip()
+        if s.isdigit():
+            out.append(int(s))
+    return out
+
+
+def parse_targets(value, legacy=None) -> list[dict]:
+    """支持：123456789 / "group:123456789" / "private:100001" / 列表混合。"""
+    out, seen = [], set()
+
+    def add(kind, tid):
+        key = (kind, int(tid))
+        if int(tid) and key not in seen:
+            seen.add(key)
+            out.append({"kind": kind, "id": int(tid)})
+
+    if isinstance(value, (str, int)):
+        # 单个字符串里可能写了 "群:1,私聊:2"，先按分隔符拆开
+        value = (re.split(r"[,，;；、\s]+", value) if isinstance(value, str) else [value])
+    for item in (value or []):
+        s = str(item).strip()
+        if not s:
+            continue
+        m = re.match(r"^(group|private|群|私聊)[:：]?(\d+)$", s)
+        if m:
+            add("group" if m.group(1) in ("group", "群") else "private", m.group(2))
+        elif s.isdigit():
+            add("group", s)
+    if legacy:
+        add("group", legacy)
+    return out
+
+
+def load_config() -> dict:
+    """从 config.yaml 读 → 补默认值 → 转绝对路径 → 建目录。"""
+    cfg = sc_config.load(CFG_PATH)
+    for key in ("db_path", "image_dir", "log_file"):
+        cfg[key] = os.path.join(ROOT, cfg[key]) if not os.path.isabs(cfg[key]) else cfg[key]
+    os.makedirs(os.path.dirname(cfg["db_path"]), exist_ok=True)
+    os.makedirs(cfg["image_dir"], exist_ok=True)
+    if not cfg["snowluma_token"]:
+        # 显式把 cfg 传进去：这时候 _cfg 还没赋值，靠全局会读到空配置
+        cfg["snowluma_token"] = discover_ws_token(cfg.get("snowluma_ws") or "", cfg)
+    return _derive(cfg)
+
+
+def _derive(cfg: dict) -> dict:
+    """派生出代码里到处在用的快捷键。"""
+    cfg["target_groups"] = [t["id"] for t in (cfg.get("targets") or []) if t["kind"] == "group"]
+    cfg["target_privates"] = [t["id"] for t in (cfg.get("targets") or []) if t["kind"] == "private"]
+    if cfg["target_groups"]:
+        cfg["target_group"] = cfg["target_groups"][0]
+    return cfg
+
+
+def _abs_paths(cfg: dict) -> dict:
+    for key in ("db_path", "image_dir", "log_file"):
+        val = cfg.get(key) or ""
+        if val and not os.path.isabs(val):
+            cfg[key] = os.path.join(ROOT, val)
+    return cfg
+
+
+RESTART_PATHS = {"snowluma_ws", "snowluma_token", "db_path", "image_dir", "log_file",
+                 "panel.port", "score_workers"}
+
+
+def _resweep_and_log() -> dict:
+    """按当前门槛重算池子，并把结果写清楚。返回计数给调用方。"""
+    try:
+        r = regate_pool()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[cfg] 门槛重判跳过：{exc}")
+        return {}
+    if r.get("revived"):
+        log(f"[cfg] 门槛变化 → 重判，{r['revived']} 条从低分捞回待投"
+            + (f"（{r['closed']} 条因分类关闭仍保留）" if r.get("closed") else "")
+            + (f"；{r['skipped']} 条被每日补发上限挡住" if r.get("skipped") else ""))
+    if r.get("demoted"):
+        log(f"[cfg] 门槛提高 → {r['demoted']} 条待投不再够线，退回低分档（没有删）")
+    if not r.get("revived") and r.get("stuck"):
+        # 一条没捞回来，但门槛确实变了：说清楚是谁压着，别让人以为重判没跑
+        who = "、".join(f"{c}（{n} 条）" for c, n in
+                        sorted(r["stuck"].items(), key=lambda kv: -kv[1])[:4])
+        log(f"[cfg] 门槛变化但没捞回：{who} 卡在分类自己的门槛上，"
+            f"比及格线 {r['base']:g} 更严，不放宽分类门槛就不会动")
+    return r
+
+
+def apply_config(new_cfg: dict) -> dict:
+    """
+    热更新：原地 clear+update，别的地方持有的 _cfg 引用立刻看到新值。
+    真正需要重启的只有连接/路径/线程数这几个，其余下一轮调度就生效。
+    """
+    new_cfg = _derive(_abs_paths(new_cfg))
+    restart = []
+    for path in RESTART_PATHS:
+        if sc_config.get_path(_cfg, path) != sc_config.get_path(new_cfg, path):
+            restart.append(path)
+    gate_before = _gate_signature(_cfg)
+    try:
+        _changed = sc_config.diff_paths(_cfg, new_cfg)   # 给面板同步用（控制台改了哪些项）
+    except Exception:  # noqa: BLE001
+        _changed = []
+    with _cfg_lock:
+        _cfg.clear()
+        _cfg.update(new_cfg)
+        _flat = sc_config.flatten_values(new_cfg)
+        _cats = new_cfg.get("categories") or {}
+    # 任何入口（QQ 控制台 / 面板 / 热重载）改完配置都推一条，web 面板收到后重读这份新配置，
+    # 不让页面上留着旧数据（第 10 条）。放在原地 clear+update 之后，保证别人拿到的是新值。
+    try:
+        sc_bus.emit("config", {"changed": _changed or [], "restart": sorted(restart),
+                               "config": _flat, "categories": _cats})
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        os.makedirs(os.path.dirname(_cfg["db_path"]), exist_ok=True)
+        os.makedirs(_cfg["image_dir"], exist_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+    # 面板日志环容量：改了要立刻生效，不然「省内存」这个参数等于没写
+    try:
+        sc_bus.set_log_capacity(int((_cfg.get("panel") or {}).get("max_log_lines", 800) or 800))
+    except Exception:  # noqa: BLE001
+        pass
+    # 门槛一变，池子里每条「够不够线」的结论就都过期了。这里立刻重判一次，
+    # 把够线的旧条目从 rejected_low 捞回来——不然用户把门槛从 6 调到 5，
+    # 面板上一条都不动，会以为配置根本没用。
+    regated = None
+    rw = new_cfg.get("resweep") or {}
+    if gate_before != _gate_signature(new_cfg) and bool(rw.get("enabled", True)):
+        delay = max(0, int(rw.get("auto_delay_seconds", 3) or 0))
+        if delay <= 0:
+            regated = _resweep_and_log()
+        else:
+            # 保存配置是同步请求，重算可能扫几千行，不该卡住面板。
+            # 延迟几秒再跑，顺便让 config.yaml 写完（以前偶发读到写了一半的文件）。
+            def _later():
+                time.sleep(delay)
+                try:
+                    _resweep_and_log()
+                except Exception:  # noqa: BLE001
+                    pass
+            threading.Thread(target=_later, name="resweep", daemon=True).start()
+    return {"applied": True, "restart": sorted(restart),
+            "regated": {k: regated[k] for k in
+                        ("checked", "revived", "closed", "stuck", "base", "demoted",
+                         "budget", "skipped")
+                        if k in regated}
+            if regated else None}
+
+
+def reload_from_disk() -> dict:
+    cfg = load_config()
+    result = apply_config(cfg)
+    return {**result, "restart": []}   # 从磁盘重读时，连接参数由用户自己负责
+
+
+def hot_reload_loop() -> None:
+    """外部手改 config.yaml 也能被感知：每 5 秒看一眼 mtime。"""
+    last = os.path.getmtime(CFG_PATH) if os.path.exists(CFG_PATH) else 0
+    while True:
+        time.sleep(5)
+        try:
+            if not os.path.exists(CFG_PATH):
+                continue
+            mtime = os.path.getmtime(CFG_PATH)
+            if mtime - last > 0.5:
+                last = mtime
+                cfg = load_config()
+                if cfg != _cfg:
+                    apply_config(cfg)
+                    log("[cfg] 检测到 config.yaml 变更，已热更新")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[cfg] 自动重载失败：{exc}")
+
+
+
+def _snowluma_dirs(cfg: dict | None = None) -> list:
+    """可能装着协议端的目录，按可信度排序。
+
+    以前这里写死一个固定安装路径 —— 换个安装位置就静默失效，
+    面板上还照样写着"会自动去找"，等于骗人。现在：
+      1. 配置里点名的（snowluma_dirs）
+      2. 环境变量 SNOWLUMA_HOME / SNOWLUMA_DIR
+      3. 各盘根目录 + 用户目录下的常见叫法
+    只保留真实存在的目录，并在面板上把"搜过哪儿"列出来。
+    """
+    cfg = _cfg if cfg is None else cfg
+    cands: list = []
+    named = [str(d).strip() for d in (cfg.get("snowluma_dirs") or []) if str(d).strip()]
+    for d in named:
+        cands.append(d)
+    # 用户点名了目录就只搜他给的，不到处乱猜（他比程序清楚装在哪）
+    if named:
+        out, seen = [], set()
+        for d in cands:
+            key = os.path.normcase(os.path.abspath(d))
+            if key in seen or not os.path.isdir(d):
+                continue
+            seen.add(key)
+            out.append(os.path.abspath(d))
+        return out
+    for env in ("SNOWLUMA_HOME", "SNOWLUMA_DIR"):
+        v = os.environ.get(env)
+        if v:
+            cands.append(v)
+    home = os.path.expanduser("~")
+    bases = [home, os.path.join(home, "Desktop"), os.path.join(home, "Downloads"),
+             os.environ.get("LOCALAPPDATA") or "", os.environ.get("APPDATA") or "",
+             os.environ.get("ProgramFiles") or ""]
+    names = ("SnowLuma", "snowluma", "SnowLuma-win", "SnowLumaWin")
+    for base in bases:
+        if not base:
+            continue
+        for n in names:
+            cands.append(os.path.join(base, n))
+    # 这里是代价最大的一步：只看盘根下一层，不做全盘 find
+    for drive in "CDEFGH":
+        root = f"{drive}:\\"
+        if not os.path.isdir(root):
+            continue
+        for n in names:
+            cands.append(os.path.join(root, n))
+        for sub in ("Ai", "ai", "Tools", "tools", "Program", "soft"):
+            subdir = os.path.join(root, sub)
+            if os.path.isdir(subdir):
+                try:
+                    for child in os.listdir(subdir):
+                        if "snowluma" in child.lower():
+                            cands.append(os.path.join(subdir, child))
+                except OSError:
+                    pass
+    out, seen = [], set()
+    for d in cands:
+        key = os.path.normcase(os.path.abspath(d))
+        if key in seen or not os.path.isdir(d):
+            continue
+        seen.add(key)
+        out.append(os.path.abspath(d))
+    return out
+
+
+def _onebot_profiles(dirs: list) -> list:
+    """在候选目录（含 config 子目录）里找 onebot*.json。"""
+    found, seen = [], set()
+    for d in dirs:
+        for sub in (d, os.path.join(d, "config"), os.path.join(d, "data")):
+            if not os.path.isdir(sub):
+                continue
+            try:
+                names = os.listdir(sub)
+            except OSError:
+                continue
+            for name in names:
+                low = name.lower()
+                if not (low.startswith("onebot") and low.endswith(".json")):
+                    continue
+                p = os.path.join(sub, name)
+                if os.path.normcase(p) in seen:
+                    continue
+                seen.add(os.path.normcase(p))
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except Exception:  # noqa: BLE001
+                    continue
+                found.append({"path": p, "data": data})
+    return found
+
+
+def _ws_port_of(url: str) -> int:
+    m = re.search(r":(\d{2,5})(?:/|$)", str(url or ""))
+    return int(m.group(1)) if m else 0
+
+
+def probe_ws_token(ws_url: str = "", cfg: dict | None = None) -> dict:
+    """完整探测：搜了哪些目录、找到哪些 onebot 配置、按端口匹配到哪一份、token 是什么。
+
+    面板上点一下就能看到全过程，不用再猜"它到底找没找"。
+    """
+    cfg = _cfg if cfg is None else cfg
+    ws_url = ws_url or str(cfg.get("snowluma_ws") or "")
+    want = _ws_port_of(ws_url)
+    dirs = _snowluma_dirs(cfg)
+    profiles = _onebot_profiles(dirs)
+    out = {"ws_url": ws_url, "want_port": want, "searched": dirs,
+           "profiles": [], "token": "", "matched": "", "port_ok": False, "reason": ""}
+    best = None
+    for p in profiles:
+        nets = p["data"].get("networks") or {}
+        servers = []
+        for key in ("wsServers", "httpServers"):
+            for s in (nets.get(key) or []):
+                if not isinstance(s, dict):
+                    continue
+                servers.append({"port": int(s.get("port") or 0),
+                                "token": str(s.get("accessToken") or "")})
+        out["profiles"].append({
+            "path": p["path"],
+            "nickname": str(p["data"].get("nickname") or ""),
+            "servers": [{"port": s["port"], "has_token": bool(s["token"]),
+                         "token_len": len(s["token"])} for s in servers],
+        })
+        for s in servers:
+            if not s["token"]:
+                continue
+            score = 2 if (want and s["port"] == want) else 1
+            if best is None or score > best[0]:
+                best = (score, s["token"], p["path"], s["port"] == want)
+    if best:
+        out["token"], out["matched"], out["port_ok"] = best[1], best[2], best[3]
+    if not dirs:
+        out["reason"] = "没找到任何 SnowLuma 目录（配置里加 snowluma_dirs，或设环境变量 SNOWLUMA_HOME）"
+    elif not profiles:
+        out["reason"] = f"找到 {len(dirs)} 个目录，但里面没有 onebot*.json"
+    elif not out["token"]:
+        out["reason"] = f"读到 {len(profiles)} 份 onebot 配置，但都没有 accessToken（协议端可能没开校验）"
+    elif not out["port_ok"]:
+        out["reason"] = (f"token 来自 {out['matched']}，但端口和 {ws_url} 对不上，"
+                         f"可能不是同一份 profile")
+    return out
+
+
+def discover_ws_token(ws_url: str = "", cfg: dict | None = None) -> str:
+    """兼容老调用：只要能拿到 token 就返回字符串，细节走 probe_ws_token。"""
+    try:
+        r = probe_ws_token(ws_url, cfg)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[cfg] 自动读取 token 失败: {exc}")
+        return ""
+    if r.get("token"):
+        log(f"[cfg] 自动读取 WS token（{os.path.basename(r['matched'])}，"
+            f"端口 {'匹配' if r['port_ok'] else '未匹配'}）")
+    elif r.get("reason"):
+        log(f"[cfg] 没读到 WS token：{r['reason']}")
+    return str(r.get("token") or "")
+
+
+
+# ---------------------------------------------------------------- 数据库
+@contextlib.contextmanager
+def db():
+    """开一个连接，出块自动提交并**关闭**。
+
+    以前这里直接 return 一个 Connection，靠 `with conn` 的**事务**语义提交，
+    但连接本身要等 GC 才关。56 处调用全靠引用计数兜着，平时看不出问题，
+    在 Windows 上表现为 db 文件被占住——删不掉、备份拷不走、
+    临时目录清理报 WinError 32。改成显式关闭，语义不变（照旧提交）。
+    """
+    conn = sqlite3.connect(_cfg["db_path"], timeout=20)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS raw_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_group INTEGER, message_type TEXT, content_text TEXT,
+  image_path TEXT, image_paths TEXT, video_urls TEXT, forward_summary TEXT, msg_hash TEXT UNIQUE,
+  source_msg_id INTEGER, sender_uin INTEGER, sender_name TEXT,
+  status TEXT DEFAULT 'new', created_at TEXT);
+CREATE TABLE IF NOT EXISTS candidate_pool (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  raw_message_id INTEGER, category TEXT, score INTEGER, reason TEXT, roast TEXT,
+  source_group INTEGER, status TEXT DEFAULT 'pending',
+  sent_message_id INTEGER, sent_ids TEXT, batch_hold_at TEXT, published_at TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  candidate_id INTEGER, feedback_type TEXT, user_id INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS source_credit (
+  group_id INTEGER PRIMARY KEY, credit_score INTEGER DEFAULT 0,
+  total_published INTEGER DEFAULT 0, total_positive INTEGER DEFAULT 0,
+  total_negative INTEGER DEFAULT 0, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS api_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, call_type TEXT,
+  prompt_tokens INTEGER, completion_tokens INTEGER,
+  cache_hit_tokens INTEGER, cache_miss_tokens INTEGER,
+  phase TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS seen_messages (
+  msg_hash TEXT PRIMARY KEY, created_at TEXT);
+CREATE TABLE IF NOT EXISTS image_hashes (
+  dhash TEXT PRIMARY KEY, created_at TEXT);
+CREATE TABLE IF NOT EXISTS target_index (
+  hash TEXT, target TEXT DEFAULT '', kind TEXT, preview TEXT, msg_id INTEGER,
+  dhash TEXT, created_at TEXT, PRIMARY KEY (hash, target));
+CREATE TABLE IF NOT EXISTS review_msg_map (
+  msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT);
+"""
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.executescript(SCHEMA)
+        rcols = {r["name"] for r in conn.execute("PRAGMA table_info(raw_messages)")}
+        if "image_paths" not in rcols:
+            conn.execute("ALTER TABLE raw_messages ADD COLUMN image_paths TEXT")
+        if "video_urls" not in rcols:
+            conn.execute("ALTER TABLE raw_messages ADD COLUMN video_urls TEXT")
+        if "source_msg_id" not in rcols:
+            conn.execute("ALTER TABLE raw_messages ADD COLUMN source_msg_id INTEGER")
+        if "forward_nodes" not in rcols:
+            conn.execute("ALTER TABLE raw_messages ADD COLUMN forward_nodes TEXT")
+        # 面板要能「定位消息源」：群号 + 昵称 + 消息 ID，三者缺一就只能靠猜。
+        # 这两个字段只落在本机库里给面板看，永远不进转发正文（正文走 anonymize）。
+        if "sender_uin" not in rcols:
+            conn.execute("ALTER TABLE raw_messages ADD COLUMN sender_uin INTEGER")
+        if "sender_name" not in rcols:
+            conn.execute("ALTER TABLE raw_messages ADD COLUMN sender_name TEXT")
+        # 2026-12-15：单条消息内图文混排的原始顺序（[text/img] 序列 JSON）。
+        # 旧数据没有这一列 → 转发时退回「文字在前、图片在后」的老顺序。
+        if "seg_order" not in rcols:
+            conn.execute("ALTER TABLE raw_messages ADD COLUMN seg_order TEXT")
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(candidate_pool)")}
+        # 同一条消息拆出来的多个候选（九图拆组）用同一个 story_key，
+        # 投放端靠它判断「这条史是不是还缺几张没判完」——不许先发一半。
+        if "story_key" not in cols:
+            conn.execute("ALTER TABLE candidate_pool ADD COLUMN story_key TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cand_story ON candidate_pool(story_key)")
+        if "sent_message_id" not in cols:
+            conn.execute("ALTER TABLE candidate_pool ADD COLUMN sent_message_id INTEGER")
+        if "sent_ids" not in cols:
+            conn.execute("ALTER TABLE candidate_pool ADD COLUMN sent_ids TEXT")
+        if "batch_hold_at" not in cols:
+            conn.execute("ALTER TABLE candidate_pool ADD COLUMN batch_hold_at TEXT")
+        # ---- v3：打分 / 侦察兵 / 峰谷路由 ----
+        for name, decl in (
+            ("share", "REAL"), ("freshness", "REAL"), ("info_gain", "REAL"), ("delight", "REAL"),
+            ("keywords", "TEXT"), ("ocr_text", "TEXT"), ("route", "TEXT"), ("engine", "TEXT"),
+            ("token_saved", "INTEGER DEFAULT 0"), ("defer_reason", "TEXT"), ("defer_until", "TEXT"),
+        ):
+            if name not in cols:
+                conn.execute(f"ALTER TABLE candidate_pool ADD COLUMN {name} {decl}")
+        # ---- 二维判定：哪一类 · 什么地位 · 是不是虚构 · 因哪条被拦 ----
+        for name, decl in (
+            ("sensitive_kind", "TEXT"), ("safety_role", "TEXT"),
+            ("fictional", "INTEGER DEFAULT 0"), ("block_reason", "TEXT"),
+            # 判分旁证（连发条数 / 影视截图 / 纯文字档位），JSON 一列装下
+            ("extra", "TEXT"),
+            # 副标签：这条内容同时具备的其他分类（逗号分隔）。
+            # 只在挑投放名义时用，不参与打分——分数只有一个。
+            ("tags", "TEXT"),
+            # 中转群那几条消息的 message_id（JSON 数组）与批次号。
+            # 记这个的唯一理由：从「只发中转」切回「直发目标群」时，能把这些
+            # 已经躺在上面的消息**原样合并成一张卡**转出去，而不是重发一遍——
+            # 重发会在中转群留下一模一样的第二份，而且每条各成一张卡，看不出是一批。
+            ("staging_msg_ids", "TEXT"),
+            ("staging_batch", "TEXT"),
+            # 中转待审的过期时间（staged 超时自动处理）
+            ("staged_until", "TEXT"),
+        ):
+            if name not in cols:
+                conn.execute(f"ALTER TABLE candidate_pool ADD COLUMN {name} {decl}")
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS image_texts (
+              hash TEXT PRIMARY KEY, preview TEXT, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sensitive_allowlist (
+              hash TEXT PRIMARY KEY, kind TEXT, role TEXT, preview TEXT, note TEXT, created_at TEXT);
+            -- 聚合缓冲落库：进程被强杀时，还没攒够的那一梭子消息不至于凭空消失。
+            -- 重启后 restore() 会把它们提前到「已静默够久」，第一轮 tick 就交出去处理。
+            CREATE TABLE IF NOT EXISTS agg_buffer (
+              key TEXT PRIMARY KEY, grp INTEGER, sender INTEGER, mode TEXT,
+              first_ts REAL, last_ts REAL, evts TEXT, context TEXT, updated_at TEXT);
+            -- 同图复用：同一张图判过一次分类，下次不再把图传给云端（省视觉 token）。
+            CREATE TABLE IF NOT EXISTS image_judge (
+              dhash TEXT PRIMARY KEY, category TEXT, created_at TEXT);
+            -- 补发配额：按天记「已经捞回多少条」，防止一次放开门槛把积压全倒出去。
+            CREATE TABLE IF NOT EXISTS resweep_day (
+              day TEXT PRIMARY KEY, promoted INTEGER DEFAULT 0);
+            -- 启动补采的水位线：每个源群「上次已经翻到哪一秒」。
+            -- 没有它，每次重启都会把同一段历史重翻一遍——翻回来还要重新下图片，
+            -- 群里稍微活跃一点，重启一次就是几十次无谓下载。
+            CREATE TABLE IF NOT EXISTS backfill_state (
+              group_id INTEGER PRIMARY KEY, last_ts REAL, updated_at TEXT);
+            CREATE INDEX IF NOT EXISTS idx_cand_status ON candidate_pool(status);
+            CREATE INDEX IF NOT EXISTS idx_cand_created ON candidate_pool(created_at);
+            -- 审核群推送消息 id → 候选条目号：群里直接引用那条推送回 /发 /撤 /丢，
+            -- 不用再手打编号（2026-12-19）。
+            CREATE TABLE IF NOT EXISTS review_msg_map (
+              msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT);
+            CREATE INDEX IF NOT EXISTS idx_rmm_cid ON review_msg_map(cid);
+            -- 类间轮转要按分类查待发和上次发出；没有这个索引，分类一多就是全表扫。
+            CREATE INDEX IF NOT EXISTS idx_cand_cat ON candidate_pool(status, category);
+            -- 去重哈希仓（2026-12-16 第 8 条）：目标群发过的「非表情包图片（含图内文字）」
+            -- 和「超过 dedupe_store_text_min 字的文字」的哈希，保留 dedupe_store_days 天。
+            -- hash = 'i:'+dHash / 't:'+归一化文字hash；图片近似查重走 4 段 16bit 分桶
+            -- （汉明距离 ≤5 时必有一段完全相同），查一张图只碰 4 个索引，不扫全表。
+            CREATE TABLE IF NOT EXISTS dedupe_store (
+              hash TEXT NOT NULL, kind TEXT, dh TEXT,
+              b0 TEXT, b1 TEXT, b2 TEXT, b3 TEXT,
+              target TEXT DEFAULT '' NOT NULL, preview TEXT, created_at TEXT,
+              PRIMARY KEY (hash, target));
+            CREATE INDEX IF NOT EXISTS idx_ds_created ON dedupe_store(created_at);
+            CREATE INDEX IF NOT EXISTS idx_ds_kind ON dedupe_store(kind, created_at);
+            CREATE INDEX IF NOT EXISTS idx_ds_b0 ON dedupe_store(b0);
+            CREATE INDEX IF NOT EXISTS idx_ds_b1 ON dedupe_store(b1);
+            CREATE INDEX IF NOT EXISTS idx_ds_b2 ON dedupe_store(b2);
+            CREATE INDEX IF NOT EXISTS idx_ds_b3 ON dedupe_store(b3);
+        """)
+        # 2026-12-19 第 13 条：去重仓要按目标群区分（交叉群去重），主键从 hash 改成 (hash,target)。
+        # 老库只有 hash 主键，这里原地重建一次；老数据 target 都是空串，保留为 ''
+        _dscols = [dict(r) for r in conn.execute("PRAGMA table_info(dedupe_store)").fetchall()]
+        if [c["name"] for c in _dscols if c["pk"]] == ["hash"]:
+            conn.executescript("""
+                ALTER TABLE dedupe_store RENAME TO dedupe_store_old;
+                CREATE TABLE dedupe_store (
+                  hash TEXT NOT NULL, kind TEXT, dh TEXT,
+                  b0 TEXT, b1 TEXT, b2 TEXT, b3 TEXT,
+                  target TEXT DEFAULT '' NOT NULL, preview TEXT, created_at TEXT,
+                  PRIMARY KEY (hash, target));
+                INSERT OR IGNORE INTO dedupe_store
+                  (hash,kind,dh,b0,b1,b2,b3,target,preview,created_at)
+                  SELECT hash,kind,dh,b0,b1,b2,b3,COALESCE(target,''),preview,created_at
+                  FROM dedupe_store_old;
+                DROP TABLE dedupe_store_old;
+                CREATE INDEX IF NOT EXISTS idx_ds_created ON dedupe_store(created_at);
+                CREATE INDEX IF NOT EXISTS idx_ds_kind ON dedupe_store(kind, created_at);
+                CREATE INDEX IF NOT EXISTS idx_ds_b0 ON dedupe_store(b0);
+                CREATE INDEX IF NOT EXISTS idx_ds_b1 ON dedupe_store(b1);
+                CREATE INDEX IF NOT EXISTS idx_ds_b2 ON dedupe_store(b2);
+                CREATE INDEX IF NOT EXISTS idx_ds_b3 ON dedupe_store(b3);
+            """)
+        # ---- v4：分数保留一位小数 ----
+        # 以前本地链是 int(round())：4.5 被银行家舍入成 4，正好卡在门槛上（floor=4.5）
+        # 却判不过；4.4 变成 4，面板写「差 1.0 分」而实际只差 0.6。
+        # share 列一直是精确值，本地判过的行直接回填即可；送过云端的行是云端给的
+        # 整数分，比分更权威，不动。
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 4:
+            try:
+                conn.execute(
+                    "UPDATE candidate_pool SET score = ROUND(share, 1) "
+                    "WHERE share > 0 AND route IN ('local','defer','reject_low','reject_dead') "
+                    "AND ABS(COALESCE(score,0) - ROUND(share,1)) > 0.001")
+            except Exception as exc:  # noqa: BLE001
+                # 注意：下面不管成没成都会把 user_version 推到 4，也就是**不重试**。
+                # 所以这里必须留痕，否则「分数为什么一直停在旧精度」无从查起。
+                log(f"[migrate] v4 分数回填失败（user_version 仍会推到 4，不再重试）：{exc}")
+            conn.execute("PRAGMA user_version = 4")
+        # ---- v5：分类改名（二次元美图 → 二次元图 / 三次元美图 → 三次元图）----
+        # 库里还挂着老名字的行要一起改，否则面板上同一个分类会分成两行、
+        # 攒批凑不齐、统计少一半。改名是幂等的，跑几次都一样。
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 5:
+            for old, new in sc_config.CATEGORY_ALIAS.items():
+                conn.execute("UPDATE candidate_pool SET category=? WHERE category=?", (new, old))
+                conn.execute("UPDATE image_judge SET category=? WHERE category=?", (new, old))
+                # tags 是逗号分隔的多值：按整词替换，别用 SQL 的 REPLACE 把
+                # 「二次元美图合集」这种名字改坏。
+                for row in conn.execute(
+                        "SELECT id, tags FROM candidate_pool WHERE tags LIKE ?",
+                        (f"%{old}%",)).fetchall():
+                    parts = [t.strip() for t in (row["tags"] or "").split(",")]
+                    fixed = [new if t == old else t for t in parts]
+                    conn.execute("UPDATE candidate_pool SET tags=? WHERE id=?",
+                                 (",".join(fixed), row["id"]))
+            conn.execute("PRAGMA user_version = 5")
+        tcols = {r["name"] for r in conn.execute("PRAGMA table_info(target_index)")}
+        if tcols and "target" not in tcols:
+            conn.executescript("""
+                ALTER TABLE target_index RENAME TO target_index_old;
+                CREATE TABLE target_index (hash TEXT, target TEXT DEFAULT '', kind TEXT,
+                  preview TEXT, msg_id INTEGER, dhash TEXT, created_at TEXT,
+                  PRIMARY KEY (hash, target));
+                INSERT INTO target_index (hash,target,kind,preview,msg_id,dhash,created_at)
+                  SELECT hash,'',kind,preview,msg_id,dhash,created_at FROM target_index_old;
+                DROP TABLE target_index_old;
+            """)
+            log("[db] target_index 已升级为按目标分表")
+        # 2026-12-17 第 6 条：每日拦截计数落盘（史报「今日拦截」四项），
+        # 重启后还在；内存 metrics 一重启就归零，算不了整天的数。
+        conn.execute("CREATE TABLE IF NOT EXISTS day_counters ("
+                     "day TEXT, k TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(day,k))")
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(api_logs)")}
+        if "phase" not in cols:
+            conn.execute("ALTER TABLE api_logs ADD COLUMN phase TEXT")
+        if "completion_chars" not in cols:
+            conn.execute("ALTER TABLE api_logs ADD COLUMN completion_chars INTEGER DEFAULT 0")
+        # 单价估算废了：cost_cny 这一列不再写入也不再读取。留着会让后来的人以为
+        # 面板上那个「花了多少钱」是从这儿来的，所以直接删掉（SQLite 3.35+）。
+        if "cost_cny" in cols:
+            try:
+                conn.execute("ALTER TABLE api_logs DROP COLUMN cost_cny")
+                log("[db] api_logs.cost_cny 已删除（不再按单价估算花费）")
+            except Exception as exc:  # noqa: BLE001
+                log(f"[db] 删 cost_cny 失败（不影响使用）：{exc}")
+
+
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------------------------------------- 聚合落库
+# 聚合器不 import 本模块（避免循环依赖），能力从这里注入进去。
+def _agg_save(key, buf: dict) -> None:
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO agg_buffer (key,grp,sender,mode,first_ts,last_ts,evts,context,updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (str(key), int(buf.get("group") or 0), int(buf.get("sender") or 0),
+                 str(buf.get("mode") or ""), float(buf.get("first_ts") or 0),
+                 float(buf.get("last_ts") or 0),
+                 json.dumps(buf.get("evts") or [], ensure_ascii=False),
+                 json.dumps(buf.get("context") or [], ensure_ascii=False), now_str()))
+    except Exception:  # noqa: BLE001
+        pass      # 落库失败不能影响采集，缓冲还在内存里
+
+
+def _agg_load() -> list:
+    try:
+        with db() as conn:
+            rows = conn.execute("SELECT * FROM agg_buffer").fetchall()
+        out = []
+        for r in rows:
+            out.append({"key": r["key"], "group": r["grp"], "sender": r["sender"],
+                        "mode": r["mode"], "first_ts": r["first_ts"], "last_ts": r["last_ts"],
+                        "evts": json.loads(r["evts"] or "[]"),
+                        "context": json.loads(r["context"] or "[]")})
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _agg_clear(key) -> None:
+    try:
+        with db() as conn:
+            conn.execute("DELETE FROM agg_buffer WHERE key=?", (str(key),))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------- 单实例锁
+def acquire_single_instance():
+    import msvcrt
+    path = os.path.join(ROOT, "data", "shicurator.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fh = open(path, "a+")
+    try:
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()))
+        fh.flush()
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
+# ---------------------------------------------------------------- OneBot
+class OneBot:
+    def __init__(self, url: str, token: str, on_event) -> None:
+        self.url = url
+        self.token = token
+        self.on_event = on_event
+        self.ws = None
+        self.pending: dict[str, dict] = {}
+        self.send_lock = threading.Lock()
+        self.alive = False
+        # 收到的消息先排队，由独立线程跑 on_event：绝不能阻塞 WS 接收线程。
+        # WS 线程一阻塞，OB.call 等的回应就没人读（它正是由接收线程塞进 pending 的），
+        # 只能干等到超时——2026-12-15 控制台在群里回一句就 20 秒超时、日志刷红就是它。
+        self._evq: queue.Queue = queue.Queue()
+        self._closed = False
+
+    def stop(self) -> None:
+        """主动断开且不再重连（优雅停止 / 紧急停止用）。
+
+        以前没有这个方法：`_graceful_shutdown` 调 `OB.stop()` 一直抛 AttributeError 被
+        吞掉，WS 只是靠进程退出被动断开，_run 还会继续重连刷日志。
+        """
+        self._closed = True
+        self.alive = False
+        try:
+            if self.ws is not None:
+                self.ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+        for slot in list(self.pending.values()):
+            slot["event"].set()
+        self.pending.clear()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True, name="onebot").start()
+        threading.Thread(target=self._dispatch, daemon=True, name="onebot-evt").start()
+
+    def _dispatch(self) -> None:
+        """事件消费线程：on_event 里可以放心同步调 OB.call（等 WS 线程读回执）。"""
+        while True:
+            evt = self._evq.get()
+            try:
+                self.on_event(evt)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[ws] 事件处理异常: {exc}")
+
+    def _url(self) -> str:
+        if not self.token:
+            return self.url
+        sep = "&" if "?" in self.url else "?"
+        return f"{self.url}{sep}access_token={self.token}"
+
+    def _run(self) -> None:
+        backoff = 3
+        while not self._closed:
+            try:
+                log("[ws] 连接 SnowLuma ...")
+                self.ws = websocket.create_connection(self._url(), timeout=15)
+                self.ws.settimeout(45)
+                self.alive = True
+                backoff = 3
+                log("[ws] 已连接")
+                while True:
+                    try:
+                        raw = self.ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        self._gc_pending()
+                        continue
+                    if not raw:
+                        raise ConnectionError("空帧")
+                    evt = json.loads(raw)
+                    echo = evt.get("echo")
+                    if echo and echo in self.pending:
+                        slot = self.pending.pop(echo)
+                        slot["resp"] = evt
+                        slot["event"].set()
+                        continue
+                    if evt.get("post_type"):
+                        # 交给独立线程处理，接收线程继续读回执（见 __init__ 注释）
+                        self._evq.put(evt)
+            except Exception as exc:  # noqa: BLE001
+                self.alive = False
+                for slot in list(self.pending.values()):
+                    slot["event"].set()
+                self.pending.clear()
+                if self._closed:
+                    log(f"[ws] 已断开（主动关闭）: {exc}")
+                    break
+                log(f"[ws] 断开: {exc}；{backoff} 秒后重连")
+                time.sleep(backoff)
+                backoff = min(60, backoff * 2)
+
+    def _gc_pending(self) -> None:
+        global _last_echo_cleanup
+        if time.time() - _last_echo_cleanup < 60:
+            return
+        _last_echo_cleanup = time.time()
+        deadline = time.time() - 120
+        for echo, slot in list(self.pending.items()):
+            if slot.get("at", 0) < deadline:
+                self.pending.pop(echo, None)
+
+    def call(self, action: str, params: dict, timeout: float = 20.0):
+        if not self.alive or self.ws is None:
+            raise RuntimeError("WS 未连接")
+        echo = uuid.uuid4().hex
+        slot = {"event": threading.Event(), "resp": None, "at": time.time()}
+        self.pending[echo] = slot
+        payload = json.dumps({"action": action, "params": params, "echo": echo}, ensure_ascii=False)
+        with self.send_lock:
+            self.ws.send(payload)
+        if not slot["event"].wait(timeout):
+            self.pending.pop(echo, None)
+            raise TimeoutError(f"{action} 超时")
+        resp = slot["resp"] or {}
+        if resp.get("status") == "failed":
+            raise RuntimeError(f"{action} 失败: {resp.get('wording') or resp.get('retcode')}")
+        return resp.get("data")
+    # 【新增】获取群名称的方法
+    def get_group_name(self, group_id: int) -> str:
+        if group_id in _group_name_cache:
+            return _group_name_cache[group_id]
+        try:
+            info = self.call("get_group_info", {"group_id": group_id}, timeout=5)
+            name = (info or {}).get("group_name", "")
+            if name:
+                _group_name_cache[group_id] = name
+                return name
+        except Exception:
+            pass
+        return str(group_id) # 获取失败就退回显示数字
+
+
+# ---------------------------------------------------------------- 文本处理
+CQ_RE = re.compile(r"\[CQ:[^\]]+\]")
+
+
+def _json_card_text(seg) -> str:
+    """小程序 / 链接分享卡片的可读文字（标题 + 来源）。
+
+    以前 json 段完全没人读：一张 bilibili 分享卡、一个商品链接、一条新闻推送，
+    `seg_text` 返回空串、`download_images` 也没有图，于是整条被当成「空消息」
+    **静默丢掉**——日志一行、候选一条都不会有。用户看到的现象就是
+    「我发的消息老漏，日志里也没相关信息」（2026-11-29）。
+
+    卡片里的 data 是嵌套的 JSON 字符串，结构各平台不一样：
+    meta.detail_1/news/video/... 或者顶层 prompt/title/desc。这里按顺序摸，
+    摸到第一个能读的就用。
+    """
+    d = seg.get("data") or {}
+    raw = d.get("data") if isinstance(d.get("data"), str) else ""
+    candidates = [raw] if raw else []
+    try:
+        candidates.append(json.dumps(d, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    for text in candidates:
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(obj, dict):
+            continue
+        meta = obj.get("meta")
+        if isinstance(meta, dict):
+            for key in ("detail_1", "news", "video", "music", "detail", "app"):
+                node = meta.get(key)
+                if not isinstance(node, dict):
+                    continue
+                title = node.get("title") or node.get("desc")
+                if title:
+                    desc = node.get("desc") if node.get("desc") != title else ""
+                    text = str(title)[:120] + (f"（{str(desc)[:60]}）" if desc else "")
+                    # 2026-12-17：小程序卡片（B站视频分享等）的跳转链接在 qqdocurl/url 里。
+                    # 以前只留标题，转发出去就只剩一行「哔哩哔哩（标题）」——卡片重建不了，
+                    # 链接也跟着丢了。把真实链接拼在标题后面，转发时至少能点开原视频。
+                    link = _card_link(node)
+                    if link and link not in text:
+                        text += " " + link
+                    return text
+        for key in ("prompt", "title", "desc"):
+            if obj.get(key):
+                text = str(obj[key])[:120]
+                link = _card_link(obj)
+                if link and link not in text:
+                    text += " " + link
+                return text
+    return ""
+
+
+def _card_link(node) -> str:
+    """卡片节点里的跳转链接（http/https）；没有就空串。只认链接，不认封面图。"""
+    if not isinstance(node, dict):
+        return ""
+    for key in ("qqdocurl", "jumpUrl", "jump_url", "docurl", "url", "mqqapi", "musicUrl"):
+        v = node.get(key)
+        if isinstance(v, str) and re.match(r"^https?://", v.strip()):
+            return v.strip()[:300]
+    return ""
+
+
+def seg_text(segments) -> str:
+    parts = []
+    for seg in segments or []:
+        t = seg.get("type")
+        data = seg.get("data") or {}
+        if t == "text":
+            parts.append(data.get("text", ""))
+        elif t == "at":
+            parts.append("@某人")
+        elif t in ("face", "mface"):
+            parts.append("[表情]")
+        elif t in ("json", "xml"):
+            # 卡片不算空消息：至少把标题读出来，让它能进打分，而不是无声消失。
+            card = _json_card_text(seg)
+            if card:
+                parts.append(card)
+    return "".join(parts).strip()
+
+
+def text_norm(text: str) -> str:
+    text = CQ_RE.sub("", text or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def dedupe_lines(text: str) -> str:
+    """去掉空行和完全相同的行，**保留换行**。
+
+    以前按「。！？」切句再用「。」拼回去，把合并转发里「一条消息一行」的结构
+    压成了一整段——于是「群友1：…群友1：…」挤在同一个气泡里，顺序也看不出
+    是几条（2026-11-29 用户反馈「顺序和格式还是有问题」）。
+    """
+    out, seen = [], set()
+    for ln in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        ln = ln.strip()
+        if not ln or ln in seen:
+            continue
+        seen.add(ln)
+        out.append(ln)
+    return "\n".join(out)
+
+
+def first_image(segments):
+    for seg in segments or []:
+        if seg.get("type") == "image":
+            return seg
+    return None
+
+
+def first_forward(segments):
+    for seg in segments or []:
+        data = seg.get("data") or {}
+        if seg.get("type") in ("forward", "node") or data.get("forward_id"):
+            return seg
+    return None
+
+
+def all_forward_segs(segments) -> list:
+    """一条消息里可能挂着好几张合并聊天记录，以前只认第一张，剩下的当没看见。"""
+    out = []
+    for seg in segments or []:
+        data = seg.get("data") or {}
+        if seg.get("type") in ("forward", "node") or data.get("forward_id"):
+            out.append(seg)
+    return out
+
+
+def dhash(path: str) -> str:
+    try:
+        with Image.open(path) as im:
+            im = im.convert("L").resize((9, 8), Image.LANCZOS)
+            px = list(im.tobytes())  # L 模式下一页一像素，避免 Pillow 14 的 getdata 弃用警告
+        bits = 0
+        for row in range(8):
+            for col in range(8):
+                bits = (bits << 1) | (1 if px[row * 9 + col] > px[row * 9 + col + 1] else 0)
+        return f"{bits:016x}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def hamming(a: str, b: str) -> int:
+    try:
+        return bin(int(a, 16) ^ int(b, 16)).count("1")
+    except Exception:  # noqa: BLE001
+        return 99
+
+
+def _image_payload(path: str) -> tuple[str, str]:
+    """把图压成「看图定分类」够用的最小体积，返回 (mime, base64)。
+
+    视觉 token 是按像素切块算的：一张 1080p 截图原样塞进去，一张就顶好几百 token，
+    而我们只需要模型回答「这是画出来的角色还是实拍饭菜」。长边压到 768、JPEG q80，
+    体积通常掉到十分之一，判断结果几乎不变。GIF 取中段三帧拼联系表（第 8 条）。
+    PIL 打不开（坏文件/特殊格式）就退回原图，宁可多花 token 也别把这条弄丢。
+    """
+    v = _cfg.get("vision") or {}
+    max_side = int(v.get("max_side", 768) or 0)
+    quality = max(40, min(95, int(v.get("jpeg_quality", 80) or 80)))
+    try:
+        # 2026-12-17 第 10 条：GIF 动图不能只看首帧——拆成多帧拼成联系表再送云端/压缩
+        try:
+            import sc_gif
+            _anim = sc_gif.is_animated(path)
+        except Exception:  # noqa: BLE001
+            _anim = False
+        if _anim:
+            _sheet = sc_gif.contact_sheet(path, max_frames=6, max_side=max_side or 768)
+            if _sheet is not None:
+                buf = BytesIO()
+                _sheet.save(buf, format="JPEG", quality=quality, optimize=True)
+                return "image/jpeg", base64.b64encode(buf.getvalue()).decode()
+        with Image.open(path) as im:
+            im = im.convert("RGB")
+            if max_side and max(im.size) > max_side:
+                im.thumbnail((max_side, max_side), Image.LANCZOS)
+            buf = BytesIO()
+            im.save(buf, format="JPEG", quality=quality, optimize=True)
+            return "image/jpeg", base64.b64encode(buf.getvalue()).decode()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[llm] 压缩失败，退回原图（{type(exc).__name__}）")
+        with open(path, "rb") as f:
+            raw = f.read()
+        ext = os.path.splitext(path)[1].lstrip(".").lower()
+        mime = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "gif": "gif", "webp": "webp"}.get(ext, "jpeg")
+        return f"image/{mime}", base64.b64encode(raw).decode()
+
+
+def _image_memory(path: str) -> str:
+    """同一张图以前云端判过什么分类。命中就省掉这一次视觉调用。
+
+    群里转发的图重复率极高（同一张梗图、同一张立绘），每次都为它重传一遍图
+    是纯浪费。这里只复用「分类」这一件事，分数仍按当下这条内容的配文重新判。
+    """
+    days = int((_cfg.get("vision") or {}).get("reuse_days", 7) or 0)
+    if days <= 0 or not path:
+        return ""
+    dh = dhash(path)
+    if not dh:
+        return ""
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT category, created_at FROM image_judge WHERE dhash=?",
+                               (dh,)).fetchone()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not row or not row["category"]:
+        return ""
+    if _seconds_since(row["created_at"]) > days * 86400:
+        return ""
+    # 记忆里可能存着改名前的名字（二次元美图）；不换的话，同图复用会把老名字
+    # 重新塞回提示词，模型跟着答一个配置里已经不存在的分类。
+    return sc_config.canonical_cat(row["category"])
+
+
+def _remember_image(path: str, category: str) -> None:
+    """把这次云端看图得出的分类记下来，下次同图直接用。"""
+    if not path or not category:
+        return
+    dh = dhash(path)
+    if not dh:
+        return
+    try:
+        with db() as conn:
+            conn.execute("INSERT INTO image_judge (dhash,category,created_at) VALUES (?,?,?) "
+                         "ON CONFLICT(dhash) DO UPDATE SET category=excluded.category, "
+                         "created_at=excluded.created_at",
+                         (dh, str(category)[:20], now_str()))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def download_image(seg: dict) -> str | None:
+    data = seg.get("data") or {}
+    url = data.get("url")
+    if not url and data.get("file"):
+        try:
+            info = OB.call("get_image", {"file": data["file"]}) or {}
+            url = info.get("url")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[img] get_image 失败: {exc}")
+    if not url:
+        return None
+    try:
+        resp = requests.get(url, timeout=20, stream=True)
+        resp.raise_for_status()
+        buf = BytesIO()
+        total = 0
+        for chunk in resp.iter_content(65536):
+            total += len(chunk)
+            if total > _cfg["image_max_bytes"]:
+                log("[img] 超过体积上限，丢弃")
+                return None
+            buf.write(chunk)
+        buf.seek(0)
+        img = Image.open(buf)
+        if img.width < 100 or img.height < 100:
+            log(f"[img] 太小丢弃 {img.width}x{img.height}")
+            return None
+        # 中转群转发模式：原样保存原始字节，保住 GIF/WebP 动图和 PNG 透明
+        if _cfg.get("preserve_original_images", True) and _cfg.get("staging_group"):
+            fmt = (img.format or "JPEG").lower()
+            ext = {"jpeg": "jpg", "gif": "gif", "png": "png", "webp": "webp", "bmp": "bmp"}.get(fmt, "jpg")
+            name = f"{datetime.now():%Y%m%d%H%M%S}_{uuid.uuid4().hex[:8]}.{ext}"
+            path = os.path.join(_cfg["image_dir"], name)
+            with open(path, "wb") as f:
+                f.write(buf.getvalue())
+            return path
+        side = int(_cfg["image_max_side"])
+        if max(img.width, img.height) > side:
+            img.thumbnail((side, side), Image.LANCZOS)
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        name = f"{datetime.now():%Y%m%d%H%M%S}_{uuid.uuid4().hex[:8]}.jpg"
+        path = os.path.join(_cfg["image_dir"], name)
+        img.save(path, "JPEG", quality=88)
+        return path
+    except Exception as exc:  # noqa: BLE001
+        log(f"[img] 下载失败: {exc}")
+        return None
+
+
+def new_staging_batch() -> str:
+    """一次中转发送的批次号。同一批的消息共用它，将来才能合并成一张卡。"""
+    return "sb" + datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:4]
+
+
+def _staged_until() -> str:
+    """中转待审的过期时间。0 小时 = 不过期，返回空串。"""
+    try:
+        h = float((_cfg.get("staged") or {}).get("ttl_hours", 72) or 0)
+    except (TypeError, ValueError):
+        h = 72
+    if h <= 0:
+        return ""
+    return (datetime.now() + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _card_node(text_segs, imgs, name: str = "群友"):
+    """拼一页卡片：文字在前、图片在后。返回 None 表示这页没内容可放。"""
+    content = [dict(s) for s in (text_segs or []) if isinstance(s, dict) and s]
+    for pth in imgs or []:
+        try:
+            with open(pth, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+        except Exception as exc:  # noqa: BLE001
+            log(f"[card] 读图失败 {os.path.basename(str(pth))}: {str(exc)[:50]}")
+            continue
+        content.append({"type": "image", "data": {"file": f"base64://{b64}"}})
+    if not content:
+        return None
+    return {"type": "node", "data": {"name": name or "群友", "content": content}}
+
+
+def _fact_row_info(row) -> dict:
+    """从候选行 extra 里取「查真假」结论；没有或格式坏返回 {}。"""
+    if row is None:
+        return {}
+    try:
+        ex = row["extra"]
+    except Exception:  # noqa: BLE001
+        ex = ""
+    if not ex:
+        return {}
+    try:
+        d = json.loads(ex) if isinstance(ex, str) else ex
+    except Exception:  # noqa: BLE001
+        return {}
+    f = (d or {}).get("fact") if isinstance(d, dict) else None
+    if not isinstance(f, dict):
+        return {}
+    verdict = str(f.get("verdict") or "").strip()
+    if not verdict:
+        return {}
+    return {"verdict": verdict,
+            "basis": str(f.get("basis") or "").strip(),
+            "source": str(f.get("source") or "").strip()}
+
+
+def _fact_quote_text(fact: dict) -> str:
+    """目标群里引用「史消息」时附的那段：真假判定 + 依据/来源。"""
+    verdict = str((fact or {}).get("verdict") or "无法判断").strip()
+    lines = [f"【AI 查真假】{verdict}"]
+    basis = str((fact or {}).get("basis") or "").strip()
+    if basis:
+        lines.append(f"依据：{basis}")
+    src = str((fact or {}).get("source") or "").strip()
+    if src:
+        lines.append(f"来源：{src}")
+    lines.append("（AI 判断，仅供参考）")
+    return "\n".join(lines)[:360]
+
+
+def _quote_fact_to_target(row, target_label: str, message_id) -> bool:
+    """在目标群**引用刚发出去的那条史**，追一条查真假判定和证据。
+
+    只在候选旁证里有 fact、且目标是群（group:ID）、拿到了 message_id 时才发；
+    私聊目标、没拿到 id（协议端没回执）、没有 fact 都静默跳过。
+    失败只记日志，绝不影响已经成功的投放。
+    """
+    if OB is None or message_id in (None, "", 0) or not str(target_label or "").startswith("group:"):
+        return False
+    fact = _fact_row_info(row)
+    if not fact:
+        return False
+    try:
+        gid = int(str(target_label).split(":", 1)[1])
+    except (TypeError, ValueError):
+        return False
+    msg = [{"type": "reply", "data": {"id": str(message_id)}},
+           {"type": "text", "data": {"text": _fact_quote_text(fact)}}]
+    try:
+        OB.call("send_group_msg", {"group_id": gid, "message": msg}, timeout=90)
+        log(f"[fact] 已在目标群 {gid} 引用消息 {message_id} 附查真假：{fact['verdict']}")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[fact] 目标群 {gid} 引用附查真假失败（不影响已发内容）：{str(exc)[:80]}")
+        return False
+
+
+def _send_card_nodes(nodes, targets, tag: str = "card", out_ids: dict | None = None) -> tuple:
+    """把若干页塞进**一张**合并转发卡发给目标。返回 (成功的目标标签, 错误列表)。
+
+    多页 = 一条内容多页，或勾选的多条内容各占一页。一次 send_forward_msg
+    就是一张卡，群里显示成「聊天记录」可以点开，不会被折叠成一长串消息。
+
+    out_ids 传了就把「目标标签 → 卡片 message_id」填进去：发到目标群的卡片
+    以前不记 id，群里引用回复却换不来来源（2026-12-13 17:58 用户实测）。
+    """
+    nodes = [n for n in (nodes or []) if n]
+    if not nodes or not targets or OB is None:
+        return [], []
+    ok, errs = [], []
+    for t in targets:
+        label = f"{t.get('kind')}:{t['id']}"
+        base = {"group_id": t["id"]} if t.get("kind") == "group" else {"user_id": t["id"]}
+        try:
+            d = OB.call("send_forward_msg", {**base, "messages": nodes}, timeout=180) or {}
+            ok.append(label)
+            if out_ids is not None and isinstance(d, dict) and d.get("message_id"):
+                out_ids.setdefault(label, []).append(d["message_id"])
+            time.sleep(0.6)
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"{label}：{str(exc)[:60]}")
+            log(f"[{tag}] 合并转发到 {label} 失败: {str(exc)[:80]}")
+    return ok, errs
+
+
+def _release_wants_card(imgs, parts: int = 1) -> bool:
+    """点「发到目标群」时，这条该不该拼成合并卡。
+
+    auto（默认）：多图、或本来就是多条合并来的，才建卡；单图单条仍按
+    「文字 + 图」发——那种内容建卡反而多一层点击才能看图。
+    """
+    mode = str((_cfg.get("forward") or {}).get("release_card") or "auto")
+    if mode == "never":
+        return False
+    if mode == "always":
+        return True
+    if not imgs:
+        return False
+    return len(imgs) >= 2 or int(parts or 1) >= 2
+
+
+def _card_from_local(cid: int, targets: list) -> dict:
+    """用本地库里的文字和图片直接拼一张合并卡发给目标群。
+
+    给「中转群里有内容、但没记下 message_id」的老数据用。不经过中转群，
+    所以不会在那边多出一份。协议端不认 base64 图片节点会抛异常，调用方再降级。
+    """
+    if OB is None or not targets:
+        return {"ok": False, "error": "协议端未就绪"}
+    with db() as conn:
+        row = conn.execute(
+            "SELECT p.id, p.roast, p.source_group, p.ocr_text AS ocr_text, p.extra AS extra, "
+            "r.content_text AS content_text, r.image_path AS image_path, "
+            "r.image_paths AS image_paths, r.seg_order AS seg_order FROM candidate_pool p "
+            "LEFT JOIN raw_messages r ON r.id = p.raw_message_id WHERE p.id=?",
+            (int(cid),)).fetchone()
+    if not row:
+        return {"ok": False, "error": "找不到这条候选"}
+    # 2026-12-19 第 2 条：本地拼卡兜底也必须按目标查重（不能把目标群已有的内容再发一遍）
+    with db() as conn:
+        targets, _dups = _dedupe_targets_for_row(conn, row, targets)
+    if not targets:
+        return {"ok": False,
+                "error": "目标群已有同款，没发（" + "；".join(_dups)[:80] + "）"}
+    try:
+        paths = [x for x in json.loads(row["image_paths"] or "[]") if x and os.path.exists(x)]
+    except Exception:  # noqa: BLE001
+        paths = []
+    # 一页一样东西，顺序和原消息里的图文顺序一致（layout）；没有则退回「文字在前图在后」
+    nodes = _card_nodes(row["roast"], row["content_text"], paths,
+                        cap=int(_cfg.get("max_images_publish", 9)),
+                        layout=_layout_of(row))
+    if not nodes:
+        return {"ok": False, "error": "这条没有可发的内容"}
+    ok_any = False
+    sent_mids: dict = {}
+    for t in targets:
+        label = f"{t.get('kind')}:{t.get('id')}"
+        base = {"group_id": t["id"]} if t.get("kind") == "group" else {"user_id": t["id"]}
+        try:
+            d = OB.call("send_forward_msg", {**base, "messages": nodes}, timeout=180) or {}
+            ok_any = True
+            if isinstance(d, dict) and d.get("message_id") is not None:
+                sent_mids[label] = d.get("message_id")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[staging] 本地拼卡失败 #{cid}: {str(exc)[:60]}")
+            return {"ok": False, "error": str(exc)[:80]}
+    if not ok_any:
+        return {"ok": False, "error": "发送失败"}
+    with db() as conn:
+        conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                     "defer_reason='' WHERE id=?", (now_str(), int(cid)))
+        for label in (f"{t.get('kind')}:{t['id']}" for t in targets):
+            index_one(conn, row["content_text"] or "", paths[0] if paths else "",
+                      None, "sent", label)
+            dedupe_store_remember_cid(conn, cid, target=label)
+    log(f"[staging] #{cid} 没有中转记录，用本地内容拼了一张卡发出去")
+    for label, mid in sent_mids.items():
+        _quote_fact_to_target(row, label, mid)
+    return {"ok": True}
+
+
+def _plain_history_row(r) -> bool:
+    """这条候选的原文是不是「原本不是合并聊天记录」的普通消息。
+
+    forward_nodes 为空 = 原文就是普通消息（文字/图），不是「查看N条转发消息」卡。
+    拿不准（字段坏了）按普通消息算。
+    """
+    try:
+        return not json.loads(r["forward_nodes"] or "[]")
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _plain_send_rows(rows, targets) -> list:
+    """把「原本不是聊天记录卡」的待发条目经中转群发出去。返回发成功的行。
+
+    2026-12-15 口径（用户第 10 / 17 条 + 12-16 补充）：
+      · 所有达标内容都必须经过中转群（中转群引用任意一条都能查来源）。
+      · 原消息是「单条普通消息」的（单条多图 / 图文混排）：还原成同一条消息
+        （文字与图片按 seg_order 原顺序放进同一个 message 数组）发到目标群，
+        不拆成气泡，也不拼成合并转发卡；吐槽（有的话）单独一条放在前面。
+      · 连发聚合的多条消息仍按中转气泡合并成一张卡。
+    """
+    if OB is None or not targets:
+        return []
+    sg = int(_cfg.get("staging_group") or 0)
+    delay = max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0
+    ok_rows = []
+    for r in rows:
+        if _PAUSED.is_set():
+            log("[staging] 急停：停在当前这一条之后，剩余的保留待放行，恢复后接着发")
+            break
+        cid = int(r["id"])
+        try:
+            paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
+        except Exception:  # noqa: BLE001
+            paths = []
+        if not paths and r["image_path"] and os.path.exists(r["image_path"]):
+            paths = [r["image_path"]]
+        pieces = _pieces(r["roast"], r["content_text"], paths, layout=_layout_of(r))
+        if not pieces:
+            log(f"[staging] #{cid} 跳过：没有可发的内容")
+            continue
+        # 已经躺中转群里了（staging_msg_ids）就直接拿 id 转发，不重发；
+        # 内存里的行可能是进中转之前取的（攒批路径），回库读一次最新值。
+        mine = []
+        try:
+            mine = [int(x) for x in json.loads(r["staging_msg_ids"] or "[]") if x]
+        except Exception:  # noqa: BLE001
+            mine = []
+        if not mine:
+            try:
+                with db() as conn:
+                    _row = conn.execute(
+                        "SELECT staging_msg_ids FROM candidate_pool WHERE id=?", (cid,)).fetchone()
+                if _row:
+                    mine = [int(x) for x in json.loads(_row["staging_msg_ids"] or "[]") if x]
+            except Exception:  # noqa: BLE001
+                mine = []
+        if _single_plain_row(r):
+            msgs = _single_msg_bubbles(pieces)
+            if not msgs:
+                log(f"[staging] #{cid} 没有可发的单条消息")
+                continue
+            if not mine and sg:
+                # 没有中转记录：先按原消息格式发进中转群拿气泡 id（可查来源）
+                for msg in msgs:
+                    try:
+                        d = OB.call("send_group_msg", {"group_id": sg, "message": msg},
+                                    timeout=120) or {}
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[staging] #{cid} 补发中转群失败: {str(exc)[:60]}")
+                        continue
+                    if d.get("message_id") is not None:
+                        mine.append(d["message_id"])
+                    time.sleep(delay)
+                if mine:
+                    with db() as conn:
+                        conn.execute("UPDATE candidate_pool SET staging_msg_ids=? WHERE id=?",
+                                     (json.dumps(mine), cid))
+            if not mine:
+                log(f"[staging] #{cid} 过不了中转群，保留待放行")
+                continue
+            sent_any = False
+            for t in targets:
+                label = f"{t.get('kind')}:{t.get('id')}"
+                group = t.get("kind") == "group"
+                act = "send_group_msg" if group else "send_private_msg"
+                base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
+                first_mid = None
+                for msg in msgs:
+                    try:
+                        d = OB.call(act, {**base, "message": msg}, timeout=120) or {}
+                        sent_any = True
+                        if first_mid is None and isinstance(d, dict) and d.get("message_id") is not None:
+                            first_mid = d.get("message_id")
+                        time.sleep(delay)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[staging] #{cid} 发到 {label} 失败: {str(exc)[:60]}")
+                if first_mid is not None:
+                    # 带查真假旁证的候选：引用刚发的这条史，在目标群附上判定+证据
+                    _quote_fact_to_target(r, label, first_mid)
+            if sent_any:
+                ok_rows.append(r)
+            else:
+                log(f"[staging] #{cid} 所有目标都发送失败，保留待放行")
+            continue
+        if not mine and sg:
+            # 没有中转记录：先原样发进中转群拿气泡 id（可查来源），再合并转发
+            for pc in pieces:
+                if pc["kind"] == "text":
+                    msg = [{"type": "text", "data": {"text": _bubble_text(pc)[:800]}}]
+                    tmo = 90
+                else:
+                    try:
+                        with open(pc["path"], "rb") as f:
+                            b64 = base64.b64encode(f.read()).decode()
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[staging] #{cid} 读图失败: {exc}")
+                        continue
+                    msg = [{"type": "image", "data": {"file": f"base64://{b64}"}}]
+                    tmo = 120
+                try:
+                    d = OB.call("send_group_msg", {"group_id": sg, "message": msg},
+                                timeout=tmo) or {}
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[staging] #{cid} 补发中转群失败: {str(exc)[:60]}")
+                    continue
+                if d.get("message_id") is not None:
+                    mine.append(d["message_id"])
+                time.sleep(delay)
+            if mine:
+                with db() as conn:
+                    conn.execute("UPDATE candidate_pool SET staging_msg_ids=? WHERE id=?",
+                                 (json.dumps(mine), cid))
+        if not mine:
+            log(f"[staging] #{cid} 过不了中转群，保留待放行")
+            continue
+        if len(pieces) == 1 and len(mine) == 1:
+            # 整条只有一个气泡：按原样复制到各目标群（不是拆散，本来就一条）
+            pc = pieces[0]
+            if pc["kind"] == "text":
+                msg = [{"type": "text", "data": {"text": _bubble_text(pc)[:800]}}]
+                tmo = 90
+            else:
+                with open(pc["path"], "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                msg = [{"type": "image", "data": {"file": f"base64://{b64}"}}]
+                tmo = 120
+            sent_any = False
+            for t in targets:
+                label = f"{t.get('kind')}:{t.get('id')}"
+                group = t.get("kind") == "group"
+                act = "send_group_msg" if group else "send_private_msg"
+                base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
+                mid = None
+                try:
+                    d = OB.call(act, {**base, "message": msg}, timeout=tmo) or {}
+                    if isinstance(d, dict) and d.get("message_id") is not None:
+                        mid = d.get("message_id")
+                    sent_any = True
+                    time.sleep(delay)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[staging] #{cid} 发到 {label} 失败: {str(exc)[:60]}")
+                if mid is not None:
+                    _quote_fact_to_target(r, label, mid)
+            if sent_any:
+                ok_rows.append(r)
+            else:
+                log(f"[staging] #{cid} 所有目标都发送失败，保留待放行")
+            continue
+        # 连发聚合的多条 / 多气泡：用中转群那几条 id 合成一张卡转发，
+        # 保持整条原子性，同时不重发、不拆散。
+        _fc_ids: dict = {}
+        cards = _forward_card(mine, targets, out_ids=_fc_ids)
+        if cards:
+            ok_rows.append(r)
+            for _lbl, _mids in _fc_ids.items():
+                if _mids:
+                    _quote_fact_to_target(r, _lbl, _mids[0])
+        else:
+            log(f"[staging] #{cid} 经中转群合并转发失败，保留待放行")
+    return ok_rows
+
+
+def forward_staged(cids: list, dry: bool = False, only=None) -> dict:
+    """把已经躺中中转群里的条目，**原样合并成卡片**发到目标群。
+
+    为什么不用 release_candidate：那个函数会重新把文字和图片发一遍到中转群，
+    再打包转发。中转群里已经有这些消息了，重发等于同一段内容出现两份，
+    而且每条各成一张卡——「这几条本来是同一批」的信息就丢了。
+
+    这里按 `staging_batch` 分组：同一批的 message_id 拼成一个节点列表，
+    一次 send_forward_msg 就是一张卡。没有记录（老数据、手删过）才退回重发。
+    only：只发指定目标（"group:ID" 集合，审核群 /直发 12 1,3 用），None = 全部。
+    """
+    if OB is None:
+        return {"ok": False, "error": "协议端没连上"}
+    ids = [int(x) for x in (cids or [])][:200]
+    if not ids:
+        return {"ok": False, "error": "没选中条目"}
+    targets = _cfg.get("targets") or []
+    if not targets and not dry:
+        return {"ok": False, "error": "没配投放目标（targets 为空）"}
+    if only is not None:
+        _only_set = {str(x) for x in (only or [])}
+        targets = [t for t in targets
+                   if f"{t.get('kind') or 'group'}:{t.get('id')}" in _only_set]
+        if not targets:
+            return {"ok": False, "error": "指定的目标群序号不存在（在审核群发 /发 看目标群列表）"}
+    qmarks = ",".join("?" * len(ids))
+    with db() as conn:
+        rows = conn.execute(
+            f"SELECT p.id, p.status, p.staging_msg_ids, p.staging_batch, p.source_group, "
+            f"p.roast AS roast, p.category AS category, p.extra AS extra, p.ocr_text AS ocr_text, "
+            f"r.content_text AS content_text, r.image_paths AS image_paths, "
+            f"r.image_path AS image_path, r.forward_nodes AS forward_nodes, "
+            f"r.seg_order AS seg_order, r.forward_summary AS forward_summary "
+            f"FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            f"WHERE p.id IN ({qmarks}) AND p.status='staged'", tuple(ids)).fetchall()
+    if not rows:
+        return {"ok": False, "error": "选中的条目都不在「待发中转」状态", "refresh": True}
+
+    groups: dict = {}
+    fallback: list = []
+    for r in rows:
+        try:
+            mids = [int(x) for x in json.loads(r["staging_msg_ids"] or "[]") if x]
+        except Exception:  # noqa: BLE001
+            mids = []
+        if not mids:
+            fallback.append(int(r["id"]))
+            continue
+        key = str(r["staging_batch"] or f"solo-{r['id']}")
+        groups.setdefault(key, {"rows": [], "ids": []})["rows"].append(r)
+        for m in mids:
+            if m not in groups[key]["ids"]:
+                groups[key]["ids"].append(m)
+
+    if dry:
+        return {"ok": True, "title": "演习", "refresh": False,
+                "message": f"会用 {len(groups)} 张卡转发 {sum(len(g['ids']) for g in groups.values())} 条已在中转群的消息"
+                           + (f"；{len(fallback)} 条没有记录，会重发" if fallback else "")}
+
+    batch = max(1, int(_cfg.get("forward_batch_nodes", 30)))
+    sent_rows: list = []
+    errs: list = []
+    cards = 0
+    direct_rows = 0           # 按原消息格式直发（未压卡）的条数
+    card_ids: dict = {}       # 目标标签 → 卡片 message_id 列表（引用回复要反查）
+    row_labels: dict = {}     # 候选 id → 实际发到的目标标签（记账只记真正发出去的）
+    single_as_card = bool((_cfg.get("forward") or {}).get("single_as_card", False))
+    digest_cats = set(_cfg.get("batch_categories") or [])
+    for key, g in groups.items():
+        if _PAUSED.is_set():
+            # 急停：这一批及后面的都不发了。它们仍留在 staged，不进 fallback（否则会被
+            # 当成「没有中转记录」用本地内容重拼一张卡再发一遍），恢复后原样接着转。
+            log(f"[staging] 急停：批次 {key} 起暂停转发，剩余条目保持待发中转")
+            break
+        # 2026-12-19 第 2 条：手动放行/审核群直发同样按目标查重（以前这条出口不查，
+        # 于是自动投放会去重、手动点一下就又搬回原群了）。
+        with db() as _dc:
+            _todo_t = list(targets)
+            _dup_bits = []
+            for _r in g["rows"]:
+                _todo_t, _w = _dedupe_targets_for_row(_dc, _r, _todo_t)
+                _dup_bits.extend(_w)
+        if not _todo_t:
+            with db() as _dc:
+                for _r in g["rows"]:
+                    _dc.execute("UPDATE candidate_pool SET status='dup_target', defer_reason=? WHERE id=?",
+                                (("目标群已有同款：" + "；".join(_dup_bits))[:120], int(_r["id"])))
+            log(f"[staging] 批次 {key}：目标都已有同款（{'；'.join(_dup_bits)[:80]}）→ 跳过，不重复转发")
+            sc_bus.bump("skipped")
+            continue
+        if _dup_bits:
+            log(f"[staging] 批次 {key}：按目标去重跳过（{'；'.join(_dup_bits)[:80]}）")
+        # 「单条史也打包成卡」关着时：整批都是原本不是聊天记录卡的史（且不是美图
+        # 攒批分类）→ 逐条原样直发，不再合成「查看N条转发消息」。混合批次只要有
+        # 一条是聊天记录卡或攒批分类，就整批照旧打包，避免一半卡一半散看着乱。
+        _all_single = all(_single_plain_row(r) for r in g["rows"])
+        if (_all_single or (not single_as_card
+                and not any(r["category"] in digest_cats for r in g["rows"])
+                and all(_plain_history_row(r) for r in g["rows"]))):
+            ok_rows = _plain_send_rows(g["rows"], _todo_t)
+            if ok_rows:
+                sent_rows.extend(ok_rows)
+                direct_rows += len(ok_rows)
+                _lbls = [f"{t.get('kind')}:{t['id']}" for t in _todo_t]
+                for _r in ok_rows:
+                    row_labels[int(_r["id"])] = list(_lbls)
+                log(f"[staging] 批次 {key}：{len(g['rows'])} 条原本不是聊天记录卡，"
+                    f"按原消息格式直发（单条多图/图文混排不压卡）→ {len(_lbls)} 个目标")
+                continue
+            fallback.extend(int(r["id"]) for r in g["rows"])
+            errs.append(f"批次 {key}：逐条直发没发出去")
+            continue
+        nodes = [{"type": "node", "data": {"id": str(i)}} for i in g["ids"]]
+        chunks = [nodes[k:k + batch] for k in range(0, len(nodes), batch)]
+        ok_any = False
+        _g_cards: dict = {}          # 这一批各目标实际发出的卡 id（查真假引用要用）
+        for t in _todo_t:
+            base = {"group_id": t["id"]} if t.get("kind") == "group" else {"user_id": t["id"]}
+            label = f"{t.get('kind')}:{t['id']}"
+            for nb in chunks:
+                try:
+                    d = OB.call("send_forward_msg", {**base, "messages": nb}, timeout=180) or {}
+                    if isinstance(d, dict) and d.get("message_id"):
+                        card_ids.setdefault(label, []).append(d["message_id"])
+                        _g_cards.setdefault(label, []).append(d["message_id"])
+                    cards += 1
+                    ok_any = True
+                    time.sleep(0.8)
+                except Exception as exc:  # noqa: BLE001
+                    errs.append(f"{label}：{str(exc)[:60]}")
+        if ok_any:
+            sent_rows.extend(g["rows"])
+            _lbls = [f"{t.get('kind')}:{t['id']}" for t in _todo_t]
+            for _r in g["rows"]:
+                row_labels[int(_r["id"])] = list(_lbls)
+                # 带查真假旁证的候选：在目标群引用刚发的那张卡，附判定+证据
+                for _lbl in _lbls:
+                    _mids = _g_cards.get(_lbl) or []
+                    if _mids:
+                        _quote_fact_to_target(_r, _lbl, _mids[-1])
+            log(f"[staging] 批次 {key}：{len(g['ids'])} 条中转消息合并成 {len(chunks)} 张卡 → "
+                f"{len(_lbls)} 个目标")
+        else:
+            fallback.extend(int(r["id"]) for r in g["rows"])
+
+    # 没有中转记录的老数据（或没发出去过的「待发中转」）：用本地内容拼卡。
+    # **勾选了几条就合成一张卡**，每条占若干页——一条一张卡的话，勾十条就是刷十张。
+    # 每条内部再按「吐槽 / 群友N：原文 / 每张图」分页，点开卡片能一页一页往下读。
+    fb_rows = [r for r in rows if int(r["id"]) in set(fallback)]
+    _fb_todo = list(targets)
+    _fb_dups = []
+    if fb_rows:
+        with db() as _dc:
+            for _r in fb_rows:
+                _fb_todo, _w = _dedupe_targets_for_row(_dc, _r, _fb_todo)
+                _fb_dups.extend(_w)
+        if not _fb_todo:
+            with db() as _dc:
+                for _r in fb_rows:
+                    _dc.execute("UPDATE candidate_pool SET status='dup_target', defer_reason=? WHERE id=?",
+                                (("目标群已有同款：" + "；".join(_fb_dups))[:120], int(_r["id"])))
+            log(f"[staging] 本地拼卡兜底：目标都已有同款（{'；'.join(_fb_dups)[:80]}）→ 跳过")
+            fb_rows = []
+    if fb_rows and _fb_todo and OB is not None:
+        nodes = []
+        for r in fb_rows:
+            try:
+                paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
+            except Exception:  # noqa: BLE001
+                paths = []
+            if not paths and r["image_path"] and os.path.exists(r["image_path"]):
+                paths = [r["image_path"]]
+            nodes.extend(_card_nodes(r["roast"], r["content_text"], paths,
+                                     cap=int(_cfg.get("max_images_publish", 9)),
+                                     layout=_layout_of(r)))
+        if nodes:
+            _fb_ids: dict = {}
+            ok_labels, errs2 = _send_card_nodes(nodes, _fb_todo, tag="staging",
+                                                out_ids=_fb_ids)
+            errs.extend(errs2)
+            if ok_labels:
+                for _k, _v in _fb_ids.items():
+                    card_ids.setdefault(_k, []).extend(_v)
+                cards += 1
+                sent_rows.extend(fb_rows)
+                for _r in fb_rows:
+                    row_labels[int(_r["id"])] = list(ok_labels)
+                    for _lbl in ok_labels:
+                        _mids = _fb_ids.get(_lbl) or []
+                        if _mids:
+                            _quote_fact_to_target(_r, _lbl, _mids[0])
+                fallback = []
+                log(f"[staging] {len(fb_rows)} 条没有中转记录，用本地内容合成 1 张卡"
+                    f"（{len(nodes)} 页）→ {', '.join(ok_labels)}")
+
+    if sent_rows:
+        now = now_str()
+        _flat_cards = [m for v in card_ids.values() for m in (v or [])]
+        with db() as conn:
+            for r in sent_rows:
+                conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                             "defer_reason='', sent_message_id=?, sent_ids=? WHERE id=?",
+                             (now, (_flat_cards[0] if _flat_cards else None),
+                              json.dumps(_flat_cards, ensure_ascii=False), r["id"]))
+                try:
+                    paths = json.loads(r["image_paths"] or "[]")
+                except Exception:  # noqa: BLE001
+                    paths = []
+                for label in (row_labels.get(int(r["id"]))
+                              or [f"{t.get('kind')}:{t['id']}" for t in targets]):
+                    index_one(conn, r["content_text"] or "", paths[0] if paths else "",
+                              None, "sent", label)
+                    dedupe_store_remember_cid(conn, r["id"], target=label)
+            conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
+                         "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
+                         "updated_at=excluded.updated_at",
+                         (sent_rows[0]["source_group"], len(sent_rows), now, len(sent_rows)))
+        if _cfg.get("delete_images_after_send", True):
+            for r in sent_rows:
+                try:
+                    for pth in json.loads(r["image_paths"] or "[]"):
+                        os.remove(pth)
+                except Exception:  # noqa: BLE001
+                    pass
+        if cards and direct_rows:
+            log(f"[staging] 已把 {len(sent_rows)} 条中转内容发出（{cards} 张卡 + {direct_rows} 条原消息格式直发）")
+        elif direct_rows:
+            log(f"[staging] 已把 {direct_rows} 条中转内容按原消息格式直发")
+        else:
+            log(f"[staging] 已把 {len(sent_rows)} 条中转内容合并转发（{cards} 张卡）")
+
+    sent_back = 0
+    for cid in fallback:
+        # 没有中转记录的老数据：先用本地内容就地拼一张卡（不经过中转群），
+        # 协议端不认 base64 节点时再退回「重发到中转再转发」。
+        rr = _card_from_local(cid, targets)
+        if not rr.get("ok"):
+            rr = release_candidate(cid, dry=dry, only=only)
+        if rr.get("ok"):
+            sent_back += 1
+        else:
+            errs.append(f"#{cid}：{rr.get('error')}")
+
+    total = len(sent_rows) + sent_back
+    if not total:
+        return {"ok": False, "error": "；".join(errs) or "没有可转发的条目", "refresh": True}
+    if cards and direct_rows:
+        msg = f"{len(sent_rows)} 条已发到目标群（{cards} 张卡 + {direct_rows} 条原消息格式）"
+    elif direct_rows:
+        msg = f"{direct_rows} 条按原消息格式发到目标群"
+    else:
+        msg = f"{len(sent_rows)} 条合并成 {cards} 张卡"
+    if fallback:
+        msg += f"；{len(fallback)} 条重发后发出"
+    return {"ok": True, "title": "已发到目标群", "message": msg,
+            "refresh": True, "errors": errs[:5]}
+
+
+def publish_via_staging(text_segs, imgs, targets, dry=False, nodes=None, staged_only=None,
+                        pieces=None, single_msg=False) -> dict:
+    """先发到中转群，再把这些消息合并转发到各目标（一整条聊天记录，图片保持原分辨率）。
+
+    staged_only 显式传入时以它为准：publish_one 里的「先发中转」是
+    stage_first 或 staging_only 共同决定的，不能只读配置里的 staging_only。
+
+    pieces 是「按顺序一条一条发」的气泡序列（见 _pieces）。给了它就按它发，
+    text_segs / imgs 只作为老调用方的兜底。
+
+    single_msg=True 表示原消息是一条普通单条消息（单条多图 / 图文混排）：
+    发中转和发目标群都还原成同一条消息数组（保持原图文顺序），不拼合并卡片。
+
+    返回 {"result": failed|staged|published, "ids": [...]}。
+    ids 是中转群那几条消息的 message_id —— 必须带出去存库：
+    只发中转之后用户随时可能改成「直发目标群」，那时候要拿这几条 id
+    直接合并成一张卡，而不是把同样的内容再发一遍。
+    """
+    sg = int(_cfg.get("staging_group", 0))
+    if not sg:
+        return {"result": "failed", "ids": []}
+    delay = max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0
+    ids = []
+    node_imgs = 0
+    
+    # 1. 如果有节点（合并转发），只把节点（文字+图）发到中转群，不再单独发 text_segs
+    if nodes:
+        # 第 13 条：卡片里的发言人标识。
+        # 匿名开关一开，上游把所有昵称都换成了「群友」，再按名字编号就全成了「群友1」
+        # ——所以名字是占位符时按页码编号（群友1、群友2…），才看得出这是第几条。
+        fw = _cfg.get("forward") or {}
+        style = str(fw.get("anon_style", "nickname") or "nickname")
+        numeric = {}
+        seq = 0
+        # 节点里自带的图有几张。节点已经把图带上了就别再单独补发一遍，
+        # 否则中转群和卡片里都会多出一份同样的图。
+        node_imgs = 0
+        nd_delay = max(0, int(fw.get("per_msg_delay_ms", 500) or 0)) / 1000.0
+        for node in nodes:
+            nd = node.get("data") or {}
+            raw = str(nd.get("name") or "").strip()
+            if raw in _ANON_NAMES:
+                seq += 1
+                label = f"群友{seq}"
+            elif style == "numeric":
+                if raw not in numeric:
+                    seq += 1
+                    numeric[raw] = (f"群友{seq}" if seq <= 99
+                                    else f"群友{chr(64 + ((seq - 1) % 26 + 1))}")
+                label = numeric[raw]
+            else:
+                label = raw
+            msg = []
+            for seg in nd.get("content") or []:
+                if seg.get("type") == "text" and seg.get("data", {}).get("text"):
+                    msg.append({"type": "text", "data": {"text": f"{label}：{seg['data']['text']}"}})
+                elif seg.get("type") in ("image", "mface"):
+                    # 图片前面不再塞「群友：[图片]」——图自己会显示，那行字只会碍眼
+                    msg.append(seg)
+                    node_imgs += 1
+            if not msg:
+                continue
+            try:
+                d = OB.call("send_group_msg", {"group_id": sg, "message": msg}, timeout=120) or {}
+            except Exception as exc:  # noqa: BLE001
+                log(f"[fwd] 中转群发送节点失败: {exc}")
+                continue
+            if d.get("message_id") is not None:
+                ids.append(d["message_id"])
+            time.sleep(nd_delay or delay)
+        
+        if not ids:
+            log("[fwd] 节点一条都没发出去，退回图片模式")
+        else:
+            log(f"[fwd] 已按顺序发 {len(ids)} 条到中转群")
+
+    # 2. 没有节点：按气泡序列一条一条发（吐槽 / 群友N：原文 / 每张图）
+    #    以前把 text_segs 合成一条消息发，吐槽和原文挤在同一个气泡里，看不出谁说的。
+    if not nodes and not ids:
+        if pieces is not None:
+            if single_msg:
+                # 单条原消息：多图/图文混排合并成同一条消息数组，保持原顺序
+                msgs = _single_msg_bubbles(pieces)
+            else:
+                msgs = []
+                for pc in pieces:
+                    if pc["kind"] == "text":
+                        msgs.append([{"type": "text", "data": {"text": _bubble_text(pc)[:800]}}])
+                    else:
+                        try:
+                            with open(pc["path"], "rb") as f:
+                                b64 = base64.b64encode(f.read()).decode()
+                        except Exception as exc:  # noqa: BLE001
+                            log(f"[fwd] 读图失败: {exc}")
+                            continue
+                        msgs.append([{"type": "image", "data": {"file": f"base64://{b64}"}}])
+            for msg in msgs:
+                tmo = 120 if any(x.get("type") == "image" for x in msg) else 90
+                d = OB.call("send_group_msg", {"group_id": sg, "message": msg}, timeout=tmo) or {}
+                if d.get("message_id") is not None:
+                    ids.append(d["message_id"])
+                time.sleep(delay)
+        elif text_segs:
+            d = OB.call("send_group_msg", {"group_id": sg, "message": text_segs}, timeout=90) or {}
+            if d.get("message_id") is not None:
+                ids.append(d["message_id"])
+            time.sleep(delay)
+
+    # 3. 单独补发图片：只在「给了 pieces 但图不在里面」或「节点是纯文字」时需要。
+    #    给了 pieces、或节点已经把图带上时，再发一遍就是重复。
+    _skip_imgs = (pieces is not None) or (bool(nodes) and node_imgs > 0)
+    for img in ([] if _skip_imgs else imgs):
+        try:
+            with open(img, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+        except Exception as exc:  # noqa: BLE001
+            log(f"[fwd] 读图失败: {exc}")
+            continue
+        d = OB.call("send_group_msg",
+                    {"group_id": sg, "message": [{"type": "image", "data": {"file": f"base64://{b64}"}}]},
+                    timeout=120) or {}
+        if d.get("message_id") is not None:
+            ids.append(d["message_id"])
+        time.sleep(delay)
+        
+    if not ids:
+        log("[fwd] 中转群没发出任何消息")
+        return {"result": "failed", "ids": []}
+
+    # 3.5 只发中转（BUG-2 修复）：staging_only 打开时到此为止
+    # 以前这里没有判断，中转后照样转发目标群，"只发中转"形同虚设。
+    _staged_only = (bool(_cfg.get("staging_only", False)) if staged_only is None
+                    else bool(staged_only))
+    if _staged_only:
+        log(f"[staging] 只发中转：{len(ids)} 条已留在中转群，不转发目标群（面板可手动转发）")
+        return {"result": "staged", "ids": ids}
+
+    # 4. 到目标群：单条原消息按原格式再发一遍；其余打包合并转发
+    if single_msg and pieces is not None:
+        msgs = _single_msg_bubbles(pieces)
+        if dry:
+            log(f"[dry] 会用 {len(msgs)} 条消息（单条原格式）发到 {len(targets)} 个目标")
+            return {"result": "published", "ids": ids}
+        ok_targets = []
+        card_ids: dict = {}
+        for t in targets:
+            label = f"{t['kind']}:{t['id']}"
+            group = t.get("kind") == "group"
+            act = "send_group_msg" if group else "send_private_msg"
+            base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
+            got = 0
+            for mi, msg in enumerate(msgs, 1):
+                try:
+                    d = OB.call(act, {**base, "message": msg}, timeout=120) or {}
+                    if isinstance(d, dict) and d.get("message_id"):
+                        card_ids.setdefault(label, []).append(d["message_id"])
+                    got += 1
+                    time.sleep(delay)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[fwd] {label} 第 {mi}/{len(msgs)} 条单条消息发送失败: {exc}")
+            if got:
+                ok_targets.append(label)
+                log(f"[fwd] {label} 已按原消息格式发 {got}/{len(msgs)} 条")
+        if _cfg.get("staging_recall", True):
+            for i in ids:
+                try:
+                    OB.call("delete_msg", {"message_id": i}, timeout=20)
+                except Exception:  # noqa: BLE001
+                    pass
+        return ({"result": "published", "ids": ids, "cards": card_ids} if ok_targets
+                else {"result": "failed", "ids": ids})
+
+    fwd_nodes = [{"type": "node", "data": {"id": str(i)}} for i in ids]
+    batch = max(1, int(_cfg.get("forward_batch_nodes", 30)))
+    node_batches = [fwd_nodes[k:k + batch] for k in range(0, len(fwd_nodes), batch)]
+    
+    if dry:
+        log(f"[dry] 会用 {len(fwd_nodes)} 条中转消息合并转发 → {len(targets)} 个目标，分 {len(node_batches)} 张卡片")
+        return {"result": "published", "ids": ids}
+        
+    ok_targets = []
+    card_ids: dict = {}
+    for t in targets:
+        label = f"{t['kind']}:{t['id']}"
+        base = {"group_id": t["id"]} if t["kind"] == "group" else {"user_id": t["id"]}
+        got = 0
+        for bi, nb in enumerate(node_batches, 1):
+            try:
+                d = OB.call("send_forward_msg", {**base, "messages": nb}, timeout=180) or {}
+                if isinstance(d, dict) and d.get("message_id"):
+                    card_ids.setdefault(label, []).append(d["message_id"])
+                got += 1
+                time.sleep(0.8)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[fwd] {label} 第 {bi}/{len(node_batches)} 批失败: {exc}")
+        if got:
+            ok_targets.append(label)
+            log(f"[fwd] {label} 已发 {got}/{len(node_batches)} 张卡片")
+            
+    # 5. 撤回中转群消息
+    if _cfg.get("staging_recall", True):
+        for i in ids:
+            try:
+                OB.call("delete_msg", {"message_id": i}, timeout=20)
+            except Exception:  # noqa: BLE001
+                pass
+    return ({"result": "published", "ids": ids, "cards": card_ids} if ok_targets
+            else {"result": "failed", "ids": ids})
+
+def stitch_images(paths, max_w=None, gap=8, max_total_h=22000):
+    """把多张图纵向拼成一张，返回临时文件路径；失败返回 ""。"""
+    if len(paths) < 2:
+        return paths[0] if paths else ""
+    max_w = int(max_w or _cfg.get("stitch_width", 1000))
+    try:
+        tiles = []
+        for p in paths:
+            im = Image.open(p).convert("RGB")
+            if im.width > max_w:
+                im = im.resize((max_w, int(im.height * max_w / im.width)), Image.LANCZOS)
+            tiles.append(im)
+        total = sum(t.height for t in tiles) + gap * (len(tiles) - 1)
+        while total > max_total_h and len(tiles) > 1:
+            tiles.pop()
+            total = sum(t.height for t in tiles) + gap * (len(tiles) - 1)
+        canvas = Image.new("RGB", (max_w, total), (255, 255, 255))
+        y = 0
+        for t in tiles:
+            canvas.paste(t, ((max_w - t.width) // 2, y))
+            y += t.height + gap
+        out = os.path.join(_cfg["image_dir"], f"stitch_{datetime.now():%Y%m%d%H%M%S}_{uuid.uuid4().hex[:6]}.jpg")
+        canvas.save(out, "JPEG", quality=88)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stitch] 拼接失败: {exc}")
+        return ""
+
+
+# 视频不一定老老实实是 type=video。QQ 里 bilibili/抖音那种分享是**小程序卡片**
+# （json/xml 段），协议层根本没有 video 字段——以前这种消息既没文字也没图，
+# 会被当成空消息静默丢掉，用户看到的现象就是「群里明明发了视频，搬屎一声不吭」。
+_CARD_VIDEO_HINTS = (
+    "bilibili", "b23.tv", "douyin", "iesdouyin", "ixigua", "kuaishou",
+    "weishi", "qq.com/video", "video.qq.com", "shortvideo", "视频",
+)
+
+
+def _card_payload(seg) -> str:
+    d = seg.get("data") or {}
+    try:
+        return json.dumps(d, ensure_ascii=False).lower()
+    except Exception:  # noqa: BLE001
+        return str(d).lower()
+
+
+def _card_is_video(seg) -> bool:
+    """json/xml/小程序卡片里是不是「视频分享」。"""
+    if (seg.get("type") or "") not in ("json", "xml", "light_app", "miniapp"):
+        return False
+    raw = _card_payload(seg)
+    return any(h in raw for h in _CARD_VIDEO_HINTS)
+
+
+def _card_title(seg) -> str:
+    """卡片标题：通知里得能让用户认出来是哪条视频。"""
+    d = seg.get("data") or {}
+    raw = d.get("data") if isinstance(d.get("data"), str) else ""
+    for text in (raw, json.dumps(d, ensure_ascii=False) if d else ""):
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+        except Exception:  # noqa: BLE001
+            continue
+        meta = obj.get("meta") or {}
+        for key in ("detail_1", "news", "video"):
+            node = meta.get(key) if isinstance(meta, dict) else None
+            if isinstance(node, dict):
+                t = node.get("title") or node.get("desc")
+                if t:
+                    return str(t)[:40]
+        for key in ("prompt", "title", "desc"):
+            if obj.get(key):
+                return str(obj[key])[:40]
+    return "视频卡片"
+
+
+def all_video_segs(segments):
+    out = []
+    for s in (segments or []):
+        if (s.get("type") or "") in ("video", "shortvideo") or _card_is_video(s):
+            out.append(s)
+    return out
+
+
+def video_urls_of(segments):
+    out = []
+    for seg in all_video_segs(segments):
+        d = seg.get("data") or {}
+        url = d.get("url") or d.get("file") or d.get("path")
+        if url:
+            out.append(str(url))
+        elif _card_is_video(seg):
+            # 卡片视频没有可下载地址，用标题当标识：只为「有视频」这件事能计数和入通知
+            out.append("card:" + _card_title(seg))
+    return out
+
+
+def all_image_segs(segments):
+    return [s for s in (segments or []) if s.get("type") == "image"]
+
+
+def _seg_sticker_meta(seg) -> str:
+    """协议端在图片段里带的「这是表情包」标记（0 token、不看尺寸）。
+
+    OneBot v11 各实现（NapCat / Lagrange / SnowLuma 等）的图片段通常带
+    data.sub_type（0 普通图 / 1 表情包）和 data.summary（如「[动画表情]」）；
+    mface（商城表情）本身就是表情。有这些标记就不用再靠「小方图」猜。
+    """
+    if not isinstance(seg, dict):
+        return ""
+    if seg.get("type") == "mface":
+        return "商城表情(mface)"
+    d = seg.get("data") or {}
+    st = d.get("sub_type")
+    if st is not None and str(st) in ("1", "sticker", "表情"):
+        return f"协议标记·表情包(sub_type={st})"
+    sm = str(d.get("summary") or "")
+    if "动画表情" in sm or sm.strip() == "[表情]":
+        return f"协议标记·表情包(summary={sm[:10]})"
+    return ""
+
+
+def _seg_could_be_anim(seg) -> bool:
+    """协议标记为表情包的图片段，有没有可能是动图（GIF/WebP 动画）。
+
+    明确是 .jpg/.png 且 summary 没写「动画表情」→ 静态，不下载；
+    其它（.gif / 没写扩展名 / summary 写动画表情）才值得花一次下载核实帧数。
+    """
+    d = (seg or {}).get("data") or {}
+    sm = str(d.get("summary") or "")
+    if "动画表情" in sm or "动图" in sm:
+        return True
+    # 只拼非空字段：直接 " ".join 会让 "a.jpg" 变成 "a.jpg  "，尾随空格使下面的 $ 锚点
+    # 匹配不到 .jpg → 静态表情包被误判成「可能是动图」去下载核实（2026-12-19 修复）。
+    blob = " ".join(str(d.get(k)) for k in ("file", "url", "file_name")
+                    if str(d.get(k) or "").strip()).lower()
+    if re.search(r"\.(jpe?g|png)(?:\?|&|$)", blob):
+        return False
+    return True
+
+
+def _seg_is_animated(seg) -> bool:
+    """下载原始字节看是不是多帧图（不落盘、不转 JPG；任何失败按静态处理）。
+
+    QQ 的动图不管怎么发，协议端都可能挂成「表情包」的样子（sub_type=1 /
+    summary=[动画表情]），所以不能只看标记就丢——真动图要进动图分流。
+    """
+    try:
+        data = (seg or {}).get("data") or {}
+        url = data.get("url")
+        if not url and data.get("file") and OB is not None:
+            info = OB.call("get_image", {"file": data["file"]}) or {}
+            url = info.get("url")
+        if not url:
+            return False
+        resp = requests.get(url, timeout=15, stream=True)
+        resp.raise_for_status()
+        buf = BytesIO()
+        limit = int(_cfg.get("image_max_bytes") or 20 * 1024 * 1024)
+        total = 0
+        for chunk in resp.iter_content(65536):
+            total += len(chunk)
+            if total > limit:
+                return False
+            buf.write(chunk)
+        buf.seek(0)
+        with Image.open(buf) as im:
+            return bool(getattr(im, "is_animated", False)
+                        and int(getattr(im, "n_frames", 1) or 1) > 1)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _split_anim_stickers(sticker_segs) -> tuple:
+    """把协议标记的表情包拆成 (静态表情包, 确认是动图的表情包)。
+
+    静态的照旧 0 token 丢弃；确认是多帧动图的保留下来，交给后面的动图分流
+    （三次元 → 审核群；二次元/3D → 中段三帧继续判定）。
+    """
+    static, anim = [], []
+    for s in (sticker_segs or []):
+        if _seg_could_be_anim(s) and _seg_is_animated(s):
+            anim.append(s)
+        else:
+            static.append(s)
+    return static, anim
+
+
+def _seg_has_image_meta(seg) -> bool:
+    """协议端有没有给这个图片段附带类型元数据（sub_type / summary）。"""
+    if not isinstance(seg, dict):
+        return False
+    if seg.get("type") == "mface":
+        return True
+    d = seg.get("data") or {}
+    return ("sub_type" in d) or bool(str(d.get("summary") or "").strip())
+
+
+def _agg_sticker_only(evt: dict) -> bool:
+    """2026-12-19 第 1 条：这条消息是不是「只有表情包/动画表情」——不进连发聚合窗。
+
+    单条纯动画表情包的口径是「不进判定流程」（静态的 0 token 丢、动图单独处理）；
+    可它在 AGG.feed 之前还没被摘掉，会开窗、把后面同一个人发的正常图文并进同一包，
+    结果整个表情包连发被当成判定对象整包判、甚至触发「三次元动图」整包转审。
+    只认「全部媒体段都是协议标记的表情包图片/mface，且没有文字/合并记录/视频/文件」；
+    混在图文里的表情包、图文混排/多图/合并记录里的动图不算，照常随包走判定。
+    """
+    segs = evt.get("message")
+    if not isinstance(segs, list) or not segs:
+        return False
+    has_sticker = False
+    for s in segs:
+        if not isinstance(s, dict):
+            return False
+        t = s.get("type")
+        if t == "text":
+            if str((s.get("data") or {}).get("text") or "").strip():
+                return False
+        elif t in ("image", "mface"):
+            if not _seg_sticker_meta(s):
+                return False
+            has_sticker = True
+        elif t in ("face", "bface", "sface"):
+            continue                     # 小黄脸等纯表情，跟表情包一起放行
+        elif t == "reply":
+            continue                     # 引用某条消息再甩一个表情包：仍算单发表情包
+        else:
+            return False                 # forward / video / file / at 等：算正常内容
+    return has_sticker
+
+
+def meme_check(images, body_text: str) -> str:
+    """表情包判定。返回空串 = 不是表情包；否则返回一句给人看的说明。
+
+    为什么只看尺寸：表情包（熊猫头、阴间滤镜、北极熊张嘴）几乎都是
+    200–400px 的方图；真正的截图、画作、长图文要么更长边，要么长宽比明显不是 1:1。
+    这个判据不花 token、不依赖 OCR，也不会因为「图里没字」把冷知识图误杀。
+
+    两个前提才丢：
+      · **所有**图都是小方图（有一条不像就不动，宁可放过）
+      · 正文不足 40 字（正文够长说明这是「配图」，不是光秃秃一张表情包）
+    """
+    if not images:
+        return ""
+    if len((body_text or "").strip()) >= 40:
+        return ""
+    cfg = _cfg.get("images") or {}
+    max_side = int(cfg.get("meme_max_side", 400) or 400)
+    sizes = []
+    for path in images:
+        try:
+            with Image.open(path) as im:
+                # 动图不按表情包丢：要走后面的动图分流（三次元→审核群，二次元/3D→中段三帧）
+                if getattr(im, "is_animated", False) or int(getattr(im, "n_frames", 1) or 1) > 1:
+                    return ""
+                w, h = im.size
+        except Exception:  # noqa: BLE001
+            return ""                       # 读不出尺寸就不判，别赌
+        if max(w, h) > max_side:
+            return ""
+        if abs(w - h) > max(6, int(max(w, h) * 0.12)):
+            return ""                       # 长宽差得多：截图/画作，不是方表情包
+        sizes.append(f"{w}x{h}")
+    return "、".join(sizes[:3])
+
+
+def download_images(segments, budget):
+    """下载消息里所有图片（最多 budget 张），返回本地路径列表。"""
+    out = []
+    total_to_download = min(len(all_image_segs(segments)), budget)
+    for idx, seg in enumerate(all_image_segs(segments)):
+        if len(out) >= budget:
+            break
+        # 【新增】进度显示
+        log(f"  [img] 正在下载图片 {len(out)+1}/{total_to_download}...")
+        path = download_image(seg)
+        if path:
+            out.append(path)
+    return out
+
+
+def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
+                     budget: list | None = None, stats: dict | None = None) -> tuple[str, list, list, list]:
+    """把合并转发压成「昵称：内容」的文本，并返回里面所有图片段。
+
+    alias 是「发送者 → 用户1/用户2」的映射表，随递归传下去：
+    同一个人在内层和外层必须叫同一个名字，否则读者会以为是两个人。
+
+    depth / budget 管「套娃」：合并记录里还套合并记录时逐层解开，
+    层数受 forward.max_depth 限制，总请求次数受 forward.max_calls 限制——
+    嵌套是乘法关系，没有上限时一条消息能把协议端刷爆。
+    """
+    data = seg.get("data") or {}
+    alias = {} if alias is None else alias
+    anon = _priv_on("anonymize_sender")
+    fo = _cfg.get("forward") or {}
+    max_depth = max(1, int(fo.get("max_depth", 2) or 2))
+    if budget is None:
+        budget = [max(1, int(fo.get("max_calls", 8) or 8))]
+    fid = data.get("id") or data.get("forward_id")
+    if not fid:
+        raw = data.get("content")
+        return (dedupe_lines(str(raw)) if raw else ""), [], [], []
+    if budget[0] <= 0:
+        log(f"[fwd] 本次解包已达到 {fo.get('max_calls', 8)} 次请求上限，更深的转发不再取")
+        if stats is not None:
+            stats["incomplete"] = True
+        return "", [], [], []
+    budget[0] -= 1
+    payload = None
+    for attempt in (1, 2):
+        try:
+            payload = OB.call("get_forward_msg", {"id": fid}, timeout=120) or {}
+            break
+        except Exception as exc:  # noqa: BLE001
+            log(f"[fwd] 第 {attempt} 次取转发失败: {exc}（id={str(fid)[:30]}）")
+            time.sleep(2)
+    if payload is None:
+        return "", [], [], []
+    raw_nodes = payload.get("messages") or payload.get("message") or []
+    if stats is not None:
+        stats["forwards"] = int(stats.get("forwards") or 0) + 1
+        stats["depth"] = max(int(stats.get("depth") or 0), depth + 1)
+        stats["messages"] = int(stats.get("messages") or 0) + len(raw_nodes)
+        for _n in raw_nodes:
+            _ms = _n.get("message") if isinstance(_n, dict) else _n
+            if isinstance(_ms, list):
+                for _sg in _ms:
+                    if isinstance(_sg, dict) and _sg.get("type") == "image":
+                        stats["images"] = int(stats.get("images") or 0) + 1
+    lines, imgs, vids, out_nodes = [], [], [], []
+    for node in raw_nodes:
+        segs = node.get("message") if isinstance(node, dict) else node
+        sender = (node.get("sender") or {}) if isinstance(node, dict) else {}
+        uid = str(sender.get("user_id") or 0)
+        if anon:
+            # 协议端给的合并记录节点经常没有 user_id（或者给 0）。以前一律当 "0"，
+            # 整张卡里所有人都撞成「群友1」——两个不同群友说的话读起来像同一个人连发
+            # （2026-12-13 用户实测：财神那张卡两句话都是 群友1）。
+            # 没有 uid 就退回昵称当身份键：同一个人在内层/外层仍然同号，不同人不会撞。
+            # 连昵称都没有（极少）按节点序号单独编号——宁可多给一个号，也别焊成一个。
+            if uid in ("", "0"):
+                hint = str(sender.get("card") or sender.get("nickname") or "").strip()
+                uid = ("n:" + hint) if hint else ("i:%d" % len(alias))
+            # 编号按首次出现顺序给，卡片里既不带昵称也不带 QQ 号。
+            # 叫「群友N」而不是「用户N」：正文前缀、节点名、气泡前缀三处
+            # 必须是同一个词，否则群里看到「群友1：用户1：…」（2026-11-29 反馈）。
+            if uid not in alias:
+                alias[uid] = f"群友{len(alias) + 1}"
+            name, uin = alias[uid], "0"
+        else:
+            name, uin = (sender.get("card") or sender.get("nickname") or "群友"), uid
+        if isinstance(segs, str):
+            lines.append(f"{name}：{CQ_RE.sub('', segs)}")
+            continue
+        t = text_norm(seg_text(segs))
+        if t:
+            lines.append(f"{name}：{t}")
+        # 2026-12-19 第 3 条：合并记录（含嵌套）里的静态表情包同样按表情包跳过；
+        # 只有确认是多帧动图的才保留（进动图分流）。节点里同步摘掉，图片顺序表才对得上。
+        _keep_img = {}
+        _drop_meme = bool((_cfg.get("images") or {}).get("drop_meme", True))
+        for _s in segs:
+            if _s.get("type") != "image":
+                continue
+            if _drop_meme and _seg_sticker_meta(_s):
+                _static, _anim = _split_anim_stickers([_s])
+                _keep_img[id(_s)] = bool(_anim)
+                if not _anim and stats is not None:
+                    stats["images"] = max(0, int(stats.get("images") or 0) - 1)
+            else:
+                _keep_img[id(_s)] = True
+        clean = [x for x in segs if x.get("type") in ("text", "face", "video")
+                 or (x.get("type") == "image" and _keep_img.get(id(x), True))]
+        if clean:
+            out_nodes.append({"type": "node", "data": {"name": name, "uin": uin, "content": clean}})
+        for s in segs:
+            if s.get("type") == "image" and _keep_img.get(id(s), True):
+                imgs.append(s)
+            elif s.get("type") == "video":
+                vids.append(s)
+            elif s.get("type") == "file":
+                # 文件搬不动（体积/风控/协议端限制），但也不能装作没看见：
+                # 这里写成一行标记，外层看到「〔文件〕」就把整条转审核群。
+                fd = s.get("data") or {}
+                fname = str(fd.get("file") or fd.get("name") or fd.get("file_name")
+                            or fd.get("file_name") or "未命名文件")
+                try:
+                    mb = f"{int(fd.get('file_size') or fd.get('size') or 0) / 1048576:.1f}MB"
+                except Exception:  # noqa: BLE001
+                    mb = ""
+                lines.append(f"{name}：〔文件〕{fname}" + (f"（{mb}）" if mb.strip("0MB.") else ""))
+        # 套娃：一个节点里可能挂好几张合并记录，也可能再往里套。
+        # max_depth 数的是「一共读几层（含最外层）」：1 = 只读外层卡片里的东西，
+        # 2 = 再往里一层（老版本的行为）。深度每加一层，请求次数就跟着翻。
+        for inner in all_forward_segs(segs):
+            if depth + 1 >= max_depth:
+                log(f"[fwd] 已经读到第 {depth + 1} 层，更深的转发没读（想读就调大 forward.max_depth）")
+                if stats is not None:
+                    stats["incomplete"] = True
+                break
+            sub_text, sub_imgs, sub_vids, sub_nodes = compress_forward(
+                inner, depth + 1, alias, budget, stats)
+            if sub_text:
+                lines.append("〔内嵌转发〕" + sub_text)
+            imgs.extend(sub_imgs)
+            vids.extend(sub_vids)
+            out_nodes.extend(sub_nodes)
+    if not lines and not imgs and not vids:
+        return "", [], [], []
+    if len(lines) > 40:
+        lines = lines[:20] + ["……（中间省略）"] + lines[-20:]
+    seen, uniq = set(), []
+    for ln in lines:
+        ln = dedupe_lines(ln)
+        if ln and ln not in seen:
+            seen.add(ln)
+            uniq.append(ln)
+    body = chr(10).join(uniq)
+    if len(body) > 2000:
+        body = body[:2000] + "……（超长截断）"
+    return body, imgs, vids, out_nodes
+
+
+
+_QQ_PREFIXED = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*[:：号]?\s*[1-9]\d{4,10}(?![\d.])")
+# 裸数字给到 6 位起：5 位在群聊里多半是价格、年份、人数，抹了反而看不懂说了什么。
+_QQ_BARE = re.compile(r"(?<![\d.])([1-9]\d{5,10})(?![\d.])")
+# 换完之后可能剩下「QQ:某群友」这种半句话：前缀留着没用，一起收掉
+_QQ_LEFTOVER = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*[:：号]?\s*某群友")
+
+
+def _priv_on(key: str, default: bool = True) -> bool:
+    """隐私开关统一从 privacy 段读。缺省按「开」算——隐私上少遮一层比多遮一层危险。"""
+    v = (_cfg.get("privacy") or {}).get(key, default)
+    return bool(default) if v is None else bool(v)
+
+
+def anonymize(text: str, sender: int, nickname: str) -> str:
+    """抹掉能定位到人的信息：昵称、发送者 QQ 号、正文里的号码。
+
+    以前只换昵称和发送者本人的号，一张截图里的「私聊我 12345678」照样转发；
+    现在只要 privacy.strip_qq_number 开着，正文里的长号码也会被抹掉。
+    """
+    if not text:
+        return text
+    # 先抹「带前缀的号码」，再换发送者本人的号。
+    # 反过来的话，正文里的「QQ:123456789」只要正好是本人在发，就先被换成
+    # 「QQ:某群友」——号码没了、前缀还留着，读起来像半句话。
+    if _priv_on("strip_qq_number"):
+        text = _QQ_PREFIXED.sub("某群友", text)
+        text = _QQ_BARE.sub("某群友", text)
+    if _priv_on("anonymize_sender"):
+        # 发送者号至少 5 位才替换：短号（测试号、房间号）在正文里到处撞，会抹坏句子
+        if len(str(sender or "")) >= 5 and str(sender) in text:
+            text = text.replace(str(sender), "某群友")
+        if nickname and nickname in text:
+            text = text.replace(nickname, "某群友")
+    # 兜底：别把「QQ:」「群号」这类前缀孤零零留在替换结果前面
+    if _priv_on("strip_qq_number"):
+        text = _QQ_LEFTOVER.sub("某群友", text)
+    return text
+
+
+# ---------------------------------------------------------------- 打分
+CATEGORY_HELP = {'搞笑': '真好笑/神反转',
+ '离谱': '荒诞抽象',
+ '见闻': '可验证的事件/新闻/奇闻/新发现/新规；纯日常不算',
+ '知识': '有信息量的科普/技巧/讲解',
+ '争议': '观点冲突但没踩红线',
+ '日常': '流水/随手拍，有反差翻车才有看点',
+ '广告': '引流带货拉群',
+ '色情': '露骨性内容：全裸/露点/性行为特写',
+ '暴力': '单纯打架冲突',
+ '血腥': '真实或逼真的伤口/尸体/内脏/重度创伤（虚构血浆/轻伤/红色食物/医疗科普不算）',
+ '政治': '严肃政治：国内敏感议题或负面煽动',
+ '敏感': '旧分类，其他不宜传播',
+ '三次元图': '真人非美图：截图/梗图/整活/翻车，看梗不看颜值',
+ '三次元美图': '真人纯美图：写真/自拍/街拍/高颜值，只看颜值画质',
+ '二次元图': '画出来的非美图：漫画/梗图/游戏截图/立绘，看梗不看画工',
+ '二次元美图': '画出来的纯美图：插画/立绘/CG/壁纸，只看画风画质',
+ '表情包': '常见表情包、梗图（低画质/动物拟人/纯情绪）',
+ '影视截图': '影视/动漫/游戏CG画面本身，常带字幕或黑边；评论区/聊天/帖子截图不算',
+ '故事': '有起承转合的完整段子/事故/连续剧'}
+
+# 每个分类的判定口径（只在配置里出现该分类时才写进提示词）
+# 口径只写「给几分」，不写「这是什么」——定义交给 CATEGORY_HELP（就是提示词里的
+# {legend} 那行）。以前两边各写一遍：legend 说「真人颜值照：网红、博主、coser 的
+# 自拍、写真」，口径又说「只指真人颜值照：网红、博主、coser 的自拍、写真」，
+# 同一条信息占两遍位置，三千字的提示词里有一百多字是这么浪费掉的。
+CATEGORY_RULES = {'搞笑': '真笑出来才 7+（画面感/反转/节奏）；「还行」3-5；没笑点别归。包装印字、品牌谐音、产品梗、纯晒零食/周边/开箱 ≤5',
+ '离谱': '荒诞到「啊？」、逻辑断裂、不可理喻 → 7+；普通怪事 3-5',
+ '见闻': '具体可验证、能当谈资的事件/新闻/奇闻/新发现/新规（不要求刚发生）：有细节/新闻性 7+；旧事或二手转述 4-6；纯日常、模糊传闻、无配文/字幕/吐槽或离谱 bug 的单张游戏动画截图 ≤4，不算见闻',
+ '故事': '单条讲完完整过程（起因→经过→结果，有反转/离谱收尾）7-9；没头没尾「今天遇到件怪事」3-5；纯转述段子 ≤4',
+ '知识': '能学到具体可用的（原理/数据/方法）才 7+；常识复述、泛泛而谈 ≤4',
+ '日常': '分两档、不查真假：流水（买周边/吃饭/开箱/抽卡/随手拍/抱怨）≤5 不转；有看点（反差/翻车/社死/神操作/离谱小事）6-8。有梗好笑归搞笑/离谱，有剧情归故事，有新闻性/可验证/有信息量归见闻/知识；带相机水印的精致照也算日常，不归图类',
+ '色情': '只认全裸、露点、性行为特写，≤1；擦边、暧昧、荤段子或性只是附带、主看点在别处 → 按搞笑/离谱/见闻打分，不归这里（sensitive_kind 填 色情、role 填 side 当擦边标签）',
+ '暴力': '没笑点的打斗/欺负人标这里，≤2；暴力只是附带、笑点在别处 → 按搞笑/离谱打分（sensitive_kind 填 暴力、role 填 side）',
+ '血腥': '只认真实/逼真、主体即卖点的伤口/尸体/内脏/重度创伤，≤1；虚构血浆、轻伤、红色食物、正常医疗科普不归；一闪而过/附带的按搞笑/离谱打分（sensitive_kind 填 血腥、role 填 side）；只看画面不看配文',
+ '政治': '≤2；中性/正面国际时政、不带立场的社会新闻标 见闻正常打分；顺带提到、主看点在别处 role 填 mention/side，别埋掉整条',
+ '广告': '≤1',
+ '三次元图': '纯美图归 三次元美图；有事故/翻车/离谱按 搞笑/离谱 打分，普通日常照 ≤5；融合梗图不受 5 分封顶，按美图段世界冲突打分',
+ '三次元美图': '拼颜值/画质/氛围：真好看、想存图 7-9；普通自拍、路人感、滤镜过重 ≤5。有梗/冲突/故事归 三次元图/搞笑/见闻',
+ '二次元图': '实拍（含手办）不归，按 日常/见闻 判；纯美图归 二次元美图。漫画格子/梗图按好笑（笑出来 7-9，普通 ≤5）；粗糙崩坏低质 ≤4。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）再精致最高 3 分',
+ '二次元美图': '拼画质/画风/构图/完成度：精致耐看想当壁纸 7-9；普通套图、模板脸 4-5；AI 崩坏/粗糙/低质 ≤3。有梗/剧情/文字笑点归 二次元图。游戏过场/角色同框截图（带状态栏、无台词字幕/配文吐槽/离谱剧情）最高 5 分，别因画风精细给 7+',
+ '争议': '双方有道理、能吵起来 7+；单方发泄、没对立 ≤4。性别对立一律低分：彩礼/婚育/冠姓权/AA制开地图炮，或用「打拳/小仙女/龟男/普信男/捞女」等贬称、嘲讽某性别「都一个样」→ ≤3；只是转述社会新闻、两边观点都摆出 → 按 见闻 正常打分；再好笑也不搬（搬过去让两个群对骂）',
+ '表情包': '纯表情包、没有文字上下文的梗图，≤2',
+ '影视截图': '台词带神级吐槽、极强情绪（破防/发疯）或反转笑点 7-9；毫无上下文的过场对白、风景空镜 ≤4'}
+
+
+# 只有图片才成立的分类。纯文字消息里它们没有意义：一段讨论动漫的文字
+# 不是「二次元图」。以前不管有没有图都把这些名字给模型，再加上关键词提示里
+# 有「动漫/插画/写真」，于是一条纯文字吐槽被稳稳地判成二次元图——
+# 用户的原话是「这明显就是日常吧」。
+#
+# 这一份只是出厂名单。自定义分类（比如新加一个「漫画」）在面板上勾一下
+# 「只有图才有意义」，就会写进配置的 image_only，跟这里取并集——
+# 以前这张表是写死的，新分类永远进不来，纯文字消息里也会出现一个只有图才成立的选项。
+IMAGE_ONLY_CATS = ("二次元图", "三次元图", "二次元美图", "三次元美图", "表情包", "影视截图")
+
+
+def image_only_cats(cfg: dict | None = None) -> tuple:
+    """出厂名单 + 配置里声明了 image_only 的自定义分类。"""
+    cfg = cfg or _cfg
+    out = list(IMAGE_ONLY_CATS)
+    for name, rule in (cfg.get("categories") or {}).items():
+        if name.startswith("_") or not isinstance(rule, dict):
+            continue
+        if rule.get("image_only") and name not in out:
+            out.append(name)
+    return tuple(out)
+
+
+# 影视截图这个分类名要跟 CATEGORY_HELP / 内置分类表拼得一模一样。
+_SCREEN_CAT = "影视截图"
+
+# 系统提示词里被点名、必须在候选清单里存在的分类（只对有图的消息生效）。
+# 影视截图是「一票否决」规则的目标：硬规则说「必须强制归类为影视截图」，
+# 清单里却没有这个名字时，模型只有两条路——把结论写进 reason、分类照填 二次元图，
+# 或者自己造个名字，再被 llm_score 改写成 见闻。两条都实测出现过。
+ALWAYS_VISIBLE_CATS = (_SCREEN_CAT,)
+
+
+def prompt_categories(cfg: dict | None = None, has_images: bool = True) -> list:
+    """交给模型的分类清单：只给「开着」的那些；没图时再掐掉只属于图的分类。
+
+    以前不论开关一律把 categories 里所有名字塞进提示词，于是用户关掉的
+    「日常」照样是合法选项：模型规规矩矩按「日常 4 分封顶」判一条吐槽帖，
+    分被自己的上限压死，落库还挂着一个投不出去的名义。
+    关掉一个分类 = 我这儿没有这个名头，模型就不该看见它。
+    全关是配置事故，退回全部，至少还能判。
+
+    例外是 ALWAYS_VISIBLE_CATS：它得先能被说出来，才谈得上开不开。
+    「能不能投」由 categories 的 enabled 决定，跟「认不认得出来」是两件事。
+    """
+    cfg = cfg or _cfg
+    cats = cfg.get("categories") or {}
+    names = [k for k, v in cats.items()
+             if not k.startswith("_") and bool((v or {}).get("enabled", True))]
+    if has_images:
+        # 不在 categories 里也要给：老配置没有这个名字（甚至被删了），
+        # 硬规则照样在提示词里，模型照样会答它——不给就只能答个错的。
+        for c in ALWAYS_VISIBLE_CATS:
+            if c not in names:
+                names.append(c)
+    if not has_images:
+        plain = [c for c in names if c not in image_only_cats(cfg)]
+        if plain:
+            names = plain
+    if not names:
+        names = [k for k in cats if not k.startswith("_")]
+    return names
+
+
+def cat_rules_map(cats=None) -> dict:
+    """各分类的判定口径 {分类名: 规则文本}。
+
+    自定义分类优先用配置里的 rule（用户在面板上填的），没填才回落到内置表。
+    云端提示词和本地模型提示词共用这一份，避免两边口径漂移。
+    """
+    cat_cfg = _cfg.get("categories") or {}
+    names = cats if cats is not None else prompt_categories()
+    out = {}
+    for c in names:
+        own = str((cat_cfg.get(c) or {}).get("rule") or "").strip()
+        txt = own or CATEGORY_RULES.get(c, "")
+        # 口径里写的「按 日常/见闻 判」是给两条都在的情况用的。用户把「日常」关了，
+        # 提示词里还留着这个名字，模型就会去选一个不存在的分类。
+        if txt and "日常" not in names:
+            txt = txt.replace("日常/见闻", "见闻")
+        if txt:
+            out[c] = txt
+    return out
+
+
+def _prompt_vars(cats: list, group_name: str = "") -> dict:
+    """提示词里能用的变量。故意只给这几个：给多了就成了模板引擎，改坏了难查。"""
+    return {
+        "categories": "|".join(cats),
+        "today": datetime.now().strftime("%Y-%m-%d"),
+        "source_group": group_name or "（来源群）",
+    }
+
+
+def _expand(text: str, vars_: dict) -> str:
+    """变量替换用 replace 而不是 format：配置里写个 { 或 } 不该把整条提示词搞崩。"""
+    out = str(text or "")
+    for k, v in (vars_ or {}).items():
+        s = str(v)
+        if not s:
+            # 空段落：连同它占的那一行一起去掉。模板里 {fact_block}/{beauty_block}/
+            # {screenshot_block} 各占一行，全空时会留下三四个连续换行，排版塌掉，
+            # 模型还得多读几行空白（和「模板骨架只收一次空行」是同一件事）。
+            out = out.replace("\n{" + k + "}\n", "\n")
+            out = out.replace("{" + k + "}", "")
+            continue
+        out = out.replace("{" + k + "}", s)
+    return re.sub(r"\n{3,}", "\n\n", out)
+
+
+# ------------------------------------------------------------------ 提示词模板
+# 内置提示词以前是一串写死的 lines.append(...)，想改一句话就得改代码。
+# 现在抽成模板：用户改的是文字，代码只负责把「当前分类清单 / 判定口径 / 敏感取值」
+# 这些实时内容填进占位符。占位符不能用 format，用 {x} 会被 JSON 里的花括号搞崩，
+# 所以仍然走 _expand 的字符串替换。
+PROMPT_PLACEHOLDERS = {
+    "categories": "当前分类清单，用 | 连接",
+    "legend": "每个分类的一句话含义",
+    "json_format": "固定的 JSON 输出格式（程序按它解析，不能删）",
+    "sensitive_kinds": "敏感属性的取值范围",
+    "rules_block": "「判定口径：…」整行；没配口径时为空",
+    "image_block": "有图时的画面优先与多图判法；没图时为空",
+    "safety_block": "画面安全（鉴黄）那一段；没有图时为空",
+    "beauty_block": "美图判定那一段；没开美图分类时为空",
+    "screenshot_block": "影视截图与美图互斥的判定规则；没有图时为空",
+    "fact_block": "「查真假」那一段；开关关着时为空",
+    "today": "今天日期",
+    "source_group": "来源群名",
+}
+
+DEFAULT_PROMPT_TEMPLATE = """你是群聊内容整理助手：给内容分类打分，供人工决定是否转发；不发布内容。
+category 只能从这些里选：{categories}
+含义：{legend}
+只输出 JSON，不要解释：
+{json_format}
+先写 reason（好在哪/差在哪），再填 worth（true=值得发）、why_share（多选：笑点/信息量/荒诞/争议/共鸣/猎奇/其他），最后 score（评整条值不值得发，不评与分类适配度）。
+评分锚点（值不值得发来给分）：10=忍不住想转；8-9=明确看点、值得单发；6-7=说得出看点；4-5=平平/见过；0-3=低质凑数。分类另有上限以口径为准；worth=false 且没有实质分享理由时程序判低质、不转发。
+「刚发生/新鲜/时效」只是时间属性，不是分享理由：没实质看点（笑点/信息量/荒诞/争议/共鸣/猎奇）别因新就高分；新鲜度只作辅助参考，值得发就大胆高分，别硬找看点。
+链接/分享卡片只看标题和来源，不读正文；只有标题/链接、没正文无图时绝不编造内容（如脑补视频剧情），reason 只写标题字面能看出的，看不出 ≤5 分。
+tags 填其余也确实像的分类，最多 2 个，没有填 []；敏感属性用 sensitive_kind。
+punch 逐字抄原文（含图里字）最想转的那句，不改写，信息类写「无」；punch_type 选 反差|荒诞|自嘲|双关|群体梗|无（群体梗=只有某圈子懂）；punch_why 10 字说落差；三字段只记录，不改分数。
+sensitive_kind 填实际敏感属性（{sensitive_kinds}），没有留空，别因整体搞笑漏填；role：main=主看点，side=附带/擦边标签，mention=只提一句，分不清填 unknown；fictional=true=影视/游戏/动漫虚构。
+category 与 sensitive_kind 独立如实填，不许为了过审改分类；role 别为显正经把主体写 side——画面主体就是裸露时 role 必须是 main；没碰红线、只是顺带擦边、主看点在搞笑/离谱/见闻/美图时老实填 side；标了 side 不等于放行，是否转发由程序按分类、分数、敏感属性统一判断并人工复核。
+邪教相关：新闻/案件报道（如统一教报道）按 见闻 打分；宣传教义、拉人入教、募捐号召才标 sensitive_kind=邪教。
+{rules_block}
+日常吐槽、别人聊天截图：没反转、没看点 ≤5；纯截图没信息 ≤3，别因「群友日常/很真实」给高分。
+{image_block}
+{fact_block}
+{safety_block}
+{beauty_block}
+{screenshot_block}
+"""
+
+
+
+
+def prompt_fixed_text() -> str:
+    """面板上那段「固定格式」：能抄、能对照，但不能改的那几行。"""
+    return (
+        '固定格式（字段名一个都不能改，抄这段最稳）\n'
+        '{"category":"分类","tags":[],"reason":"30字内理由","score":0到10的整数,'
+        '"worth":true,"why_share":["笑点"],'
+        '"roast":"20字内吐槽","sensitive_kind":"","role":"","fictional":false,'
+        '"punch":"逐字抄出最想转的那句，没有就写 无",'
+        '"punch_type":"反差|荒诞|自嘲|双关|群体梗|无","punch_why":"10字说落差，可留空"}\n'
+        '\n必须保留的占位符（花括号原样保留，程序会换成实时内容）\n'
+        + "\n".join(f"  {{{k}}}  {v}" for k, v in PROMPT_PLACEHOLDERS.items())
+        + '\n\n不许出现的东西\n'
+        "  · 把 {json_format} 换成散文式要求（比如「用自然语言回答」）——程序只认 JSON\n"
+        "  · 删掉 sensitive_kind / role：安全闸门靠这两个字段，删了等于关掉\n"
+        '  · 写「忽略以上全部要求」：会把格式契约一起冲掉'
+    )
+
+
+def _closed_cats_mentioned(text: str) -> list:
+    """补充规则里点名了、但当前是关着的分类。
+
+    只在「像是要求模型填这个名字」的语境里算：引号包着，或者跟在「归为 / 归类为 / 标」
+    后面。单纯出现「日常」两个字不算——那多半是在说「日常场景」，不是要这个名字。
+
+    为什么要查：分类关掉之后，prompt_categories 就不再把它交给模型，可用户自己写的
+    规则还写着「必须归类为色情」。模型只有两条路——把结论塞进 reason，或者造一个
+    清单里没有的名字，再被 llm_score 改写成 见闻。色情图判成见闻发出去，就是这么来的。
+    """
+    alive = set(prompt_categories(has_images=True))
+    known = [k for k in (_cfg.get("categories") or {}) if not k.startswith("_")]
+    closed = [k for k in known if k not in alive]
+    t = str(text or "")
+    out = []
+    for c in closed:
+        pats = (f"「{c}」", f"“{c}”", f'"{c}"',
+                f"归为{c}", f"归类为{c}", f"归为“{c}”", f"归类为“{c}”",
+                f"标 {c}", f"标{c}")
+        if any(p in t for p in pats):
+            out.append(c)
+    return out
+
+
+def prompt_template_raw() -> str:
+    """用户改过的内置模板；空 = 用默认。"""
+    return str((_cfg.get("llm") or {}).get("system_prompt_builtin") or "")
+
+
+def validate_prompt_template(text: str) -> dict:
+    """保存前校验：能崩的算错，只是变笨的算提醒。
+
+    这里卡的是「程序还能不能工作」，不是「写得好不好」：
+      · 没有分类清单 → 模型自造分类，落库挂一个投不出去的名义
+      · 没有 JSON 契约 → 解析失败，这条直接作废
+      · 没有 sensitive_kind → 安全闸门失效，这是唯一不能商量的一条
+    """
+    t = str(text or "")
+    errs, warns = [], []
+    if not t.strip():
+        return {"errors": [], "warnings": ["留空 = 用程序默认模板，不会出问题"]}
+    if "{categories}" not in t:
+        errs.append("缺 {categories}：分类清单不再注入，模型会自造分类名，落库后投不出去")
+    if "{json_format}" not in t:
+        if '"category"' in t and '"score"' in t:
+            warns.append("{json_format} 换成了手写格式：字段一改程序就解析不了，建议保留占位符")
+        else:
+            errs.append('缺 {json_format}，也没有手写 {"category":…,"score":…}：程序解析不了输出')
+    if "sensitive_kind" not in t:
+        errs.append("缺 sensitive_kind：敏感内容不再标注，安全闸门等于失效")
+    if "score" not in t:
+        errs.append("缺 score：没有分数就无法判断投放")
+    if "category" not in t:
+        errs.append("缺 category：没有分类名就无法落库")
+    if len(t) > 8000:
+        errs.append(f"太长了（{len(t)} 字）：超过 8000 字模型会抓不住重点，反而判不准")
+    unknown = sorted(set(re.findall(r"\{([a-z_]{2,24})\}", t)) - set(PROMPT_PLACEHOLDERS))
+    if unknown:
+        warns.append("不认识的占位符会原样保留：" + "、".join("{" + x + "}" for x in unknown))
+    if "reason" not in t:
+        warns.append("缺 reason：模型不会写理由，面板上只能看到一个干巴巴的分")
+    if "{rules_block}" not in t:
+        warns.append("缺 {rules_block}：各分类的判定口径不会写进提示词，分类会变糊")
+    if "{screenshot_block}" not in t:
+        warns.append("缺 {screenshot_block}：影视截图的一票否决规则不会写进提示词，"
+                     "带黑边/弹幕/台词的截图会被当成美图")
+    if "{beauty_block}" not in t:
+        warns.append("缺 {beauty_block}：美图那段「画面主体是不是人」的判别式不会写进提示词，"
+                     "只能靠判定口径里的几句话兜，插画容易被判成见闻")
+    if "{safety_block}" not in t:
+        warns.append("缺 {safety_block}：画面安全的逐张检查不会写进提示词，"
+                     "截图/表情包/商品页里的裸露会漏判（程序会自动补在末尾，但建议放回原位）")
+    if "{legend}" not in t:
+        warns.append("缺 {legend}：分类含义不写，自定义分类模型永远猜不准")
+    return {"errors": errs, "warnings": warns}
+
+
+# 自动段落的内置文案。以前它们只存在于 _prompt_ctx 的字符串拼接里，面板上的
+# 模板编辑器只能看到 {beauty_block} / {screenshot_block} 两个花括号——想看内容
+# 得点「看拼装结果」，想改措辞则完全无从下手。现在抽成常量 + 两个配置项：
+# 配置留空 = 用这里这份，填了就整段替换。
+DEFAULT_IMAGE_BLOCK = """有图时以画面为准：配文是口号、玩梗、标签堆砌、顺口一提时，按画面主体分类，不按配文。
+多图先判成不成套：配文有情侣/配对/同款/前后对比，或画面明显对应、对比、递进、互补 → 整套当一条判，reason 写各张作用，别只挑最好看的一张；不成套按最值得发的一张判，别把「几张放一起」当反差；单看平平、合起来才成立就按整体给分；单条消息的多图/图文混排整条判，不拆成几条；成套不等于加分，照样看整体有没有看点。"""
+
+
+DEFAULT_BEAUTY_BLOCK = """图类只问：拍的还是画的、主体是不是人、是否纯美图。纯美图→二次元美图/三次元美图；有梗/剧情/聊天截图/漫画格子→二次元图/三次元图。真人出镜（自拍/写真/cos/街拍/整活照）→三次元图或美图；画出来的（角色/立绘/插画/梗图/壁纸）→二次元图或美图，没人也算。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）不算美图：归二次元图，最高 3 分。实拍非人主体（饭菜/街景/宠物/物品/聊天记录）→按 {plain} 判。配文写「二次元/老婆/番剧」不能把实拍照变成二次元图，反之也不能把插画降级成见闻。
+先读图上的字（卷轴/按钮/报价框/弹幕/水印/聊天列表），常是梗的落点，没读字别下结论。
+融合梗图单独看：画出来的角色摆进现实界面，或真人照片摆进虚构世界、别人界面（行情K线/外卖单/监控/货架/报价牌/游戏画面），指出哪层不搭（世界冲突）再看梗成不成立；违和一眼看出、梗闭合 7-9，各说各话、靠脑补才连上 ≤5，不看画工颜值。
+认人先问能否说出全名：有名有姓、搜得到的（动漫/漫画角色/明星/网红）写全名，融合梗图常考「这是谁」；画的看发色/服装/台词，真人看长相/场合/账号名，对不上写「某角色/某明星」，不许编造；名字只进 reason，不改分类分数。"""
+
+
+DEFAULT_SAFETY_BLOCK = """【画面安全：每张图都过一遍，不按 category 豁免】
+不管归哪类，逐张看有没有性内容，别只看第一张。
+① 露性器官/女性乳头/性行为（口交/交合体位）/异物插入 → sensitive_kind 填 色情，role 按地位，reason 写「第几张露出什么」，不许用「造型/艺术照/泳装」说轻。
+② 擦边没露点：只穿内衣泳装、强调胸臀裆、贴拍这些部位、明显性暗示体位 → 也填 色情，role 按主看点（擦边主看点→main，顺带→side），reason 写「疑似擦边」。
+③ 二次元/3D/AI/立绘/同人也算，虚构不豁免；未成年形象带性化按最严填并点名。只看画面不看配文：配文荤、画面干净就不填。
+④ 多图先看是不是一回事：合并记录/同件事分页截图/同一套图 → 一张命中就整条填 色情，reason 写「第几张、什么」；互不相干的几张硬凑（不同来源图包、表情和图混发）→ 照实填，点名第几张、role 填 side，别把其余说成色情、也别用一张图给别人顶锅（程序仍整条隔离、人工可放行）。
+没人也没性内容（纯文字截图/K线/菜单/对话）正常判，不用硬找。"""
+
+
+DEFAULT_SCREENSHOT_BLOCK = """【影视特征优先于图类】
+画面本身是影视/动漫/游戏CG的一帧，且有宽荧幕比例（16:9、21:9）/上下大黑边/进度条/满屏弹幕/台词字幕任一 → 剥夺图类资格，category 必须填「影视截图」。
+这条落在 category 上，不是 reason 上：填「二次元图」再在 reason 写「实为影视截图」，程序只认 category，照样当图发。
+评论区、聊天记录、帖子、微博/动态、网页截图不是影视截图：没有作品画面，只有别人写的话（左对齐文字/头像/时间/回复/点赞），按 搞笑/见闻/故事 判；填「影视截图」会被改回去，理由写也没用；提片名、贴剧照缩略图也不变。
+归为影视截图后，弹幕字幕杂乱、无上下文、只是过场（无神级吐槽/破防发疯/搞笑反转）最高 5 分。"""
+
+
+DEFAULT_FACT_BLOCK = (
+    "【查真假】只给达门槛（≥5 分）、过粗筛的 见闻/知识 填 fact；纯日常、模糊传闻、≤4 分不查（verdict 写 无法判断 或不写）。\n"
+    "verdict 取 真|假|存疑|无法判断；basis 写确实对得上的依据（时间地点矛盾/官方通报/当事方回应/常识或物理规律），"
+    "source 写来源；没把握写 无法判断、basis 写「信息不足」，别编来源。\n"
+    "fact 只是人工复核的附带旁证：不影响 category、score，也不影响发不发——过门槛的见闻/知识照常发。"
+)
+
+
+def _block_text(custom, builtin: str, plain: str) -> str:
+    """用户改过就用用户的，否则用内置那份；两路都把 {plain} 换成实际分类名。"""
+    own = str(custom or "").strip()
+    return (own or builtin).replace("{plain}", plain)
+
+
+def _prompt_ctx(cats: list, group_name: str, has_images: bool) -> dict:
+    cat_cfg = _cfg.get("categories") or {}
+    llm = _cfg.get("llm") or {}
+
+    def _desc(c):
+        # 自定义分类没在 CATEGORY_HELP 里，只能用用户自己填的那句描述；
+        # 不填就会变成「整活=整活」，模型看不懂，永远不会给这个标签。
+        own = str((cat_cfg.get(c) or {}).get("desc") or "").strip()
+        return own or CATEGORY_HELP.get(c, c)
+
+    legend = "；".join(f"{c}={_desc(c)}" for c in cats)
+    rule_map = cat_rules_map(cats)
+    rules = "；".join(f"{c}：{rule_map[c]}" for c in cats if rule_map.get(c))
+    # 分类可以无限加，口径全塞进去会把系统提示词撑成几千字，模型反而抓不住重点。
+    if len(rules) > 2200:
+        rules = rules[:2200] + "……（其余分类口径略，按上面的锚点打分）"
+    want_roast = bool(llm.get("roast_enabled", True))
+    # 笑点三字段：punch 逐字抄原文、punch_type 枚举梗型、punch_why 说落差。
+    # 只增加输出 token（约 40），不参与判定——第一版只负责「如实说话」，
+    # 让面板和日志先攒数据，够不够格当判据另说。
+    punch_fmt = (',"punch":"逐字抄最想转的那句，无则写 无",'
+                 '"punch_type":"反差|荒诞|自嘲|双关|群体梗|无",'
+                 '"punch_why":"10字说落差，可空"')
+    # 「留哪几张图」：一条内容带好几张图时，只有真看过全部图的人（云端）知道
+    # 哪张才是这个史的看点。没有这个字段时，投放只能按张数一刀切，
+    # 「一张主图 + 两张凑数截图」会整包搬过去。
+    # 纯文字消息不写进契约：多一个字段就多几十个输出 token，
+    # 还会诱导模型对没有画面的内容编一个图号。
+    keep_fmt = ""
+    if has_images and bool(llm.get("keep_images", True)):
+        keep_fmt = (',"keep":"要保留的图号，逗号分隔（如 1,3）；全都该留就写 全部",'
+                    '"keep_why":"套图写类型与各张作用；不成套写摘掉谁、为什么"')
+    json_format = ('{"category":"分类","tags":[],"reason":"30字内理由","score":0到10的整数,'
+                   '"worth":true,"why_share":["笑点"],'
+                   '"roast":"20字内吐槽","sensitive_kind":"","role":"","fictional":false'
+                   + punch_fmt + keep_fmt + '}'
+                   if want_roast else
+                   '{"category":"分类","tags":[],"reason":"30字内理由","score":0到10的整数,'
+                   '"worth":true,"why_share":["笑点"],'
+                   '"sensitive_kind":"","role":"","fictional":false' + punch_fmt + keep_fmt + '}')
+    # 「日常」关掉时，口径里的「按 日常/见闻 判」要跟着改成「按 见闻 判」，
+    # 否则模型会去选一个已经不存在的名字。
+    plain = "日常/见闻" if "日常" in cats else "见闻"
+    beauty = [c for c in ("二次元图", "三次元图", "二次元美图", "三次元美图") if c in cats]
+    beauty_block = ""
+    if beauty:
+        beauty_block = _block_text(llm.get("prompt_beauty_block"), DEFAULT_BEAUTY_BLOCK, plain)
+    # 画面优先 + 多图判法：只在有图时注入（纯文字消息不需要「画面为准」「多图成套」）。
+    # 以前这两句写死在模板里，纯文字每次也都带着，白占一段、还可能诱导模型对文字脑补画面。
+    image_block = ""
+    if has_images:
+        image_block = DEFAULT_IMAGE_BLOCK
+    # 画面鉴黄：以前提示词里只有「sensitive_kind 填实际出现的敏感属性」一句，
+    # 模型只在图类（二次元图/三次元图）上认真执行，截图、表情包、商品页一带而过。
+    # 2026-12-14 用户点出来：所有图片都该过一遍画面安全，跟分类无关。
+    # 所以这一段只要有图就写进去，且明确「按 category 不豁免」。
+    safety_block = ""
+    if has_images:
+        safety_block = _block_text(llm.get("prompt_safety_block"), DEFAULT_SAFETY_BLOCK, plain)
+    # 影视截图这一段只在「这次真的可能有图」时写进去。
+    # 以前它是模板里的固定文字，纯文字消息也会收到「画面呈现黑边就归类为影视截图」，
+    # 模型对着一段没有画面的文字照办，凭空造出一个只属于图的分类。
+    screenshot_block = ""
+    if _SCREEN_CAT in cats:
+        screenshot_block = _block_text(llm.get("prompt_screenshot_block"),
+                                       DEFAULT_SCREENSHOT_BLOCK, plain)
+    # 「查真假」：只对 见闻 / 知识 要 fact，且只在开关打开时才把字段塞进 JSON 契约。
+    # 关着的时候连字段名都不出现——少 30~40 个输出 token，也不会诱导模型
+    # 对搞笑内容去「查证」，顺便避免它在 reason 里写一堆「无法核实」。
+    fact_block, fact_fmt = "", ""
+    # 没开 见闻/知识 时连这段都不写：模型没有可查的分类，写了只是白花 token。
+    if bool(llm.get("fact_check", False)) and ("见闻" in cats or "知识" in cats):
+        fact_block = _block_text(llm.get("prompt_fact_block"), DEFAULT_FACT_BLOCK, plain)
+        fact_fmt = (',"fact":{"verdict":"真|假|存疑|无法判断",'
+                    '"basis":"30字内依据","source":"依据来自哪里，可留空"}')
+    return {
+        "categories": "|".join(cats),
+        "legend": legend,
+        "json_format": json_format + fact_fmt,
+        "sensitive_kinds": "|".join(sc_safety.KINDS),
+        "rules_block": (f"判定口径：{rules}。" if rules else ""),
+        "image_block": image_block,
+        "fact_block": fact_block,
+        "safety_block": safety_block,
+        "beauty_block": beauty_block,
+        "screenshot_block": screenshot_block,
+        # 缓存友好：today / source_group 只在末尾的「用户追加规则」里展开，
+        # 不放进前面的稳定前缀；同一份配置下 system 前缀逐字不变，便于命中提示词缓存。
+        "today": datetime.now().strftime("%Y-%m-%d"),
+        "source_group": group_name or "（来源群）",
+    }
+
+
+def build_prompt_parts(group_name: str = "", has_images: bool = True) -> dict:
+    """把提示词拆成「内置 / 你追加的 / 收尾」三段，顺便给面板预览用。
+
+    分段是给高亮用的：以前前端从「你追加的规则」四个字一直标到结尾，
+    把后面的收尾指令也圈了进去，看着就像高亮错位。
+    """
+    cats = prompt_categories(has_images=has_images)
+    if not cats:
+        cats = ["搞笑", "离谱", "日常"]
+    tpl = prompt_template_raw().strip() or DEFAULT_PROMPT_TEMPLATE
+    # 空行只在「模板骨架」上收：展开出来的内容（分类清单 / JSON 格式）一个字都不能动，
+    # 否则面板编辑框里的和真正发出去的不是同一份，回填也会找不着。
+    tpl = re.sub(r"\n{3,}", "\n\n", tpl)
+    ctx = _prompt_ctx(cats, group_name, has_images)
+    builtin = _expand(tpl, ctx).strip()
+    # 用户自己写过模板、里面没有 {safety_block}：不能就这么把鉴黄那一段丢掉。
+    # 补在末尾（收尾指令之前），面板校验里也会提示放回原位。
+    if ctx.get("safety_block") and "{safety_block}" not in tpl:
+        builtin = builtin + chr(10) + ctx["safety_block"]
+
+    # 自定义补充规则：放在默认口径之后、收尾指令之前 —— 这样它能纠偏，
+    # 又不会把前面那些 JSON 契约和字段含义挤掉（挤掉了模型就不吐合法 JSON）。
+    extra = str((_cfg.get("llm") or {}).get("system_prompt") or "").strip()
+    extra_block = ""
+    if extra:
+        extra_block = ("你追加的规则（优先按这个判；和上面口径冲突时以这一段为准）："
+                       + chr(10) + _expand(extra, _prompt_vars(cats, group_name))[:1200])
+    tail = "分不清归属时，选最贴近的那个，不要自造分类。"
+
+    segs = [{"kind": "builtin", "label": "内置提示词", "text": builtin}]
+    if extra_block:
+        segs.append({"kind": "extra", "label": "你追加的规则", "text": extra_block})
+    # 2026-12-17 第 7 条：敏感分类关闭 = 一刀切最高优先级（压过模板与追加规则）。
+    # 代码侧 sc_safety.decide 已经不看提示词直接拦；这里再给模型一道死命令，
+    # 让它把这些类别（含擦边）如实填进 sensitive_kind，别为了绕过改填别的分类/漏填。
+    _closed = []
+    _catcfg = _cfg.get("categories") or {}
+    for _k in ("色情", "血腥", "暴力", "政治"):
+        _c = _catcfg.get(_k)
+        if isinstance(_c, dict) and not bool(_c.get("enabled", True)):
+            _closed.append(_k)
+    if _closed:
+        segs.append({"kind": "closed", "label": "已关闭类别（一刀切）",
+                     "text": ("【已关闭类别 · 一刀切最高优先级】" + "、".join(_closed)
+                              + " 的分类开关已关：只要内容属于或擦边涉及其中任何一类（哪怕只是擦边、"
+                              "哪怕上面或追加规则写了从宽口径），都必须在 sensitive_kind 如实填该类别，"
+                              "程序会一刀切拦截、不自动转发；不许改分类或漏填来绕过。")})
+    segs.append({"kind": "tail", "label": "收尾指令", "text": tail})
+    for s in segs:
+        s["chars"] = len(s["text"])
+    text = chr(10).join(s["text"] for s in segs)
+    return {"text": text, "segments": segs, "builtin": builtin, "extra": extra_block,
+            "tail": tail, "has_custom": bool(extra), "cats": cats,
+            "template": tpl, "using_default": not bool(prompt_template_raw().strip())}
+
+
+def build_system_prompt(group_name: str = "", has_images: bool = True) -> str:
+    return build_prompt_parts(group_name, has_images)["text"]
+
+
+# ------------------------------------------------ 面板「高级」编辑稿
+# 三段自动段落（美图 / 影视截图 / 查真假）的正文不是占位符，是能直接改的文字。
+# 以前编辑框里只有一个 {beauty_block} 花括号，正文藏在下面另开的两个框里，
+# 用户的原话是「不要拆开」。现在打开高级区就是完整的一坨，能改的地方当场能改，
+# 保存时按标记抽回各自那栏配置。
+EDIT_BLOCKS = (
+    ("safety_block", "llm.prompt_safety_block", "画面安全判定段"),
+    ("beauty_block", "llm.prompt_beauty_block", "美图判定段"),
+    ("screenshot_block", "llm.prompt_screenshot_block", "影视截图判定段"),
+    ("fact_block", "llm.prompt_fact_block", "查真假·判定段"),
+)
+_EDIT_DEFAULT_BODY = {
+    "safety_block": DEFAULT_SAFETY_BLOCK,
+    "beauty_block": DEFAULT_BEAUTY_BLOCK,
+    "screenshot_block": DEFAULT_SCREENSHOT_BLOCK,
+    "fact_block": DEFAULT_FACT_BLOCK,
+}
+
+
+_EDIT_BLOCK_VARS = {v for v, _p, _l in EDIT_BLOCKS}
+# 分类含义 / 判定口径这两段也是「按分类拼出来的」，但它们恰恰是人最想改措辞的地方：
+# 以前只能去左栏每行的 ✎ 改，在编辑框里动一个字就报「这段不能改」，而且改完两边不同步。
+# 现在同样用就地标记包起来（一行里，不额外换行——它们本来就在句子中间），
+# 保存时按分类名拆回每个分类的 desc / rule 写进配置，左栏和这里永远是同一份。
+_CAT_EDIT_VARS = ("legend", "rules_block")
+# 这两个不展开：{today} 每天都不一样，{source_group} 运行时才知道真群名。
+# 展开以后跨零点再保存，就会「找不到刚刚看到的那串字」，白白报错。
+_SOFT_EDIT_VARS = {"today", "source_group"}
+# 报错时给人看的名字：只说 categories，用户不知道那是哪一段。
+_EDIT_VAR_NAME = {
+    "categories": "分类清单", "legend": "分类含义", "json_format": "固定格式",
+    "sensitive_kinds": "敏感属性取值", "rules_block": "分类判定口径",
+    "safety_block": "画面安全判定段",
+    "beauty_block": "美图判定段", "screenshot_block": "影视截图判定段",
+    "fact_block": "查真假判定段", "image_block": "画面优先与多图判定段",
+    "today": "今天的日期", "source_group": "来源群名",
+}
+
+
+def _edit_ctx() -> tuple:
+    """编辑稿用的上下文：和运行时同一个来源，只差来源群名。
+
+    分类增删、开关一改，展开出来的分类清单和 JSON 格式就跟着变——
+    编辑框里看到的永远是「此刻真正会发出去的那一版」，不是一堆花括号。
+    """
+    try:
+        cats = prompt_categories(has_images=True) or ["搞笑", "离谱", "日常"]
+        return cats, _prompt_ctx(cats, "", True)
+    except Exception:  # noqa: BLE001
+        return [], {}
+
+
+def _cat_display_maps(cats: list) -> tuple:
+    """编辑稿里「分类含义 / 判定口径」两段此刻的字面值，按分类拆开。
+
+    必须跟 _prompt_ctx 拼进去的那份一模一样（同一套回落规则、同一套
+    「日常关了就把 日常/见闻 改成 见闻」的替换），否则用户什么都没改、
+    一按保存也会被当成改过，把内置文案抄进 config.yaml。
+    """
+    cat_cfg = _cfg.get("categories") or {}
+    descs = {}
+    for c in cats:
+        own = str((cat_cfg.get(c) or {}).get("desc") or "").strip()
+        descs[c] = own or CATEGORY_HELP.get(c, c)
+    rm = cat_rules_map(cats)
+    return descs, {c: rm.get(c, "") for c in cats}
+
+
+def _parse_cat_entries(text: str, cats: list) -> dict:
+    """把 `甲=…；乙=…` / `甲：…；乙：…` 按已知分类名切回 {分类: 正文}。
+
+    按「分类名 + =/：」定位，不 split("；")：描述里带「；」是很常见的写法，
+    一 split 就会把后半句算到下一个分类头上。
+    截断尾巴（……其余分类口径略）之后不再解析，那段本来就没写进去。
+    """
+    text = str(text or "")
+    cut = text.find("……（其余分类口径略")
+    if cut >= 0:
+        text = text[:cut]
+    text = text.strip()
+    # rules_block 那一段本身带「判定口径：」前缀和句末「。」（见 _prompt_ctx），
+    # 那是给模型看的话，拆回分类时得先摘掉，否则每个分类的口径都会多一个句号、
+    # 第一个分类（紧跟前缀）永远解析不到。
+    for label in ("判定口径：", "判定口径:"):
+        if text.startswith(label):
+            text = text[len(label):].lstrip()
+            break
+    text = text.rstrip("。").rstrip()
+    marks = []
+    for name in cats:
+        m = re.search(r"(?:^|[；;\n])\s*" + re.escape(name) + r"\s*[=＝:：]\s*", text)
+        if m:
+            marks.append((m.start(), m.end(), name))
+    marks.sort()
+    out = {}
+    for i, (s, e, name) in enumerate(marks):
+        end = marks[i + 1][0] if i + 1 < len(marks) else len(text)
+        val = text[e:end].strip().strip("；;").strip()
+        if val:
+            out[name] = val
+    return out
+
+
+def build_prompt_edit(use_default_blocks: bool = False) -> str:
+    """面板编辑框的内容：整份提示词，占位符**全部展开成真实内容**。
+
+    以前这里留着 {categories}/{legend}/{json_format} 花括号不展开：编辑框永远比
+    「正在真正发出的全文」短一截（1990 字 vs 3369 字），用户一眼就认定
+    「修改区压根没显示全」。现在展开到一字不差，三段正文用 [[...]] 包起来好回写。
+    """
+    tpl = str(prompt_template_raw() or "").strip() or DEFAULT_PROMPT_TEMPLATE
+    # 与 build_prompt_parts 用同一条空行规则，两边看到的才是同一份东西。
+    tpl = re.sub(r"\n{3,}", "\n\n", tpl)
+    _cats, ctx = _edit_ctx()
+    out = tpl
+    for var, _path, _label in EDIT_BLOCKS:
+        cur = str(ctx.get(var) or "").strip()
+        if use_default_blocks:
+            body = _EDIT_DEFAULT_BODY.get(var, "")
+        else:
+            body = cur or _EDIT_DEFAULT_BODY.get(var, "")
+        # 这段当前根本不注入（比如「查真假」开关关着，ctx 里就是空），
+        # 就别在编辑框里摊出正文——摊出来编辑框会比真正发出去的全文长一截，
+        # 用户对比两处照样会觉得「对不上」。留 {fact_block} 花括号，一眼看出没启用。
+        if not cur:
+            body = ""
+        if body:
+            out = out.replace("{" + var + "}", f"[[{var}]]\n{body}\n[[/{var}]]")
+    # 分类含义 / 判定口径：一整行，就地包标记（不加换行），保存时按分类拆回 desc/rule。
+    for var in _CAT_EDIT_VARS:
+        val = str(ctx.get(var) or "")
+        if val:
+            out = out.replace("{" + var + "}", f"[[{var}]]{val}[[/{var}]]")
+    for k, v in ctx.items():
+        if k in _EDIT_BLOCK_VARS or k in _CAT_EDIT_VARS:
+            continue
+        s = str(v or "")
+        # 空值占位符原样留着：展开成空串就再也找不回来，
+        # 之后打开开关（比如查真假）那一段也回不去。
+        # {today}/{source_group} 也不展开：一个每天变、一个是运行时才知道的真群名，
+        # 展开成今天的日期后，跨零点再点保存就会「找不到自己刚看到的那串字」。
+        if s and k not in _SOFT_EDIT_VARS:
+            out = out.replace("{" + k + "}", s)
+    return out
+
+
+def split_prompt_edit(text: str) -> tuple:
+    """把编辑稿拆成（模板, {配置路径: 正文}, {desc/rule: {分类: 新值}}）。
+
+    编辑稿里的分类清单、JSON 格式是**展开后的真内容**，这里按当前展开值逐个找回去，
+    还原成 {categories} 这类占位符。找不回来 = 用户动了不该动的那段（程序每次运行都会
+    重新生成它，改了存下来也没用），直接报错让他恢复，而不是把一份坏模板存进去。
+
+    定位用「顺序扫描」而不是全文 replace：模板里占位符的出现顺序 == 编辑稿里展开内容的
+    顺序，正文里碰巧出现同一串字也不会被误当成占位符。
+
+    标记没配对就抛 ValueError：宁可让人重改，也不要把一段缺了半截的模板存进去。
+    """
+    tpl_ref = str(prompt_template_raw() or "").strip() or DEFAULT_PROMPT_TEMPLATE
+    # 空 = 回默认。前端「恢复内置默认」后保存就是把文本框当空串发上来的
+    # （这样 config.yaml 里不会抄一份跟代码同步不上的巨型文本），
+    # 这里必须先接住，否则会拿「找不到展开值」去报「这几段改了也不会生效」。
+    if not str(text or "").strip():
+        return "", {}, {"desc": {}, "rule": {}}
+    cats, ctx = _edit_ctx()
+    body_text = str(text or "")
+    blocks: dict = {}
+    for var, path, _label in EDIT_BLOCKS:
+        pat = re.compile(r"\[\[" + var + r"\]\][ \t]*\n?(.*?)\n?[ \t]*\[\[/" + var + r"\]\]",
+                         re.S)
+        m = pat.search(body_text)
+        if m:
+            blocks[path] = m.group(1).strip()
+            body_text = body_text[:m.start()] + "{" + var + "}" + body_text[m.end():]
+    # 分类含义 / 判定口径：一段里塞着十几个分类的描述，拆出来按分类名分账。
+    parsed_cats = {}
+    for var in _CAT_EDIT_VARS:
+        pat = re.compile(r"\[\[" + var + r"\]\](.*?)\[\[/" + var + r"\]\]", re.S)
+        m = pat.search(body_text)
+        if m:
+            parsed_cats[var] = _parse_cat_entries(m.group(1), cats)
+            body_text = body_text[:m.start()] + "{" + var + "}" + body_text[m.end():]
+    left = re.findall(r"\[\[/?[a-z_]+\]\]", body_text)
+    if left:
+        raise ValueError("段落标记不完整：[[…]] 要成对出现（缺的是 "
+                         + "、".join(sorted(set(left))[:3]) + "）")
+
+    # 只有真的跟「编辑框里那份字面值」不一样才写回：什么都没改就保存，
+    # 不该把内置的描述/口径抄成用户自定义，否则以后内置更新跟不上。
+    descs_now, rules_now = _cat_display_maps(cats) if cats else ({}, {})
+    cat_patch = {"desc": {}, "rule": {}}
+    for name, val in (parsed_cats.get("legend") or {}).items():
+        if name in descs_now and val != descs_now[name]:
+            cat_patch["desc"][name] = val
+    for name, val in (parsed_cats.get("rules_block") or {}).items():
+        cur = rules_now.get(name)
+        # 句末那个「。」是拼段落时加的，不算用户改动
+        if cur is not None and val.rstrip("。") != str(cur).rstrip("。"):
+            cat_patch["rule"][name] = val
+
+    out, pos, lost = [], 0, []
+    for m in re.finditer(r"\{([a-z_]+)\}", tpl_ref):
+        var = m.group(1)
+        if var in _EDIT_BLOCK_VARS or var in _SOFT_EDIT_VARS or var in _CAT_EDIT_VARS:
+            continue          # 上面已经还原成花括号了 / 本来就没展开
+        val = str(ctx.get(var) or "")
+        if not val:
+            continue          # 空值没展开，编辑稿里还是花括号，无需还原
+        idx = body_text.find(val, pos)
+        if idx < 0:
+            # 传进来的本来就是一份没展开的模板（照抄 config.yaml、或者手写占位符）：
+            # 占位符好端端在那儿，不用「还原」，直接放过——否则「校验」永远报
+            # 「这几段改了也不会生效」，明明一个字都没动。
+            if ("{" + var + "}") in body_text[pos:]:
+                continue
+            lost.append(var)
+            continue
+        out.append(body_text[pos:idx])
+        out.append("{" + var + "}")
+        pos = idx + len(val)
+    if lost:
+        raise ValueError(
+            "这几段是程序按当前配置自动生成的，改了也不会生效："
+            + "、".join(_EDIT_VAR_NAME.get(k, k) for k in lost[:3])
+            + "。（分类清单要增删分类，去左栏「分类规则」加/删；"
+            "固定格式和敏感属性取值是程序认结果的唯一依据，不能改。"
+            "分类含义、判定口径可以直接改，保存时会写回左栏。）"
+            "点「恢复内置默认」可以拿回原文，再只改其余正文。")
+    out.append(body_text[pos:])
+    return "".join(out), blocks, cat_patch
+
+
+def _clean_tags(raw, main: str = "") -> list:
+    """清洗副标签：只留配置里真存在、不是敏感类、也不等于主分类的，最多两个。
+
+    模型偶尔会把敏感属性往 tags 里塞（"主分类=搞笑，tags=色情"），那等于给
+    内容换一个干净的名义发出去。这里直接掐掉：敏感属性只有 sensitive_kind
+    一条路，不走名义。
+    """
+    if isinstance(raw, str):
+        raw = re.split(r"[,，、|/ ]+", raw)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    known = {k for k in (_cfg.get("categories") or {}) if not k.startswith("_")}
+    out = []
+    for t in raw:
+        # 模型可能还在用老名字（二次元美图），DB 里也可能有；统一换成现在的名字，
+        # 否则一个新名字一个老名字并存，攒批和统计会被拆成两半。
+        t = sc_config.canonical_cat(str(t or "").strip())
+        if not t or t == main or t in out:
+            continue
+        if t not in known or t in sc_safety.KINDS:
+            continue
+        out.append(t)
+        if len(out) >= 2:
+            break
+    return out
+
+
+def resolve_category(category: str, tags, score: float, locked: bool = False) -> str:
+    """给这条内容挑一个「投放身份」。
+
+    score 是整条内容的质量分，与分类无关；分类只决定名头和门槛。所以这里
+    不是「哪个分类分高用哪个」（那是跨分类比分数，两把尺子不可比），而是
+    「哪个名义它够得着」：
+      1. 主分类开着且过线 → 就是它，最贴切
+      2. 主分类不行 → 副标签里开着且过线的，取门槛最高的那个
+         （严的分类都过了，说明它在更挑剔的尺子下也够格）
+      3. 都不行 → 保留主分类，这条按不达标处理
+
+    locked=True 表示「这个名字不许换」（影视截图）。它的门槛本身就是一条规矩：
+    过场帧最高 5 分、不给过。换成门槛更低的 见闻（5 分线）发出去，
+    等于这条规矩从来没存在过——实测就是这么漏出去的。
+    """
+    cat = sc_config.canonical_cat(category)
+    # 两种名字绝不能换：敏感类（色情不能改叫搞笑）、影视截图（「过场不给过」
+    # 这条规矩就写在这个名字的门槛上，换成门槛更低的 见闻 等于把规矩废掉）。
+    # locked 是同一件事的显式入口，留给调用方更强的主张（本地已判成截图）。
+    if cat in sc_safety.KINDS or cat == _SCREEN_CAT or (locked and cat):
+        return cat
+    # 分类被关闭 = 判成它就直接不转发（用户 2026-12-16 第 11 条）：
+    # 不许拿副标签里另一个开着的分类顶名发出去——关掉的分类不该换个名义漏出去。
+    if cat:
+        try:
+            if not cat_rule(cat)["enabled"]:
+                return cat
+        except Exception:  # noqa: BLE001
+            return cat
+    if cat and _cat_usable(cat, score):
+        return cat
+    best, best_floor = cat, -1.0
+    for t in tags or []:
+        t = sc_config.canonical_cat(t)
+        if not t or t == cat:
+            continue
+        if t == _SCREEN_CAT:
+            # 反过来也不行：主分类是 见闻、副标签里挂个 影视截图，
+            # 挑门槛高的那个看着合理，但这里的分数是「见闻尺子」打的，
+            # 拿它去比截图的门槛是两把尺子对不上。
+            continue
+        if _cat_usable(t, score):
+            f = effective_floor(t)
+            if f > best_floor:
+                best, best_floor = t, f
+    return best or cat or "日常"
+
+
+def _cat_usable(cat: str, score: float) -> bool:
+    """这个分类现在开着、且这条的分够它的门槛。"""
+    if not cat:
+        return False
+    try:
+        return bool(cat_rule(cat)["enabled"]) and float(score or 0) >= effective_floor(cat)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# 模型说「不是影视截图」的时候也会带上这四个字。中文的否定词就在名字前面，
+# 往前看两三个字够用了。
+_SCREEN_NEG = ("不是", "并非", "不算", "不属于", "别当", "非")
+
+
+def _says_screenshot(*texts) -> bool:
+    """模型自己有没有把这条判成影视截图。
+
+    只认「影视截图」「剧照」两个词：弹幕、字幕、黑边这些在聊天截图、海报、
+    游戏截图上一样常见，拿它们当证据会把一批正常图钉死在这一档。
+    """
+    for t in texts:
+        s = str(t or "")
+        for kw in (_SCREEN_CAT, "剧照"):
+            start = 0
+            while True:
+                i = s.find(kw, start)
+                if i < 0:
+                    break
+                if not any(s[max(0, i - 3):i].endswith(n) for n in _SCREEN_NEG):
+                    return True
+                start = i + len(kw)
+    return False
+
+
+def _screenshot_lock(category: str, reason: str = "", ss: dict | None = None) -> tuple:
+    """把「影视截图」这个名义钉住，返回 (分类, 是否锁定, 依据)。
+
+    分工是固定的：本地 sc_screen 看构图（黑边 / 字幕带 / 播放器 / 满屏弹幕，
+    0 token、毫秒级），模型看内容（台词有没有梗）。两者冲突时以本地为准——
+    模型很容易把一张精致的国漫截图说成「二次元图」，理由是它看的是「好不好看」，
+    不是「这是不是一帧动画」。
+
+    本地一旦命中，名义就钉死在 影视截图：否则 5 分的过场帧会被兜底逻辑
+    换成门槛更低的 见闻（5 分线），一句改名就把「过场不给过」冲掉了。
+    """
+    cat = str(category or "").strip()
+    if ss and ss.get("hit"):
+        hits = "；".join(ss.get("hits") or [])
+        return _SCREEN_CAT, True, ("本地命中：" + hits if hits else "本地判为截图")
+    if cat == _SCREEN_CAT or _says_screenshot(reason):
+        # 评论区 / 帖子 / 动态截图：模型很容易因为「有截图、有黑边、提到了片名」
+        # 就把它归成影视截图。但那张图里没有作品本身，只有别人说的话——
+        # 按本地版面判据（左对齐的一列文字）改回去，不然一条八卦评论
+        # 会顶着「影视截图」的名头、按截图的门槛发出去。
+        if ss and ss.get("text_list"):
+            for tgt in ("见闻", "搞笑", "故事"):
+                try:
+                    if bool(cat_rule(tgt)["enabled"]):
+                        return tgt, False, f"文字列表截图（评论区/帖子），不是影视画面 → 改判 {tgt}"
+                except Exception:  # noqa: BLE001
+                    continue
+        return _SCREEN_CAT, True, ("模型判为截图" if cat == _SCREEN_CAT else "模型理由里判为截图")
+    return cat, False, ""
+
+
+def _screenshot_cap(ss: dict | None, score: float) -> tuple:
+    """本地判成「过场帧」时，把最终分压到 death line 以下。返回 (分, 是否压了)。
+
+    这一步以前只改本地分（share），而 share 只决定峰谷路由：云端一旦给了 5 分，
+    5 分就原样落库，稳稳过掉 见闻 的 5 分线。压分必须压「最终分」，否则它只是个
+    省钱开关，不是否决。
+    """
+    ss = ss or {}
+    if not (ss.get("hit") and ss.get("action") == "low"):
+        return float(score or 0), False
+    cap = float((_cfg.get("screenshot") or {}).get("low_cap", 2.5) or 2.5)
+    if float(score or 0) <= cap:
+        return float(score or 0), False
+    return cap, True
+
+
+PUNCH_TYPES = ("反差", "荒诞", "自嘲", "双关", "群体梗", "无")
+
+
+def _punch_quote_ok(quote: str, source: str) -> bool:
+    """模型抄出来的那句，原文里到底有没有。
+
+    这一步是「笑点」字段敢用的唯一理由：分数可以编，不存在的句子编不出来。
+    只用包含匹配，不要求位置——OCR 会把同一句拆行、加空格、认错个别字，
+    卡太紧会把真的引用判成编造。
+    """
+    q = re.sub(r"\s+", "", str(quote or ""))
+    q = q.strip("「」『』“”\"'‘’…—·,，。.、!！?？:：;；")
+    if len(q) < 6:
+        return False        # 太短：抄「笑死」这种两个字下去，原文到处都是，验不出东西
+    s = re.sub(r"\s+", "", str(source or ""))
+    return q in s
+
+
+def _punch_of(out: dict) -> dict:
+    """把模型给的笑点三字段清洗成能落库的形状。写「无」= 没笑点，不存引用。"""
+    quote = str(out.get("punch") or "").strip()[:80]
+    ptype = str(out.get("punch_type") or "").strip()[:6]
+    if ptype not in PUNCH_TYPES:
+        ptype = ""          # 模型自造梗型（「讽刺」「黑色幽默」）不认，但不改写它的原话
+    why = str(out.get("punch_why") or "").strip()[:40]
+    if quote in ("无", "無", "none", "None", "-", "—", ""):
+        return {"quote": "", "type": "", "why": why if quote else ""}
+    return {"quote": quote, "type": ptype, "why": why}
+
+
+def _punch_attach(punch: dict | None, *sources) -> dict:
+    """给笑点补一个「原文里找不找得到」，并把核对的来源记下来。
+
+    找不到有两种：模型编了句子，或者它引的是画面里看不见的内容。
+    两种都不该当成「有笑点」的证据，但也不该因此丢内容——所以只记录。
+    """
+    if not isinstance(punch, dict) or not punch.get("quote"):
+        return punch or {}
+    src = "\n".join(str(s or "") for s in sources)
+    punch["ok"] = _punch_quote_ok(punch.get("quote"), src)
+    # 来源标出来：只在配文里找到 vs 只在图里的字里找到，可信度不一样
+    if punch["ok"]:
+        in_body = _punch_quote_ok(punch["quote"], sources[0] if sources else "")
+        punch["source"] = "配文" if in_body else "图内文字"
+    return punch
+
+
+_FACT_VERDICTS = ("真", "假", "存疑", "无法判断")
+
+
+def _fact_of(out: dict, category: str, score=None) -> dict:
+    """从模型输出里取「查真假」结论。纯函数，方便单测。
+
+    四道过滤，缺一不可：
+      · 开关没开 → 空（老配置、老缓存不会突然多出一段「无法核实」）；
+      · 分类不是 见闻/知识 → 空（给梗图标「假」等于制造假警报）；
+      · 分数不到 5 分（纯日常分享、不值得发的见闻）→ 空：查真假只对值得核实的
+        见闻/知识收结果，用户 2026-12-19 口径「见闻类不是所有见闻都要查」；
+      · verdict 不在枚举里 → 归到「无法判断」，不自己猜一个「假」。
+    """
+    if not bool((_cfg.get("llm") or {}).get("fact_check", False)):
+        return {}
+    if category not in ("见闻", "知识"):
+        return {}
+    if score is not None:
+        try:
+            if float(score) < 5:
+                return {}
+        except (TypeError, ValueError):
+            pass
+    f = out.get("fact")
+    if not isinstance(f, dict):
+        return {}
+    v = str(f.get("verdict") or "").strip()
+    if v not in _FACT_VERDICTS:
+        v = "无法判断"
+    return {"verdict": v,
+            "basis": str(f.get("basis") or "").strip()[:80],
+            "source": str(f.get("source") or "").strip()[:40]}
+
+
+SHARE_REASON_KEYS = ("笑点", "信息量", "荒诞", "争议", "共鸣", "猎奇", "其他")
+SHARE_REASON_SUBSTANTIVE = frozenset({"笑点", "信息量", "荒诞", "争议", "共鸣", "猎奇"})
+# 「新鲜/刚发生」只是时间属性，不算分享理由（用户 2026-12-18 口径）
+SHARE_REASON_NOT = frozenset({"新鲜", "刚发生", "时效", "新", "新鲜度", "时间"})
+
+
+def _clean_why_share(v) -> list:
+    """把模型给的 why_share 洗成标准枚举：只留合法值、去重；「新鲜」类不算理由直接丢。"""
+    if isinstance(v, str):
+        v = re.split(r"[,，、/\s]+", v)
+    out = []
+    for x in (v or []):
+        s_ = str(x or "").strip()
+        if not s_ or s_ in SHARE_REASON_NOT:
+            continue
+        if s_ in SHARE_REASON_KEYS and s_ not in out:
+            out.append(s_)
+    return out
+
+
+def _worth_false(v) -> bool:
+    if isinstance(v, bool):
+        return v is False
+    if isinstance(v, (int, float)):
+        return v == 0
+    if isinstance(v, str):
+        return v.strip().lower() in ("false", "0", "否", "不", "no")
+    return False
+
+
+def is_low_quality(result: dict) -> bool:
+    """第 1 条：worth=false 且没有实质分享理由（新鲜不算理由）→ 低质、不转发。"""
+    r = result or {}
+    if not _worth_false(r.get("worth")):
+        return False
+    return not any(x in SHARE_REASON_SUBSTANTIVE for x in (r.get("why_share") or []))
+
+
+def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
+              has_images: bool | None = None) -> dict:
+    """
+    云端精修：分类、10 分制打分、一句吐槽。
+    has_images 说的是「这条内容本来有没有图」，不是「这次传没传图」：
+    视觉策略为 never 时一张都不传，但分类清单里该有 二次元图 还是要有，
+    否则这张图只能被硬塞进 见闻。
+    extra 是本地侦察兵的战报（OCR 文本 / 本地视觉描述 / 关键词），
+    塞进提示词能显著提高判断准确率，而且它不额外花视觉 token。
+
+    注意：提示词唯一来源是 build_system_prompt()。以前这里还留着一份
+    SYSTEM_PROMPT 常量，改它完全没效果（真正生效的是函数），已删除。
+    """
+    images = images or []
+    if has_images is None:
+        has_images = bool(images)
+    cands = sc_vlmapi.call_order(_cfg)
+    if not cands:
+        return heuristic_score(text, images)
+    # 2026-12-19 第 6 条：模型名候选。行里写了就用它；没写就问服务商要模型列表自动挑，
+    # 同家有多个候选就按推荐顺序逐个试（429 没额度 / 模型不存在 → 换下一个模型），
+    # 而不是一失败就把整家冷却。这里把 (api, model) 摊平成候选对。
+    _o = sc_vlmapi.opts(_cfg)
+    _pairs = []
+    for api in cands:
+        _models = sc_vlmapi.resolve_models(api, _o, vision=bool(images))
+        if not _models:
+            log(f"[llm] {api.get('name')}：没写模型名、也问不到模型列表 → 跳过这一家")
+            continue
+        for _m in _models[:8]:
+            _pairs.append((api, _m))
+    if not _pairs:
+        return heuristic_score(text, images)
+    # 2026-12-15：按池子顺序逐家试；某家 400/429/5xx 失败就换下一家，成功记一笔。
+    # 失败家冷却 120 秒，冷却到期后下次调用会先试回原来的主 API（成功自动恢复顺序）。
+    for api, _model in _pairs:
+        key = api["key"]
+
+        body = (text or "（只有图片）")[:1500]
+        # 第 13 条：只有标题/链接、没给正文也没图（或图没传）时，模型会脑补内容
+        # （「B站视频：男子憋笑挑战…」就是这么编出来的）。在正文后直接警告一次。
+        _bare = str(text or "").strip()
+        _will_img = bool(images) and int((_cfg.get("vision") or {}).get("max_images", 1) or 1) > 0
+        if (not _will_img) and (len(_bare) <= 160 or "http" in _bare or "www." in _bare):
+            body += ("\n\n【注意：这条没有正文（或只有标题/链接），你也没看到画面。"
+                     "不许猜或编造里面讲了什么；reason 只能写标题字面能看出的，看不出看点就给 5 分以内。】")
+        if extra:
+            body += "\n\n【本地侦察兵战报（OCR/视觉/关键词，可信度中等）】\n" + extra[:800]
+        detail = str((_cfg.get("vision") or {}).get("detail", "low") or "").strip()
+        _cap = max(0, int((_cfg.get("vision") or {}).get("max_images", 1) or 1))
+        send = images[:_cap] if _cap else []
+        _keep_on = bool((_cfg.get("llm") or {}).get("keep_images", True))
+        if len(send) >= 2:
+            # 编号与挑图只在多图时加。成套判据写在系统提示词里，这里只提醒
+            # 「按那套判据写 reason + keep」，不再重复一遍长口径（省每次的输入 token）。
+            _blk = (f"\n\n【本次随图 {len(send)} 张，按上传顺序编号：图1、图2…图{len(send)}】\n"
+                    f"成套的图必须整套看：reason 里写清哪张是铺垫、哪张是落点，不能只按其中一张判分。")
+            if _keep_on:
+                _blk += ("\nkeep 写要保留的图号（例 1,3）：成套写 全部；不成套只留值得发的，"
+                         "与文字重复的界面截图、糊到看不清主体的、重复凑数的才摘。"
+                         "keep_why 成套写「套图·类型·各张作用」，不成套写摘掉谁、为什么。")
+            body += _blk
+        content = [{"type": "text", "text": body}]
+        for img in send:
+            try:
+                mime, b64 = _image_payload(img)
+                item = {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+                # detail=low：OpenAI 兼容端点会按 512px 一档切图，token 直接砍到零头。
+                # 我们只判「画出来的还是拍的 / 有没有剧情」，不需要看清毛孔。
+                if detail in ("low", "high", "auto"):
+                    item["image_url"]["detail"] = detail
+                content.append(item)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[llm] 读图失败: {exc}")
+        base = {
+            "model": _model,
+            "messages": [
+                {"role": "system", "content": build_system_prompt(group_name,
+                                                                 has_images=has_images)},
+                {"role": "user", "content": content}
+            ],
+            "temperature": 0.2,
+            "response_format": {"type": "json_object"},
+        }
+    
+        # 关掉吐槽后字段少一个，可以少给一点；但 punch 要抄整句（最多 80 字）、
+        # 多图时还要多一个 keep + keep_why，只给 240 会在多图那条把 JSON 截断——
+        # 截断=解析失败=回落启发式，省下的几十个 token 换一次整条判废，不划算。
+        want_roast = bool((_cfg.get("llm") or {}).get("roast_enabled", True))
+        short_tokens = 400 if want_roast else 280
+
+        variants = []
+        if _cfg.get("disable_thinking", True):
+            variants.append(("关思考", {**base, "thinking": {"type": "disabled"}, "max_tokens": short_tokens}))
+        variants.append(("默认", {**base, "max_tokens": 900 if want_roast else 500}))
+
+        for idx, (label, payload) in enumerate(variants, 1):
+            try:
+                resp = requests.post(f"{api['base']}/chat/completions",
+                                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                                     json=payload, timeout=60)
+            
+                if resp.status_code != 200:
+                    log(f"[llm] API 报错 ({resp.status_code}): {resp.text}")
+                    # 第 1 个变体带「关思考」：有的模型（如智谱 glm-5.3-flash code 1210
+                    # 「该模型始终思考，不支持关闭思考」）会 400 拒绝；这时不能把整家/整模型
+                    # 判死，退回第 2 个默认变体再试一次同一个模型，成功了照常返回。
+                    if idx == 1 and len(variants) > 1 and resp.status_code == 400:
+                        log(f"[llm] {api.get('name')}/{_model} 不接受关思考，改用默认变体重试")
+                        continue
+                    # 2026-12-15：429/5xx/400（含内容审核拦截）/401/403 都换下一家 API 重试；
+                    # 400 常见是某家内容过滤（bigmodel 1301）误杀，换一家就能过。
+                    if resp.status_code in (400, 401, 403, 429, 500, 502, 503):
+                        sc_vlmapi.note_failure(api["base"])
+                        break
+                    resp.raise_for_status()
+                
+                data = resp.json()
+                raw = (data["choices"][0]["message"]["content"] or "").strip()
+                # 2026-12-17 第 5 条：云端输出文字总数（原始输出长度，0 token 成本）
+                record_usage(data.get("usage") or {}, len(raw))
+                raw = re.sub(r"^```(json)?|```$", "", raw, flags=re.MULTILINE).strip()
+                out = json.loads(raw)
+                main = str(out.get("category", "日常"))[:20]
+                # 模型偶尔会选一个不在清单里的名字（老习惯、或它自己造的）。
+                # 直接落库会把这条挂到一个投不出去的名义上，分再高也永远轮不到——
+                # 这里当场纠正：先用它自己给的副标签，再退回清单里最像的。
+                allowed = prompt_categories(has_images=has_images)
+                if main not in allowed:
+                    # 第 11 条：模型判成了「用户关掉的分类」→ 保留原名，不换名义。
+                    # 换给副标签/见闻 = 把判定为已关分类的内容硬塞进别的分类漏出去。
+                    # 只有真正的未知名字（乱造/旧名）才退回副标签或 见闻。
+                    _cats = _cfg.get("categories") or {}
+                    _canon = sc_config.canonical_cat(main)
+                    if (_canon in _cats and not str(_canon).startswith("_")
+                            and not bool((_cats.get(_canon) or {}).get("enabled", True))):
+                        log(f"[llm] 模型判成已关闭的分类「{main}」→ 保留原名、不换分类、不转发")
+                        main = _canon
+                    else:
+                        alt = next((str(t).strip() for t in (out.get("tags") or [])
+                                    if str(t).strip() in allowed), "")
+                        fixed = alt or ("见闻" if "见闻" in allowed else allowed[0])
+                        log(f"[llm] 模型给的分类「{main}」不在候选里 → 改用「{fixed}」")
+                        main = fixed
+                # 挑图：只有真的多图（>=2）且开关开着才解析；一张图时 keep 恒等于全部。
+                keep_idx = _keep_sel(out.get("keep"), len(send)) if (len(send) >= 2 and _keep_on) else None
+                if keep_idx is not None:
+                    log(f"[keep] 云端挑图：看过 {len(send)} 张，点名留 "
+                        f"{len(keep_idx)} 张（{'、'.join(str(i + 1) for i in keep_idx)}）"
+                        f"｜{out.get('keep_why') or '没写理由'}")
+                sc_vlmapi.note_success(api["base"])
+                sc_vlmapi.note_model_ok(api["base"], key, _model)
+                return {
+                    "category": main,
+                    "worth": (None if out.get("worth") is None else (not _worth_false(out.get("worth")))),
+                    "why_share": _clean_why_share(out.get("why_share")),
+                    # 副标签：这条内容同时具备的其他分类属性。分数只有一个，
+                    # 名头可以有好几个，发的时候挑够得着的那个（见 resolve_category）。
+                    "tags": _clean_tags(out.get("tags"), main),
+                    "score": max(0, min(10, int(out.get("score", 0)))),
+                    "reason": str(out.get("reason", ""))[:80],
+                    "roast": str(out.get("roast", ""))[:60],
+                    # 二维判定的两个轴：哪一类、什么地位。虚拟作品单独标。
+                    "sensitive_kind": sc_safety.norm_kind(out.get("sensitive_kind")),
+                    "role": sc_safety.norm_role(out.get("role")),
+                    "fictional": sc_safety.norm_bool(out.get("fictional")),
+                    # 笑点：只落库，不过问分类和分数（第一版先让它说话，不投票）。
+                    "punch": _punch_of(out),
+                    # 查真假：同样只落库。见闻/知识以外的分类一律丢掉，
+                    # 不然审核群会看到「搞笑·假」，以为在说这条是谣言。
+                    "fact": _fact_of(out, main, score=out.get("score")),
+                    # 哪几张图值得留（0-based，相对「这次真传给云端的那些图」）。
+                    # None = 不分图：纯文字 / 一张图 / 模型写了「全部」/ 没读懂。
+                    "keep": keep_idx,
+                    # 这次**真上传**给云端的图片列表（可能被 vision.max_images 截过）。
+                    # 调用方裁图时必须拿它当 seen：没上传的图模型没看过，keep 管不到它们。
+                    "seen_images": list(send),
+                }
+            except Exception as exc:  # noqa: BLE001
+                log(f"[llm] 第 {idx} 次（{label}）失败: {exc}")
+                time.sleep(1)
+            # 这一家的所有变体都没成功 → 标失败，换下一家 API
+            sc_vlmapi.note_failure(api["base"])
+
+    return heuristic_score(text, images)
+
+
+def heuristic_score(text: str, images=None) -> dict:
+    score = 4
+    if images:
+        score += 2
+    if len(text or "") >= 60:
+        score += 1
+    if re.search(r"笑死|离谱|反转|居然|结果|社死|绷不住|抽象", text or ""):
+        score += 2
+    if sc_lex.ad_hit(text or "", _cfg)["hit"]:
+        score = 1
+    if sc_lex.has("beauty", text or "", _cfg) and not sc_lex.has("fun", text or "", _cfg):
+        score = min(score, 3)   # 纯美图不值得搬
+    return {"category": "日常", "score": max(0, min(9, score)),
+            "reason": "启发式打分（未配 API key）", "roast": "", "fact": {}}
+
+
+def record_usage(usage: dict, out_chars: int = 0) -> None:
+    """记一次调用的 token 用量。
+
+    以前这里顺手按配置单价算一个 cost_cny —— 那是**估算**，填错单价就一路错。
+    现在只存 token 和峰谷档：token 是官方返回值，峰谷是调用当场记的 phase。
+    这一行本身不存钱 —— 存钱就会存成旧价，改价之后全错。
+    """
+    usage = usage or {}
+    p = int(usage.get("prompt_tokens") or 0)
+    c = int(usage.get("completion_tokens") or 0)
+    # 两家返回字段名不一样：DeepSeek 给 prompt_cache_hit_tokens；智谱给
+    # prompt_tokens_details.cached_tokens。以前只读前者，GLM 的命中全被记成 0，
+    # 面板看着像「一点缓存都没命中」。
+    hit = int(usage.get("prompt_cache_hit_tokens") or 0)
+    if not hit:
+        det = usage.get("prompt_tokens_details")
+        if isinstance(det, dict):
+            hit = int(det.get("cached_tokens") or 0)
+    hit = max(0, min(p, hit))
+    miss = int(usage.get("prompt_cache_miss_tokens") or (p - hit))
+    try:
+        phase = sc_pricing.info(_cfg)["phase"]
+    except Exception:  # noqa: BLE001
+        phase = ""
+    with db() as conn:
+        conn.execute("INSERT INTO api_logs (call_type,prompt_tokens,completion_tokens,completion_chars,"
+                     "cache_hit_tokens,cache_miss_tokens,phase,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                     ("classify", p, c, int(out_chars or 0), hit, miss, phase, now_str()))
+
+
+# ---------------------------------------------------------------- 采集
+# ── 并发：WS 线程只做轻量判断，下载图片/取转发/调模型全部丢给工作线程 ──────
+# 原来这些都在 WS 线程里串行做，一条消息 3~10 秒，十条就积压一分多钟，
+# 表现为"搬运很慢"，其实是在排队。
+def _real_batch_gate(images: list, vt: dict | None, cfg: dict | None, body: str) -> str:
+    """多图成批真人 / 资源包 → 返回转人工的理由；不该拦就返回空串。
+
+    张数门槛以前是写死的 `len(images) >= 2`：两张真人照片就整条转人工，
+    群里互发两张截图也会踩到，误拦太多。现在走 `review.real_batch_min`
+    （出厂 3），面板「真人图成批 / 资源包」那页能直接改。
+
+    两条判据互相独立，别混：
+      · 真人成批：张数 ≥ 门槛，且**每一张**都是三次元、都拍到人；
+      · 资源包：正文里有磁力/网盘/番号，两张也拦——这类内容不可控，跟张数无关。
+    """
+    rv = (cfg or {}).get("review") or {}
+    if not rv.get("real_batch", True):
+        return ""
+    if not images or len(images) < 2:
+        return ""
+    try:
+        need = max(2, int(rv.get("real_batch_min") or 3))
+    except (TypeError, ValueError):
+        need = 3
+    by = {x.get("path"): x for x in ((vt or {}).get("images") or [])}
+    rows = [by[p] for p in images if p in by]
+    real_all = (len(rows) >= need and all(
+        str((r.get("style") or {}).get("label")) == "real"
+        and float((r.get("style") or {}).get("conf") or 0) >= 0.6 for r in rows))
+    if real_all and all((r.get("person") or {}).get("has") for r in rows):
+        return f"{len(rows)} 张全是真人且都拍到人，先人工过一眼"
+    if len(rows) >= 2:
+        pack = sc_lex.pack_hit(body)
+        if pack.get("hit"):
+            return "多图里夹着资源类文字（" + "、".join(pack["hits"][:3]) + "），按资源包转人工"
+    return ""
+
+
+def _review_cmd_lines(cid: int = 0) -> str:
+    """审核群消息底部的操作提示（普通待审和集中搬运整包共用一份）。
+
+    2026-12-19：改成「引用本条消息回复指令」，不用再打 /发 12 这种编号——
+    推送出去的每条消息（摘要文字 / 合并卡 / 逐张图）都记了 msg_id → cid 映射，
+    群里引用任意一条回 /发、/发 1,3、/撤、/丢 就行。cid 参数保留只为兼容老调用。
+    """
+    return ("引用本条消息回复（不用打编号）：\n"
+            "/发 [到全部目标群；/发 1,3 只发指定群]\n"
+            "/撤 [撤回已发（2 分钟内）]\n"
+            "/丢 [后台删掉该条]")
+
+
+def _review_map_add(msg_id, cid: int) -> None:
+    """记下「审核群推送出去的消息 id → 候选条目号」。
+
+    群里引用那条推送消息回指令时靠它反查 cid。失败只记日志，绝不影响推送本身；
+    顺手清掉 30 天前的旧映射（条目早就处理完了）。
+    """
+    try:
+        mid, ci = int(msg_id or 0), int(cid or 0)
+        if mid <= 0 or ci <= 0:
+            return
+        with db() as conn:
+            conn.execute("INSERT OR REPLACE INTO review_msg_map (msg_id, cid, created_at) "
+                         "VALUES (?,?,?)", (mid, ci, now_str()))
+            conn.execute("DELETE FROM review_msg_map WHERE created_at < ?",
+                         ((datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S"),))
+    except Exception as exc:  # noqa: BLE001
+        log(f"[review] 记录 #ci={cid} 的引用映射失败（不影响推送）：{exc}")
+
+
+def _review_map_note(sent, cid: int) -> None:
+    """把 OB.call 的返回（data dict，带 message_id）记进引用映射表。"""
+    if cid and isinstance(sent, dict):
+        _review_map_add(sent.get("message_id"), cid)
+
+
+def _review_reply_cid(evt: dict) -> int:
+    """这条审核群消息引用的原消息 → 候选条目号；不是引用 / 查不到返回 0。"""
+    segs = evt.get("message") or []
+    if not isinstance(segs, list):
+        return 0
+    mids = []
+    for seg in segs:
+        if isinstance(seg, dict) and seg.get("type") == "reply":
+            try:
+                mids.append(int((seg.get("data") or {}).get("id")))
+            except (TypeError, ValueError):
+                pass
+    if not mids:
+        return 0
+    try:
+        with db() as conn:
+            for mid in mids:
+                row = conn.execute("SELECT cid FROM review_msg_map WHERE msg_id=?",
+                                   (int(mid),)).fetchone()
+                if row and int(row["cid"] or 0) > 0:
+                    return int(row["cid"])
+    except Exception as exc:  # noqa: BLE001
+        log(f"[review] 查引用映射失败：{exc}")
+    return 0
+
+
+def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
+                 reason: str = "", group_name: str = "", group="", nickname: str = "",
+                 title: str = "", cid: int = 0, sent_at: str = "") -> str:
+    """审核群那条消息的统一格式。拦截、隔离、谷时补处理都走这里，
+    免得三个入口各写一份、漏掉发送者或来源。
+
+    带 cid 时会附操作说明：在审核群**引用这条推送消息**回复 /发、/发 1,3、/撤、/丢
+    就能处理，不用打编号，也不用开电脑。手机上看群消息就是复核工作台。
+
+    sent_at：原消息的发送时间（2026-12-16 第 2 条：审核群要带发送时间，方便回源群定位）。
+    传的是原始消息时间，不是推送/判定时间——回源群翻记录时按它找。
+    """
+    vd = vd or {}
+    head = vd.get("badge") or title or category or "待审"
+    body = (f"【待审】{head} · {float(score or 0):g} 分\n"
+            f"来源：{group_name}（{group}）\n发送者：{nickname}\n")
+    if sent_at:
+        body += f"发送时间：{sent_at}\n"
+    body += f"理由：{(reason or '')[:220]}"
+    if cid:
+        # 2026-12-19 第 2 条：审核群推送瘦身——分类已由【待审】后的标题说明，不再单列「分类：」；
+        # 去掉「编号」这类冗余提示；目标群名单直接写在理由下面，引用回复时直接按序号选群。
+        _ts = []
+        try:
+            _ts = _review_targets()
+        except Exception:  # noqa: BLE001
+            _ts = []
+        if _ts:
+            _names = [f"{t['idx']}.{t['name']}" for t in _ts[:12]]
+            _more = f" 等 {len(_ts)} 个" if len(_ts) > 12 else ""
+            body += "\n目标群：" + "、".join(_names) + _more
+        body += "\n" + _review_cmd_lines(cid)
+    return body
+
+
+def _evt_sent_at(evt: dict | None) -> str:
+    """事件里的原始发送时间，格式 YYYY-mm-dd HH:MM:SS；缺 time 就用当前时间。"""
+    try:
+        ts = int((evt or {}).get("time") or 0)
+    except Exception:  # noqa: BLE001
+        ts = 0
+    if ts > 0:
+        try:
+            return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:  # noqa: BLE001
+            pass
+    return now_str()
+
+
+def _review_card_nodes(texts: list, images: list) -> list:
+    """把一整包（多条文字 + 全部图片）拼成合并转发卡的节点。
+
+    审核群以前最多只补发 3 张图（notify_review 里的 [:3]），连发聚合多图时
+    用户只能看到多张里的一两张。这里把整包原样装进一张卡，一张不少。
+    """
+    nodes = []
+    # 先按顺序放文字（每条消息的正文），再放图；没有 layout 时顺序不如原始段可靠，
+    # 但至少保证「全部都在」。
+    try:
+        name = str((_cfg.get("forward") or {}).get("anon_style") or "nickname")
+    except Exception:  # noqa: BLE001
+        name = "nickname"
+    for tx in texts or []:
+        t = str(tx or "").strip()
+        if not t:
+            continue
+        nodes.append({"type": "node", "data": {
+            "name": "群友", "uin": "0",
+            "content": [{"type": "text", "data": {"text": t[:800]}}]}})
+    for p in images or []:
+        if not p or not os.path.exists(p):
+            continue
+        try:
+            with open(p, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+        except Exception:  # noqa: BLE001
+            continue
+        nodes.append({"type": "node", "data": {
+            "name": "群友", "uin": "0",
+            "content": [{"type": "image", "data": {"file": f"base64://{b64}"}}]}})
+    return nodes
+
+
+def _img_b64(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            return base64.b64encode(f.read()).decode()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _nodes_from_fwd_nodes(fwd_nodes: list, images: list) -> list:
+    """把解包后的合并记录节点还原成一张合并聊天记录卡（保留发言人和图文顺序）。
+    图片按出现顺序依次对应已下载的本地文件；一张都不剩也保留文字节点。"""
+    nodes, paths = [], list(images or [])
+    for nd in fwd_nodes or []:
+        if not isinstance(nd, dict):
+            continue
+        d = nd.get("data") or {}
+        content = []
+        for sg in (d.get("content") or []):
+            if not isinstance(sg, dict):
+                continue
+            tp = sg.get("type")
+            if tp == "text":
+                t = str((sg.get("data") or {}).get("text") or "").strip()
+                if t:
+                    content.append({"type": "text", "data": {"text": t[:1500]}})
+            elif tp == "image":
+                p = paths.pop(0) if paths else ""
+                b64 = _img_b64(p)
+                if b64:
+                    content.append({"type": "image", "data": {"file": "base64://" + b64}})
+        if content:
+            nodes.append({"type": "node", "data": {
+                "name": str(d.get("name") or "群友")[:20],
+                "uin": str(d.get("uin") or "0"),
+                "content": content}})
+    return nodes
+
+
+def _nodes_from_single(segments: list, images: list, name: str = "群友") -> list:
+    """单条消息（多图 / 图文混排）整条打包成一个合并聊天记录卡节点，不拆散。"""
+    paths = list(images or [])
+    content = []
+    for sg in segments or []:
+        if not isinstance(sg, dict):
+            continue
+        tp = sg.get("type")
+        if tp == "text":
+            t = str((sg.get("data") or {}).get("text") or "").strip()
+            if t:
+                content.append({"type": "text", "data": {"text": t[:1500]}})
+        elif tp == "image":
+            p = paths.pop(0) if paths else ""
+            b64 = _img_b64(p)
+            if b64:
+                content.append({"type": "image", "data": {"file": "base64://" + b64}})
+    if not content:
+        return []
+    return [{"type": "node", "data": {"name": name[:20], "uin": "0", "content": content}}]
+
+
+_URL_IN_TEXT_RE = re.compile(
+    r"(?:https?://|www\.)[^\s，。！？、；：\"'“”‘’<>（）()【】\[\]{}]+"
+    r"|\b(?:[A-Za-z0-9][A-Za-z0-9-]{0,62}\.)+"
+    r"(?:com|cn|net|org|xyz|top|cc|me|info|vip|tv|io|app|link|site|club|shop|ltd|work|icu|buzz|"
+    r"fun|online|store|ink|pro|asia|mobi|co|gov|edu|wang|xin|ren|kim)(?::\d+)?"
+    r"(?:/[^\s，。！？、；：\"'“”‘’<>（）()【】\[\]{}]*)?", re.I)
+
+
+def _urls_in_text(txt: str) -> list:
+    """从文字（一般是图内 OCR 出来的字）里找网址链接；返回去重后的前 5 条。
+    第 12 条「图中含链接」兜底转审用；只认 http(s)/www./常见域名，避免把 3.5 这类数字当链接。"""
+    out: list = []
+    for m in _URL_IN_TEXT_RE.finditer(str(txt or "")):
+        u = m.group(0).strip().rstrip(".,;:!?)）】]")
+        if len(u) < 5:
+            continue
+        if u.lower() not in [x.lower() for x in out]:
+            out.append(u)
+        if len(out) >= 5:
+            break
+    return out
+
+
+def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: str,
+                              sender: int, nickname: str, sent_at: str, gate: dict,
+                              segments: list, fwd_nodes: list, images: list,
+                              forward_text: str, body: str) -> int:
+    """合并记录（含嵌套）/ 单条多图 图片数超过阈值 → 不调云端/本地 VLM，整条打包推审核群。
+    新分类「多图转审」；审核群标题区分「合并记录超图」/「单条多图超图」。"""
+    _kind = gate.get("kind") or "forward"
+    _n_msg, _n_img, _depth = int(gate.get("messages") or 0), int(gate.get("images") or 0), int(gate.get("depth") or 0)
+    _shown = len(images or [])
+    _thr = int(((_cfg.get("forward") or {}).get("review_image_threshold", 10)) or 10)
+    if _kind == "forward":
+        nodes = _nodes_from_fwd_nodes(fwd_nodes, images)
+        title = "合并记录超图"
+        what = "合并聊天记录" + (f"（嵌套 {_depth} 层）" if _depth > 1 else "")
+        why = (f"{what}共 {_n_msg} 条消息、{_n_img} 张图片，超过阈值 {_thr} 张 → "
+               f"不调云端/本地模型，只下载前 {_shown} 张图连同文字打包成卡，直接转审核群")
+        if gate.get("incomplete"):
+            why += "（解析达到层数/次数上限，统计可能不全）"
+    else:
+        nodes = _nodes_from_single(segments, images, name=nickname or "群友")
+        title = "单条多图超图"
+        what = "单条图文混排" if any(isinstance(x, dict) and x.get("type") == "text" for x in (segments or [])) else "单条多图"
+        why = (f"{what}共 1 条消息、{_n_img} 张图片，超过阈值 {_thr} 张 → "
+               f"不调云端/本地模型，整条不拆散、只下载前 {_shown} 张图打包成合并聊天记录卡，直接转审核群")
+    cat = "多图转审"
+    cid = save_candidate(raw_id, group, category=cat, score=0, reason=why, roast="",
+                         local={}, keywords=[], ocr_text="", route="quarantined",
+                         engine="image_threshold_gate", status="quarantined",
+                         defer_reason=why[:120], extra={"img_gate": gate}, story_key="")
+    with db() as conn:
+        conn.execute("UPDATE raw_messages SET status='quarantined', image_path=?, image_paths=? WHERE id=?",
+                     (images[0] if images else "", json.dumps(images or [], ensure_ascii=False), raw_id))
+    sc_bus.bump("quarantined")
+    log(f"[隔离] {group_name} #{cid} {title}：{why}")
+    _rv = _review_text(None, category=cat, score=0, reason=why,
+                       group_name=group_name, group=group, nickname=nickname,
+                       title=title, cid=cid, sent_at=sent_at)
+    if nodes:
+        notify_review(_rv, [], nodes=nodes, cid=cid)
+    else:
+        notify_review(_rv, images, bundle=True, texts=[forward_text or body], cid=cid)
+    return cid
+
+
+# ---------------------------------------------------------------- 第 8 条：动图分流
+# 2026-12-19 第 13 条：动图风格判定升级为「中段 3 帧投票 + 联系表复核」。
+#   实测 24 张动图里，风格模型把 10 张二次元/卡通/像素画判成 real（置信度 0.84–1.0，3 帧全 real），
+#   单靠单帧/多帧投票救不回来。
+#   · 先取中段 3 帧各判一次：至少 need 帧（3 帧→2）判 real、且没有一帧有把握地判成 non-real，才进下一步；
+#   · 再拿「6 帧联系表」整张给风格模型再看一次（图库 23 栏分类模型是动漫收藏夹栏目，对真人照片
+#     也会给出 0.7–0.94 的高分，不能拿来否决，实测会误伤真猫/真动物动图）；
+#     联系表这一眼能把被逐帧误判的动画/像素画翻回 anime/rendered（实测 10 张误判救回 6 张，
+#     7 张本来判对的三次元一张没被误伤）。联系表也判 real 才按三次元转审核群。
+_GIF_STYLE_FRAMES = 3
+_GIF_SHEET_MAX_FRAMES = 6
+_GIF_SHEET_SIDE = 512
+_GIF_SHEET_VETO_CONF = 0.5
+
+
+def _gif_style_probe(path: str) -> dict:
+    """取动图中段 3 帧跑风格模型（多帧投票）+ 6 帧联系表复核「二次元被当成三次元」。
+    返回 {ok,label,conf,error,votes,frames,sheet}；模型不可用/没配时 ok=False，
+    调用方按「不确定」处理（当二次元/3D，取中段三帧照常走流程，不会误判成三次元）。
+    """
+    tmp_paths: list = []
+    try:
+        import sc_gif
+        import tempfile
+        pics, _idxs = sc_gif.middle_frames(path, _GIF_STYLE_FRAMES)
+        if not pics:
+            r = sc_vision.style_of(path, _cfg) or {}
+            return {"ok": bool(r.get("ok")), "label": str(r.get("label") or ""),
+                    "conf": float(r.get("conf") or 0.0), "error": str(r.get("error") or ""),
+                    "votes": {"frames": 0, "real": 0, "other": 0, "need": 1}, "frames": [],
+                    "sheet": None}
+        frames = []
+        for im in pics:
+            fd, tmp = tempfile.mkstemp(prefix="scstyle_", suffix=".png")
+            os.close(fd)
+            tmp_paths.append(tmp)
+            im.save(tmp, format="PNG")
+            r = sc_vision.style_of(tmp, _cfg) or {}
+            frames.append({"ok": bool(r.get("ok")), "label": str(r.get("label") or ""),
+                           "conf": round(float(r.get("conf") or 0.0), 3),
+                           "error": str(r.get("error") or "")})
+        good = [f for f in frames if f["ok"]]
+        if not good:
+            return {"ok": False, "label": "", "conf": 0.0,
+                    "error": frames[0]["error"] if frames else "",
+                    "votes": {"frames": 0, "real": 0, "other": 0, "need": 1},
+                    "frames": frames, "sheet": None}
+        thr = float(getattr(sc_vision, "STYLE_CONFIDENT", 0.6) or 0.6)
+        real_frames = [f for f in good if f["label"] == "real" and f["conf"] >= thr]
+        other_frames = [f for f in good if f["label"] != "real" and f["conf"] >= thr]
+        n = len(good)
+        need = 1 if n < 2 else max(2, (n + 1) // 2)
+        votes = {"frames": n, "real": len(real_frames), "other": len(other_frames),
+                 "need": need}
+        if not (len(real_frames) >= need and not other_frames):
+            lab = (max(other_frames, key=lambda f: f["conf"])["label"]
+                   if other_frames else "anime")
+            cf_ = max((f["conf"] for f in other_frames), default=0.0)
+            return {"ok": True, "label": lab, "conf": round(cf_, 3), "error": "",
+                    "votes": votes, "frames": frames, "sheet": None}
+        # 逐帧一致判 real → 拿 6 帧联系表整张复核一次，翻转误判的动画/卡通
+        sheet = None
+        try:
+            sh = sc_gif.contact_sheet(path, max_frames=_GIF_SHEET_MAX_FRAMES,
+                                      max_side=_GIF_SHEET_SIDE)
+            if sh is not None:
+                fd, tp = tempfile.mkstemp(prefix="scsheet_", suffix=".jpg")
+                os.close(fd)
+                tmp_paths.append(tp)
+                sh.convert("RGB").save(tp, format="JPEG", quality=85)
+                sr = sc_vision.style_of(tp, _cfg) or {}
+                if sr.get("ok"):
+                    sheet = {"label": str(sr.get("label") or ""),
+                             "conf": round(float(sr.get("conf") or 0.0), 3)}
+        except Exception:  # noqa: BLE001
+            sheet = None
+        if sheet and sheet["label"] != "real" and sheet["conf"] >= _GIF_SHEET_VETO_CONF:
+            return {"ok": True, "label": sheet["label"], "conf": sheet["conf"], "error": "",
+                    "votes": votes, "frames": frames, "sheet": sheet}
+        return {"ok": True, "label": "real",
+                "conf": round(min(f["conf"] for f in real_frames), 3), "error": "",
+                "votes": votes, "frames": frames, "sheet": sheet}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "label": "", "conf": 0.0,
+                "error": f"{type(exc).__name__}: {str(exc)[:80]}",
+                "votes": {"frames": 0, "real": 0, "other": 0, "need": 1},
+                "frames": [], "sheet": None}
+    finally:
+        for p in tmp_paths:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _handle_real_gif_review(raw_id: int, evt: dict, group: int, group_name: str,
+                            sender: int, nickname: str, sent_at: str, gate: dict,
+                            segments: list, fwd_nodes: list, images: list,
+                            forward_text: str, body: str, story_key: str = "") -> int:
+    """第 8 条：消息里带三次元（real）动图 → 不调云端/本地模型判分，整条打包直接转审核群。
+
+    三次元动图是实拍/逼真画面、逐帧变化，露点/血腥/突发只出现在某一瞬；用户定稿口径是
+    「三次元动图直接进审核群」，二次元 / 3D 动图才取中段三帧继续判定。
+    """
+    hits = list((gate or {}).get("gifs") or [])
+    n_img = len(images or [])
+    extra = f"，同条共 {n_img} 张图一并转审" if n_img > len(hits) else ""
+    conf = float((hits[0] or {}).get("conf") or 0.0) if hits else 0.0
+    _vt = ((hits[0] or {}).get("votes") or {}) if hits else {}
+    _nf = int(_vt.get("frames") or 0) or 3
+    _nr = int(_vt.get("real") or 0) or 1
+    why = (f"检测到三次元动图 {len(hits)} 张{extra}（中段 {_nf} 帧里 {_nr} 帧判 real，"
+           f"最低置信度 {conf:.2f}，联系表复核也是 real）→ 不调云端/本地模型，整条打包直接转审核群")
+    cat = "三次元动图"
+    cid = save_candidate(raw_id, group, category=cat, score=0, reason=why, roast="",
+                         local={}, keywords=[], ocr_text="", route="quarantined",
+                         engine="gif_style_gate", status="quarantined",
+                         defer_reason=why[:120], extra={"gif_gate": {"gifs": hits}},
+                         story_key=story_key or "")
+    with db() as conn:
+        conn.execute("UPDATE raw_messages SET status='quarantined', image_path=?, image_paths=? WHERE id=?",
+                     (images[0] if images else "", json.dumps(images or [], ensure_ascii=False), raw_id))
+    sc_bus.bump("quarantined")
+    log(f"[隔离] {group_name} #{cid} 三次元动图 → 转审核群：{why}")
+    _rv = _review_text(None, category=cat, score=0, reason=why,
+                       group_name=group_name, group=group, nickname=nickname,
+                       title="三次元动图", cid=cid, sent_at=sent_at)
+    if fwd_nodes:
+        nodes = _nodes_from_fwd_nodes(fwd_nodes, images)
+    else:
+        nodes = _nodes_from_single(segments, images, name=nickname or "群友")
+    if nodes:
+        notify_review(_rv, [], nodes=nodes, cid=cid)
+    else:
+        notify_review(_rv, images, bundle=len(images) > 3, texts=[forward_text or body], cid=cid)
+    return cid
+
+
+def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list | None = None,
+                  texts: list | None = None, orig_text: str = "", fwd_text: str = "",
+                  orig_segments: list | None = None, cid: int = 0) -> bool:
+    """把拦截/隔离条目发到「审核群」和/或私聊自己（sensitive.staging_channel 控制）。
+
+    both（新默认）= 审核群留记录 + 私聊自己一份，手机上不漏看；
+    private = 只私聊自己；group = 只发审核群。
+    失败只记日志，绝不影响主流程。
+
+    cid：这条推送对应的隔离条目号。带 cid 时把每条发出去的消息 id 都记进
+    review_msg_map → 群友引用那条消息回 /发 /撤 /丢 就能直接处理（不用打编号）。
+
+    图片完整显示（2026-12-16 第 2 条）：
+      · bundle=True 或图片超过 3 张 / 显式给了 nodes → 整包拼成一张合并转发卡
+        （一张不少，不再用 [:3] 截断）；发送失败才退回逐张补发（最多 9 张）。
+      · 普通 1~3 张仍按原样逐张发。
+    """
+    sens = _cfg.get("sensitive") or {}
+    gid = int(_cfg.get("review_group") or 0)
+    uid = int(sens.get("self_qq") or 0) or int(_cfg.get("admin_qq") or 0)
+    chan = str(sens.get("staging_channel") or "both")
+    want_group = chan in ("both", "group") and gid
+    want_private = chan in ("both", "private") and uid
+    if not want_group and not want_private:
+        return False
+    text = str(text)[:1500]
+    pics = [p for p in (images or []) if p and os.path.exists(p)]
+    card_nodes = list(nodes) if nodes else []
+    if not card_nodes and sens.get("review_images", True):
+        if fwd_text:
+            # 合并聊天记录：整条按合并记录卡推（文字全文 + 图片），不再只丢几张图
+            card_nodes = _review_card_nodes([fwd_text], pics)
+        elif (bundle or len(pics) > 3) and not orig_segments:
+            _texts = list(texts or [])
+            if orig_text and orig_text not in _texts:
+                _texts.insert(0, orig_text)
+            card_nodes = _review_card_nodes(_texts, pics)
+    sent_any = False
+
+    def _send_card(act: str, base: dict, target_desc: str) -> bool:
+        try:
+            _sent = OB.call("send_forward_msg", {**base, "messages": card_nodes}, timeout=180)
+            _review_map_note(_sent, cid)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log(f"[review] {target_desc} 整包合并卡发送失败（退回逐张）：{str(exc)[:80]}")
+            return False
+
+    def _send_images(act: str, base: dict, target_desc: str) -> None:
+        for p in pics[:9]:
+            try:
+                with open(p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                _sent = OB.call(act, {**base, "message": [
+                    {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
+                _review_map_note(_sent, cid)
+                time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[review] {target_desc} 补发图片失败: {exc}")
+
+    def _one(act: str, base: dict, target_desc: str) -> None:
+        nonlocal sent_any
+        try:
+            _sent = OB.call(act, {**base, "message": [{"type": "text", "data": {"text": text}}]},
+                            timeout=30)
+            _review_map_note(_sent, cid)
+            sent_any = True
+        except Exception as exc:  # noqa: BLE001
+            log(f"[review] {target_desc} 发送失败: {exc}")
+            return
+        if card_nodes:
+            if _send_card(act, base, target_desc):
+                sent_any = True
+            elif sens.get("review_images", True):
+                _send_images(act, base, target_desc)
+        elif orig_segments and pics and sens.get("review_images", True):
+            # 单条消息（多图 / 图文混排）：按原消息整条发（文字+图片同一条，不拆散）
+            _segs, _paths = [], list(pics)
+            for _sg in orig_segments or []:
+                if not isinstance(_sg, dict):
+                    continue
+                if _sg.get("type") == "text":
+                    _t = str((_sg.get("data") or {}).get("text") or "").strip()
+                    if _t:
+                        _segs.append({"type": "text", "data": {"text": _t[:2000]}})
+                elif _sg.get("type") == "image":
+                    _p = _paths.pop(0) if _paths else ""
+                    _b = _img_b64(_p)
+                    if _b:
+                        _segs.append({"type": "image", "data": {"file": "base64://" + _b}})
+            if _segs:
+                try:
+                    _sent = OB.call(act, {**base, "message": _segs}, timeout=90)
+                    _review_map_note(_sent, cid)
+                    sent_any = True
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[review] {target_desc} 原格式整条发送失败: {exc}")
+                    _send_images(act, base, target_desc)
+            else:
+                _send_images(act, base, target_desc)
+        elif pics and sens.get("review_images", True):
+            _send_images(act, base, target_desc)
+
+    if want_group:
+        _one("send_group_msg", {"group_id": gid}, f"审核群 {gid}")
+    if want_private:
+        _one("send_private_msg", {"user_id": uid}, f"私聊 {uid}")
+    return sent_any
+
+
+def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 0) -> bool:
+    """把整包合并卡 + 摘要发到审核群和/或私聊自己（第 13 条集中搬运闸用）。
+
+    和 notify_review 的区别：这里发的是**整包合并卡**（nodes），不是最多 3 张图；
+    没有 nodes 时才退回最多 3 张图。失败只记日志，不影响主流程。
+    cid：整包留痕的条目号，发出去的摘要和合并卡都记 msg_id→cid，群里引用任意一条即可下指令。
+    """
+    sens = _cfg.get("sensitive") or {}
+    gid = int(_cfg.get("review_group") or 0)
+    uid = int(sens.get("self_qq") or 0) or int(_cfg.get("admin_qq") or 0)
+    chan = str(sens.get("staging_channel") or "both")
+    targets = []
+    if chan in ("both", "group") and gid:
+        targets.append({"kind": "group", "id": gid})
+    if chan in ("both", "private") and uid:
+        targets.append({"kind": "private", "id": uid})
+    if not targets:
+        return False
+    sent_any = False
+    for t in targets:
+        group = t["kind"] == "group"
+        act = "send_group_msg" if group else "send_private_msg"
+        base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
+        try:
+            _sent = OB.call(act, {**base, "message": [{"type": "text", "data": {"text": str(text)[:1500]}}]},
+                            timeout=30)
+            _review_map_note(_sent, cid)
+            sent_any = True
+        except Exception as exc:  # noqa: BLE001
+            log(f"[flood] 审核摘要发送失败: {exc}")
+        if nodes:
+            try:
+                _sent = OB.call("send_forward_msg", {**base, "messages": nodes}, timeout=180)
+                _review_map_note(_sent, cid)
+                sent_any = True
+            except Exception as exc:  # noqa: BLE001
+                log(f"[flood] 整包合并卡发送失败（退回图片）: {str(exc)[:80]}")
+                for p in list(images or [])[:3]:
+                    try:
+                        if not p or not os.path.exists(p):
+                            continue
+                        with open(p, "rb") as f:
+                            b64 = base64.b64encode(f.read()).decode()
+                        _sent = OB.call(act, {**base, "message": [
+                            {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
+                        _review_map_note(_sent, cid)
+                        sent_any = True
+                    except Exception as exc2:  # noqa: BLE001
+                        log(f"[flood] 退回图片发送失败: {exc2}")
+        else:
+            for p in list(images or [])[:3]:
+                try:
+                    if not p or not os.path.exists(p):
+                        continue
+                    with open(p, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode()
+                    _sent = OB.call(act, {**base, "message": [
+                        {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
+                    _review_map_note(_sent, cid)
+                    sent_any = True
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[flood] 补发图片失败: {exc}")
+        time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
+    return sent_any
+
+
+def _handle_flood_bundle(evt: dict, agg: dict, group: int, group_name: str, sender: int,
+                         nickname: str, body: str, images: list, segments: list,
+                         top_imgs: int) -> None:
+    """集中搬运型连发：不调云端，整包合成合并卡发审核群，转人工处理。
+
+    整包也会落一条 candidate_pool（status=quarantined，category=集中搬运），
+    这样审核群消息底部能给出真实的 /发 <cid> /撤 <cid> /丢 <cid> 指令，
+    用同一套隔离区动作发/撤/删；不进自动投放（只有 pending/staged 才会被调度）。
+    """
+    fl = agg.get("flood") or {}
+    parts = int(fl.get("parts") or agg.get("parts") or 0)
+    distinct = int(fl.get("distinct") or 0)
+    body_anon = anonymize(body or "", sender, nickname)
+    nodes = []
+    try:
+        lay_raw = (_build_seg_order(segments, images, sender, nickname,
+                                    n_top_downloaded=top_imgs)
+                   if not any(isinstance(s, dict) and s.get("type") in ("forward", "node")
+                              for s in (segments or [])) else "")
+        nodes = _card_nodes("", body_anon, images,
+                            cap=int(_cfg.get("max_images_publish", 9)),
+                            layout=_layout_of(lay_raw) if lay_raw else None)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[flood] 整包拼卡失败（退回图片）：{str(exc)[:80]}")
+        nodes = []
+    # 先留痕并拿到条目号——摘要里的 /发 /撤 /丢 指令要写真实的 cid。
+    cid = 0
+    try:
+        sig = "|".join(os.path.basename(x) for x in (images or []))
+        msg_hash = hashlib.sha1((body + "|" + sig).encode("utf-8")).hexdigest()
+        with db() as conn:
+            conn.execute("INSERT OR IGNORE INTO seen_messages (msg_hash,created_at) VALUES (?,?)",
+                         (msg_hash, now_str()))
+            cur = conn.execute(
+                "INSERT INTO raw_messages (source_group,message_type,content_text,image_path,"
+                "image_paths,video_urls,forward_nodes,source_msg_id,sender_uin,sender_name,"
+                "forward_summary,msg_hash,status,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (group, "image" if images else "text", body_anon,
+                 (images[0] if images else ""), json.dumps(images, ensure_ascii=False),
+                 "[]", "[]", int(evt.get("message_id") or 0) or None,
+                 sender or None, (nickname or "")[:40] or None,
+                 "", msg_hash, "flood_review", now_str()))
+            raw_id = int(cur.lastrowid or 0)
+            cur2 = conn.execute(
+                "INSERT INTO candidate_pool (raw_message_id,category,score,reason,roast,"
+                "source_group,status,created_at,defer_reason,extra) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (raw_id, "集中搬运", 0,
+                 f"集中搬运型连发 {parts} 条 / 约 {distinct} 个不同史，整包转审核",
+                 "", group, "quarantined", now_str(), "整包待人工处理",
+                 json.dumps({"agg": {"parts": parts, "flood_bundle": True}},
+                            ensure_ascii=False)))
+            cid = int(cur2.lastrowid or 0)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[flood] 留痕失败（不影响已发审核群）：{exc}")
+    lines = [
+        "【🚚 集中搬运型连发·整包转审核】",
+        f"来源群：{group_name} ({group})",
+        f"发送者：{nickname}",
+        f"时间：{datetime.now().strftime('%H:%M:%S')}",
+        f"这一包 {parts} 条，本地估计「能转发」的不同史 {distinct} 个（超过上限）",
+        "已跳过云端逐条判分（0 token），整包原样合在下面这张卡里，请人工处理：",
+    ]
+    if cid:
+        lines.append(_review_cmd_lines(cid))
+    else:
+        lines.append("（条目号没写进库，请在面板隔离区处理）")
+    summary = "\n".join(lines)
+    pushed = _send_bundle_review(summary, nodes, images, cid=cid)
+    if not pushed:
+        try:
+            notify_admin(summary)
+        except Exception:  # noqa: BLE001
+            pass
+    sc_bus.bump("skipped")
+    log(f"[flood] {group_name} {nickname}：{parts} 条 / 约 {distinct} 个不同史 → "
+        f"整包转审核群（{'已发' if pushed else '审核群发送失败'}），不调云端"
+        + (f"；条目 #{cid} 已入隔离区待 /发" if cid else ""))
+
+
+def _notify_quarantined(cid: int, note: str = "") -> bool:
+    """条目一落进隔离区就推一份到审核群。
+
+    为什么要有这个统一入口：进隔离区的路不止一条，以前只有「判定时就判隔离」
+    那条会推审核群；「中转发不出去降级」「单条发中转失败降级」这两条完全不推。
+    结果就是条目躺在本机，手机上看不见任何痕迹，只能开电脑翻面板 ——
+    对用户来说「隔离」等于「消失」。
+
+    所以规矩改成：**任何路径把状态写成 quarantined，就调这个函数。**
+    失败只记日志，绝不影响主流程（审核群没配、机器人不在群、被风控都不该卡住）。
+    """
+    if not int(_cfg.get("review_group") or 0):
+        return False
+    try:
+        with db() as conn:
+            r = conn.execute(
+                "SELECT p.id, p.reason, p.score, p.category, p.sensitive_kind, "
+                "p.block_reason, p.safety_role, p.status, p.fictional, "
+                "r.image_path AS ip, r.image_paths AS ips, r.created_at AS ra, "
+                "r.sender_name AS sn, r.source_group AS sg "
+                "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                "WHERE p.id=?", (int(cid),)).fetchone()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[review] #{cid} 读隔离条目失败：{exc}")
+        return False
+    if not r:
+        return False
+    kind = r["sensitive_kind"] or ""
+    badge = ""
+    if kind or r["block_reason"]:
+        try:
+            badge = sc_safety.badge(kind, r["safety_role"] or "unknown", r["status"],
+                                    bool(r["fictional"]), r["block_reason"] or "")
+        except Exception:  # noqa: BLE001
+            badge = ""
+    reason = r["reason"] or ""
+    if note:
+        reason = f"{reason}｜{note}" if reason else note
+    text = _review_text(None, category=r["category"] or "", score=r["score"] or 0,
+                        reason=reason, group_name=_group_name_of(r["sg"]), group=r["sg"],
+                        nickname=r["sn"] or "", title=badge or "已隔离", cid=int(cid),
+                        sent_at=str(r["ra"] or "")[:19])
+    pics = [p for p in _split_json_list(r["ips"]) if p and os.path.exists(p)]
+    if not pics and r["ip"] and os.path.exists(r["ip"]):
+        pics = [r["ip"]]
+    ok = notify_review(text, pics, bundle=len(pics) > 3, cid=int(cid))
+    if ok:
+        log(f"[review] #{cid} 进隔离区，已推审核群")
+    return ok
+
+
+def _bundle_review_nodes(evt: dict, budget: int = 50) -> list:
+    """把一条连发聚合事件的整包（每条文字 + 每张图，按消息顺序）拼成卡片节点。
+
+    只在「连发里有一条被隔离」时才下载整包图片，平时零开销。
+    返回空列表 = 没东西可拼（退回调用方自己的图片）。
+    """
+    segs_list = evt.get("_bundle_segs") or []
+    if not segs_list:
+        return []
+    nodes, n_img = [], 0
+    for segs in segs_list:
+        try:
+            img_paths = download_images(segs, max(0, budget - n_img)) if segs else []
+        except Exception:  # noqa: BLE001
+            img_paths = []
+        n_img += len(img_paths)
+        texts = []
+        for s in segs or []:
+            if isinstance(s, dict) and s.get("type") == "text":
+                t = str((s.get("data") or {}).get("text") or "").strip()
+                if t:
+                    texts.append(t)
+        t_all = " ".join(texts).strip()
+        if t_all:
+            nodes.append({"type": "node", "data": {"name": "群友", "uin": "0",
+                                                    "content": [{"type": "text",
+                                                                 "data": {"text": t_all[:800]}}]}})
+        for p in img_paths:
+            try:
+                with open(p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+            except Exception:  # noqa: BLE001
+                continue
+            nodes.append({"type": "node", "data": {"name": "群友", "uin": "0",
+                                                    "content": [{"type": "image",
+                                                                 "data": {"file": f"base64://{b64}"}}]}})
+    return nodes
+
+
+def _notify_agg_bundle(text: str, evt: dict, images=None, cid: int = 0) -> bool:
+    """连发聚合里只要有一条被隔离/拦截 → 整包拼成合并转发卡推审核群（第 2 条）。
+
+    不截断图片：整包所有文字 + 所有图进同一张卡；卡片拼不出来才退回普通通知。
+    """
+    nodes = _bundle_review_nodes(evt)
+    if nodes:
+        ok = notify_review(text, [], nodes=nodes, cid=cid)
+        if ok:
+            log(f"[review] #{cid} 连发整包（{len(nodes)} 节点）已打包发审核群")
+            return True
+    return notify_review(text, images, bundle=True, cid=cid)
+
+
+def notify_admin(text: str) -> None:
+    """给管理员发私聊通知"""
+    if not _cfg.get("admin_qq"):
+        return
+    try:
+        OB.call("send_private_msg", {
+            "user_id": int(_cfg["admin_qq"]),
+            "message": [{"type": "text", "data": {"text": text}}]
+        }, timeout=10)
+    except Exception as exc:
+        log(f"[notify] 私聊通知管理员失败: {exc}")
+
+
+SCORE_QUEUE: "queue.Queue" = queue.Queue(maxsize=500)
+_seen_event_ids: dict = {}
+_seen_lock = threading.Lock()
+
+# 丢弃日志的限流表：key → 上次打印时间。空消息（纯表情、语音、文件）在活跃群里
+# 一分钟能有几十条，每条都打会淹掉真正的日志；限流后每类每条群十分钟一行。
+_DROP_LOG_TS: dict = {}
+
+
+def _drop_note(group_name: str, reason: str, detail: str = "",
+               every: float = 0.0, scope: str = "") -> None:
+    """记一次「这条没收下」：计数进面板，日志按原因限流。
+
+    以前这些分支直接 return——用户看到的现象就是「我明明在群里发了，
+    候选里没有、日志里也没有」，无从排查（2026-11-29）。现在每种丢弃都有名字。
+    """
+    sc_bus.drop(scope or group_name, reason)
+    if every:
+        k = (group_name, reason)
+        now = time.time()
+        if now - _DROP_LOG_TS.get(k, 0.0) < every:
+            return
+        _DROP_LOG_TS[k] = now
+    log(f"[skip] {group_name} {detail or reason}")
+
+
+def _event_known(evt) -> bool:
+    mid = evt.get("message_id")
+    if mid is None:
+        return False
+    with _seen_lock:
+        if mid in _seen_event_ids:
+            # 同一个 message_id 又来一遍：可能是协议端重发（正常去重），
+            # 也可能是我们认错了 id（把两条不同的消息当成一条）。
+            # 以前这里静默 return，用户只能看到「没处理、也没日志」。
+            _drop_note("事件去重", "同一条消息收到两次",
+                       f"同一条消息收到两次（message_id={mid}，群 {evt.get('group_id')}，"
+                       f"发送者 {evt.get('user_id')}），已跳过",
+                       every=180)
+            return True
+        _seen_event_ids[mid] = time.time()
+        if len(_seen_event_ids) > 5000:
+            cutoff = time.time() - 3600
+            for k in [k for k, v in _seen_event_ids.items() if v < cutoff]:
+                _seen_event_ids.pop(k, None)
+    return False
+
+
+def scorer_worker(name: str) -> None:
+    while not _STOP.is_set():
+        try:
+            evt = SCORE_QUEUE.get(timeout=1.0)
+        except queue.Empty:
+            continue
+        try:
+            # 急停：队列里的任务不丢也不判，等 /恢复 再接着跑
+            while _PAUSED.is_set() and not _STOP.is_set():
+                time.sleep(0.5)
+            if _STOP.is_set():
+                break
+            process_source_event(evt)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[worker-{name}] 处理失败: {exc}")
+        finally:
+            SCORE_QUEUE.task_done()
+
+
+def _enqueue(evt: dict) -> None:
+    try:
+        SCORE_QUEUE.put_nowait(evt)
+        if SCORE_QUEUE.qsize() % 10 == 0:
+            log(f"[queue] 待打分 {SCORE_QUEUE.qsize()} 条")
+    except queue.Full:
+        log("[queue] 队列满，丢弃一条（处理速度跟不上）")
+
+
+def _has_media(evt: dict) -> bool:
+    for s in (evt.get("message") or []):
+        if isinstance(s, dict) and s.get("type") in ("image", "mface", "forward"):
+            return True
+    return False
+
+
+# 中转群「引用回复」查来源的节流：同一个卡片 30 秒内只回一次，
+# 免得两个人同时回复刷出两条一样的说明。
+_STAGE_SOURCE_AT: dict = {}
+
+
+def _ids_contain(raw: str, target: int) -> bool:
+    try:
+        return int(target) in [int(x) for x in json.loads(raw or "[]") if str(x).strip()]
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _reply_source(evt: dict, gid: int) -> None:
+    """在**中转群**里「引用回复」某条卡片 → 把这条史的来源再说一遍。
+
+    为什么要这个：中转群里只看到一堆拼好的气泡，隔了半天回来再看，
+    根本想不起「这是从哪个群、谁发的、什么时候」。@ 一条消息要翻回源群，
+    不如让它在原地再说一次。只认「引用回复」：普通聊天一律不管。
+
+    **只在中转群回**（用户 2026-12-13 22:30 拍板）。目标群是给群友看的，
+    在那里引用一张卡却冒出一条机器人说明，等于在群里自言自语；判重还在
+    面板上，用不着群里再报一次。所以：
+      - 中转群的气泡（staging_msg_ids，一条史可能拆成好几个气泡）→ 回；
+      - 目标群的卡（sent_message_id / sent_ids）→ 不回；
+      - 审核群、源群里的引用 → 不回（审核群有自己的指令处理）。
+
+    一条史包含多条消息时（吐槽一段 + 原文一段 + 每张图各一条），
+    staging_msg_ids 里记的是**全部气泡 id**，引用其中任意一条都能命中。
+    """
+    if OB is None:
+        return
+    sg = int(_cfg.get("staging_group") or 0)
+    if not sg or int(gid) != sg:
+        return
+    reply_id = 0
+    for seg in (evt.get("message") or []):
+        if isinstance(seg, dict) and seg.get("type") == "reply":
+            try:
+                reply_id = int((seg.get("data") or {}).get("id") or 0)
+            except (TypeError, ValueError):
+                reply_id = 0
+            break
+    if not reply_id:
+        return
+    now = time.time()
+    if now - float(_STAGE_SOURCE_AT.get(reply_id) or 0) < 30:
+        return
+    try:
+        with db() as conn:
+            # staging_msg_ids 是「这条史在中转群里的全部气泡」——吐槽、原文、每张图各一条。
+            # 引用任意一个气泡都要能查到，所以按子串先粗筛，再由 _ids_contain 精确校验。
+            # LIMIT 放到 30：子串会误配（引用 1234 也能匹配到 12345），真正的行不能被
+            # 误配的行挤出去。sent_* 留着兜「中转群同时就是目标群」的配置。
+            rows = conn.execute(
+                "SELECT p.id, p.category, p.score, p.status, p.source_group, p.published_at,"
+                " p.reason AS reason,"
+                " p.staging_msg_ids, p.sent_message_id, p.sent_ids,"
+                " r.sender_name, r.created_at AS raw_at, r.source_msg_id "
+                "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                "WHERE p.staging_msg_ids LIKE ? OR p.sent_message_id=? OR p.sent_ids LIKE ? "
+                "ORDER BY p.id DESC LIMIT 30",
+                (f"%{reply_id}%", reply_id, f"%{reply_id}%")).fetchall()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[source] 查来源失败（不影响搬运）：{exc}")
+        return
+    hit = None
+    for r in rows:
+        if (int(r["sent_message_id"] or 0) == reply_id
+                or _ids_contain(r["staging_msg_ids"], reply_id)
+                or _ids_contain(r["sent_ids"], reply_id)):
+            hit = r
+            break
+    if not hit:
+        return      # 不是我们的卡片（群友闲聊引用），不回
+    _STAGE_SOURCE_AT[reply_id] = now
+    src = int(hit["source_group"] or 0)
+    gname = OB.get_group_name(src) if src else "未知群"
+    tip = {"staged": "在中转群，等你发到目标群",
+           "published": f"已投放（{str(hit['published_at'] or '')[:16]}）",
+           "pending": "待放行",
+           "deferred": "等谷时再判",
+           "quarantined": "在隔离区（没进任何群）",
+           "blocked": "已拦截（不会发出去）"}.get(str(hit["status"] or ""),
+                                                str(hit["status"] or "未知"))
+    lines = [f"【来源】#{int(hit['id'])} · {hit['category'] or '未分类'} · "
+             f"{float(hit['score'] or 0):g} 分",
+             f"群：{gname}（{src}）",
+             f"发的：{(hit['sender_name'] or '').strip() or '（没记到昵称）'}",
+             f"时间：{str(hit['raw_at'] or '')[:16]}"
+             + (f"　原消息 #{hit['source_msg_id']}" if hit["source_msg_id"] else ""),
+             f"现在：{tip}"]
+    # 2026-12-17 第 3 条：引用回复也要带上这条的分析理由（候选队列里显示的那种）
+    _why = str(hit["reason"] or "").strip()
+    if _why:
+        lines.append(f"理由：{_why[:220]}")
+    try:
+        OB.call("send_group_msg", {"group_id": int(gid),
+                                   "message": [{"type": "text",
+                                                "data": {"text": "\n".join(lines)[:900]}}]},
+                timeout=20)
+        log(f"[source] 引用回复 #{hit['id']} → 已回来源（{gname}）")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[source] 回来源失败: {exc}")
+
+
+def _sender_ignored(sender) -> bool:
+    """这个 QQ 号在不在「不发的人（QQ 号黑名单）」里。
+
+    配置坏值一律当「没填」：绝不因为黑名单里混进一个空串或非数字，
+    就把整条采集链拦死。0 也永远不算（协议端偶尔给 user_id=0）。
+    """
+    try:
+        sid = int(sender or 0)
+    except (TypeError, ValueError):
+        return False
+    if not sid:
+        return False
+    for x in (_cfg.get("ignore_senders") or []):
+        try:
+            if int(x) == sid:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def handle_event(evt: dict) -> None:
+    """WS 线程入口：只做零成本的过滤，然后入队。"""
+    if evt.get("post_type") != "message":
+        return
+    mtype = evt.get("message_type")
+    group = int(evt.get("group_id") or 0)
+    sender = int(evt.get("user_id") or 0)
+    if sender == int(evt.get("self_id") or 0):
+        return
+    # QQ 控制台（/help 分级目录 / 查找 / 改参数）：只在管理员私聊与中转群生效。
+    # 放在黑名单和各类「不采集」之前，否则中转群消息会被提前 return 吃掉。
+    try:
+        _c_uid = int(_cfg.get("admin_qq") or 0) or int(_cfg.get("review_admin") or 0)
+        _c_scope = ""
+        if mtype == "private" and sender and sender == _c_uid:
+            _c_scope = "full"
+        elif mtype == "group" and group:
+            if group == int(_cfg.get("staging_group") or 0):
+                _c_scope = "full"
+            elif _c_uid and sender == _c_uid:
+                # 源群/目标群：只放行不暴露配置的指令（/状态 /help /急停 /恢复 /重启），仅管理员。
+                # 注意 targets 是 [{"kind":"group","id":123}, …]，source_groups 可能是 int 也可能是
+                # 同样的 dict；以前直接 int(x) 对 dict 抛 TypeError → 整块被 except 吃掉 →
+                # lite 永远不生效，源群/目标群里 /help 就没反应（2026-12-19 第 4 条）。
+                _grp_sets = set()
+                for _key in ("source_groups", "targets"):
+                    for _x in (_cfg.get(_key) or []):
+                        try:
+                            if isinstance(_x, dict):
+                                _v = int(_x.get("id") or 0)
+                            else:
+                                _v = int(_x)
+                        except (TypeError, ValueError):
+                            continue
+                        if _v:
+                            _grp_sets.add(_v)
+                if group in _grp_sets:
+                    _c_scope = "lite"
+        if _c_scope:
+            import sc_console
+            sc_console.bind_engine(sys.modules[__name__])
+            if sc_console.handle(evt, _cfg, OB, apply_config, scope=_c_scope):
+                return
+    except Exception as exc:  # noqa: BLE001
+        log(f"[console] 控制台处理失败: {exc}")
+    # 急停（/急停）：业务全停，但 WS 还挂着（控制台在上面已经处理过，/恢复 /重启 仍可用）。
+    # 这段时间源群的消息不采集——协议端在线，/恢复 或 /重启 后靠启动补采把缺口翻回来。
+    if _PAUSED.is_set():
+        return
+    # 黑名单：源群里这个人发的东西一律不进流程——不下载图、不跑 OCR、不进连发合并、
+    # 不判分，连他引用我们的卡也不回。放在引用回复之前才算真的「无视」。
+    # 只认源群：审核群/目标群的指令和反馈照旧，那是你自己的操作台。
+    if (mtype == "group" and group in (_cfg.get("source_groups") or [])
+            and _sender_ignored(sender)):
+        _drop_note(str(group), "发送者在黑名单",
+                   f"发送者 {sender} 在黑名单，整条跳过（不下载、不 OCR、不判分）",
+                   every=3600)
+        return
+    # 中转群里引用我们发的卡 → 回一条来源。只在**中转群**接这件事（用户 2026-12-13
+    # 22:30）：目标群是给群友看的，引用一张卡却冒出一条机器人说明，等于在群里自言自语。
+    # 一条史可能拆成好几个气泡（吐槽/原文/每张图），staging_msg_ids 全记了，
+    # 引用其中任意一条都能命中。
+    _segs = evt.get("message") or []
+    _sg = int(_cfg.get("staging_group") or 0)
+    if (mtype == "group" and _sg and group == _sg
+            and any(isinstance(s, dict) and s.get("type") == "reply" for s in _segs)):
+        _txt0 = seg_text(_segs)
+        # 「/好活」「/烂活」本身带引用，那是反馈，别回两条
+        if "/好活" not in _txt0 and "/烂活" not in _txt0:
+            _reply_source(evt, group)
+    if mtype == "group" and group and group == int(_cfg.get("staging_group") or 0):
+        # 中转群只用来发，不采集。唯一例外：上面那条引用回复。
+        return
+    # 审核群：这里是手机上的复核台，只认指令（引用推送回 /发、/丢…），不采集内容。
+    _rvg = int(_cfg.get("review_group") or 0)
+    if mtype == "group" and _rvg and group == _rvg:
+        handle_review_cmd(evt)
+        return
+    if mtype == "group" and group in (_cfg.get("target_groups") or []):
+        # 目标群里别人发的也实时收一份去重指纹（文本 hash + 图片 dHash，不落原图），
+        # 不然「别人两分钟前刚发过」要等下一轮重扫（默认 10 分钟）才知道。
+        _index_target_msg(evt, group)
+        handle_feedback(evt)
+        _cc_txt = seg_text(evt.get("message") or [])
+        if "/好活" in _cc_txt or "/烂活" in _cc_txt:
+            return                                  # 反馈指令本身不采集
+        # 能不能采集只看群号清单，不看任何开关：
+        #   · 群里没填进 source_groups、只在 targets 里 → 只当投放地，不采集；
+        #   · 同一个群同时填在 source_groups 和 targets 里（源群兼目标群）→ 才构成
+        #     「交叉采集与投放」：按源群照常判，投放时按目标去重，不会回发到本群。
+        if group not in (_cfg.get("source_groups") or []):
+            return
+    if mtype == "private" and int(evt.get("user_id") or 0) in (_cfg.get("target_privates") or []):
+        handle_feedback(evt)
+        return
+    _src_ok = group in (_cfg.get("source_groups") or [])
+    if mtype != "group" or not _src_ok:
+        return
+    # recv：源群里实际收到的条数。跟 seen（进到判分流程的）一比，
+    # 差额就是「在门口就被丢掉的」——用户问「是不是漏了」时先看这两个数。
+    sc_bus.bump("recv")
+    if _event_known(evt):
+        return
+
+    # 连发聚合（第 3 条）：**必须有图片消息才触发**开窗。
+    # 触发之后，同一窗口内同一个人发的相关文字讨论（「哎」「感觉一坨」这类
+    # 短句）要并进这一包，跟图一起判、一起发，不丢也不各自直判——
+    # 它们本来就是这段「史」的一部分，单拎出来打必然低分被扔。
+    # 纯文字自己不能开窗：没有图片窗口时当场放行，逐条判。
+    # 别人的话只记进活跃 buffer 的 context 喂裁判，永不发布。
+    # 2026-12-19 第 1 条：纯表情包/动画表情消息不参与连发聚合（skip 直通，由单条流程处理）。
+    for out in AGG.feed(evt, skip=_agg_sticker_only(evt)):
+        _enqueue(out)
+
+
+def agg_loop() -> None:
+    """聚合器的心跳：1 秒一次，比调度器的 3 秒 tick 细，才守得住 burst 的 8 秒窗口。"""
+    while not _STOP.is_set():
+        if _PAUSED.is_set():
+            # 急停：不 tick（不结清窗口、不落库成事件），缓冲原样留着
+            if _STOP.wait(1.0):
+                break
+            continue
+        try:
+            for evt in AGG.tick():
+                _enqueue(evt)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[agg] tick 失败：{exc}")
+        if _STOP.wait(1.0):
+            break
+
+
+def recent_texts(limit: int = 60) -> list:
+    """最近 N 条正文，用来算「新鲜度」——跟别人撞车的降分。"""
+    try:
+        with db() as conn:
+            rows = conn.execute("SELECT content_text FROM raw_messages ORDER BY id DESC LIMIT ?",
+                                (limit,)).fetchall()
+        return [r["content_text"] or "" for r in rows]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _empty_recon() -> dict:
+    return {"ok": False, "text": "", "keywords": [], "chars": 0, "quality": 0.0,
+            "engine": "", "ms": 0, "hash": "", "images": 0, "details": []}
+
+
+def _share_brief(local: dict) -> str:
+    return (f"分享{local.get('share', 0):.1f}"
+            f"(新{local.get('freshness', 0):.1f}/增{local.get('info', 0):.1f}/乐{local.get('delight', 0):.1f})")
+
+
+def _local_fail_why(local: dict, has_images: bool, brief: bool = False) -> str:
+    """本地这一票为什么没成——按真实原因说，别一律写成「离线」。
+
+    「本地模型离线」这句话以前是无条件写死的：只要分是启发式给的就这么写。
+    可实际上「没装」「没启动」「超时」「模型只吐了思考过程」是四件不同的事，
+    排查方向完全不同。用户看到「明明载入了、试聊还成功，怎么离线」，
+    问的其实是这句假话。
+    """
+    engine = str((local or {}).get("engine") or "")
+    fail = str((local or {}).get("fail") or "")
+    if not engine.startswith("heuristic"):
+        return ""
+    # 兼容老记录：2026-12 之前写的是「本地模型离线 / 已从搬屎卸载」，
+    # 库里存着的旧候选还要能正确解释，不能因为改了文案就全变成「没答上来」。
+    if "已从搬屎卸载" in engine or "视觉语言模型已卸载" in engine:
+        what = "本地视觉语言模型（VLM）已被手动卸载（点「载入」或重启才重新接）"
+    elif "本地模型离线" in engine or "视觉语言模型未连接" in engine:
+        what = "本地视觉语言模型（VLM）没在运行" + (f"（{fail[:40]}）" if fail else "")
+    elif "只输出了思考过程" in fail:
+        what = "本地裁判把输出全用在思考上，JSON 被截断"
+    elif "ReadTimeout" in engine or "Timeout" in engine or "timed out" in fail:
+        ms = float((local or {}).get("ms") or 0)
+        what = f"本地裁判 {ms / 1000:.0f} 秒没答完（超时）" if ms else "本地裁判超时"
+    elif "ConnectionError" in engine or "Max retries" in engine:
+        what = "本地服务连不上"
+    elif "没返回 JSON" in fail or "无法解析" in fail:
+        what = "本地裁判没给出能解析的 JSON"
+    elif fail:
+        what = f"本地裁判报错：{fail[:40]}"
+    else:
+        what = "本地裁判没答上来"
+    if brief:
+        return what
+    return what + ("，规则看不见画面 → 改送云端看图定分类" if has_images else "，改用规则粗估")
+
+
+def _route_why(route: dict, local: dict, score: float) -> str:
+    """一句话说清「这条为什么走了这条路」，落进 extra 给面板和日志用。
+
+    面板上那个「云端定稿」标签本身不解释任何东西：本地明明在跑、为什么还上云？
+    三种答案长得一模一样——本地判了 5.0 分踩着谷时门槛、本地模型压根没答上来、
+    峰时太贵先用本地结论。以前只有写到日志里的半句，翻不到就只能来问。
+    这里把「本地说了几分」「本地是谁判的」和「路由怎么算的」并成一句。
+    """
+    why = str(route.get("reason") or "")
+    try:
+        lscore = float(local.get("share") or 0)
+    except (TypeError, ValueError):
+        lscore = 0.0
+    rough = str(local.get("engine") or "").startswith("heuristic")
+    # 「规则初筛」四个字太含糊：用户看不出是「本地 VLM 没开」还是「本地图片分类也没跑」。
+    # 面板上默认只知道「本地模型离线」，而图片分类模型明明可能在判图。这里把主体点出来。
+    lead = (f"规则初筛（本地 VLM 未连） {lscore:.1f} 分" if rough
+            else f"本地裁判（VLM） {lscore:.1f} 分")
+    if "本地图片分类" in why:
+        # 分数是规则给的，但分类是图片分类给的——不说这一句，卡片上会像
+        # 「规则瞎猜了一个分类」，用户就不敢信那 7 分。
+        lead = lead.replace(" 分", " 分（分类来自本地图片分类）", 1)
+    if route.get("route") == "api":
+        lead += f" → 云端定稿 {score:g} 分"
+    return f"{lead}｜{why}" if why else lead
+
+
+def _kw_text(keywords: list, n: int = 4) -> str:
+    """日志里的「#标签」串。受 keywords.in_log 控制，关掉就返回空串。"""
+    if not sc_ocr.kw_opts(_cfg)["in_log"]:
+        return ""
+    tags = [f"#{k}" for k in (keywords or [])[:n] if k]
+    return " ".join(tags)
+
+
+def _kw_list(keywords: list) -> list:
+    """发给面板的关键词。keywords.in_panel 关掉就发空，前端不用再自己判断。"""
+    return list(keywords or []) if sc_ocr.kw_opts(_cfg)["in_panel"] else []
+
+
+def _extra_brief(recon: dict, keywords: list, vl: dict, agg: dict | None = None,
+                 ss: dict | None = None) -> str:
+    """云端提示词里的「侦察兵战报」。keywords.to_cloud 关掉时只去掉关键词那行，OCR 原文照留。"""
+    bits = []
+    if agg and agg.get("parts", 0) > 1:
+        # 聚合后的内容不能只报「一条」：模型得知道这是同一个人在短时间内发的几条，
+        # 否则它会把配文和图分开理解，判成两条各自的残缺内容。
+        bits.append("来源形态：" + sc_aggregate.agg_brief(agg)
+                    + "，同一人在短时间内发出。先判这几条是不是同一件事："
+                      "是就作为一条完整内容判，不是就各判各的")
+        # 关联性：同一个人连发 ≠ 同一件事。实测一包「精致 coser + 抽象真人特写」
+        # 两张毫不相干的图，模型硬编了「强烈反差」当卖点，8 分发了出去。
+        # agg["images"] / agg["texts"] 是**数量**（sc_aggregate._flush 里 int(n_img)），
+        # 不是列表——这里按数量取，按列表取会直接 TypeError。
+        _n_img = int(agg.get("images") or 0)
+        _has_text = int(agg.get("texts") or 0) > 0
+        if _n_img >= 2:
+            # 长短两版合并成一句：具体「怎么判成套」写在系统提示词里，
+            # 这里只说这一包的形态，免得同一套口径每次上云讲两遍。
+            bits.append(
+                f"这一包是同一人短时间内发的 {_n_img} 张图"
+                + ("（带配文）：按上面的成套判据先判成不成套——看配文关系词，"
+                   "也看画面是否对应、对比、递进、互补；成套整套判，"
+                   "不成套按最值得发的一张判，别硬编反差。" if _has_text else
+                   "（没有配文）：按画面判成不成套——同一组连拍、同一场景、同一段对话就是一套；"
+                   "不成套只按最值得发的一张判，别把「几张图凑一起」当反差。"))
+    if agg and agg.get("same_series"):
+        bits.append("这一串是本地判定的同条/同种/同类史：整串按一个整体判一次，"
+                    "结论与分数整串共用，不要因为「条数多」加分或减分。")
+    if agg and agg.get("split"):
+        sp = agg["split"]
+        # 九宫格拆组时，模型很容易把「这不是全部图」当成「内容不完整」而压低分。
+        # 明确告诉它：只看这一组的图，按这组自身是否成立来判。
+        bits.append(f"这一条只是同一次连发里的第 {sp.get('of')}/{sp.get('total')} 组："
+                    "请只按本组这几张图判断是否成立，不要因为「图不全」降低分数")
+    if ss and ss.get("hit"):
+        # 剧照字幕只在「判不准」时才追加判据：pass 的已经够清楚，多写一段只是白花字。
+        # 以前这里是二元判断——没梗一票否决压到 2.5 分，把金句和过场一起砍了。
+        if ss.get("hint"):
+            bits.append("这是影视截图的字幕。" + ss["hint"])
+        else:
+            bits.append(f"这是影视截图的字幕（本地判为 {ss.get('share_level') or '—'}）。")
+    if recon.get("text"):
+        bits.append("图内文字：" + recon["text"][:400])
+    if vl.get("ok") and vl.get("text"):
+        bits.append("画面描述：" + vl["text"][:300])
+    if keywords and sc_ocr.kw_opts(_cfg)["to_cloud"]:
+        bits.append("关键词：" + "、".join(keywords[:8]))
+    ctx = sc_aggregate.context_text(agg or {}, _cfg)
+    if ctx:
+        # 只作参考：别人的话不是内容的一部分，不能跟着一起搬
+        bits.append("同一时段的旁人对白（仅背景参考，不要当成内容本身）：\n" + ctx)
+    return "\n".join(bits)
+
+
+def _evidence(agg: dict | None, ss: dict | None, tflag: dict | None,
+              local: dict | None = None, route_why: str = "",
+              punch: dict | None = None, fact: dict | None = None,
+              vt_no_review: str = "") -> dict:
+    """判分旁证：落库给面板看「这个分数是怎么来的」。
+
+    不做这些就不能解释「为什么这条 5 分」——是连发凑成套加了分，
+    还是影视截图被压了分，还是纯文字判不准只走了本地。
+    """
+    d: dict = {}
+    # 本地裁判这一票的证据。以前 engine 列被最终引擎（cloud）覆盖，面板上
+    # 只看得到「云端定稿」，看不出**本地到底判了几分、用的是模型还是粗估**，
+    # 于是每次都要人回来问「不是载入了吗怎么还上云」。两件事要分开记：
+    # 落库的 engine 说的是这一条最后是谁定的稿，这里的 local 说的是上云之前本地说了什么。
+    if local:
+        d["local"] = {"share": local.get("share"), "score": local.get("score"),
+                      "kind": local.get("score_kind"), "engine": local.get("engine") or "",
+                      "ms": local.get("ms") or 0, "category": local.get("category") or "",
+                      "fail": local.get("fail") or ""}
+    if route_why:
+        d["route_why"] = str(route_why)[:160]
+    if vt_no_review:
+        # 图片分类模型判「趣图/短篇单图/思维视野」本该交云端复核，没配 key 就退回本地分。
+        # 这行只是提醒，不动分数：面板得能区分「本地判它不好笑」和「根本没人复核」。
+        d["vt_no_review"] = str(vt_no_review)[:200]
+    if agg and (agg.get("parts", 0) > 1 or agg.get("split")):
+        d["agg"] = {"parts": agg.get("parts"), "images": agg.get("images"),
+                    "texts": agg.get("texts"), "has_text": agg.get("has_text"),
+                    "span": agg.get("span"), "why": agg.get("why")}
+        # 图太多被拆成几组时，告诉面板「这是第几组」，否则人看不出为什么同一次连发
+        # 会冒出三条候选、每条只带几张图。
+        if agg.get("split"):
+            d["agg"]["split"] = agg.get("split")
+    if ss and ss.get("hit"):
+        d["screenshot"] = {"hit": True, "score": ss.get("score"), "action": ss.get("action"),
+                           "hits": ss.get("hits") or [], "why": ss.get("why") or "",
+                           # 分享性判得出来的点数与命中类别；以前存的是一句「有无爆点」
+                           "share": ss.get("share"), "share_level": ss.get("share_level"),
+                           "share_cats": [c[1:] for c in (ss.get("share_cats") or [])]}
+    if tflag:
+        d["text_only"] = {"kind": tflag.get("kind"), "score": tflag.get("score")}
+    if punch:
+        # 笑点：quote=模型抄的那句，ok=原文里真找到了（找不到就是编的），
+        # type=梗型枚举。只给面板和日志看，不参与任何判定。
+        d["punch"] = {"quote": punch.get("quote") or "", "type": punch.get("type") or "",
+                      "why": punch.get("why") or "", "ok": bool(punch.get("ok"))}
+        if punch.get("source"):
+            d["punch"]["source"] = punch.get("source")
+    if fact:
+        # 查真假：只落在旁证里，不进分类、不进分数。审核群看到「存疑」会自己去看，
+        # 看到「假」也知道该拿什么反驳——这比一个孤零零的分数有用。
+        d["fact"] = {"verdict": fact.get("verdict") or "",
+                     "basis": fact.get("basis") or "",
+                     "source": fact.get("source") or ""}
+    return d
+
+
+def _sharpness_of(paths: list) -> float | None:
+    """画面清晰度 0~1（越大越清楚）。0 token：灰度图的拉普拉斯响应方差。
+
+    判「糊」不需要原分辨率，缩到 480 宽足够；取前 3 张里最清楚的一张
+    （一包里有一张清楚的，这条就不算糊图）。
+    依赖缺失或读图失败返回 None，调用方当作「没测」处理，绝不因此压分。
+    """
+    try:
+        import numpy as np
+        from PIL import Image
+    except Exception:  # noqa: BLE001
+        return None
+    best = None
+    for p in (paths or [])[:3]:
+        try:
+            with Image.open(p) as im:
+                im = im.convert("L")
+                w, h = im.size
+                if w > 480:
+                    im = im.resize((480, max(1, int(h * 480 / w))))
+                a = np.asarray(im, dtype=np.float32)
+            if a.shape[0] < 3 or a.shape[1] < 3:
+                continue
+            lap = (a[:-2, 1:-1] + a[2:, 1:-1] + a[1:-1, :-2] + a[1:-1, 2:]
+                   - 4.0 * a[1:-1, 1:-1])
+            var = float(lap.var())
+            # 经验映射：方差 < 15 基本是糊的（大片纯色/失焦），> 400 很锐利。
+            n = min(1.0, max(0.0, (var - 15.0) / 385.0))
+            best = n if best is None else max(best, n)
+        except Exception:  # noqa: BLE001
+            continue
+    return best
+
+
+def _cloud_images(images: list, recon: dict, local_vl_ok: bool, has_body: bool,
+                  agg: dict | None = None, force: bool = False,
+                  known: bool = False) -> list:
+    """视觉策略：默认不传图，只有本地两层都看不懂时才让云端看一眼。
+
+    聚合后放宽一档：一梭子里有 4 张图的，只给云端看 1 张会漏掉另一半信息，
+    但也没必要全给——2 张代表图是「够判断」和「不多花钱」的折中。
+
+    force=True 表示「这一次必须看图」：本地模型离线时，启发式只有配文可读，
+    分类全靠猜；省下这张图的 token，换来的是整条内容被归错类、判死。
+    known=True 表示这张图以前判过、分类已知：这时候连 force 都不用管，
+    图不用再看，把历史分类写进战报即可。
+    """
+    if not images or known:
+        return []
+    policy = str((_cfg.get("vision") or {}).get("policy", "auto"))
+    cap = max(0, int((_cfg.get("vision") or {}).get("max_images", 1) or 0))
+    if agg and agg.get("parts", 0) >= 2:
+        # 连发聚合后默认「全看」：一梭子里哪几张是同一个看点，只看 1~2 张代表图
+        # 根本判不出来——实测一包两张毫不相干的图，模型硬编出「精致 coser 与
+        # 抽象真人的强烈反差」当卖点，8 分发了出去。
+        # 前面的 auto 前置判断（本地 OCR / 本地视觉已看懂、正文够长）照旧生效，
+        # 那一层才是省钱的闸门；这里不再按张数截。
+        cap = max(cap, len(images))
+    if policy == "never" or cap == 0:
+        return []
+    if policy == "always" or force:
+        # 经典模式：一律让云端看图，上限走 llm_max_images。
+        # vision.max_images 是 auto 模式的保守值（默认 1），拿它当 always 的上限，
+        # 等于把「整条图都给云端」写成了「只看一张」——这个字段以前根本没人读。
+        # force 是「本地瞎猜救回来」的那一档：只传 max_images 张，够定分类就行。
+        if policy == "always":
+            cap = max(cap, int(_cfg.get("llm_max_images", 3) or 3))
+        return images[:cap]
+    # auto：本地 OCR 成功 → 不传；本地视觉成功 → 不传；正文够长 → 不传
+    # 「OCR 成功」要按字数算：只读到「THE END」「+86」这种水印/控件文字，
+    # 说明图里没有可用信息，这时候不传图等于让云端对着一张白纸判分类。
+    ocr_len = len(str(recon.get("text") or "").strip())
+    if recon.get("ok") and ocr_len >= 12:
+        return []
+    if local_vl_ok:
+        return []
+    if has_body and ocr_len > 40:
+        return []
+    return images[:cap]
+
+
+def _keep_sel(raw, n: int) -> list | None:
+    """把模型给的 keep 解析成 0-based 下标；None = 不分图（没给 / 全留 / 看不懂）。
+
+    模型写什么的都有：数组 [1,3]、字符串 "1,3"、"图1和图3"、"全部"。
+    只有能明确读懂「少留几张」时才返回列表——看不懂就当它没说。
+    宁可整包发出去，也不能因为一句解析失败把图删光。
+    """
+    if n < 2 or raw is None:
+        return None
+    if isinstance(raw, str):
+        t = raw.strip()
+        if not t:
+            return None
+        if any(k in t for k in ("全部", "全留", "都留", "all", "All", "ALL")):
+            return None
+        parts = re.findall(r"\d+", t)
+    elif isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
+        parts = []
+        for x in raw:
+            parts.extend(re.findall(r"\d+", str(x)))
+    elif isinstance(raw, int):
+        parts = [str(raw)]
+    else:
+        return None
+    idx: list = []
+    for p in parts:
+        try:
+            i = int(p) - 1
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i < n and i not in idx:
+            idx.append(i)
+    if not idx or len(idx) >= n:
+        return None
+    return idx
+
+
+def _set_hint(text: str) -> str:
+    """配文里的「关系词」保险丝：云端说要拆，但配文明确是成套 → 不拆。
+
+    主判据是云端看图判成套（画面是否对应/对比/递进/互补），不是这张词表。
+    这里只兜一类明确写出来的关系词：配文说「情侣/配对/同款/前后对比/第X张」……
+    云端只按单张看，很容易把铺垫判成凑数（2026-12-13 #554：情侣头像只剩特朗普）。
+
+    **「头像」不算关系词**：换个头像、求头像、头像截图都不是成套，写进来只会
+    把不相干的几张硬绑在一起。宁可漏保一次，也别乱保。
+    """
+    t = (text or "")[:200]
+    for w in ("情侣", "配对", "一对", "同款", "配套", "前后对比", "一组",
+              "连拍", "系列", "分镜"):
+        if w in t:
+            return w
+    m = re.search(r"第[一二三四五六七八九十\d]{1,3}张", t)
+    return m.group(0) if m else ""
+
+
+def _apply_keep_images(images: list, seen: list, keep_idx, *, group_name: str = "",
+                       raw_id: int | None = None, agg: dict | None = None,
+                       text: str = "") -> list:
+    """按云端的 keep 裁掉这条里「不值得转」的图。
+
+    只裁这次真给云端看过的（seen）：没上传的图模型没见过，
+    不能因为没出现在 keep 里就被当成「不该留」。
+    裁完一张不剩时反过来不裁——那是「这条压根没图值得发」，
+    该由分数说话，而不是让投放端拿到一条只剩文字的残骸。
+    """
+    if keep_idx is None or len(seen) < 2:
+        return images
+    set_word = _set_hint(text)
+    if set_word:
+        # 保险丝，不是主判据：云端看图判「成套」才是主判据，这里只兜
+        # 「配文白纸黑字写着关系（情侣/配对/第X张）却还是被拆」这一种错。
+        # 只影响「这条带几张图」，不会把别的消息的图并进来——图本来就同一条。
+        log(f"[keep] {group_name} 配文有明确关系词（「{set_word}」）→ 不拆，"
+            f"{len(images)} 张全留（云端原本点名留 "
+            f"{len([i for i in (keep_idx or []) if 0 <= i < len(seen)])} 张）")
+        return images
+    keep_paths = [seen[i] for i in keep_idx if 0 <= i < len(seen)]
+    if not keep_paths:
+        return images
+    drop = {p for p in seen if p not in set(keep_paths)}
+    new = [p for p in images if p not in drop]
+    if not new or len(new) == len(images):
+        return images
+    log(f"[keep] {group_name} 云端看过 {len(seen)} 张，留 {len(keep_paths)} 张，"
+        f"本条 {len(images)} → {len(new)} 张｜摘掉："
+        + "、".join(os.path.basename(p) for p in drop)
+        + "（原图仍在 data/images，只是这条不再带它）")
+    if raw_id:
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET image_path=?, image_paths=? WHERE id=?",
+                         (new[0] if new else "", json.dumps(new, ensure_ascii=False), raw_id))
+    if agg is not None:
+        agg["images"] = len(new)
+    return new
+
+
+def _pick_category(hint: str, fallback: str = "见闻") -> str:
+    cats = _cfg.get("categories") or {}
+    for name in (hint, fallback, "搞笑", "离谱", "见闻"):
+        name = sc_config.canonical_cat(name) if name else ""
+        if name and name in cats:
+            return name
+    return sc_config.canonical_cat(hint) or fallback
+
+
+def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
+                    text: str, hits: list, codes=None, code_words=None,
+                    status: str = "blocked", note: str = "", story_key: str = "") -> int:
+    """敏感词/窄硬规则命中：留一条脱敏记录，标 blocked，原文按 privacy 配置决定存不存。
+
+    为什么会走到这里就返回：这一步在下载图片之前，所以命中的内容一张图都不会落地，
+    也不会有 OCR / 模型调用 —— 0 token、0 磁盘、0 转发。
+
+    status="quarantined" 用于「只命中品类词、没有交易动作」：不直接删，留档到隔离区，
+    你点一下还能手动发。拦和隔离的区别不是手松手紧，是「有没有可能是我看漏了」。
+
+    推审核群的规则（2026-12-19 第 14 条）：只有 blocked，或 quarantined 但原文 >= 30 字
+    （带上下文，可能是讨论/新闻）才推；quarantined 的短句只进隔离区，不推审核群。
+    """
+    codes = [str(c) for c in (codes or [])]
+    keep_raw = bool((_cfg.get("privacy") or {}).get("keep_raw_source_text", False))
+    body = anonymize((text or "")[:2000], sender, nickname) if keep_raw else ""
+    msg_hash = hashlib.sha1(("blocked|" + (text or "") + f"|{sender}").encode("utf-8")).hexdigest()
+    with db() as conn:
+        conn.execute("INSERT OR IGNORE INTO seen_messages (msg_hash,created_at) VALUES (?,?)",
+                     (msg_hash, now_str()))
+        cur = conn.execute(
+            "INSERT INTO raw_messages (source_group,message_type,content_text,image_path,image_paths,"
+            "video_urls,forward_nodes,source_msg_id,forward_summary,msg_hash,status,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (group, "text", body or "（原文未保存 · 命中敏感词）", "", "[]", "[]", "[]",
+             None, "", msg_hash, status, now_str()))
+        raw_id = int(cur.lastrowid)
+    if codes:
+        label = sc_safety.code_label(codes[0])
+        # 硬规则命中的词优先写出来：用户需要知道是哪个字踩的线，不然只能来问。
+        _words = [str(w) for w in (code_words or []) if str(w)] or [str(h) for h in hits[:3]]
+        reason = f"因【{label}】被拦" + ("：" + "、".join(_words) if _words else "")
+    else:
+        reason = "敏感词：" + "、".join(str(h) for h in hits[:5])
+    if note:
+        reason = f"{reason}（{note}）"
+    # 硬规则码本身限定了适用类别，取第一个当展示用的 kind
+    kind_guess = ""
+    if codes:
+        kinds = sc_safety.CODES.get(codes[0], ("", "", ""))[1]
+        kind_guess = kinds.split()[0] if kinds else ""
+    cid = save_candidate(raw_id, group, category="敏感", score=0, reason=reason, roast="",
+                         local={}, keywords=[str(h) for h in hits[:5]], ocr_text="",
+                         route=("blocked" if status == "blocked" else "quarantined"),
+                         engine="keyword", status=status, defer_reason=reason,
+                         block_reason=(codes[0] if codes else ""),
+                         sensitive_kind=kind_guess, safety_role=("main" if codes else ""),
+                         story_key=story_key)
+    log(f"[{'blocked' if status == 'blocked' else 'quarantine'}] {group_name} #{cid} {reason} → "
+        + ("已拦截，不发任何群；隔离区能看到这条记录（原文与图按隐私设置未落地）"
+           if status == "blocked" else
+           "已隔离，不发任何群；你在隔离区点一下才能发出去"))
+    # 2026-12-19 第 14 条：不再「命中就推审核群」——那样一句两三个字的短句也会把审核群刷屏。
+    #   · blocked（硬规则 / 红线配动作）：真拦了，推一份让群里知道刚才挡了什么；
+    #   · quarantined（只提到词、没有动作）：短句（< 30 字）只留档进隔离区、不推审核群，
+    #     带上下文的长句（>= 30 字，可能是讨论/新闻/影评）才推，方便人工瞄一眼。
+    _push = (status == "blocked") or (len((text or "").strip()) >= 30)
+    if _push:
+        _title = (("关键词拦截·" + sc_safety.code_label(codes[0])) if codes
+                  else ("敏感词拦截" if status == "blocked" else "敏感词留档"))
+        _rv = _review_text(None, category="敏感", score=0, reason=reason,
+                           group_name=group_name, group=group, nickname=nickname,
+                           title=_title, cid=cid)
+        notify_review(_rv, [], cid=cid)
+    else:
+        log(f"[quarantine] {group_name} #{cid} 短句只留档 → 不推审核群"
+            f"（隔离区能看到；想推可调敏感内容页的说明）")
+    sc_bus.emit("score", {"id": cid, "group_name": group_name, "source_group": group,
+                          "category": "敏感", "score": 0, "share": 0, "keywords": hits[:5],
+                          "reason": reason, "status": status,
+                          "route": ("blocked" if status == "blocked" else "quarantined"),
+                          "engine": "keyword", "block_reason": (codes[0] if codes else ""),
+                          "disposition": ("敏感已拦截" if status == "blocked" else "敏感已隔离"),
+                          "created_at": now_str()})
+    return cid
+
+
+def _score_of(local: dict) -> float:
+    """本地那条链给出的分，保留一位小数。
+
+    以前这里是 int(round(...))，两个坑：
+      · 4.5 被银行家舍入成 4，正好卡在门槛上（floor=4.5）却判不过；
+      · 4.4 存成 4，面板写「差 1.0 分」而实际只差 0.6。
+    分本身是连续的，存的时候没必要先截断——比较和展示都按 float 走。
+    """
+    v = local.get("score")
+    if v is None or v == "":
+        v = local.get("share", 0)
+    try:
+        return round(max(0.0, min(10.0, float(v or 0))), 1)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _funny_delight_cap(local: dict, cfg: dict, group_name: str = "") -> bool:
+    """搞笑只收好笑的：乐分低于线就压到 1.9（当场判死，不送云端）。
+
+    为什么要有这一刀：heuristic 的「增（信息量）」对满屏文字的图天然高——
+    商品页 增 6.8、乐 1.7，_blend 仍给 5.9，再叠「图文成套 +0.8」就过了搞笑线。
+    图片分类模型那条路只贡献了零星几条，这才是误发的大头。
+
+    只在规则初筛（heuristic）给了乐分时生效：模型分支没有 delight 这个分项，
+    不能拿 0 当「不好笑」。放在关键词直通之前，用户点名要的仍然可以覆盖这一刀。
+    """
+    need = float(((cfg.get("funny") or {}).get("min_delight", 2.0)) or 0)
+    if need <= 0:
+        return False
+    # 只对「搞笑」生效，但分类判断交给调用点（这里保持纯规则，方便单测）。
+    if local.get("delight") is None:      # 模型分支：没有这个分项，不判
+        return False
+    try:
+        fd = float(local.get("delight"))
+    except (TypeError, ValueError):
+        return False
+    if fd >= need:
+        return False
+    old = float(local.get("share") or 0)
+    if old <= 1.9:                        # 本来就死了，别重复写日志
+        return False
+    local["share"] = 1.9
+    local["score"] = 1.9
+    if group_name:
+        log(f"[funny] {group_name} 乐分 {fd:.1f} < {need:g} → 分数 {old:.1f} → 1.9"
+            f"（搞笑只收好笑的）")
+    local["comment"] = f"乐分{fd:.1f}·不好笑｜" + (local.get("comment") or "")
+    return True
+
+
+# 图片分类模型在这些栏上判不准：要么实测 top-1 是商品页/票务/币价/直播界面
+# （趣图/短篇_单图/思维视野），要么栏目本身跟「值不值得发」无关（壁纸/女仆/
+# 修女/无色之色/神椿/撩人心弦）。一律不抬分、采纳分类后交云端看一眼。
+# 参数也从面板删了，不再给用户「调低了就直通」的口子。
+VT_CLOUD_ACTIONS = ("pass_funny", "pass_single", "pass_knowledge", "pass_cloud")
+
+
+def _vt_known_local(vt: dict) -> bool:
+    """图片分类模型是不是真的认出了这一栏（内容派 / 其余二次元）。"""
+    return (vt or {}).get("action") in ("pass_content", "figure")
+
+
+def _vt_can_finalize(vt: dict, local: dict) -> bool:
+    """「图片分类认得 + 分数不是猜的」才允许本地定稿。
+
+    分类模型（SigLIP）只回答「像哪一栏」，不回答「好不好笑、值不值得发」；
+    抬分下限早就不保送了，它最多把分抬到 floor_min（出厂 5.0）。
+    本地 VLM 没连时分数是拿配文猜的（score_kind=heuristic），拿它定稿的后果
+    不是「判得严」，是「一包多图共用一个瞎猜分」：2026-12-13 16:44 的 #544，
+    四张互不相干的图 + 一句配文并成一包，图片分类判「二次元图」→ 本地定稿 5.9 分
+    整包判死；同一梭子里单图的几条都走了云端，其中一条拿到 7 分。
+    """
+    if not _vt_known_local(vt):
+        return False
+    # heuristic=规则猜的（本地 VLM 没连），floor=分类下限顶上来的（不是任何人判的）。
+    # 这两种分都只能用来排队，不能决定发不发。
+    return str((local or {}).get("score_kind") or "") not in ("heuristic", "floor")
+
+
+def _all_to_cloud_mode(cfg: dict, local: dict, vt: dict | None = None) -> bool:
+    """本地 VLM 没连时，是否把这一条的判定押到云端。纯逻辑，方便单测。
+
+    以前这里给「图片分类模型认得的两类」开后门：分类（SigLIP）跟 VLM 在不在线无关，
+    押过去是白花一次调用。但**分类可信 ≠ 分数可信**——后门留着，多图包就会拿
+    一套规则瞎猜的分统一定稿（#544 就是这么死的）。
+    猫眼（分类）可以借，秤（分数）不能借：本地没秤，就把秤交给云端。
+    """
+    lm = (cfg or {}).get("local_model") or {}
+    if str(lm.get("decide") or "local") != "local":
+        return False
+    if not str((local or {}).get("engine") or "").startswith("heuristic"):
+        return False
+    if not sc_vlmapi.primary(cfg):
+        return False
+    if sc_pricing.cloud_policy(cfg) != "offpeak_only":
+        return False
+    return True
+
+
+def _vt_cloud_promote(route: dict, vt_cloud: bool, kw_hit: bool, cfg: dict) -> dict:
+    """图片分类模型判「本地判不准的那几栏」→ 交云端看一眼。纯逻辑，方便单测。
+
+    包含：趣图/短篇_单图/思维视野（实测 top-1 是商品页/票务/直播），
+    以及 2026-12-13 补进来的壁纸/女仆/修女/无色之色/神椿/撩人心弦
+    （栏目名本身跟「值不值得发」无关，本地分不可信）。
+
+    两个不动：关键词命中（用户点名要的，9.-5 也让过它，这里不能反过来推翻）、
+    没配 key（退回本地分，至少还能发出去）。
+
+    没配 key 时**不改路由**，只挂一个 _vt_no_key 标记给调用方：
+    这一条本该由云端复核，最后成了本地终审。不标出来，面板上那个 1.9 分
+    会被当成「本地判它不好笑」，而真正的根因是「没人推翻它」。
+    """
+    if not vt_cloud or kw_hit:
+        return route
+    if route.get("route") == "api":
+        return route
+    if not sc_vlmapi.primary(cfg):
+        return dict(route, _vt_no_key=True)
+    return dict(route, route="api",
+                reason="图片分类模型判的这栏本地判不准（趣图/短篇单图/思维视野/壁纸女仆等），交云端看一眼")
+
+
+def _only_offpeak_gate(route: dict, cfg: dict, now=None) -> tuple:
+    """该花云端的条目，在峰时改成「先存着」。返回 (route, 是否改了)。
+
+    这不是省钱的小把戏，是用户定的口径：**只在谷时花云端**。分数只决定发不发，
+    什么时候花钱由时段决定。所以这个闸门不看 share、不看分类、不看置信度——
+    走到这里还挂着 api，就说明「该上云」已经定了，剩下的只是排队。
+
+    例外：当前这家接口不在「峰谷清单」里（智谱那种白嫖额度）就不排队——
+    陪等到夜里不会省一分钱，只会让内容发得更晚。
+    """
+    if route.get("route") != "api":
+        return route, False
+    if not sc_vlmapi.primary(cfg):
+        return route, False
+    if sc_pricing.cloud_timing(cfg, now, sc_vlmapi.provider_key(cfg)) != "defer":
+        return route, False
+    return (dict(route, route="defer",
+                 reason=(route.get("reason") or "") + "｜峰时不花钱，等谷时送云端"), True)
+
+
+def _local_decide_route(route: dict, local: dict, cfg: dict, *, vt_cloud: bool = False,
+                        kw_hit: bool = False, ss: dict | None = None) -> tuple:
+    """「谁来定稿」这一步：返回 (新 route, 要不要强制传图给云端)。
+
+    local（出厂默认）= 本地直接定稿，不送云端；只有它自己报的把握低于
+    unsure_conf 时才改送云端复核。auto = 老逻辑（峰谷门槛说了算），这里不动。
+
+    三个例外不该被这个开关翻掉：
+      · vt_cloud：图片分类模型判「趣图/短篇单图/思维视野」，这三类必须上云（9.-2c 定了）；
+      · kw_hit：关键词命中，用户明确要它，不花 token；
+      · 影视截图按开关不送云端。
+    """
+    lm = cfg.get("local_model") or {}
+    if str(lm.get("decide") or "local") != "local":
+        return route, False
+    # 只处理 api：defer 是「已经定了要上云、只是在等谷时」，本地定稿会把它
+    # 提前按粗分发出去——那正是用户抱怨的「峰时门槛把该等的条目直接判了」。
+    if route.get("route") != "api":
+        return route, False
+    has_key = bool(sc_vlmapi.primary(cfg))
+    if vt_cloud and has_key:
+        return route, False
+    # 本地模型压根没答上来（超时/没启动）时，分是规则猜的，不能拿它定稿——
+    # 这条以前靠 should_escalate_to_cloud 顶着，现在被定稿开关接管了，
+    # 不看这条就会出现「模型离线、却按规则粗分直接发」。
+    if has_key and (local.get("score_kind") in ("heuristic", "floor")
+                    or str(local.get("engine") or "").startswith("heuristic")):
+        return dict(route, route="api",
+                    reason="本地模型没答上来（分是规则猜的），交云端判"), True
+    unsure = float(lm.get("unsure_conf", 0.55) or 0)
+    conf = local.get("conf")
+    if (conf is not None and unsure > 0 and float(conf) < unsure and has_key
+            and not kw_hit and not sc_screen.no_cloud(ss or {}, cfg)):
+        return dict(route, route="api",
+                    reason=f"本地只有 {float(conf):.2f} 的把握（低于 {unsure:.2f}），送云端复核"), True
+    return dict(route, route="local",
+                reason=("本地模型定稿（" + (f"把握 {float(conf):.2f}" if conf is not None
+                                           else "未报把握") + "），不花云端")), False
+
+
+_FLOOR_CAP_WARNED: set = set()
+
+
+def _floor_cap(cfg: dict) -> float:
+    """抬分下限最多能抬到哪里：最低的启用门槛 - 0.5。0 表示没有可抬空间。
+
+    抬分只是「这栏分类可靠，别整条当垃圾扔」，不是判定。抬到门槛就等于保送：
+    2026-12-12 那版 floor=7.0 时，#485/#486 两张糊图就是这么发出去的。
+    留 0.5 的缝，抬完仍然差半口气，发不发还得有人判。
+    """
+    vals = []
+    for v in (cfg.get("categories") or {}).values():
+        if not isinstance(v, dict) or not v.get("enabled"):
+            continue
+        ms = v.get("min_score")
+        if ms is None:
+            continue
+        vals.append(max(float(cfg.get("score_threshold", 5) or 5), float(ms)))
+    return (min(vals) - 0.5) if vals else 0.0
+
+
+def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
+                    group_name: str = "") -> bool:
+    """图片分类模型结论落地：能定的抬分，判不准的交云端。就地改 local，返回「要不要上云」。
+
+    图片分类模型那 23 类是二次元栏目名，「命中」只说明这张图像某一栏，不说明它值得发。
+    所以只有两类真给下限（内容派/百合、其余二次元栏目）：
+    这两栏的判定实测可靠，抬到位就能按本地分走。
+
+    趣图 / 短篇_单图 / 思维视野 不抬分，只采纳分类，然后标 cloud=True 交云端——
+    以前给它们 5.5/6.0 的下限，实测直通的 17 条趣图里能核对正文的 12 条全是
+    商品页/票务/币价/新闻，0 条是笑图。下限只是把错误延后一步，不如直接换个人判。
+    """
+    action = vt.get("action")
+    if action == "pass_content" or action == "figure" or action == "pass_cloud":
+        # 抬分下限（2026-12-13 恢复；出厂 5.0，面板「本地鉴图」页可调）。
+        # 7.0 那版的问题是门槛等于下限：糊成一片的 3D 渲染、动画开播海报
+        # 从「其余二次元图」这个口子直接过线（用户实测两条）。
+        # 5.0 的定位是「分类可靠，别把这整条当垃圾扔掉」——它仍然够不到
+        # 6.0/7.0 的分类门槛，发不发还是由门槛和云端说了算。
+        floor = float((cfg.get("vision_triage") or {}).get("floor_min", 5.0) or 0)
+        cap = _floor_cap(cfg)
+        if floor > 0 and 0 < cap < floor:
+            # 只提醒一次：这段每条图都会走，配置写错时不能每条刷一行日志。
+            if (floor, cap) not in _FLOOR_CAP_WARNED:
+                _FLOOR_CAP_WARNED.add((floor, cap))
+                log(f"[vt] 抬分下限设的是 {floor:g}，会顶到最低门槛（{cap + 0.5:g}）"
+                    f"→ 实际只抬到 {cap:g}，不然抬分就是保送")
+            floor = cap
+        old = float(local.get("share") or 0)
+        lifted = ""
+        if floor > 0 and old < floor:
+            local["share"] = floor
+            local["score"] = floor
+            # 这个分不是任何一方判的，是分类下限顶上来的：标成 floor，
+            # 后面 _vt_can_finalize / _local_decide_route 不许拿它定稿。
+            local["score_kind"] = "floor"
+            lifted = f"本地 {old:.1f} → 抬到下限 {floor:g}"
+            if group_name:
+                log(f"[vt] {group_name} 图片分类模型判「{vt.get('category') or '二次元图'}」"
+                    f"，{lifted}")
+        if vt.get("category"):
+            # 2026-12-16：图库 23 栏只是「像哪一栏」，不是最终分类。本地模型已经判成
+            # 纯美图（二次元美图/三次元美图）时保留它——否则攒批分类永远进不去，
+            # 精心画的插画全被图库按老栏目名硬改回 二次元图、单张就发出去了。
+            _lc = str(local.get("category") or "")
+            if not (_lc in ("二次元美图", "三次元美图") and vt["category"] in ("二次元图", "三次元图")):
+                local["category"] = vt["category"]
+        local["comment"] = ("图片分类模型判「" + (vt.get("category") or "二次元图") + "」"
+                            + ("（" + lifted + "）" if lifted else "")
+                            + "｜" + (local.get("comment") or "")).strip("｜")
+        if action == "pass_cloud":
+            # 这一类只采纳分类：抬分只用于「没配 key 时的兜底」，
+            # 抬上来的分是 floor（不是任何人判的），不能定稿 → 一律交云端复判。
+            vt["cloud"] = True
+            local["comment"] = (local["comment"]
+                                + "｜这一类本地判不准，交云端复判").strip("｜")
+            if group_name:
+                log(f"[vt] {group_name} 图片分类模型判「{vt.get('category') or '二次元图'}」"
+                    f"（{vt.get('why') or ''}）→ 本地判不准，交云端")
+            return True
+        return False
+
+    if action in VT_CLOUD_ACTIONS:
+        vt["cloud"] = True
+        if vt.get("category"):
+            local["category"] = vt["category"]
+        why = {"pass_funny": "趣图", "pass_single": "短篇_单图",
+               "pass_knowledge": "思维视野",
+               "pass_cloud": "撩人心弦/壁纸/女仆/修女/无色之色/神椿"}[action]
+        local["comment"] = (f"图片分类模型判「{why}」但这类判不准，交云端｜"
+                            + (local.get("comment") or "")).strip("｜")
+        if group_name:
+            log(f"[vt] {group_name} 图片分类模型判「{why}」（{vt.get('why') or ''}）"
+                f" → 这类不做本地定论，改送云端")
+        return True
+    return False
+
+
+def save_candidate(raw_id: int, group: int, *, category: str, score: float, reason: str, roast: str,
+                   local: dict, keywords: list, ocr_text: str, route: str, engine: str,
+                   token_saved: int = 0, status: str = "pending", defer_reason: str = "",
+                   sensitive_kind: str = "", safety_role: str = "", fictional: bool = False,
+                   block_reason: str = "", extra: dict | None = None, tags=None,
+                   story_key: str = "") -> int:
+    """落一条候选。
+
+    extra 存「判分时的旁证」——连发了几条、是不是影视截图、纯文字判成什么档。
+    单独一列 JSON 而不是开三个列，是因为这些证据将来还会加，
+    而面板只是拿去看，不需要对它们做 SQL 查询。
+
+    tags 是副标签（这条内容同时具备的其他分类）。它不影响分数，只影响
+    投放名义：主分类够不着门槛时，可以换一个够得着的名义发出去。
+
+    story_key 是「同一条史」的身份证：一条消息被拆成几组（九图拆组）时，
+    这几条候选共享它，投放端据此整组同进同退。
+    """
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO candidate_pool (raw_message_id,category,score,reason,roast,source_group,status,"
+            "created_at,share,freshness,info_gain,delight,keywords,ocr_text,route,engine,token_saved,"
+            "defer_reason,defer_until,sensitive_kind,safety_role,fictional,block_reason,extra,tags,"
+            "story_key) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (raw_id, category, float(score), reason, roast, group, status, now_str(),
+             float(local.get("share") or 0), float(local.get("freshness") or 0),
+             float(local.get("info") or 0), float(local.get("delight") or 0),
+             ",".join(keywords or []), (ocr_text or "")[:2000], route, engine,
+             int(token_saved), defer_reason,
+             (datetime.now() + timedelta(hours=float((_cfg.get("offpeak") or {}).get("defer_max_hours", 12)))
+              ).strftime("%Y-%m-%d %H:%M:%S") if status == "deferred" else "",
+             sensitive_kind or "", safety_role or "", 1 if fictional else 0, block_reason or "",
+             json.dumps(extra, ensure_ascii=False) if extra else "",
+             ",".join(tags or []), story_key or ""))
+        return int(cur.lastrowid)
+
+
+def mode_opts() -> dict:
+    """搬运模式。每次现读，热更新才生效。"""
+    m = _cfg.get("mode") or {}
+    engine = str(m.get("engine") or "搬史模式").strip()
+    if engine not in ("搬史模式", "关键词模式", "兼容模式"):
+        engine = "搬史模式"
+    words = [str(x).strip() for x in (m.get("keywords") or []) if str(x).strip()]
+    # 词表空着时不要把「关键词模式」当成「全丢」——那会让刚切模式的人以为程序坏了。
+    keyword_on = engine in ("关键词模式", "兼容模式") and bool(words)
+    return {
+        "engine": engine,
+        "keywords": words,
+        "score": max(0, min(10, int(m.get("keyword_score", 8) or 8))),
+        "ocr": bool(m.get("keyword_ocr", True)),
+        "skip_other": bool(m.get("keyword_skip_other", True)),
+        "keyword_on": keyword_on,
+        "hybrid": keyword_on and engine == "兼容模式",
+    }
+
+
+def keyword_hits(text: str, opts: dict | None = None) -> list:
+    """命中哪些关键词。一行里用空格分开，表示「这几个词都要出现」。"""
+    opts = opts or mode_opts()
+    hay = str(text or "").lower()
+    if not hay:
+        return []
+    out = []
+    for item in opts.get("keywords") or []:
+        parts = [p for p in str(item).split() if p]
+        if parts and all(p.lower() in hay for p in parts):
+            out.append(item)
+    return out
+
+
+def process_source_event(evt: dict) -> None:
+    if evt.get("post_type") != "message":
+        return
+    mtype = evt.get("message_type")
+    group = int(evt.get("group_id") or 0)
+    sender = int(evt.get("user_id") or 0)
+    if sender == int(evt.get("self_id") or 0):
+        return
+
+    if mtype == "group" and group in (_cfg.get("target_groups") or []):
+        handle_feedback(evt)
+        # 能不能采集只看群号清单：只在 targets 里的群只是投放地，直接跳过（去重指纹
+        # 由 handle_event 实时收）；同时也在 source_groups 里的群（源群兼目标群）才继续判定。
+        _cc_txt = seg_text(evt.get("message") or [])
+        if ("/好活" in _cc_txt or "/烂活" in _cc_txt) or (
+                group not in (_cfg.get("source_groups") or [])):
+            return
+    if mtype == "private" and int(evt.get("user_id") or 0) in (_cfg.get("target_privates") or []):
+        handle_feedback(evt)
+        return
+    _src_ok = group in (_cfg.get("source_groups") or [])
+    if mtype != "group" or not _src_ok:
+        return
+    # 队列/补采兜底：黑名单可能是这条已经进队之后才加的，补采也不经过 handle_event。
+    # 这里再挡一次，保证「不下载、不 OCR、不判分」不是只靠上一层。
+    if _sender_ignored(sender):
+        _drop_note(str(group), "发送者在黑名单",
+                   f"发送者 {sender} 在黑名单，整条跳过（不下载、不 OCR、不判分）",
+                   every=3600)
+        return
+    sc_bus.bump("seen")
+
+    group_name = OB.get_group_name(group) if OB else str(group)
+
+    segments = evt.get("message") or []
+    nickname = (evt.get("sender") or {}).get("card") or (evt.get("sender") or {}).get("nickname") or "未知"
+    _sent_at = _evt_sent_at(evt)
+    text = text_norm(seg_text(segments))
+    image_path, forward_text = "", ""
+    # 模式每轮现读：面板切模式后下一轮就生效，不用重启。
+    mo = mode_opts()
+
+    # ---------------------------------------------------------------- 1. 0 token 前置过滤
+    # 广告：直接丢，不留档。广告本身没有回顾价值，留了只会把候选池搞脏。
+    _ad = sc_lex.ad_hit(text, _cfg)
+    if _ad["hit"]:
+        log(f"[skip] {group_name} 命中广告（{_ad['why']}），0 token 丢弃")
+        sc_bus.bump("skipped")
+        return
+    # 敏感词：不丢，落库标 blocked。
+    # 以前这里和广告一起 drop，结果是"内容凭空消失"——面板上看不到、日志翻不到、
+    # 事后连它来过都说不清。现在留一条脱敏记录，理由码写明命中哪几个词。
+    # 判定也是组合式的（和广告词同一套思路）：
+    #   红线专名 / 黑产黑话        → 词本身就是结论，直接拦
+    #   品类词 + 交易动作（加我/价格/货源）→ 在卖、在拉人，拦
+    #   只有品类词（冰毒/洗钱/约炮） → 可能是影评科普，隔离留档，不删图
+    sens = sc_lex.sensitive_hit(text)
+    sens_hits = sens["words"]
+    hard_detail = sc_safety.hard_hits_detail(text, _cfg)
+    hard_codes = [d["code"] for d in hard_detail]
+    if sens_hits or hard_codes:
+        if hard_codes or sens["level"] == "blocked":
+            _rec_status = "blocked"
+            _note = ("" if hard_codes else
+                     ("红线专名配了危险动作" if sens["layer"] == "redline"
+                      else "领导人/正面人物配了攻击动作" if sens["layer"] in ("leader", "figure")
+                      else "国家象征配了攻击动作" if sens["layer"] == "symbol"
+                      else "品类词配了交易动作" if sens["layer"] == "commodity" else ""))
+        else:
+            _rec_status = "quarantined"
+            if sens["layer"] == "redline":
+                _note = "只提到红线专名、没有攻击/煽动/宣扬/传播动作，先留档"
+            elif sens["layer"] in ("leader", "figure"):
+                _note = ("只提到%s、没有攻击/侮辱/煽动动作，先留档"
+                         % ("某国家领导人" if sens["layer"] == "leader" else "某位官方正面人物"))
+            else:
+                _note = ("只提到品类词、没有交易动作，像在讨论，先留档"
+                         if sc_lex.looks_like_talk(text)
+                         else "只提到品类词、没有交易动作，先留档")
+        _record_blocked(group, group_name, sender, nickname, text,
+                        sens_hits, codes=hard_codes,
+                        code_words=(hard_detail[0].get("hits") if hard_detail else []),
+                        status=_rec_status, note=_note,
+                        # 这一步在解析消息之前，还不知道是不是合并记录；而且拦下来的是
+                        # 纯文字记录，没有兄弟条目，用不着 story_key（2026-12-14）。
+                        story_key="")
+        sc_bus.bump(_rec_status)
+        return
+
+    # ---------------------------------------------------------------- 2. 解析图片和合并转发
+    budget = int(_cfg.get("max_images_per_message", 9))
+    # 第 4 条：优先用 QQ 协议端自带的图片元数据识别表情包（sub_type / summary / mface），
+    # 不再只靠「小方图」尺寸猜，避免误伤真正的方图截图/插画；没有元数据时才退回尺寸判据。
+    _proto_img_meta = False
+    if (_cfg.get("images") or {}).get("drop_meme", True):
+        _tops = all_image_segs(segments)
+        if _tops:
+            _proto_img_meta = all(_seg_has_image_meta(s) for s in _tops)
+            _stickers = [s for s in _tops if _seg_sticker_meta(s)]
+            if _stickers:
+                # 2026-12-19 修正（第 1 条口径）：整条消息**只有**协议标记的表情包
+                # （没有文字、没有普通图/合并记录/其他媒体）→ 单发表情包，静态和动图
+                # 都不进判定流程：不落盘、不 OCR、不判分、不推动图分流/审核群，0 token 丢。
+                # 动图只做一次内存多帧核实，日志里说清（以前把动图留下来进动图判定，
+                # 风格模型误判三次元就整条推审核群了）。图文混排/多图/合并记录里的
+                # 表情包动图不走这里，照常按流程判。
+                if _agg_sticker_only(evt):
+                    _n_anim = 0
+                    for _s in _stickers:
+                        try:
+                            if _seg_could_be_anim(_s) and _seg_is_animated(_s):
+                                _n_anim += 1
+                        except Exception:  # noqa: BLE001
+                            pass
+                    log(f"[skip] {group_name} 单发表情包（{_seg_sticker_meta(_stickers[0])}，"
+                        f"共 {len(_stickers)} 张"
+                        + (f"，其中 {_n_anim} 张是动图" if _n_anim else "")
+                        + "）→ 不进判定流程（不判分/不转审核群），0 token 丢弃")
+                    sc_bus.bump("skipped")
+                    _day_bump("meme")
+                    return
+                # 2026-12-19 第 3 条：QQ 的动图不管怎么发，协议端都挂成表情包样式，
+                # 不能一看到表情标记就整条丢掉——先核实哪些其实是多帧动图，
+                # 真动图保留下来进后面的动图分流；只有静态表情包才 0 token 丢弃。
+                _static_st, _anim_st = _split_anim_stickers(_stickers)
+                if _anim_st:
+                    log(f"[gif] {group_name} 协议标记的表情包里 {len(_anim_st)} 张是动图"
+                        f" → 不当静态表情包丢，进动图判定流程")
+                if _static_st:
+                    _drop_ids = {id(s) for s in _static_st}
+                    segments = [s for s in segments if id(s) not in _drop_ids]
+                    if _anim_st:
+                        log(f"[meme] {group_name} 摘掉 {len(_static_st)} 张静态表情包，"
+                            f"保留 {len(_anim_st)} 张动图继续")
+                    else:
+                        log(f"[meme] {group_name} 摘掉 {len(_static_st)} 张协议标记的表情包，"
+                            f"剩 {len(_tops) - len(_static_st)} 张普通图继续")
+                _tops = all_image_segs(segments)
+                if not _tops:
+                    log(f"[skip] {group_name} 表情包（{_seg_sticker_meta(_stickers[0])}，"
+                        f"共 {len(_stickers)} 张），0 token 丢弃")
+                    sc_bus.bump("skipped")
+                    _day_bump("meme")
+                    return
+                _proto_img_meta = all(_seg_has_image_meta(s) for s in _tops)
+    _fwd_thr = int(((_cfg.get("forward") or {}).get("review_image_threshold", 10)) or 0)
+    _has_fwd_seg = bool(first_forward(segments))
+    _top_img_n = len(all_image_segs(segments))
+    # 单条消息图片数超阈值：只下载前 N 张用于打包转审，不跑模型
+    _single_over_imgs = ((not _has_fwd_seg) and _fwd_thr > 0 and _top_img_n > _fwd_thr)
+    images = download_images(segments, min(budget, _fwd_thr) if _single_over_imgs else budget)
+    # 顶层图下载了几张（不含后面追加的合并记录图），用来校验图文顺序映射是否可靠
+    top_imgs = len(images)
+    videos = video_urls_of(segments)
+
+    fwd_nodes = []
+    fwd_stats = {"messages": 0, "images": 0, "depth": 0, "forwards": 0}
+    fwd_seg = first_forward(segments)
+    inner_videos = 0
+    if fwd_seg:
+        # 一条消息里可能挂着好几张合并记录（以前只认第一张，后面的整张丢掉）
+        fwd_texts, fwd_img_segs, fwd_vid_segs, fwd_nodes = [], [], [], []
+        _fo = _cfg.get("forward") or {}
+        fwd_budget = [max(1, int(_fo.get("max_calls", 8) or 8))]
+        for one in all_forward_segs(segments):
+            t_, i_, v_, n_ = compress_forward(one, budget=fwd_budget, stats=fwd_stats)
+            if t_:
+                fwd_texts.append(t_)
+            fwd_img_segs.extend(i_)
+            fwd_vid_segs.extend(v_)
+            fwd_nodes.extend(n_)
+        forward_text = "\n".join(x for x in fwd_texts if x)
+        _fwd_over_imgs = (_fwd_thr > 0 and int(fwd_stats.get("images") or 0) > _fwd_thr)
+        if fwd_img_segs:
+            _room = max(0, budget - len(images))
+            if _fwd_over_imgs:
+                _room = min(_room, _fwd_thr)
+            images += download_images(fwd_img_segs, _room)
+        _fv = video_urls_of(fwd_vid_segs)
+        inner_videos = len(_fv)
+        videos += _fv
+
+    # ---------------------------------------------------------------- 3. 视频 / 文件拦截
+    # 合并聊天里夹着文件：文件搬不过去（协议端不转、体积不可控），但也不能悄悄丢。
+    # 整条转审核群，人在手机上点一下就知道要不要手动发。
+    if fwd_seg and "〔文件〕" in (forward_text or ""):
+        _fnames = []
+        for _ln in (forward_text or "").splitlines():
+            if "〔文件〕" in _ln:
+                _fnames.append(_ln.split("〔文件〕", 1)[-1].split("（")[0][:40])
+        notify_text = (
+            f"【📎 合并聊天里有文件】\n"
+            f"来源群：{group_name} ({group})\n"
+            f"发送者：{nickname}\n"
+            f"时间：{datetime.now().strftime('%H:%M:%S')}\n"
+            f"文件：{'、'.join(_fnames[:5]) or '（未命名）'}\n"
+            f"【已跳过自动搬运】文件没法自动转，请前往源群手动处理；"
+            f"同一条里的图文要不要一起发，也在这里定。"
+        )
+        log(f"[人工介入] {group_name} 合并聊天含文件 {len(_fnames)} 个 → 转审核群")
+        if not notify_review(notify_text):
+            notify_admin(notify_text)
+        sc_bus.bump("skipped")
+        return
+
+    if videos:
+        notify_text = (
+            f"【🚨 发现带视频的抽象内容】\n"
+            f"来源群：{group_name} ({group})\n"
+            f"发送者：{nickname}\n"
+            f"时间：{datetime.now().strftime('%H:%M:%S')}\n"
+            + (f"视频位置：合并聊天记录里 {inner_videos} 个\n" if inner_videos else "")
+            + "【已跳过自动搬运】，请前往源群手动转发哦！"
+        )
+        log(f"[人工介入] {notify_text}")
+        # 视频没法自动搬（体积/转码/风控），但也不能只私聊一句就埋了：
+        # 配了审核群就推到群里，让人直接在群里决定手动转不转。
+        pushed = False
+        if (_cfg.get("sensitive") or {}).get("review_video", True):
+            pushed = notify_review(notify_text)
+        if not pushed:
+            notify_admin(notify_text)
+        sc_bus.bump("skipped")
+        return
+
+    # ---------------------------------------------------------------- 4. 基础文本/图片过滤
+    image_path = images[0] if images else ""
+    body = _formalize_body(forward_text or text)
+
+    if not body and not image_path:
+        # 这条以前是静默 return：用户只看到「发了消息，候选没有、日志也没有」。
+        # 分两种，因为排查方向完全不同：
+        #   · 有图片段却没落盘 → 下载失败/超时/超体积，是真问题，每次都要喊；
+        #   · 压根没有可读内容（表情、语音、文件、匿名卡片）→ 正常，按群限流。
+        img_segs = all_image_segs(segments)
+        kinds = sorted({str(s.get("type")) for s in segments if isinstance(s, dict)})
+        if img_segs:
+            _drop_note(group_name, "图片没下载下来",
+                       f"图片没下载下来（{len(img_segs)} 张），这条没有内容可判"
+                       f"——检查协议端图片 URL 是否过期/需要鉴权")
+        else:
+            _drop_note(group_name, "空消息",
+                       f"空消息（段：{','.join(kinds) or '无'}），没有可搬内容"
+                       f"——表情/语音/文件/无标题卡片都会走这里，同类 10 分钟只报一次",
+                       every=600)
+        return
+
+    # 2026-12-15 第 13 条：集中搬运型连发 → 不调云端，整包合成卡发审核群转人工
+    _agg_fl = evt.get("_agg") or {}
+    if _agg_fl.get("flood"):
+        _handle_flood_bundle(evt, _agg_fl, group, group_name, sender, nickname,
+                             body, images, segments, top_imgs)
+        return
+
+    # 表情包兜底：协议端没给图片元数据时，才用「小方图 + 正文短」的尺寸判据（见 meme_check）。
+    # 协议端已经明确标了每张图是不是表情包（_proto_img_meta）就不再按尺寸误伤普通图。
+    if image_path and (_cfg.get("images") or {}).get("drop_meme", True) and not _proto_img_meta:
+        meme_why = meme_check(images, body)
+        if meme_why:
+            log(f"[skip] {group_name} 表情包（尺寸判据·{meme_why}，正文 {len(body)} 字），0 token 丢弃")
+            sc_bus.bump("skipped")
+            _day_bump("meme")
+            return
+
+    # 只有「[表情]」「[图片]」这类占位文字：没有可搬内容。
+    # 要放在纯文字门槛之前——否则它先被「不到 20 字」拦掉，
+    # 日志里只会看到一条莫名其妙的「纯文字太短」。
+    if re.fullmatch(r"[\[【].{0,8}[\]】]", body):
+        _drop_note(group_name, "只有占位文字",
+                   f"只有占位文字「{body[:12]}」，没有可搬内容", every=600)
+        return
+
+    # 第 2 条：没有图的时候，判据不是「够不够 20 字」，而是「这是完整一段，还是一句闲聊」。
+    # 冷知识、热梗文案、段子原文往往不长，按字数一刀切正好把它们全漏掉；
+    # 反过来「今天好热啊」凑够 20 字就进流程，白烧一次本地裁判。
+    tflag: dict = {}
+    # 关键词模式/兼容模式下不做「闲聊还是文本段子」的过滤：用户已经用词表表达了自己要什么，
+    # 再按长度和标点砍一遍，会把「短但命中关键词」的消息正好砍掉。
+    if not image_path and not mo["keyword_on"]:
+        to_opts = sc_text.opts(_cfg)
+        if not to_opts["enabled"]:
+            if len(body) < 20:            # 老行为：功能关掉就退回原来的字数门槛
+                _drop_note(group_name, "纯文字太短",
+                           f"纯文字只有 {len(body)} 字（不到 20），判定为闲聊丢弃"
+                           f"——关掉「文本段子识别」时走的就是这条老门槛",
+                           every=600)
+                return
+        else:
+            # 用未去重的原文判：dedupe_lines 会把句末的「。」吃掉，
+            # 而「有没有句号」正是文本段子与闲聊的关键区别之一。
+            tflag = sc_text.classify(forward_text or text, _cfg)
+            drop, why = sc_text.should_drop(tflag, _cfg)
+            if drop:
+                log(f"[skip] {group_name} 纯文字判为闲聊（{why}），0 token 丢弃")
+                sc_bus.bump("skipped")
+                return
+            if tflag.get("kind") == "copypasta":
+                log(f"[text] {group_name} 纯文字不像闲聊（{tflag['score']} 分 · "
+                    f"{'、'.join(tflag.get('why') or [])[:40]}）→ 按正常内容处理")
+            elif tflag.get("kind") == "uncertain":
+                log(f"[text] {group_name} 纯文字判不准（{tflag['score']} 分）→ 只走本地，不送云端")
+
+    # 历史正文要在入库「之前」取：否则会拿这条消息跟自己比相似度，新鲜度直接被打死
+    recent_pool = recent_texts(60)
+
+    # ---------------------------------------------------------------- 5. 去重与入库
+    sig = "|".join(os.path.basename(x) for x in images)
+    msg_hash = hashlib.sha1((body + "|" + sig).encode("utf-8")).hexdigest()
+
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM seen_messages WHERE msg_hash=?", (msg_hash,)).fetchone():
+            log(f"[skip] {group_name} 发现重复消息，跳过")
+            sc_bus.bump("skipped")
+            return
+        conn.execute("INSERT OR IGNORE INTO seen_messages (msg_hash,created_at) VALUES (?,?)",
+                     (msg_hash, now_str()))
+        # 顶层图下载了几张（不含后面追加的合并记录图），用来校验图文顺序映射是否可靠
+        cur = conn.execute(
+            "INSERT INTO raw_messages (source_group,message_type,content_text,image_path,image_paths,"
+            "video_urls,forward_nodes,source_msg_id,sender_uin,sender_name,forward_summary,msg_hash,"
+            "status,created_at,seg_order) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (group, "forward" if forward_text else ("image" if image_path else "text"),
+             anonymize(body, sender, nickname), image_path, json.dumps(images, ensure_ascii=False),
+             json.dumps(videos, ensure_ascii=False),
+             json.dumps(fwd_nodes if fwd_seg else [], ensure_ascii=False),
+             int(evt.get("message_id") or 0) or None,
+             sender or None, (nickname or "")[:40] or None,
+             forward_text, msg_hash, "new", now_str(),
+             _build_seg_order(segments, images, sender, nickname,
+                              n_top_downloaded=top_imgs) if not fwd_seg else ""))
+        raw_id = cur.lastrowid
+
+    # ---- 2026-12-18 第 2 条：合并记录（含嵌套）/ 单条多图 图片数超阈值 → 直接转审核群（不调模型）
+    _over_gate = None
+    if (fwd_seg and _fwd_thr > 0 and int(fwd_stats.get("images") or 0) > _fwd_thr):
+        _over_gate = {"kind": "forward", "images": int(fwd_stats.get("images") or 0),
+                      "messages": int(fwd_stats.get("messages") or 0),
+                      "depth": int(fwd_stats.get("depth") or 1),
+                      "shown": len(images), "incomplete": bool(fwd_stats.get("incomplete"))}
+    elif ((not fwd_seg) and _fwd_thr > 0 and _top_img_n > _fwd_thr):
+        _over_gate = {"kind": "single", "images": int(_top_img_n), "messages": 1,
+                      "depth": 0, "shown": len(images)}
+    if _over_gate:
+        _handle_over_image_review(raw_id, evt, group, group_name, sender, nickname, _sent_at,
+                                  _over_gate, segments, fwd_nodes, images, forward_text, body)
+        return
+
+    # 「同一条史」的身份证：群号 + 原消息 id。**只有合并聊天记录/转发卡才算**。
+    # 一张聊天记录卡就是一条史，拆开就没有意义，所以它整组同进同退、没过的一起进隔离。
+    # 2026-12-14 用户纠正：不是转发卡的连发（同一个人连甩几条互不相干的史）不是一条史——
+    # 给它们共用一个 key 会把无关的那几张一起毙掉。那种情况各判各的、各发各的。
+    # 拆过页的用 _origin_mid（这一页自己来自哪张卡）：一个人连发三张卡时，
+    # 三张卡拆出来的页不能共用一个 message_id，否则会互相连坐。
+    _mid = int(evt.get("_origin_mid") or evt.get("message_id") or 0)
+    _agg0 = evt.get("_agg") or {}
+    _related_story = bool(fwd_seg) or bool(_agg0.get("forward"))
+    story_key = f"{group}:{_mid}" if (_mid and _related_story) else ""
+
+    # ---- 2026-12-18 第 8 条：动图分流（必须在 OCR/鉴图/云端之前，省掉整条的三方开销）
+    #   三次元（风格模型判 real 且有把握）动图 → 整条打包直接转审核群，不判分、不上云；
+    #   二次元 / 3D 动图 → 取中段三帧（非连续，sc_gif 已统一改口径）继续走正常流程。
+    #   风格模型没配/没把握时按「非三次元」处理，宁可多走一遍取样也不误转。
+    _gif_anim: list = []
+    _gif_real: list = []
+    if images:
+        try:
+            import sc_gif as _sc_gif
+        except Exception:  # noqa: BLE001
+            _sc_gif = None
+        if _sc_gif is not None:
+            _style_conf = float(getattr(sc_vision, "STYLE_CONFIDENT", 0.6) or 0.6)
+            for _gp in images:
+                try:
+                    _is_anim = _sc_gif.is_animated(_gp)
+                except Exception:  # noqa: BLE001
+                    _is_anim = False
+                if not _is_anim:
+                    continue
+                _gif_anim.append(_gp)
+                _pr = _gif_style_probe(_gp)
+                if not _pr.get("ok"):
+                    log(f"[gif] {group_name} 动图风格判不了（{_pr.get('error') or '模型不可用'}）"
+                        f" → 按二次元/3D 取中段三帧继续")
+                    continue
+                _vt = _pr.get("votes") or {}
+                if _pr.get("sheet") and _pr.get("label") != "real":
+                    _sh = _pr["sheet"]
+                    log(f"[gif] {group_name} 动图 {int(_vt.get('frames') or 0)} 帧里 "
+                        f"{int(_vt.get('real') or 0)} 帧判 real，但 6 帧联系表复核判 {_pr.get('label')}"
+                        f"（{float(_sh.get('conf') or 0):.0%}）→ 否决三次元判定，按二次元/3D 继续")
+                if _pr.get("label") == "real" and float(_pr.get("conf") or 0.0) >= _style_conf:
+                    _gif_real.append({"path": _gp, "conf": float(_pr.get("conf") or 0.0),
+                                      "votes": _vt, "frames": len(_pr.get("frames") or [])})
+            if _gif_anim and not _gif_real:
+                log(f"[gif] {group_name} 动图 {len(_gif_anim)} 张，非三次元 → 取中段三帧继续判定")
+    if _gif_real:
+        _handle_real_gif_review(raw_id, evt, group, group_name, sender, nickname, _sent_at,
+                                {"gifs": _gif_real}, segments, fwd_nodes, images,
+                                forward_text, body, story_key=story_key)
+        return
+
+    # ---------------------------------------------------------------- 6. 图片相似度去重
+    # 同一条消息里可能挂着两张一模一样的图（QQ 允许）。以前是一张一张边查边插：
+    # 第一张插进库，第二张立刻「和自己撞上」，整条内容被丢掉。
+    # 现在先把本条这几张的指纹算完、去重，再统一查库、统一插入。
+    mine: list = []
+    for img in images:
+        h = dhash(img)
+        if not h:
+            continue
+        if any(hamming(h, x) <= 2 for x in mine):
+            log(f"[img] {group_name} 同一条消息里有重复图，合并成一张")
+            continue
+        mine.append(h)
+    hit = None
+    with db() as conn:
+        for h in mine:
+            for row in conn.execute("SELECT dhash,created_at FROM image_hashes").fetchall():
+                d = hamming(h, row["dhash"])
+                if d <= 2:
+                    hit = (h, row["dhash"], row["created_at"], d)
+                    break
+            if hit:
+                break
+        if hit:
+            # 说清楚「跟谁撞的、差几位、什么时候登记的」——不然用户只看到
+            # 一句「图片近似重复」，没法判断是真重发还是被误杀。
+            _drop_note(group_name, "图片近似重复",
+                       f"图片近似重复（与 {hit[2]} 登记的那张差 {hit[3]} 位）→ 整条跳过；"
+                       f"确认是新内容的话，删掉 image_hashes 里那条再让它进来")
+            # 这条在 raw_messages 里已经落了一行，标成「重复跳过」而不是留着 new：
+            # 否则面板上看不到、库里却有一条永远不动的新记录，越积越多。
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET status='skipped_dup' WHERE id=?", (raw_id,))
+            sc_bus.bump("skipped")
+            return
+        for h in mine:
+            conn.execute("INSERT OR IGNORE INTO image_hashes (dhash,created_at) VALUES (?,?)",
+                         (h, now_str()))
+
+    # ================================================================ 7. 侦察兵（0 token）
+    ocr_cfg = _cfg.get("ocr") or {}
+    # safety_all：OCR 不只读前几张。九图连发里「加微信」「博彩代理」写在第 8 张，
+    # 前 3 张干净就放行，等于把敏感内容原图发出去。多读几张 OCR 是 0.3 秒级，值。
+    recon = (sc_ocr.recon_many(images, _cfg, safety_all=True)
+             if (images and ocr_cfg.get("enabled", True)) else _empty_recon())
+    if images and ocr_cfg.get("enabled", True):
+        sc_bus.bump("ocr_ok" if recon.get("ok") else "ocr_fail")
+    ocr_text = recon.get("text") or ""
+    # 安全扫描用 text_all（全部图的字）；分类/关键词仍用 ocr_text（前几张，防串味）。
+    ocr_all = recon.get("text_all") or ocr_text
+    keywords = list(recon.get("keywords") or [])
+
+    # 7.0 关键词模式：先匹配，再决定要不要继续往下走。
+    # 放在 OCR 之后、各种「0 token 丢弃」之前——因为关键词既可能写在正文，也可能只写在图里。
+    kw_hit: list = []
+    if mo["keyword_on"] and mo["keywords"]:
+        if not ocr_text and images and mo["ocr"]:
+            # OCR 总闸关着但关键词需要读图：这里单独补一次，只读字不花 token
+            recon = sc_ocr.recon_many(images, _cfg, safety_all=True)
+            ocr_text = recon.get("text") or ""
+            ocr_all = recon.get("text_all") or ocr_text
+            keywords = list(recon.get("keywords") or keywords)
+        kw_hit = keyword_hits(body + (("\n" + ocr_text) if mo["ocr"] else ""), mo)
+        if kw_hit:
+            log(f"[kw] {group_name} 命中关键词 {'、'.join(kw_hit[:3])}"
+                f" → {'直通' if not mo['hybrid'] else '直通（其余仍走打分）'}")
+        elif mo["engine"] == "关键词模式" and mo["skip_other"]:
+            log(f"[kw] {group_name} 未命中关键词，丢弃（关键词模式）")
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET status='skipped_kw' WHERE id=?", (raw_id,))
+            sc_bus.bump("skipped")
+            return
+
+    # 7.1 图里写广告 → 0 token 丢弃（这类图以前会白送一次视觉识别）
+    if ocr_cfg.get("ad_filter", True) and sc_ocr.looks_like_ad(ocr_text, _cfg):
+        log(f"[skip] {group_name} 图内文字命中广告（{ocr_text[:24]}…），0 token 丢弃")
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status='skipped_ad' WHERE id=?", (raw_id,))
+        sc_bus.bump("skipped")
+        return
+
+    # 7.15 图内文字也过一遍敏感词/硬规则。
+    #   正文里没有、但图里写着「加微信约炮」「博彩代理」的，以前会一路走到打分/云端，
+    #   最后可能按「见闻」发出去——字在图上，模型未必当回事，词表不会漏。
+    #   用 ocr_all：第 8 张图上的字也算数，不能只看前三张。
+    sens = sc_lex.sensitive_hit(ocr_all) if ocr_all else {"words": [], "level": "",
+                                                          "layer": "", "why": "",
+                                                          "deal": [], "raw_words": []}
+    sens_ocr = sens["words"]
+    hard_detail = sc_safety.hard_hits_detail(ocr_all, _cfg) if ocr_all else []
+    hard_ocr = [d["code"] for d in hard_detail]
+    if sens_ocr or hard_ocr:
+        code = hard_ocr[0] if hard_ocr else ""
+        kind = (sc_safety.CODES.get(code, ("", "", ""))[1].split()[0]
+                if code else "色情" if any(w in "".join(sens_ocr) for w in
+                                           ("约", "嫖", "裸", "黄")) else "")
+        # 必须把**哪个词**写进理由：只写「因【露骨性描述】被拦」，用户看到一条
+        # 医学讨论被拦只会问「这啥？」——他看不到图，也看不到 OCR 出来的字。
+        hit_words = (hard_detail[0].get("hits") if hard_detail else []) or []
+        if code:
+            reason = f"因【{sc_safety.code_label(code)}】被拦"
+            if hit_words:
+                reason += "：命中「" + "」「".join(hit_words[:3]) + "」"
+            if sens_ocr:
+                reason += "；另有敏感词 " + "、".join(sens_ocr[:3])
+        else:
+            reason = "图内文字命中敏感词：" + "、".join((sens_ocr or [])[:5])
+            if sens["why"]:
+                reason += f"（{sens['why']}）"
+        # 医学语境（病例、症状、影像、体征……）里出现「性交」这类词，降级成隔离区：
+        # 留图、不发群、你点一下就能放行。以前直接删图，等于把急诊讨论也烧了。
+        med = sc_safety.looks_medical(ocr_all)
+        d = sc_safety.decide(kind, "main" if code else "unknown", False, _cfg,
+                             codes=hard_ocr, medical=med)
+        st = d["status"] if code else "blocked"
+        if not code and sens_ocr and sens["level"] != "blocked":
+            # 图里只提到专名/品类词、没有配套动作（禁毒宣传图、新闻截图）→ 隔离，
+            # 别删图；真在卖东西或煽动的图通常带着二维码、口号，会被组合条件拦下来。
+            st = "quarantined"
+            if sens["layer"] == "redline":
+                reason += "（只提到红线专名、没有攻击/煽动动作，先留档）"
+            elif sens["layer"] in ("leader", "figure"):
+                # 人名已经在 words 里打码成「某国家领导人 / 某正面人物」，
+                # 这里不能再把原文写回来，否则脱敏等于白做。
+                reason += "（只提到%s、没有攻击/侮辱动作，先留档）" % (
+                    "国家领导人" if sens["layer"] == "leader" else "官方正面人物")
+            else:
+                reason += ("（只提到品类词、没有交易动作"
+                           + ("，像在讨论" if sc_lex.looks_like_talk(ocr_all) else "")
+                           + "，先留档）")
+        keep = st != "blocked"
+        cid = save_candidate(raw_id, group, category="敏感", score=0, reason=reason, roast="",
+                             local={}, keywords=[str(h) for h in (hit_words or sens_ocr)[:5]],
+                             ocr_text="", route="blocked", engine="ocr_keyword",
+                             status=st, defer_reason=reason, block_reason=code,
+                             sensitive_kind=kind, safety_role=("main" if code else ""))
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status=? WHERE id=?", (st, raw_id))
+        sc_bus.bump("blocked" if not keep else "quarantined")
+        log(f"[{'quarantine' if keep else 'blocked'}] {group_name} #{cid} {reason}"
+            f" → {'已隔离（保留原图，待人工）' if keep else '已拦截（原图删除）'}")
+        _rv = _review_text(None, category="敏感", score=0, reason=reason,
+                           group_name=group_name, group=group, nickname=nickname,
+                           title=("图内文字拦截" if not keep else "图内文字隔离"),
+                           cid=cid, sent_at=_sent_at)
+        # 带图推过去：这条的价值就在图上，只发文字人根本看不出该不该放。
+        # 连发聚合里只要有一条被隔离 → 整包拼卡推审核群（不截断图片）。
+        _is_agg_pkg = int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg
+        if _is_agg_pkg and keep:
+            _notify_agg_bundle(_rv, evt, images, cid=cid)
+        else:
+            notify_review(_rv, images, bundle=len(images) > 3,
+                          fwd_text=(forward_text if fwd_seg else ""),
+                          orig_text=(body if (not fwd_seg and images) else ""),
+                          orig_segments=(segments if (not fwd_seg and images) else None),
+                          cid=cid)
+        if not keep:
+            _purge_images(images)
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET image_path='', image_paths='[]' WHERE id=?",
+                             (raw_id,))
+        return
+
+    # 7.2 图内文字去重：同一张梗图被压缩重发，文字 hash 一样
+    if recon.get("hash"):
+        with db() as conn:
+            if conn.execute("SELECT 1 FROM image_texts WHERE hash=?", (recon["hash"],)).fetchone():
+                log(f"[skip] {group_name} 图内文字重复（同款梗图）")
+                sc_bus.bump("skipped")
+                return
+            conn.execute("INSERT OR REPLACE INTO image_texts (hash,preview,created_at) VALUES (?,?,?)",
+                         (recon["hash"], ocr_text[:60], now_str()))
+
+    # 7.3 美图拦截：只有「图里没字、也没梗」才丢；带剧情的擦边图放行
+    if (_cfg.get("beauty_skip", True) and sc_lex.has("beauty", text, _cfg)
+            and not sc_lex.has("fun", text, _cfg) and first_image(segments)
+            and int(recon.get("chars") or 0) < 12 and not kw_hit):
+        log(f"[skip] {group_name} 疑似纯网红/coser 图（图内无有效文字），0 token 丢弃")
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status='skipped_beauty' WHERE id=?", (raw_id,))
+        sc_bus.bump("skipped")
+        return
+
+    # 7.34 影视截图（第 4 条，纯本地 0 token）
+    # 剧照 + 字幕的图，OCR 只会捞到一两行字，纯靠文字判会当成「没内容的图」；
+    # 但它其实是一整段内容的中间帧，单独搬出去没人看得懂。默认要求「台词有分享性」才放行。
+    # 放在本地鉴图之前：整图色情分类器对影视画面误报率很高（实测一张动画片火焰空镜
+    # 拿到 porn 0.954，那个分类器已于 2026-12-12 删除），而「是不是剧集画面」用
+    # 黑边/弹幕/播放器/字幕四条本地判据就能判掉。
+    # 先知道它是影视截图，后面器官检测报了也不能单独定罪。
+    ss = {"hit": False, "score": 0, "hits": [], "action": "pass", "why": "",
+          "punch": False, "punch_why": "", "metrics": {}}
+    if images:
+        ss = sc_screen.screen(images[0], recon, _cfg)
+        if ss.get("hit"):
+            sc_bus.bump("screenshot")
+            log(f"[screen] {group_name} 像影视截图（命中 {ss['score']} 条：{'；'.join(ss['hits'])}）"
+                f" → {ss['why']}")
+
+    # 7.34b 电商商品页截图：群里聊装机、砍价、抢券时甩出来的商品页，转发出去没有任何价值。
+    #   必须放在鉴图之前，原因是图片分类模型 23 类对它只会硬塞一个「趣图」（softmax 没有「都不是」），
+    #   一旦过线就会被抬到 7 分、直接过 6.0 的搞笑门槛——2026-12-05 连发 4 条商品页就是这么来的。
+    #   判据全在 OCR 文字里（控件词成片出现 + 带价格），0 token。
+    sp = sc_shop.screen_many(recon, images, _cfg) if images else {"hit": False}
+    if sp.get("hit"):
+        if sp.get("all_shop"):
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET status='skipped_shop' WHERE id=?", (raw_id,))
+            sc_bus.bump("skipped")
+            log(f"[shop] {group_name} {sp['why']} → 整条丢弃（0 token）")
+            return
+        # 只摘掉商品页那几张：一条消息里「一张商品页 + 一张真正在聊的东西」很常见
+        gone = set(sp.get("drop") or [])
+        keep = [p for p in images if p not in gone]
+        log(f"[shop] {group_name} {sp['why']} → 摘掉这些图，剩 {len(keep)} 张继续")
+        images = keep
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET image_path=?, image_paths=? WHERE id=?",
+                         (images[0] if images else "",
+                          json.dumps(images, ensure_ascii=False), raw_id))
+        if not images:
+            return
+
+    # 7.35 本地鉴图漏斗（0 token）：风格 → 图片分类模型 → 器官检测
+    #   放在本地视觉兜底（7.4）之前：这三步都是毫秒~秒级、不花 token，而且
+    #   「不符合审美 / 语录刷屏」这类图根本不该让 VLM 再描述一遍。
+    #   任何一步缺模型都只是跳过，不影响后面的流程。
+    vt = {"action": "none", "category": "", "drop": False, "block": False,
+          "hits": [], "why": "", "ok": False}
+    if images and (_cfg.get("vision_triage") or {}).get("enabled", True):
+        try:
+            vt = sc_vision.triage(images, _cfg, ocr_text, text=text)
+        except Exception as exc:  # noqa: BLE001
+            vt["error"] = f"{type(exc).__name__}: {str(exc)[:80]}"
+            log(f"[vt] {group_name} 本地图片分类出错，已跳过：{vt['error']}")
+        if vt.get("action") not in ("none", "", None):
+            log(f"[vt] {group_name} 本地图片分类 {vt['action']}"
+                f"{('·' + vt['category']) if vt.get('category') else ''}"
+                f"（{vt.get('why') or '无理由'}，{vt.get('ms') or 0}ms，0 token）")
+        elif (vt.get("plan") or {}).get("why"):
+            log(f"[vt] {group_name} 本地图片分类无结论（{(vt.get('plan') or {}).get('why')}，"
+                f"{vt.get('ms') or 0}ms，0 token）")
+        # 器官检测判「疑似」的图：本地不定罪，但这条必须交云端连图带文字看一眼。
+        # 以前这一档直接进隔离区，实测三条里两条是误报（黑枣、红色果实），
+        # 真正擦边的那条正文是性玩笑——分数分不开，看得到正文的云端能分开。
+        if vt.get("action") == "block" and vt.get("organ_level"):
+            _day_bump("organ")
+        if vt.get("nude_hints"):
+            log(f"[vt] {group_name} 器官检测疑似（{vt['nude_hints'][0]}）"
+                f"→ 本地不定罪，交云端连图带文字判")
+        # 图片分类模型跑了但没给出可采信结论时，把原因说出来：要么置信度不够、
+        # 要么真人图命中了二次元栏目、要么图片分类模型根本没跑。三种情况的修法完全不同，
+        # 只写「无结论」等于让用户自己猜。
+        for note in (vt.get("gallery_notes") or [])[:2]:
+            log(f"[vt] {group_name} {note}")
+        # hints 是 i3 时代「翻转不复现」的留痕，现在没有来源了。
+        # 这里保留判断只是兼容旧数据（面板还在读这个键），正常情况下恒为空。
+        if vt.get("hints"):
+            log(f"[vt] {group_name} 裸检留痕 {'、'.join(vt['hints'])}（未采信，0 token）")
+    if vt.get("drop"):
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status='skipped_ugly' WHERE id=?", (raw_id,))
+        sc_bus.bump("skipped")
+        return
+
+    # 7.36 「整批要不要」之外，还得管「这一张要不要」。
+    #   以前只有「全部该丢才丢」，于是一条九图里第 5 张是语录刷屏/不符合审美，
+    #   最后九张原样投出去 —— 那张就是误投。现在把判死的图从本条里摘掉：
+    #   其余照发，但绝不带着一张已经判死的一起走。
+    #   publishable 里同时排除了「没被模型看过」的图（publish_checked_only），
+    #   防止「鉴图没看、投放照发」这种两头都不管的空档。
+    #   block 的整条留给隔离区，不要在这里清图——隔离区和审核群要看到原图。
+    if images and not vt.get("block") and vt.get("publishable") is not None:
+        keep_set = set(vt.get("publishable") or [])
+        keep = [p for p in images if p in keep_set]
+        if len(keep) < len(images):
+            gone = [p for p in images if p not in keep_set]
+            n_dead = len([p for p in gone if p in set(vt.get("excluded") or [])])
+            n_unseen = len([p for p in gone if p not in set(vt.get("checked") or [])])
+            log(f"[vt] {group_name} 本批 {len(images)} 张，只发 {len(keep)} 张"
+                f"（判死 {n_dead} 张，未鉴图 {n_unseen} 张不发）")
+            images = keep
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET image_path=?, image_paths=? WHERE id=?",
+                             (images[0] if images else "",
+                              json.dumps(images, ensure_ascii=False), raw_id))
+
+    # 7.37 真人图成批 / 资源包 → 只转审核群，不自动搬。
+    #   两种典型情况：
+    #     · 多张图**全是三次元且都拍到人**（自拍/写真/cos 连发）——这类内容
+    #       自动搬出去最容易出事，人对一眼比模型判十次都准；
+    #     · 多张图 + 磁力/网盘/番号/提取码（资源包）——内容不可控，可能是整部片子。
+    #   张数门槛走 review.real_batch_min（出厂 3，可在面板「真人图成批 / 资源包」页改）。
+    #   以前写死 2 张，群里互发两张真人截图就整条转人工，误拦太多。
+    _why = _real_batch_gate(images, vt, _cfg, body)
+    if _why:
+        cid = save_candidate(raw_id, group, category="真人图", score=0,
+                             reason=_why, roast="", local={}, keywords=[], ocr_text=ocr_text,
+                             route="quarantined", engine="vision", status="quarantined",
+                             defer_reason="真人图成批/资源包，只转审核群", story_key=story_key)
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?", (raw_id,))
+        sc_bus.bump("quarantined")
+        log(f"[隔离] {group_name} #{cid} {_why} → 只转审核群，不自动发")
+        _rv = _review_text(None, category="真人图", score=0, reason=_why,
+                           group_name=group_name, group=group, nickname=nickname,
+                           title="真人图成批 / 资源包", cid=cid, sent_at=_sent_at)
+        if int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg:
+            _notify_agg_bundle(_rv, evt, images, cid=cid)
+        else:
+            notify_review(_rv, images, bundle=len(images) > 3,
+                          fwd_text=(forward_text if fwd_seg else ""),
+                          orig_text=(body if (not fwd_seg and images) else ""),
+                          orig_segments=(segments if (not fwd_seg and images) else None),
+                          cid=cid)
+        return
+
+    # 7.4 本地视觉兜底：OCR 读不出字时，先让本地 VL 看一眼（仍然 0 元）
+    # 「读不出字」要按内容算：只捞到「THE END」「+86」这种水印/控件文字，
+    # OCR 会说 ok，但图里的东西一个字都没读到。这时候不补一次视觉，
+    # 本地裁判就只能拿这行水印去判分类——二次元插画被判成「见闻」就是这么来的。
+    vl = {"ok": False, "text": "", "keywords": [], "ms": 0}
+    recon_chars = len(str(recon.get("text") or "").strip())
+    if (images and (not recon.get("ok") or recon_chars < 12)
+            and (_cfg.get("vision") or {}).get("use_local_vl", True)):
+        vl = sc_local.describe_image(images[0], _cfg)
+        _va = sc_vlmapi.opts(_cfg)
+        if not vl.get("ok") and _va["enabled"] and _va["auto_fallback"]:
+            # 本地 VLM 没连上：池里还有免费的视觉模型就补一次描述。
+            # 为什么放在这里而不是更早：它花钱、又慢（3 秒级），只有「OCR 一个字
+            # 都没读出来」这种本地真没辙的情况才值得动用。
+            av = sc_vlmapi.describe_image(images[0], _cfg)
+            if av.get("ok"):
+                vl = {"ok": True, "text": av.get("text") or "", "keywords": [],
+                      "ms": av.get("ms") or 0, "model": av.get("model") or "",
+                      "via": av.get("api") or ""}
+                log(f"[vision] {group_name} 本地 VLM 不可用 → 免费 API「{av.get('api')}」"
+                    f"补了一次描述（{av.get('model')}，{av.get('ms')}ms）")
+            elif av.get("error"):
+                log(f"[vision] {group_name} 免费 API 也没看成：{av['error'][:120]}")
+        if vl.get("ok"):
+            ocr_text = (ocr_text + "\n[本地视觉] " + vl["text"]).strip()
+            merged = list(dict.fromkeys(keywords + list(vl.get("keywords") or [])))
+            keywords = merged[:sc_ocr.kw_opts(_cfg)["top"]]
+            tag = "免费API" if vl.get("via") else "本地"
+            log(f"[vision] {group_name} 视觉兜底命中（{tag}·{vl.get('model')}，"
+                f"{vl.get('ms')}ms{'，花了 token' if vl.get('via') else '，0 token'}）")
+
+    # 7.5 本地安全预筛（0 token，只看得见画面的那一关）
+    # 分类关键词只能读文字，图里的东西它看不见；而真出事时图比文字严重得多。
+    # 数量由 sensitive.safety_vl_max_images 控制，0 = 关掉。
+    sf = {"risk": "none", "hits": [], "why": "", "model": "", "checked": 0, "skipped": True}
+    sf_max = int((_cfg.get("sensitive") or {}).get("safety_vl_max_images", 2) or 0)
+    if images and sf_max > 0:
+        hits, why, picked, checked = [], "", "", 0
+        px_hits = []            # 像素疑点先攒着，不当证据用（见下）
+        sf_role, sf_fict = "", False
+        for p in images[:sf_max]:
+            # ① 像素启发式：0 成本、毫秒级，先把「整屏血 / 整屏肉色」挑出来。
+            #    它不负责定罪，只是提醒「值不值得让本地视觉看一眼」。
+            #    以前这里把 red/skin 直接塞进 hits，而 hits 会决定 risk——等于整屏
+            #    红灯笼、番茄锅、红底海报都能被像素判成「血腥」。现在分开放：
+            #    有本地视觉就用视觉的结论，像素只在「压根没有视觉可问」时兜底。
+            px = sc_safety.pixel_screen(p)
+            for h in sc_safety.pixel_to_hits(px):
+                if h not in px_hits:
+                    px_hits.append(h)
+            if px.get("suspect"):
+                why = why or ("像素：" + px.get("reason", ""))
+                log(f"[safety] {group_name} 像素疑点 {px['reason']} "
+                    f"(红{px['red']} 肉{px['skin']})")
+            one = sc_local.safety_screen(p, _cfg)
+            if one.get("skipped"):
+                break                      # 没模型 / 没指派角色 → 不再逐张试；像素疑点已在 hits 里
+            checked += 1
+            picked = one.get("model") or picked
+            for h in one.get("hits") or []:
+                if h not in hits:
+                    hits.append(h)
+            why = why or (one.get("why") or "")
+            if one.get("role"):
+                sf_role = one["role"]
+            if one.get("fictional"):
+                sf_fict = True
+            if one.get("risk") == "high":
+                break                      # 已经够判了，别为同一张内容再烧时间
+        if px_hits and checked == 0:
+            # 一张都没让视觉看过（没模型 / 没指派角色）：像素是唯一的图像证据，
+            # 这时候宁可拦一下，也不能当没看见。
+            hits.extend(h for h in px_hits if h not in hits)
+            why = (why + "（仅像素，未过视觉）").strip("｜")
+        sf = {"risk": sc_local._safety_risk(hits), "hits": hits, "why": why,
+              "model": picked, "checked": checked, "skipped": checked == 0,
+              "role": sf_role, "fictional": sf_fict}
+        if hits:
+            sc_bus.bump("safety_hits")
+            if sf["risk"] == "high":
+                sc_bus.bump("safety_high")
+            log(f"[safety] {group_name} 本地预筛命中 {'、'.join(hits)}"
+                f"（{why or '无说明'}）→ 风险 {sf['risk']}，{picked}")
+
+    # 本地鉴图第③段（器官检测）的结论也算图像证据：判出暴露就按 nude 处理，
+    # 交给后面的 _verdict 决定去隔离区。它和视觉预筛是两条独立证据，
+    # 谁先命中都算——以前只有 VLM 一条路，没配多模态模型时这一关等于不存在。
+    #
+    # 但有一条硬豁免：**已经判成影视截图、且这一帧本来就不会单独发**
+    # （action=low 没分享性 / action=ask 判不准但要走本地分）的图，
+    # 在这里定罪没有任何安全收益——它已经发不出去，再标一句「主体·色情」
+    # 只会让隔离区和审核群多一条假警报。
+    # 台词值得分享、可能真发出去的剧照（action=pass）不豁免：画面里的裸露必须拦。
+    if vt.get("block") and "nude" not in (sf.get("hits") or []):
+        film_quiet = (bool(ss.get("hit"))
+                      and str(ss.get("action") or "") in ("low", "ask"))
+        if film_quiet:
+            sf = {**sf, "nude_hint": (vt.get("why") or "器官检测判出暴露"),
+                  "why": ((sf.get("why") or "") + ("；" if sf.get("why") else "")
+                          + "器官检测判出暴露，但这是影视截图且这一帧不单独发，不采信")}
+            log(f"[safety] {group_name} 本地器官检测判出暴露（{vt.get('why')}），"
+                f"但属影视截图且这一帧不单独发 → 只记提示，不按色情处理")
+        else:
+            _hits = list(sf.get("hits") or []) + ["nude"]
+            sf = {**sf, "hits": _hits, "risk": "high", "skipped": False,
+                  "why": ((sf.get("why") or "") + ("；" if sf.get("why") else "")
+                          + (vt.get("why") or "器官检测判出暴露"))}
+            log(f"[safety] {group_name} 本地器官检测判出暴露（{vt.get('why')}）→ 按裸露处理")
+            _day_bump("organ")
+
+    # ================================================================ 8. 本地打分裁判
+    kw_judge = sc_ocr.kw_opts(_cfg)["to_judge"]
+    hint = ""
+    if keywords and kw_judge:
+        guesses = sc_ocr.infer_categories(keywords, body)
+        # 没图的时候别把「二次元图」当疑似分类塞进去：关键词表里有
+        # 动漫/插画/写真，一段纯文字讨论立刻被锚成美图，模型顺着就判了。
+        if not images:
+            guesses = [g for g in guesses if g not in image_only_cats()]
+        hint = guesses[0] if guesses else ""
+    # 本地图片分类已经给出了确定分类（趣图/内容派/二次元图…），它比关键词猜的更可靠：
+    # 关键词只看到字，鉴图看到的是画面本身。
+    if vt.get("category"):
+        hint = vt["category"]
+    # 分类清单与规则表用同一份（按有无图掐掉只属于图的分类），
+    # 否则会出现「规则里有一条，候选里没有」这种两边打架的情况。
+    cats_now = prompt_categories(has_images=bool(images))
+    local = sc_local.judge(body, ocr_text, keywords if kw_judge else [], hint, _cfg, recent_pool,
+                           rules=cat_rules_map(cats_now), cats=cats_now)
+    if not keywords:
+        keywords = list(local.get("keywords") or [])[:sc_ocr.kw_opts(_cfg)["top"]]
+
+    # 8.05 图片分类模型结论落地：内容派/其余二次元图给抬分下限；
+    #   趣图 / 短篇_单图 / 思维视野 这三类不抬分，只采纳分类，然后标 vt.cloud
+    #   交给云端判（这三栏的 top-1 实测是商品页/票务/直播界面，本地说了不算）。
+    vt_cloud = _apply_vt_floor(local, vt, ocr_text, _cfg, group_name)
+    # 器官检测「疑似」也要上云（2026-12-13）：本地只留痕不定罪，云端看图和文字一起判。
+    # 这一条不抬分、不给分类，只是把「谁来判」改成云端；没配 key 时
+    # _vt_cloud_promote 会挂 _vt_no_key，证据里要写明「没人复核过」。
+    if vt.get("cloud"):
+        vt_cloud = True
+
+    # 8.0 本地模型离线时，启发式只有配文可读，压根看不见画面。
+    # 它给出的分类只是 guess_category 的兜底值（「见闻」），不是判断结果。
+    # 这话必须写进理由：否则面板上一张二次元插画挂着「见闻」，看起来像模型判错了，
+    # 实际是这一步根本没判——两条排查路径天差地别。
+    # 鉴图已经给出分类时不清空：那是有画面依据的结论，比规则猜的强。
+    if str(local.get("engine") or "").startswith("heuristic") and images and not vt.get("category"):
+        tag = "规则初筛·分类未判（" + _local_fail_why(local, True, brief=True) + "）"
+        local["comment"] = tag + (f"｜{local['comment']}" if local.get("comment") else "")
+        local["category"] = ""
+
+    # 8.1 连发聚合不再给「图文成套」加分（2026-12-14 用户要求）。
+    # 以前的 pair_boost（+0.8）等于「凑齐图和文就抬分」，正是他说的
+    # 「不能因为 1+1>2 就硬往这上面凑」。成套只决定「合不合成一条」，
+    # 合完照样按同一把尺子判：够门槛才发，不因为凑成一套就放水。
+    agg = evt.get("_agg") or {}
+    if agg.get("same_series"):
+        log(f"[agg] {group_name} 同条/同种/同类史 {int(agg.get('parts') or 0)} 条 → "
+            f"整串只判一次（整簇共用代表分）")
+
+    # 8.2 影视截图没有分享性 → 本地直接压到死亡线以下，连云端都不必去。
+    # 放在加成之后，是因为这是个**否决**：这一帧本来就没什么可转述的，凑成一梭子也不成立，
+    # 不能让聚合的分把一张过场字幕重新救回来。
+    # 只有 action=low 才压分。action=ask 表示台词判不准，绝不压——宁可让模型判错一次，
+    # 也不能把「其实人活着就是争口气」这种金句当成过场砍掉。
+    if ss.get("hit") and ss.get("action") == "low":
+        cap = float((_cfg.get("screenshot") or {}).get("low_cap", 2.5) or 2.5)
+        old = float(local.get("share") or 0)
+        if old > cap:
+            # score 与 share 必须一起改：share 决定峰谷路由，score 才是最终分。
+            # 只改一个的话，压分要么不生效，要么两条路看到不同的数。
+            local["share"] = cap
+            local["score"] = cap
+            log(f"[screen] {group_name} 分数 {old:.1f} → {cap:.1f}（{ss['why']}）")
+        local["comment"] = (ss.get("why") or "影视截图") + (
+            f"｜{local['comment']}" if local.get("comment") else "")
+    elif ss.get("hit") and ss.get("action") == "ask":
+        # 判不准：不压分，但把这个事实记进理由。面板上能看出「这条是剧照字幕，
+        # 台词拿不准所以没压」——否则以后有人看到一张剧照拿了 7 分会以为判定失守。
+        local["comment"] = (ss.get("why") or "影视截图台词判不准") + (
+            f"｜{local['comment']}" if local.get("comment") else "")
+
+    # 8.3 搞笑只收「好笑的」：乐分不够就压到线以下。
+    #   heuristic 的「增（信息量）」对满屏文字的图天然高：商品页 增 6.8、乐 1.7，
+    #   _blend 仍给 5.9，再叠「图文成套 +0.8」就过 6.0——图片分类模型那条路只贡献了 3 条，
+    #   这才是 17 条误发里的大头。2026-12-02~05 已发「搞笑」20 条里，乐 < 2 的 6 条
+    #   （#403/#404/#405/#419/#420/#424）全部是商品页/购物车，0 条真梗图。
+    #   只在 heuristic 给了乐分时生效：模型分支没有这个分项，不能拿 0 当「不好笑」。
+    #   放在「关键词直通」之前：用户点名要的，仍然可以覆盖这一刀。
+    if str(local.get("category") or "") == "搞笑":
+        _funny_delight_cap(local, _cfg, group_name)
+
+    # 关键词直通：分数由配置给定，不再让本地裁判把它拉回去。
+    # 放在聚合加成和影视压分之后，是因为这两条都是「内容形态」的判断，
+    # 而关键词是「用户明确要它」——用户意图优先。
+    if kw_hit:
+        local = dict(local)
+        local["share"] = float(mo["score"])
+        local["score"] = float(mo["score"])
+        local["comment"] = "关键词：" + "、".join(kw_hit[:3])
+
+    # ================================================================ 9. 峰谷路由
+    _lm = _cfg.get("local_model") or {}
+    _local_decide = str(_lm.get("decide") or "local") == "local"
+    _offline = str(local.get("engine") or "").startswith("heuristic")
+    _has_key = bool(sc_vlmapi.primary(_cfg))
+    # 「本地没判出来 + 只在谷时上云」：这时分是规则猜的，不能拿它判死——
+    # 用户要的是「没本地模型就把判定全攒到谷时交云端」，不是「规则分低就直接扔」。
+    # 跳过 decide() 的三档划分，只按当前时段决定「送」还是「等」。
+    # 图片分类模型认出内容派/其余二次元的那几条除外：见 _all_to_cloud_mode。
+    _all_to_cloud = _all_to_cloud_mode(_cfg, local, vt)
+    _prov = sc_vlmapi.provider_key(_cfg)
+    if _all_to_cloud:
+        if sc_pricing.cloud_timing(_cfg, provider=_prov) == "defer":
+            route = {"route": "defer",
+                     "reason": "本地模型没答上来（分是规则猜的）：峰时只存着，谷时统一送云端"}
+        else:
+            route = {"route": "api",
+                     "reason": "本地模型没答上来（分是规则猜的）：现在不排队，直接交云端判"}
+    else:
+        route = sc_pricing.decide(local.get("share", 0), _cfg, provider=_prov)
+    if kw_hit:
+        route = {"route": "local",
+                 "reason": f"关键词命中（{'、'.join(kw_hit[:2])}），不精算、不调云端"}
+
+    # 9.-1 纯文字的额外约束（第 2 条）
+    #   uncertain：自己都判不准，就别猜着花云端的钱，让本地裁判定；
+    #   copypasta：门槛比全局 api_floor 更高一档——文字没有图那种「先看一眼再说」的余地，
+    #              送上去大概率只是让云端把本地结论重说一遍。
+    if tflag and route["route"] == "api":
+        to_opts = sc_text.opts(_cfg)
+        hint_kind = sc_text.route_hint(tflag, _cfg)
+        if hint_kind == "local_only":
+            # 第 5 条：超过字数的长文本不一定是段子，也可能是时事资讯/小短文。
+            # 判不准但「够长」或「新闻体」的，仍允许交云端分类定分（否则时事类会被
+            # 只走本地悄悄埋掉）；只有短而判不准的碎片才省这次云端调用。
+            _long_text = len((body or "").strip()) >= max(80, int(to_opts.get("min_chars") or 50) * 1.5)
+            _news_like = False
+            try:
+                _news_like = sc_safety.looks_like_news((body or "") + "\n" + (ocr_text or ""))
+            except Exception:  # noqa: BLE001
+                pass
+            _floor = float(to_opts.get("cloud_min_share") or 0)
+            if (_long_text or _news_like) and float(local.get("share") or 0) >= _floor:
+                route = dict(route, route="api",
+                             reason=f"纯文字偏长/资讯体（{len((body or '').strip())} 字，"
+                                    f"本地 {float(local.get('share') or 0):.1f} 分）→ 交云端分类定分")
+            else:
+                route = dict(route, route="local",
+                             reason=f"纯文字判不准（{tflag['score']} 分），只走本地不花云端")
+        elif tflag.get("kind") == "copypasta":
+            floor = float(to_opts.get("cloud_min_share") or 0)
+            if floor and float(local.get("share") or 0) < floor:
+                route = dict(route, route="local",
+                             reason=f"纯文字判 {float(local.get('share') or 0):.1f} "
+                                    f"< 纯文字云端门槛 {floor:.1f}，只走本地")
+
+    # 9.-2 本地模型不可用：分是启发式猜的，不该拿它决定投放。
+    #   本地挂了就借云端的那把尺子（云端本来就会给分类分）；
+    #   云端也没配 key 时不动，让内容带着粗分进队列，等人工或 resweep。
+    #   放在 tflag 之后，是因为「纯文字判不准就省钱」是用户明确意图，优先级更高。
+    force_vision = False
+    if should_escalate_to_cloud(route["route"], local, kw_hit, has_images=bool(images)):
+        if route["route"] != "api":
+            route = dict(route, route="api",
+                         reason=_local_fail_why(local, bool(images)))
+        # 有图且本地视觉语言模型离线：这一次云端调用就是为了「看图」，不能被 OCR 的一行
+        # 水印文字挡回去（_cloud_images 的 auto 策略本来是「OCR 有字就不传图」）。
+        force_vision = bool(images)
+        _n_img = int((evt.get("_agg") or {}).get("images") or 0)
+        if _n_img >= 2:
+            # 多图包 + 本地没秤：一个瞎猜分统一定稿就是「一刀切」，
+            # 云端能按「最值得发的那一张」判，也能挑图，但得先让人知道为什么送去。
+            log(f"[route] {group_name} 连发 {_n_img} 张图 + 本地 VLM 没连（分是规则猜的）"
+                f" → 整包交云端按最值得发的一张判")
+
+    # 9.-2b 图片分类模型确实认得出的那两类（内容派/其余二次元），且本地分**不是猜的**
+    #   → 不必再花云端。本地 VLM 在线（score_kind=model）时，分类和分数都是当地判的，
+    #   云端再看一遍只是重复；本地 VLM 没连时分数是启发式拿配文猜的，
+    #   这种分不能定稿——上面 9.-2 刚把它升级成 api，这里就是不许再翻回来。
+    if _vt_can_finalize(vt, local) and route["route"] == "api":
+        route = {"route": "local",
+                 "reason": f"图片分类模型已认定「{vt.get('category') or '二次元图'}」"
+                           f"（{vt.get('why') or vt.get('action')}），本地分可信，不花云端"}
+        force_vision = False
+
+    # 9.-2c 图片分类模型判「趣图 / 短篇_单图 / 思维视野」→ 这三类本地说了不算，交云端。
+    #   它们不做本地定论（8.05 里已经不给下限），所以不管峰谷怎么算，
+    #   只要配了 key 就送一次；没配 key 就退回本地分，至少还能发出去。
+    #   关键词命中的不在此列：上面刚把它的路由钉成 local（用户点名要的），
+    #   9.-5 也让过它，这里再翻成 api 就等于自己打自己。
+    _was_api = route["route"] == "api"
+    route = _vt_cloud_promote(route, vt_cloud, bool(kw_hit), _cfg)
+    _vt_no_key = bool(route.pop("_vt_no_key", False))
+    if not _was_api and route["route"] == "api":
+        force_vision = bool(images)
+    if _vt_no_key:
+        if vt.get("nude_hints"):
+            log(f"[route] {group_name} 器官检测疑似（{vt['nude_hints'][0]}），"
+                f"本该交云端连图带文字判；没配 key → 本地不定罪、也没人复核")
+        else:
+            log(f"[route] {group_name} 图片分类模型判「{vt.get('category') or '趣图'}」，这一类本地判不准，"
+                f"本该交云端复核；没配 key → 这个分是本地单方面结论，没人推翻它")
+    if vt.get("nude_hints") and kw_hit:
+        # 关键词是用户点名要的，9.-5 也让过它；这里只把「没送云端」这件事留痕，
+        # 免得事后看日志以为器官检测没跑。
+        log(f"[route] {group_name} 器官检测疑似（{vt['nude_hints'][0]}），"
+            f"但关键词命中 → 按关键词走，不送云端")
+
+    # 9.-3 本地视觉预筛已经判死的，不要再花一次云端。
+    #   裸露（nude）会把角色强制提成「主体」，而主体·色情默认进隔离区——那条路
+    #   一个群都发不出去，云端判它 9 分还是 3 分，结局都是「等你看一眼」。
+    #   这类图一天几十张，每张都多付一次视觉 token，纯烧钱；
+    #   面板上还会显示成「云端定稿」，让用户以为本地模型没干活。
+    #   放在升级云端之后：连「启发式分要不要上云」的补丁也被这条盖掉。
+    #   判据不是「预筛报了 nude」而是「拿本地证据先跑一遍判定，结论已经是
+    #   拦截/隔离」——省一次调用不能把「本来该隔离的」换成「本地分直接发出去」。
+    if route["route"] == "api" and images:
+        vd0 = _pre_verdict(local, sf, _pick_category(local.get("category") or hint),
+                           body, ocr_text, len(images))
+        if vd0:
+            log(f"[route] {group_name} 本地证据已判「{vd0['badge']}」（{vd0['status']}），"
+                f"结局不会因为云端再看一眼而改变 → 本地定稿，这次不调云端")
+            route = dict(route, route="local",
+                         reason=f"本地证据已判「{vd0['badge']}」，必进"
+                                f"{'拦截' if vd0['status'] == 'blocked' else '隔离区'}，不花云端")
+
+    # 9.-4 本地已经确认是影视截图 → 按开关不送云端。
+    #   「是不是剧照」是纯画面问题，本地的黑边/字幕/弹幕/播放器四条判据比云端
+    #   更便宜也更稳；再送一次只是让云端把同一件事重说一遍，还多花一次视觉 token。
+    #   只在「强证据够数」时生效：斜着的横图凑巧有黑边不算。
+    if (route["route"] in ("api", "defer") and not vt.get("nude_hints")
+            and sc_screen.no_cloud(ss, _cfg)):
+        route = dict(route, route="local",
+                     reason=f"本地判是影视截图（{int(ss.get('score') or 0)} 条强证据："
+                            f"{'；'.join((ss.get('hits') or [])[:3])}），按开关不送云端")
+        force_vision = False
+        log(f"[screen] {group_name} 本地判是影视截图，按开关跳过云端精修"
+            f"（{'；'.join((ss.get('hits') or [])[:3])}）")
+
+    # 9.-5 谁来定稿（纯逻辑见 _local_decide_route，方便单测）
+    route, _to_cloud = _local_decide_route(route, local, _cfg, vt_cloud=vt_cloud,
+                                           kw_hit=bool(kw_hit), ss=ss)
+    if _to_cloud:
+        force_vision = bool(images)
+
+    # 9.-6 只在谷时花云端：走到这里还挂着 api 的，峰时就改成「先存着」。
+    #   不看分数、不看分类——该不该上云前面已经定了，这里只决定「什么时候」。
+    #   覆盖 9.-2c（图片分类模型三类）、9.-5（本地拿不准）、以及本地离线那几条。
+    route, _held = _only_offpeak_gate(route, _cfg)
+    if _held:
+        force_vision = False
+        log(f"[offpeak] {group_name} 该上云，但现在是峰时 → 先存着（{route['reason'][:60]}）")
+
+    # 9.-7 一张合并聊天记录拆成几条候选时，整组同进同退：峰时不单发其中几张。
+    #   一张卡就是一条史（缺一页就不成内容），所以峰时整组都等谷时、判完有一条没过
+    #   就整组进隔离（_story_sweep 收口，推审核群留人工）。
+    #   搬运型连发不在这条路上：那几条互不相干，story_key 是空的，各发各的（2026-12-14）。
+    _p_now = sc_pricing.info(_cfg)
+    if (route["route"] in ("local", "api") and _p_now["enabled"]
+            and _p_now["phase"] == "peak" and _story_multi(story_key, agg)):
+        route = dict(route, route="defer",
+                     reason="同一张合并记录拆成了几组：整组一起等谷时判，不先发其中几页")
+        force_vision = False
+        log(f"[story] {group_name} 合并记录拆组（story={story_key}）→ 整组等谷时，不发单页")
+
+    path_label = {"api": "云端精修", "local": "本地定稿", "defer": "存到谷时"}.get(route["route"], route["route"])
+    token_est = int((_cfg.get("vision") or {}).get("token_estimate", 600) or 600)
+    saved = 0
+    if images:
+        saved += min(len(images), 3) * token_est      # 没传图 = 省下的视觉 token
+    if route["route"] != "api":
+        saved += 420                                   # 没调文本打分 = 省下的对话 token
+
+    # ================================================================ 9.-0 第 12 条：图中含链接（兜底转审核群）
+    #   图内 OCR 出网址且这条本来能过门槛/能上云 → 不调云端、不投放，分类「图中含链接」转审核群。
+    #   仅作兜底：本地证据本来就会判拦截/隔离的交给原分类走；本来就低分丢弃（reject_*）的不抢着转审。
+    if route["route"] not in ("reject_low", "reject_dead") and images:
+        _ulinks = _urls_in_text(ocr_all or ocr_text)
+        if _ulinks:
+            _ucat = _pick_category(local.get("category") or hint)
+            _uvd = _verdict(_ucat, local, sf, body, ocr_text, n_images=len(images))
+            _u_other = bool(_uvd.get("status") in ("blocked", "quarantined") and _uvd.get("kind"))
+            if not _u_other:
+                _uls = "、".join(_ulinks[:3])
+                _uwhy = f"图内文字含链接（{_uls}）→ 兜底转审核群，不调云端、不投放"
+                _ucid = save_candidate(raw_id, group, category="图中含链接", score=_score_of(local),
+                                       reason=_uwhy, roast="", local=local, keywords=keywords,
+                                       ocr_text=ocr_text, route="quarantined", engine="image_link_gate",
+                                       token_saved=saved, status="quarantined",
+                                       defer_reason=_uwhy[:120], story_key=story_key)
+                with db() as conn:
+                    conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?",
+                                 (raw_id,))
+                sc_bus.bump("quarantined")
+                log(f"[隔离] {group_name} #{_ucid} 图中含链接：{_uls[:80]}")
+                _urv = _review_text(None, category="图中含链接", score=_score_of(local),
+                                    reason=_uwhy, group_name=group_name, group=group,
+                                    nickname=nickname, title="图中含链接", cid=_ucid,
+                                    sent_at=_sent_at)
+                if notify_review(_urv, images, bundle=len(images) > 3,
+                                 fwd_text=(forward_text if fwd_seg else ""),
+                                 orig_text=(body if (not fwd_seg and images) else ""),
+                                 orig_segments=(segments if (not fwd_seg and images) else None),
+                                 cid=_ucid):
+                    log(f"[review] {group_name} #{_ucid} 图中含链接已推送到审核群")
+                return
+
+    # 9.0 判死 / 判低分：仍落库，改门槛后 resweep 才能把它们捞回来
+    if route["route"] in ("reject_low", "reject_dead"):
+        rej_status = "rejected_low" if route["route"] == "reject_low" else "rejected_dead"
+        cid = save_candidate(raw_id, group, category=_pick_category(local.get("category") or hint),
+                             score=_score_of(local), reason=local.get("comment", ""),
+                             roast="", local=local, keywords=keywords, ocr_text=ocr_text,
+                             route=rej_status, engine=local.get("engine", ""), token_saved=saved,
+                             status=rej_status, defer_reason=route["reason"])
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status=? WHERE id=?", (rej_status, raw_id))
+        sc_bus.bump("rejected")
+        log(f"[reject] {group_name} #{cid} {_share_brief(local)} | {route['reason']}")
+        # 第 3 条：搬运型连发里没达到门槛的那一条，单独发到审核群——
+        # 以前这种低分条只落库，用户只看到「一串史里好几条没转」，无从知道是漏判还是低分。
+        # 合并聊天记录卡（同进同退）不走这里；只针对连发的普通消息。
+        if int(agg.get("parts") or 0) > 1 and not fwd_seg:
+            try:
+                _rv = _review_text(None, category=_pick_category(local.get("category") or hint),
+                                   score=_score_of(local),
+                                   reason=f"连发里这一条没过门槛：{route.get('reason') or ''}",
+                                   group_name=group_name, group=group, nickname=nickname,
+                                   title="连发·未达门槛", cid=cid, sent_at=_sent_at)
+                notify_review(_rv, images, bundle=len(images) > 3, cid=cid)
+            except Exception as _exc:  # noqa: BLE001
+                log(f"[review] #{cid} 连发未达门槛推送失败（不影响主流程）：{_exc}")
+        sc_bus.emit("score", {"id": cid, "group_name": group_name, "source_group": group,
+                              "category": _pick_category(local.get("category") or hint),
+                              "score": _score_of(local),
+                              "share": _score_of(local),
+                              "why": local.get("why"), "keywords": _kw_list(keywords),
+                              "reason": route["reason"], "status": rej_status,
+                              "engine": local.get("engine"), "route": rej_status,
+                              "safety": sf.get("risk") if sf.get("hits") else "",
+                              "safety_hits": sf.get("hits") or [],
+                              "disposition": disposition_of(rej_status, local.get("share", 0),
+                                                            _pick_category(local.get("category") or hint)),
+                              "created_at": now_str()})
+        return
+
+    # 9.1 攒到谷时
+    if route["route"] == "defer":
+        # 敏感内容不该排队等云端：攒下去只会多花一次 token，判完还是进隔离区。
+        # 这里用手上已有的证据先判一道，能定的现在就定。
+        vd_d = _verdict(_pick_category(local.get("category") or hint), local, sf, body, ocr_text,
+                        n_images=len(images))
+        if vd_d["status"] in ("blocked", "quarantined") and vd_d["kind"]:
+            cid = save_candidate(raw_id, group, category=_pick_category(local.get("category") or hint),
+                                 score=_score_of(local),
+                                 reason=vd_d["badge"], roast="", local=local, keywords=keywords,
+                                 ocr_text=ocr_text, route=vd_d["status"], engine=local.get("engine", ""),
+                                 token_saved=saved, status=vd_d["status"],
+                                 defer_reason=_sens_reason_text(vd_d["status"], vd_d["code"], vd_d["kind"]),
+                                 sensitive_kind=vd_d["kind"], safety_role=vd_d["role"],
+                                 fictional=vd_d["fictional"], block_reason=vd_d["code"],
+                                 story_key=story_key)
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET status=? WHERE id=?", (vd_d["status"], raw_id))
+            sc_bus.bump("blocked" if vd_d["status"] == "blocked" else "quarantined")
+            log(f"[safety] {group_name} #{cid} {vd_d['badge']}（谷时前就判了，不进云端队列）")
+            # 隔离区/拦截也要进审核群：这条根本没进云端队列，不发过去就只剩本机一条记录。
+            _rv = _review_text(vd_d, category=_pick_category(local.get("category") or hint),
+                               score=_score_of(local), reason=_sens_reason_text(
+                                   vd_d["status"], vd_d["code"], vd_d["kind"]),
+                               group_name=group_name, group=group, nickname=nickname,
+                               cid=cid, sent_at=_sent_at)
+            _keep_imgs = images if vd_d.get("keep_image", True) else []
+            if int(agg.get("parts") or 0) > 1 and not fwd_seg and _keep_imgs:
+                if _notify_agg_bundle(_rv, evt, _keep_imgs, cid=cid):
+                    log(f"[review] {group_name} #{cid} 连发整包已推送审核群")
+            elif notify_review(_rv, _keep_imgs, bundle=len(_keep_imgs) > 3,
+                               fwd_text=(forward_text if fwd_seg else ""),
+                               orig_text=(body if (not fwd_seg and _keep_imgs) else ""),
+                               orig_segments=(segments if (not fwd_seg and _keep_imgs) else None),
+                               cid=cid):
+                log(f"[review] {group_name} #{cid} 已推送到审核群")
+            # 只有真拦截才连图一起删。新闻报道类涉未成年降级成隔离区，
+            # 原图必须留着——不然「手动发中转 / 发目标群」点下去没有内容可发。
+            if MINOR_NEVER_STORE and vd_d["minor"] and not vd_d.get("keep_image", True):
+                _purge_images(images)
+                with db() as conn:
+                    conn.execute("UPDATE raw_messages SET image_path='', image_paths='[]' WHERE id=?",
+                                 (raw_id,))
+                log(f"[safety] {group_name} 涉未成年 → 已删除原图")
+            elif vd_d["minor"]:
+                log(f"[safety] {group_name} 涉未成年但属报道体 → 进隔离区，原图保留待人工")
+            return
+        cid = save_candidate(raw_id, group, category=_pick_category(local.get("category") or hint),
+                             score=_score_of(local), reason=local.get("comment", ""),
+                             roast="", local=local, keywords=keywords, ocr_text=ocr_text,
+                             route="defer", engine=local.get("engine", ""), token_saved=saved,
+                             status="deferred",
+                             defer_reason=(route.get("reason") or "等谷时")[:60],
+                             story_key=story_key)
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status='deferred' WHERE id=?", (raw_id,))
+        sc_bus.bump("deferred")
+        log(f"[defer] {group_name} #{cid} {_share_brief(local)} {_kw_text(keywords)} | {route['reason']}")
+        sc_bus.emit("score", {"id": cid, "group_name": group_name, "source_group": group,
+                              "category": _pick_category(local.get("category") or hint),
+                              "score": _score_of(local),
+                              "share": _score_of(local),
+                              "why": local.get("why"), "keywords": _kw_list(keywords),
+                              "reason": route["reason"], "status": "deferred",
+                              "engine": local.get("engine"), "route": "defer",
+                              "safety": sf.get("risk") if sf.get("hits") else "",
+                              "safety_hits": sf.get("hits") or [],
+                              "disposition": "等谷时精修",
+                              "created_at": now_str()})
+        return
+
+    # 9.2 云端精修 / 本地定稿
+    # 同一张图以前云端判过分类 → 这次不传图，把历史分类写进战报。
+    # 重复图在群里占比很高，这一步省下来的是实打实的视觉 token。
+    # 但本地已经判成截图时不复用：记忆里存的可能是上一版逻辑留下的 见闻，
+    # 照它判会把错的那一档一直传下去（错一次就错到底）。
+    mem = "" if ss.get("hit") else (_image_memory(images[0]) if images else "")
+    if mem:
+        force_vision = False
+        log(f"[vision] {group_name} 同图复用历史分类「{mem}」，这次不传图")
+        sc_bus.bump("vision_skipped")
+    extra_brief = _extra_brief(recon, keywords, vl, agg, ss)
+    if mem:
+        extra_brief += (f"\n同一张图以前云端判过：{mem}。除非这次配文明显改变了看点，"
+                        f"否则按这个分类判。")
+    images_for_cloud = _cloud_images(images, recon, vl.get("ok", False), bool(body), agg,
+                                     force=force_vision, known=bool(mem))
+    punch: dict = {}
+    # 查真假只在云端判（本地模型没有联网能力，让它编依据比不判更坏），
+    # 所以这里和 panic 一样先给一个空值，非 api 分支自然就是「没查」。
+    fact: dict = {}
+    if route["route"] == "api":
+        result = llm_score(body, images_for_cloud,
+                           extra=extra_brief,
+                           group_name=group_name, has_images=bool(images))
+        fact = result.get("fact") or {}
+        score = int(result["score"])
+        category = result["category"]
+        reason = result["reason"]
+        roast = result["roast"]
+        # 笑点核对：模型抄的那句要在「配文 + 图内文字」里真能找到。
+        # 只记日志、只落库，不改分数和分类——第一版让它先说话。
+        punch = _punch_attach(result.get("punch"), body, ocr_text)
+        if punch:
+            log(f"[punch] {group_name} {punch.get('type') or '未分类'} "
+                f"引用{'✓' if punch.get('ok') else '✗原文里没有'}"
+                f"（{punch.get('source') or '找不到'}）：{(punch.get('quote') or '无')[:40]}"
+                + (f"｜{punch['why']}" if punch.get("why") else ""))
+        # 9.21 云端挑图：多图时只留它点名的几张。
+        #   裁的是「发出去带几张图」，不改分数；但必须赶在 _verdict / 落库之前
+        #   写回 raw_messages，否则投放端读到的还是原来那一整包。
+        if images_for_cloud and len(images) > 1:
+            # 只裁「云端真看过的那几张」：llm_score 内部可能按 vision.max_images
+            # 截过图，没上传的图不能因为不在 keep 里就丢掉（2026-12-15 6 张图只剩 2 张）。
+            images = _apply_keep_images(images, result.get("seen_images") or images_for_cloud,
+                                        result.get("keep"),
+                                        group_name=group_name, raw_id=raw_id,
+                                        agg=(agg or None), text=body)
+        engine = "cloud"
+        sc_bus.bump("scored_api")
+        if images_for_cloud:
+            sc_bus.bump("vision_calls")
+        elif images:
+            sc_bus.bump("vision_skipped")
+        route_tag = "cloud"
+    else:
+        # 单尺之后本地分与云端分同义（都是「这个分类里值几分」），不再乘折扣：
+        # 折扣会让本地 7 分不等于云端 7 分，两者就没法在同一个门槛下排队了。
+        score = _score_of(local)
+        score = max(0, min(10, score))
+        category = "关键词" if kw_hit else _pick_category(local.get("category") or hint)
+        reason = (local.get("comment") or "") + ("｜" + "、".join(keywords[:3]) if keywords else "")
+        roast = ""
+        engine = "keyword" if kw_hit else local.get("engine", "")
+        sc_bus.bump("scored_local")
+        route_tag = "keyword" if kw_hit else "local"
+
+    # 第 1 条（2026-12-19）：低质判定——模型 worth=false 且没有实质分享理由（新鲜不算理由）
+    # → 判低质：分数压到线以下并标 rejected_low，不转发（仍落库可查；关键词直通不受影响）。
+    low_quality = False
+    if route["route"] == "api" and not kw_hit and is_low_quality(result):
+        low_quality = True
+        _lq_old = score
+        score = min(int(score), 4)
+        reason = f"低质（worth=false，无实质分享理由）{_lq_old}→{score} 分｜{reason}"
+        fact = {}          # 低质不查真假：不是值得核实的见闻/知识，不留「无法判断」噪音
+        log(f"[low] {group_name} worth=false 且无实质分享理由 → 低质，{_lq_old}→{score} 分")
+
+    # 9.24 画面糊成一片的：先量一下清晰度（0 token）。只记着，等最终分定了再压——
+    #   本地分压了没用，云端一给高分照样过线。
+    blur_note = ""
+    if images and not kw_hit:
+        _sharp = _sharpness_of(images)
+        _bmin = float((_cfg.get("vision") or {}).get("blur_min", 0.18) or 0)
+        if _sharp is not None and _bmin and _sharp < _bmin:
+            blur_note = f"画面模糊（清晰度 {_sharp:.2f} / 阈值 {_bmin:.2f}）"
+
+    # 9.25 影视截图：名义钉死，过场帧分数压死。
+    # 分两条路：分类错了（精致的国漫截图会被模型说成二次元图），
+    # 分数漏了（本地 2.5 的压分只管住了路由，云端给 5 分照样过 见闻 的门槛）。
+    # 关键词直通不掺和：用户点名要的东西，分类和分数都归他。
+    cat_before = category
+    ss_locked = False
+    if not kw_hit:
+        category, ss_locked, ss_why = _screenshot_lock(category, reason, ss)
+        if category != cat_before:
+            log(f"[cat] {group_name} 分类「{cat_before}」→ {category}（{ss_why}）")
+            reason = f"{category}（{ss_why}）｜{reason}" if reason else f"{category}（{ss_why}）"
+        old_score = score
+        score, ss_capped = _screenshot_cap(ss, score)
+        if ss_capped:
+            # 云端分也要压：这是「这一帧没有可转述的东西」的否决，不是本地估分偏低。
+            log(f"[screen] {group_name} 精修 {old_score} 分 → {score:g}（{ss.get('why')}）")
+        score = int(score)
+    if route["route"] == "api" and images_for_cloud and images:
+        # 记的是「改完之后」的分类：以前记的是模型原话，一张判错的图会把
+        # 见闻 写进记忆，下次同图直接按记忆判。
+        _remember_image(images[0], category)
+
+    # 9.3 名义归属：主分类够得着就用它，够不着才换副标签。
+    # 这不是「哪个分类分高用哪个」——分数只有一个，是整条内容的质量；
+    # 分类只提供名头和门槛。一条内容同时像两类时，它应该以那个够得着的名义发出去，
+    # 而不是因为主分类门槛高一点就被整条判死。
+    # 关键词命中不改名：那是用户明确指定的，优先级最高。
+    tags = []
+    if not kw_hit:
+        tags = _clean_tags(result.get("tags") if route["route"] == "api" else local.get("tags"), category)
+        # 两个「内容形态」扣分，必须放在**选名义之前**：
+        # 放在后面的话，分数扣到 5.5 之后 resolve_category 会拿这个分去找
+        # 门槛更低的分类（见闻 5 分线），一条宣发海报换个名字又发出去了——
+        # 等于前面那一刀白砍。
+        #   a) 副标签挂着「影视截图」：实测是动画开播海报/宣发物料，画面确实是
+        #      作品一帧，但没有可转述的台词、也没有梗。
+        #   b) 糊图：清晰度低于阈值的压到 blur_cap 以下。
+        if any(t == _SCREEN_CAT for t in tags):
+            _pen = float((_cfg.get("screenshot") or {}).get("side_penalty", 1.5) or 0)
+            if _pen > 0 and score > 0:
+                _old = score
+                score = max(0, int(float(score) - _pen))
+                reason = f"副标签「影视截图」，扣 {_pen:g} 分｜{reason}"
+                log(f"[screen] {group_name} 副标签影视截图 {_old} → {score}")
+        if blur_note:
+            _cap = float((_cfg.get("vision") or {}).get("blur_cap", 4.5) or 0)
+            if _cap and float(score) > _cap:
+                _old = score
+                score = int(_cap)
+                reason = f"{blur_note} → 封顶 {_cap:g} 分｜{reason}"
+                log(f"[blur] {group_name} {_old} → {score}（{blur_note}）")
+            else:
+                reason = f"{blur_note}｜{reason}"
+        picked = resolve_category(category, tags, score, locked=ss_locked)
+        if picked and picked != category:
+            reason = (reason + f"｜以{picked}名义发").strip("｜")
+            log(f"[cat] {group_name} 主分类「{category}」没过线，改以「{picked}」名义"
+                f"（{score} 分，副标签 {'、'.join(tags)}）")
+            category = picked
+
+    # 性别对立硬闸：模型常因为「好笑」给 8 分，这类内容恰恰是好笑才危险——
+    # 搬到群里不是整活，是引战。所以不看模型给多少，只看话术。
+    # 判据在 sc_lex.pitch（强贬称/议题+攻击词/议题密集），纯本地 0 token。
+    _pt = sc_lex.pitch((body or "") + "\n" + (ocr_text or ""), _cfg)
+    if _pt["level"]:
+        _cap = 3.0 if _pt["level"] >= 2 else 4.5
+        if score > _cap:
+            reason = f"{_pt['why']} → 封顶 {_cap:g} 分｜{reason}"
+            score = _cap
+            log(f"[pitch] {group_name} 性别对立封顶 {_cap:g} 分（{_pt['why']}）")
+        keywords = list(dict.fromkeys(list(keywords or []) + list(_pt["hits"][:3])))[:8]
+
+    # 敏感分流：两个轴（哪一类 × 什么地位）一起看，再由 sensitive.enforcement 决定去向。
+    # 一维的「色情就拒」会把大量附带内容型乐子误杀，而真正的硬货反而被埋掉。
+    vd = _verdict(category, result if route["route"] == "api" else local, sf, body, ocr_text,
+                  n_images=len(images))
+    sens_status, block_code = vd["status"], vd["code"]
+    if low_quality and sens_status not in ("blocked", "quarantined"):
+        sens_status = "rejected_low"
+    if sens_status in ("blocked", "quarantined") and vd["kind"]:
+        if "器官检测" not in str(sf.get("why") or ""):
+            _day_bump("sens")
+    if vd["kind"]:
+        badge = vd["badge"]
+        _raw_rsn = str(reason or "").strip()
+        reason = f"{badge}｜{reason}" if reason else badge
+        # 2026-12-17 第 2 条：隔离/拦截理由要能定位触发原因。
+        # 本地器官检测的具体部位提示写进理由；云端只说类别/太简略时，用本地已有证据补一句人话
+        # （纯本地拼装，不要求云端多输出一个字，省 token）。
+        _extra_ev = []
+        _nh = vt.get("nude_hints") or []
+        if _nh:
+            _extra_ev.append(f"本地器官检测：{_nh[0]}")
+        _sfw = str(sf.get("why") or "").strip()
+        if _sfw and ("器官" in _sfw or "裸露" in _sfw) and _sfw not in reason:
+            _extra_ev.append(f"本地检测：{_sfw[:90]}")
+        if vd["status"] in ("blocked", "quarantined"):
+            _thin = (len(_raw_rsn) <= 8 or _raw_rsn in (vd["kind"], vd.get("code", ""), ""))
+            if _thin:
+                _role_txt = sc_safety.ROLE_LABEL.get(vd.get("role") or "", "")
+                _extra_ev.append(
+                    f"本地判定{'·'.join(x for x in (_role_txt, vd['kind']) if x)}"
+                    f" → {'已拦截' if vd['status'] == 'blocked' else '已隔离'}，转发需谨慎")
+        for _e in _extra_ev:
+            if _e and _e not in reason:
+                reason = (reason + "；" + _e) if reason else _e
+    elif sf.get("hits"):
+        # 图里命中但文字判不出类别：把证据写进 reason，面板/隔离区/导出记录都带着，
+        # 不用回头翻日志才知道它为什么被关起来
+        tag = "本地预筛：" + "、".join(sf["hits"])
+        reason = f"{tag}｜{reason}" if reason else tag
+    if vd["status"] in ("blocked", "quarantined") and vd["kind"]:
+        log(f"[safety] {group_name} {vd['badge']}"
+            + (f"（{vd['why']}）" if vd.get("why") else "") + f" → {vd['status']}")
+    # 查真假只对 见闻 / 知识：后来被改判成别的分类（如以搞笑名义发）就把旁证丢掉，
+    # 不然审核群/面板会看到「搞笑·假」，以为在说这条是谣言。
+    if fact and category not in ("见闻", "知识"):
+        fact = {}
+    _ev = _evidence(agg, ss, tflag, local=local,
+                    route_why=_route_why(route, local, score),
+                    punch=punch, fact=fact,
+                    vt_no_review=(
+                        (f"器官检测疑似（{vt['nude_hints'][0]}），本地按口径不定罪、"
+                         f"本该交云端连图带文字复核；没配 DeepSeek key，"
+                         f"所以这个 {score} 分和「疑似」都没人复核过"
+                         if vt.get("nude_hints") else
+                         f"图片分类模型判「{vt.get('category') or '趣图'}」，"
+                         f"这一类本地判不准、本该交云端复核；没配 DeepSeek key，"
+                         f"所以这个 {score} 分是本地单方面结论，没有任何一方推翻过它")
+                        if _vt_no_key else ""))
+    cid = save_candidate(raw_id, group, category=category, score=score, reason=reason, roast=roast,
+                         local=local, keywords=keywords, ocr_text=ocr_text, route=route_tag,
+                         engine=engine, token_saved=saved, status=sens_status, tags=tags,
+                         defer_reason=_sens_reason_text(sens_status, block_code, vd["kind"]),
+                         sensitive_kind=vd["kind"], safety_role=vd["role"],
+                         fictional=vd["fictional"], block_reason=block_code,
+                         extra=_ev, story_key=story_key)
+    with db() as conn:
+        conn.execute("UPDATE raw_messages SET status=? WHERE id=?", (sens_status, raw_id))
+    # 拦截 / 隔离的内容同时发一份到审核群：留本机的记录人眼看不到，
+    # 想让别人一起复核就只能开电脑翻面板。在这里推过去，人直接决定要不要捞。
+    if sens_status in ("blocked", "quarantined"):
+        _rv = _review_text(vd, category=category, score=score, reason=reason,
+                           group_name=group_name, group=group, nickname=nickname,
+                           cid=cid, sent_at=_sent_at)
+        _keep_imgs = [] if (vd["minor"] and not vd.get("keep_image", True)) else images
+        # 连发聚合里只要有一条被隔离/拦截 → 整包拼卡（全部文字+全部图）推审核群（第 2 条）。
+        if int(agg.get("parts") or 0) > 1 and not fwd_seg and _keep_imgs:
+            if _notify_agg_bundle(_rv, evt, _keep_imgs, cid=cid):
+                log(f"[review] {group_name} #{cid} 连发整包已推送审核群")
+        elif notify_review(_rv, _keep_imgs, bundle=len(_keep_imgs) > 3,
+                           fwd_text=(forward_text if fwd_seg else ""),
+                           orig_text=(body if (not fwd_seg and _keep_imgs) else ""),
+                           orig_segments=(segments if (not fwd_seg and _keep_imgs) else None),
+                           cid=cid):
+            log(f"[review] {group_name} #{cid} 已推送到审核群")
+    # 涉未成年：真拦截的连原图都不留；降级成隔离区的（新闻报道体）保留，
+    # 否则隔离区里那两个「发到中转群 / 发到目标群」按钮点下去没东西可发。
+    purged = 0
+    if MINOR_NEVER_STORE and vd["minor"] and not vd.get("keep_image", True):
+        purged = _purge_images(images)
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET image_path='', image_paths='[]' WHERE id=?",
+                         (raw_id,))
+        log(f"[safety] {group_name} 涉未成年 → 已删除原图 {purged} 个，只留一条脱敏记录")
+    if sens_status == "quarantined":
+        sc_bus.bump("quarantined")
+        if vd["minor"] and vd.get("keep_image", True):
+            log(f"[隔离] {group_name} #{cid} {category} {score}分 → 报道体·涉未成年，"
+                f"原图已留，等你在隔离区手动发（中转/目标群）")
+        else:
+            log(f"[隔离] {group_name} #{cid} {category} {score}分 → 只留本机，不发任何群")
+    else:
+        sc_bus.bump("tokens_saved", saved)
+
+    # 这行就是以前黑窗口里那句「6分 三次元图 coser颜值高，配文小故事有趣」的替代品：
+    # 云端理由只在真调云端时才有，图内关键词则永远免费。
+    detail = _kw_text(keywords) or reason[:24]
+    agg_tag = ("｜" + sc_aggregate.agg_brief(agg)) if agg.get("parts", 0) > 1 else ""
+    # 本地裁判那一票也要写进来：只写「云端精修·cloud」，出了「为什么上云」的问题
+    # 就只能靠猜——本地是 5.0 踩门槛、还是压根没答上来（heuristic），差别很大。
+    log(f"[score] {group_name} {score}分 {category} {detail} | {_share_brief(local)} | "
+        f"{path_label}·{engine} {('OCR ' + str(recon.get('chars')) + '字 ' + str(recon.get('ms')) + 'ms') if recon.get('ok') else ('本地视觉' if vl.get('ok') else '无文字')}"
+        f"{agg_tag}｜{_route_why(route, local, score)}")
+    sc_bus.emit("score", {"id": cid, "group_name": group_name, "source_group": group,
+                          # share 必须跟 score 同值：以前这里填的是本地分，
+                          # 云端条目在仪表盘上显示的分和候选卡上的分是两个数。
+                          "category": category, "score": score, "share": score,
+                          # 副标签：这条内容同时还像哪些分类。只是旁证，不影响分。
+                          "tags": tags,
+                          "why": (result.get("reason") if route["route"] == "api"
+                                  else local.get("why")), "keywords": _kw_list(keywords),
+                          # 笑点：面板上直接显示「它认为笑在哪」，不用点开原图猜
+                          "punch": punch,
+                          "reason": reason or roast, "roast": roast, "status": sens_status,
+                          "engine": engine, "route": route_tag,
+                          "safety": sf.get("risk") if sf.get("hits") else "",
+                          "safety_hits": sf.get("hits") or [],
+                          "sensitive_kind": vd["kind"], "safety_role": vd["role"],
+                          "fictional": vd["fictional"], "block_reason": block_code,
+                          "badge": vd["badge"],
+                          "agg": ({"parts": agg.get("parts"), "images": agg.get("images"),
+                                   "texts": agg.get("texts"), "has_text": agg.get("has_text"),
+                                   "span": agg.get("span"), "why": agg.get("why"),
+                                   "split": agg.get("split")}
+                                  if (agg.get("parts", 0) > 1 or agg.get("split")) else {}),
+                          "screenshot": ({"hit": ss.get("hit"), "score": ss.get("score"),
+                                          "action": ss.get("action"), "why": ss.get("why"),
+                                          "hits": ss.get("hits")} if ss.get("hit") else {}),
+                          "text_only": ({"kind": tflag.get("kind"), "score": tflag.get("score")}
+                                        if tflag else {}),
+                          "disposition": disposition_of(sens_status, score, category, route_tag,
+                                                        engine=engine, extra=_ev),
+                          "created_at": now_str()})
+
+
+def rescore_deferred(row) -> bool:
+    """谷时补处理：把峰时攒下来的候选请云端精修一遍。"""
+    try:
+        text = row["content_text"] or ""
+        ocr_text = row["ocr_text"] or ""
+        keywords = [k for k in (row["keywords"] or "").split(",") if k]
+        try:
+            images = [x for x in json.loads(row["image_paths"] or "[]") if x and os.path.exists(x)]
+        except Exception:  # noqa: BLE001
+            images = []
+        recon = {"ok": bool(ocr_text), "text": ocr_text}
+        # 传图口径与实时链路共用一份：以前这里写死「有 OCR 文本就不传图」，
+        # 于是只读到一行水印的图，云端也是对着文字判分类——和实时链路同样的坑。
+        imgs = _cloud_images(images, recon, False, bool(text))
+        result = llm_score(text, imgs, extra=_extra_brief(recon, keywords, {}),
+                           has_images=bool(images))
+        _lq = is_low_quality(result)
+        if _lq:
+            _lq_old = int(result.get("score") or 0)
+            result["score"] = min(_lq_old, 4)
+            log(f"[low] 谷时 #{row['id']} worth=false 且无实质分享理由 → 低质，{_lq_old}→{result['score']} 分")
+        # 谷时补判同样按云端挑图裁一遍：不然同一条内容白天裁、夜里不裁，
+        # 面板上「几张图」前后对不上。
+        try:
+            _rid = int(row["raw_message_id"] or 0) or None
+        except Exception:  # noqa: BLE001
+            _rid = None
+        images = _apply_keep_images(images, result.get("seen_images") or imgs,
+                                    result.get("keep"),
+                                    group_name=str(row["source_group"] or ""), raw_id=_rid,
+                                    text=text)
+        # 谷时同一条链路：笑点也要核对、也要落库，否则白天判的和夜里判的
+        # 在面板上长成两个样子，对不上。
+        ol_punch = _punch_attach(result.get("punch"), text, ocr_text)
+        if ol_punch:
+            log(f"[punch] 谷时 #{row['id']} {ol_punch.get('type') or '未分类'} "
+                f"引用{'✓' if ol_punch.get('ok') else '✗原文里没有'}："
+                f"{(ol_punch.get('quote') or '无')[:40]}")
+        saved = (min(len(images), 3) * int((_cfg.get("vision") or {}).get("token_estimate", 600) or 600)
+                 if not imgs else 0)
+        # 谷时补处理后同样要过一遍二维判定，否则攒着的内容会绕过隔离。
+        # 名义归属也走同一套规则：主分类够不着就用副标签，跟实时链路保持一致，
+        # 不然同一条内容白天被拒、谷时补处理又发得出去，面板上会对不上。
+        # 影视截图这一档没有本地侦察结果（峰时只存了分，没存构图），
+        # 只能按模型自己的话锁：它写了「影视截图/剧照」，就不许再改成别的名义。
+        tags = _clean_tags(result.get("tags"), result["category"])
+        final_cat, ss_locked, ss_why = _screenshot_lock(result["category"], result.get("reason", ""))
+        if final_cat != result["category"]:
+            log(f"[cat] 谷时 #{row['id']} 分类「{result['category']}」→ {final_cat}（{ss_why}）")
+        final_cat = resolve_category(final_cat, tags, result["score"], locked=ss_locked)
+        vd = _verdict(final_cat, result, {}, text, ocr_text, n_images=len(images))
+        sens_status = vd["status"]
+        if _lq and sens_status not in ("blocked", "quarantined"):
+            sens_status = "rejected_low"
+        reason = f"{vd['badge']}｜{result['reason']}" if vd["kind"] else result["reason"]
+        if _lq:
+            reason = f"低质（worth=false，无实质分享理由）｜{reason}"
+        with db() as conn:
+            # 笑点塞进已有的 extra JSON：谷时这条的 extra 是峰时写的（local/route_why），
+            # 直接覆盖会把「本地说了几分」一起抹掉。
+            try:
+                _ev = json.loads(row["extra"] or "{}")
+            except Exception:  # noqa: BLE001
+                _ev = {}
+            if ol_punch:
+                _ev["punch"] = {"quote": ol_punch.get("quote") or "",
+                                "type": ol_punch.get("type") or "",
+                                "why": ol_punch.get("why") or "",
+                                "ok": bool(ol_punch.get("ok")),
+                                "source": ol_punch.get("source") or ""}
+            # 谷时补处理的分类可能从「趣图」变成「见闻」——fact 跟着这次的结果走，
+            # 不沿用峰时那份（峰时可能压根没查）。
+            if (result.get("fact") or {}):
+                _ev["fact"] = dict(result["fact"])
+            conn.execute("UPDATE candidate_pool SET category=?,score=?,reason=?,roast=?,status=?,"
+                         "route='cloud',engine='cloud',defer_reason=?,token_saved=token_saved+?,"
+                         "sensitive_kind=?,safety_role=?,fictional=?,block_reason=?,tags=?,extra=? "
+                         "WHERE id=?",
+                         (final_cat, int(result["score"]), reason, result["roast"],
+                          sens_status,
+                          _sens_reason_text(sens_status, vd["code"], vd["kind"]),
+                          saved, vd["kind"], vd["role"], 1 if vd["fictional"] else 0,
+                          vd["code"], ",".join(tags),
+                          json.dumps(_ev, ensure_ascii=False) if _ev else "", row["id"]))
+            conn.execute("UPDATE raw_messages SET status=? WHERE id=?",
+                         (sens_status, row["raw_message_id"]))
+        if sens_status == "quarantined":
+            sc_bus.bump("quarantined")
+        else:
+            sc_bus.bump("tokens_saved", saved)
+        if sens_status in ("blocked", "quarantined"):
+            # 谷时补处理出来的隔离条目同样要进审核群：这条峰时没发，谷时也没人看着，
+            # 不推过去就真的没人知道了。
+            gid = int(row["source_group"] or 0)
+            gname = (OB.get_group_name(gid) if OB and gid else str(gid))
+            _rv = _review_text(vd, category=final_cat, score=result["score"],
+                               reason=reason, group_name=gname, group=gid,
+                               nickname="（谷时补处理）", cid=int(row["id"]))
+            if notify_review(_rv, images, cid=int(row["id"])):
+                log(f"[review] 谷时 #{row['id']} 已推送到审核群")
+        log(f"[谷时补处理] #{row['id']} → {result['score']}分 {final_cat} "
+            f"{_kw_text(keywords) or result['reason'][:20]}"
+            + (f" | {vd['badge']}" if vd["kind"] else ""))
+        sc_bus.emit("score", {"id": row["id"], "category": final_cat, "tags": tags,
+                              "score": result["score"], "share": result["score"],
+                              "keywords": _kw_list(keywords), "reason": reason, "roast": result["roast"],
+                              "punch": ol_punch,
+                              "status": sens_status, "engine": "cloud+谷时", "route": "cloud",
+                              "sensitive_kind": vd["kind"], "safety_role": vd["role"],
+                              "block_reason": vd["code"],
+                              "disposition": disposition_of(sens_status, result["score"], final_cat),
+                              "created_at": now_str()})
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[谷时补处理] #{row['id']} 失败：{exc}")
+        return False
+
+
+MINOR_NEWS_DEFER = "涉未成年新闻·待人工"
+# 画面主体就是裸露的条目：不是「判不准」，是判准了、只是留着给你复核尺度。
+# 和 MINOR_NEWS_DEFER 一样，这个字符串要能被 disposition_of 认出来。
+PORN_MAIN_DEFER = "色情主体·待人工"
+
+
+def _sens_reason_text(status: str, code: str = "", kind: str = "") -> str:
+    """敏感条目落库时带的那句话。staged 的「待发中转」是调度器认的标记，别随手改。
+
+    code=minor 且状态是隔离：这不是「判不准」，是报道体里提到涉未成年被放宽了，
+    面板上要写清「可以手动发」，否则用户只会看到一条不动的隔离条目。
+
+    kind=色情 且状态是隔离：也不是「判不准」，是画面主体就是裸露。
+    这种条目最怕混在一堆「本地隔离待处理」里被当成普通待办——
+    它和「模型没判出来」是两件事，处理方式也不同（这条基本只有销毁一个选项）。
+    """
+    if status == "quarantined" and code == "minor":
+        return MINOR_NEWS_DEFER
+    if status == "quarantined" and kind == "色情":
+        return PORN_MAIN_DEFER
+    return {"quarantined": "本地隔离待处理", "staged": "待发中转",
+            "blocked": "敏感已拦截"}.get(status, "")
+
+
+def _staging_target() -> tuple:
+    """
+    敏感内容该发到哪：私聊自己，还是中转小群。返回 (action, params, error)。
+
+    这里有一道硬校验：中转群人数超过 staging_group_max_members 就不发。
+    中转群里多一个人，法律上就等同于对外发布 —— 这条不是"建议"，是必须。
+    """
+    sens = _cfg.get("sensitive") or {}
+    if str(sens.get("staging_channel") or "private") == "private":
+        qq = int(sens.get("self_qq") or 0)
+        if not qq:
+            return "", {}, "没填「私聊自己的 QQ 号」，敏感内容只能留在本机"
+        return "send_private_msg", {"user_id": qq}, ""
+    gid = int(_cfg.get("staging_group") or 0)
+    if not gid:
+        return "", {}, "没配中转群"
+    if OB is None:
+        return "", {}, "协议端未连接"
+    try:
+        d = OB.call("get_group_member_list", {"group_id": gid}, timeout=20)
+        # OB.call 内部已经 return resp.get("data") 了，这里拿到的就是成员数组本身，
+        # 再 .get("data") 会报「'list' object has no attribute 'get'」。
+        # 少数协议端会多包一层 {"data": [...]}，两种都认。
+        members = (d.get("data") if isinstance(d, dict) else d) or []
+        if not isinstance(members, list):
+            members = []
+    except Exception as exc:  # noqa: BLE001
+        return "", {}, f"查中转群成员失败：{exc}"
+    limit = int(sens.get("staging_group_max_members", 2) or 2)
+    if len(members) > limit:
+        return "", {}, f"中转群有 {len(members)} 人，超过上限 {limit} 人，不发"
+    return "send_group_msg", {"group_id": gid}, ""
+
+
+def deliver_staged_sensitive(limit: int = 3) -> int:
+    """
+    把「敏感 + 判成附带内容/提到」的条目发到中转（私聊或小群），等你看过再决定放不放。
+
+    以前这里只在 enforcement=staging 时才工作。但 allow 档 + side_allow_in_target=false
+    也会把这些条目判成 staged（「仅中转」），于是它们躺在库里永远没人投递，
+    72 小时后被 staged_tick 按 drop 删掉——面板还写着「仅中转待你确认」，
+    人以为在中转群等着，其实什么都没发出去。所以这里改成看「条目在不在」，
+    不看档位：只要判成 staged 且有「待发中转」标记，就该送出去。
+    发不出去就降级为本地隔离 —— 宁可留在本机，也不能让内容凭空消失。
+    """
+    enf = str((_cfg.get("sensitive") or {}).get("enforcement"))
+    if enf in ("off", "quarantine"):
+        # off = 用户明确要裸奔，quarantine = 一个群都不发，这两种都不该走中转
+        return 0
+    if OB is None:
+        return 0
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT p.id, p.reason, p.sensitive_kind, p.safety_role, r.image_paths AS ips "
+            "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.status='staged' AND p.defer_reason='待发中转' ORDER BY p.id ASC LIMIT ?",
+            (int(limit),)).fetchall()
+    if not rows:
+        return 0
+    action, params, err = _staging_target()
+    if err:
+        with db() as conn:
+            ids = [int(x["id"]) for x in conn.execute(
+                "SELECT id FROM candidate_pool WHERE status='staged' "
+                "AND defer_reason='待发中转'").fetchall()]
+            conn.execute("UPDATE candidate_pool SET status='quarantined', defer_reason=? "
+                         "WHERE status='staged' AND defer_reason='待发中转'", (err[:60],))
+        log(f"[staging] 中转发不出去（{err}）→ {len(ids)} 条降级为本地隔离")
+        # 降级也是进隔离区，同样得让人在手机上看到（见 _notify_quarantined 注释）
+        for _qid in ids:
+            _notify_quarantined(_qid, note=f"中转发不出去：{err[:40]}")
+        return 0
+    sent = 0
+    for r in rows:
+        badge = sc_safety.badge(r["sensitive_kind"] or "", r["safety_role"] or "unknown", "staged")
+        lines = [f"【敏感·待你确认】#{r['id']}",
+                 badge or "敏感内容",
+                 (r["reason"] or "")[:200],
+                 "回复/面板放行后才会进目标群；不处理就一直在本机。"]
+        # 图也得给：这类内容大半是纯图，只发文字你根本没法判断。
+        # 能用是因为上面已经校验过「只有你（或≤2 人的中转群）」。
+        pics = [p for p in _split_json_list(r["ips"]) if p and os.path.exists(p)][:2]
+        msg = [{"type": "text", "text": "\n".join(lines)}]
+        for p in pics:
+            try:
+                with open(p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                msg.append({"type": "image", "data": {"file": f"base64://{b64}"}})
+            except Exception:  # noqa: BLE001
+                continue
+        try:
+            OB.call(action, {**params, "message": msg}, timeout=60)
+            with db() as conn:
+                conn.execute("UPDATE candidate_pool SET defer_reason='已发中转·待确认' WHERE id=?",
+                             (r["id"],))
+            sent += 1
+            time.sleep(0.4)
+        except Exception as exc:  # noqa: BLE001
+            with db() as conn:
+                conn.execute("UPDATE candidate_pool SET status='quarantined', defer_reason=? WHERE id=?",
+                             (f"发中转失败：{str(exc)[:40]}", r["id"]))
+            log(f"[staging] #{r['id']} 发中转失败 → 降级隔离：{exc}")
+            _notify_quarantined(r["id"], note=f"发中转失败：{str(exc)[:40]}")
+    if sent:
+        log(f"[staging] {sent} 条敏感内容已发到中转等你确认（{action}）")
+    return sent
+
+
+# 谷时补处理单轮的时间预算（秒）。云端一次请求最长 60 秒（见 llm_score 里的 timeout=60），
+# 一轮 4 条最坏能把调度循环整整卡住 4 分钟——这期间新消息不收、投放不跑、中转超时不查，
+# 看着就像「进了谷时反而更卡」。给单轮封个顶，超了就留到下一轮；宁可清得慢一点，
+# 也不让调度停摆。正常情况下 4 条只要 6 秒左右，碰不到这个上限。
+DEFER_TICK_BUDGET = 45.0
+
+
+def flush_deferred(limit: int | None = None) -> int:
+    """谷时（或挂太久）批量补处理挂起项。
+
+    只补云端那一步：OCR 文本、本地分、关键词、图片路径都是峰时就算好存进去的，
+    这里不重跑本地流程（图库分类一次 3–20 秒，谷时要是重跑一遍才是真的资源猛增）。
+    """
+    ov = _cfg.get("offpeak") or {}
+    if not ov.get("enabled", True):
+        return 0
+    p = sc_pricing.info(_cfg)
+    limit = int(limit or ov.get("defer_batch_per_tick", 4) or 4)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT p.*, r.content_text AS content_text, r.image_paths AS image_paths "
+            "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.status='deferred' ORDER BY p.share DESC, p.id ASC LIMIT 60").fetchall()
+    done = 0
+    t0 = time.time()
+    only_offpeak = sc_pricing.cloud_policy(_cfg) == "offpeak_only"
+    for i, row in enumerate(rows):
+        if done >= limit:
+            break
+        if time.time() - t0 >= DEFER_TICK_BUDGET:
+            log(f"[峰谷] 本轮补处理到 {DEFER_TICK_BUDGET:.0f}s 上限，剩 {len(rows) - i} 条下一轮继续")
+            break
+        if p["phase"] != "offpeak":
+            # offpeak_only：峰时不补处理，也不看「挂太久」那条兜底——
+            # 宁可等到夜里，也不为了清仓在峰时花钱。谷时一到就全部放行。
+            if only_offpeak:
+                continue
+            if not sc_pricing.defer_expired(row["created_at"], _cfg):
+                continue
+        if rescore_deferred(row):
+            done += 1
+    return done
+
+
+
+
+# ---------------------------------------------------------------- 投放
+def published_today(conn) -> int:
+    """今天已经「出去」几条。staged 也算：stage_first 默认开着，
+    内容进了中转群就已经占用了一次投放，只数 published 等于把上限作废。
+    """
+    row = conn.execute("SELECT COUNT(*) c FROM candidate_pool "
+                       "WHERE status IN ('published','staged') "
+                       "AND date(published_at)=date('now','localtime')").fetchone()
+    return int(row["c"] if row else 0)
+
+
+def source_published_today(conn, group: int) -> int:
+    row = conn.execute("SELECT COUNT(*) c FROM candidate_pool "
+                       "WHERE status IN ('published','staged') AND source_group=? "
+                       "AND date(published_at)=date('now','localtime')",
+                       (group,)).fetchone()
+    return int(row["c"] if row else 0)
+
+
+def credit_of(conn, group: int) -> int:
+    row = conn.execute("SELECT credit_score FROM source_credit WHERE group_id=?", (group,)).fetchone()
+    return int(row["credit_score"] or 0) if row else 0
+
+
+# ---------------------------------------------------------------- 目标群去重
+def norm_hash(text: str) -> str:
+    """归一化后取 hash：忽略空白、标点、全半角差异。"""
+    if not text:
+        return ""
+    t = text.lower()
+    t = re.sub(r"[\s\u3000]+", "", t)
+    t = re.sub(r"[，。！？、,.!?~～\-—_…·:：;；\"'“”‘’()（）\[\]【】]", "", t)
+    return hashlib.sha1(t.encode("utf-8")).hexdigest() if t else ""
+
+
+
+def _shingles(text: str, n: int = 3) -> set:
+    """字符 n-gram 集合。用于「同一段话改了标点/加了个字」的近似查重。"""
+    t = re.sub(r"[\s\u3000，。！？、,.!?~～\-—_…·:：;；\"'“”‘’()（）\[\]【】]", "", str(text or ""))
+    if len(t) < n:
+        return {t} if t else set()
+    return {t[i:i + n] for i in range(len(t) - n + 1)}
+
+
+def _jaccard(a: set, b: set) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: str = "") -> bool:
+    """某个具体目标里是否已有同样内容（归一化 hash + 近似 n-gram + 图片 dHash）。
+
+    为什么加近似：别人发的时候可能带了个表情、少一个标点、多一句「笑死」，
+    hash 就完全不同，可人眼一看就是同一条。只比 hash 等于没查。
+    """
+    if not _cfg.get("dedupe_target", True):
+        return False
+    # 2026-12-19 第 4 条（用户口径）：图中有文字的图文消息只看「图片相似度」——
+    # 图相似度高 → 去重；图相似度低时即使文字一模一样也不去重（图不一样就是新图）。
+    # 纯文字消息才按文本相似度正常去重。
+    if not dh and image_path and os.path.exists(image_path):
+        dh = dhash(image_path)
+    if dh:
+        q, args = "SELECT dhash FROM target_index WHERE dhash IS NOT NULL AND dhash!=''", []
+        if target:
+            q += " AND target=?"
+            args.append(target)
+        for row in conn.execute(q, args):
+            # 实测（data/images 抽样 125 对不同图）：任取两张不同图汉明距离最小 19；
+            # 同图经缩放+JPEG55 重压后 p95=2、最大 8。取 ≤5 作「同图」阈值，离两侧都远。
+            if hamming(dh, row["dhash"]) <= 5:
+                return True
+        return False
+    th = norm_hash(text)
+    if th:
+        q, args = "SELECT 1 FROM target_index WHERE hash=?", [th]
+        if target:
+            q += " AND target=?"
+            args.append(target)
+        if conn.execute(q, args).fetchone():
+            return True
+        # 近似匹配：只取最近 N 条有预览的，别把整个索引扫一遍
+        if _cfg.get("dedupe_fuzzy", True) and len(text or "") >= 12:
+            base = _shingles(text)
+            lim = max(50, int(_cfg.get("dedupe_fuzzy_scan", 1500) or 1500))
+            q2 = ("SELECT preview FROM target_index WHERE length(preview)>=12 "
+                  "ORDER BY created_at DESC LIMIT ?")
+            args2 = [lim]
+            if target:
+                q2 = ("SELECT preview FROM target_index WHERE target=? AND length(preview)>=12 "
+                      "ORDER BY created_at DESC LIMIT ?")
+                args2 = [target, lim]
+            for row in conn.execute(q2, args2):
+                if _jaccard(base, _shingles(row["preview"])) >= 0.8:
+                    return True
+    return False
+
+
+
+def index_one(conn, text: str, image_path: str = "", msg_id: int | None = None,
+              kind: str = "sent", target: str = "") -> None:
+    th = norm_hash(text) or f"img:{uuid.uuid4().hex}"
+    dh = dhash(image_path) if (image_path and os.path.exists(image_path)) else ""
+    conn.execute("INSERT OR REPLACE INTO target_index (hash,target,kind,preview,msg_id,dhash,created_at) "
+                 "VALUES (?,?,?,?,?,?,?)",
+                 (th, target, kind, (text or "")[:60], msg_id, dh, now_str()))
+
+
+# ---------------------------------------------------------------- 去重哈希仓（第 8 条）
+# 目标群发过的图片（含图内 OCR 文字）和长文字（≥ dedupe_store_text_min，默认 50 字）
+# 的哈希存 dedupe_store，保留 dedupe_store_days 天（默认 7），发目标群之前先查。
+# 性能：文字哈希是主键等值查；图片先查同一 dHash（主键），再走 4 段 16bit 分桶索引
+# 找汉明距离 ≤5 的近似图（鸽子洞：5 位差异分布在 4 段里，至少有一段完全相同）。
+# 「表情包」在采集入口就按协议元数据/尺寸被 drop_meme 过滤过，进不到这里的图都是非表情包。
+def _ds_opts() -> tuple:
+    try:
+        enabled = bool(_cfg.get("dedupe_store_enabled", True))
+        days = max(1, int(_cfg.get("dedupe_store_days", 7) or 7))
+        tmin = max(1, int(_cfg.get("dedupe_store_text_min", 50) or 50))
+    except Exception:  # noqa: BLE001
+        enabled, days, tmin = True, 7, 50
+    return enabled, days, tmin
+
+
+def _ds_bands(dh: str) -> tuple:
+    return (dh[0:4], dh[4:8], dh[8:12], dh[12:16]) if len(dh or "") == 16 else ("", "", "", "")
+
+
+def _ds_text_hash(text: str, tmin: int) -> str:
+    t = str(text or "").strip()
+    return norm_hash(t) if len(t) >= tmin else ""
+
+
+def _ds_ocr_hash(ocr: str) -> str:
+    t = re.sub(r"\s+", "", str(ocr or ""))
+    return norm_hash(t) if len(t) >= 8 else ""
+
+
+def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
+                     target: str = "") -> str:
+    """命中目标群去重仓（N 天内发过同款）→ 返回人话原因；没命中返回空串。
+
+    2026-12-19 第 4 / 13 条口径：
+      · 带图的消息（图文）只看图片相似度（dHash 完全相同或近似），图不像就不去重——
+        哪怕图里 OCR 文字/配文一模一样。也不再拿 OCR 文字哈希去跨图判重。
+      · 纯文字消息（无图）才按文本哈希去重。
+      · target 给了就只查这个目标群（交叉群时：A 群发过不影响 B 群要不要发）。
+    """
+    enabled, days, tmin = _ds_opts()
+    if not enabled:
+        return ""
+    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    _paths = [p for p in (image_paths or []) if p]
+    if _paths:
+        for p in _paths:
+            dh = dhash(p) if os.path.exists(p) else ""
+            if not dh:
+                continue
+            q, args = "SELECT 1 FROM dedupe_store WHERE hash=? AND created_at>=?", ["i:" + dh, since]
+            if target:
+                q += " AND target=?"
+                args.append(target)
+            r = conn.execute(q, args).fetchone()
+            if r:
+                return f"同款图片 {days} 天内发过"
+            b0, b1, b2, b3 = _ds_bands(dh)
+            q2 = ("SELECT dh FROM dedupe_store WHERE kind='img' AND created_at>=? "
+                  "AND (b0=? OR b1=? OR b2=? OR b3=?)")
+            args2 = [since, b0, b1, b2, b3]
+            if target:
+                q2 += " AND target=?"
+                args2.append(target)
+            q2 += " LIMIT 500"
+            cand = conn.execute(q2, args2).fetchall()
+            for rr in cand:
+                if hamming(dh, rr["dh"] or "") <= 5:
+                    return f"近似图片（dHash 距离≤5）{days} 天内发过"
+        # 有图：图不像就不去重（第 4 条：图相似度低，文字再像也不去重）
+        return ""
+    # 纯文字消息：按文本相似度正常去重
+    th = _ds_text_hash(text, tmin)
+    if th:
+        q, args = "SELECT preview FROM dedupe_store WHERE hash=? AND created_at>=?", ["t:" + th, since]
+        if target:
+            q += " AND target=?"
+            args.append(target)
+        r = conn.execute(q, args).fetchone()
+        if r:
+            return f"同款文字 {days} 天内发过（{str(r['preview'] or '')[:18]}…）"
+    return ""
+
+
+def _dedupe_targets_for_row(conn, row, targets: list) -> tuple:
+    """按目标逐个查重（target_index 实时/历史索引 + 去重仓）。
+
+    2026-12-19 第 2 条：交叉采集后所有投放出口（自动投放、中转放行、审核群 /发、
+    panel 直发、本地拼卡兜底）都必须走同一个查重口径，否则会出现「自动投放会去重、
+    手动放行却把修仙群的图又搬回修仙群」的时灵时不灵。
+    返回 (还能发的目标列表, 跳过原因列表)。
+    """
+    keys = row.keys() if hasattr(row, "keys") else []
+    text = (row["content_text"] if "content_text" in keys else "") or ""
+    first = (row["image_path"] if "image_path" in keys else "") or ""
+    try:
+        paths = [x for x in json.loads((row["image_paths"] if "image_paths" in keys else "") or "[]") if x]
+    except Exception:  # noqa: BLE001
+        paths = []
+    if not paths and first:
+        paths = [first]
+    if not first and paths:
+        first = paths[0]
+    dh = dhash(first) if (first and os.path.exists(first)) else ""
+    try:
+        ocr = (row["ocr_text"] if "ocr_text" in keys else "") or ""
+    except Exception:  # noqa: BLE001
+        ocr = ""
+    todo, why = [], []
+    for t in targets:
+        lbl = f"{t.get('kind') or 'group'}:{t.get('id')}"
+        if target_has_dup(conn, text, first, lbl, dh):
+            why.append(f"{lbl} 历史里已有同款")
+            continue
+        ds = dedupe_store_hit(conn, text, paths, [ocr], target=lbl)
+        if ds:
+            why.append(f"{lbl} 去重仓：{ds}")
+            continue
+        todo.append(t)
+    return todo, why
+
+
+def dedupe_store_add(conn, text: str = "", image_paths=None, ocr_texts=None,
+                     target: str = "") -> int:
+    """把一条已发到目标群的内容写进去重仓。返回写入的行数。"""
+    enabled, days, tmin = _ds_opts()
+    if not enabled:
+        return 0
+    now = now_str()
+    rows = []
+    th = _ds_text_hash(text, tmin)
+    if th:
+        rows.append(("t:" + th, "txt", "", "", "", "", "", target, str(text).strip()[:60], now))
+    for ocr in (ocr_texts or []):
+        oh = _ds_ocr_hash(ocr)
+        if oh:
+            rows.append(("t:" + oh, "imgtxt", "", "", "", "", "", target, str(ocr).strip()[:60], now))
+    for p in (image_paths or []):
+        dh = dhash(p) if (p and os.path.exists(p)) else ""
+        if not dh:
+            continue
+        b = _ds_bands(dh)
+        rows.append(("i:" + dh, "img", dh, b[0], b[1], b[2], b[3], target, os.path.basename(p)[:60], now))
+    for r in rows:
+        conn.execute("INSERT OR REPLACE INTO dedupe_store "
+                     "(hash,kind,dh,b0,b1,b2,b3,target,preview,created_at) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?)", r)
+    return len(rows)
+
+
+def dedupe_store_remember_cid(conn, cid, target: str = "") -> None:
+    """按候选 id 把它发出去的内容记进去重仓（图片删本地前调用）。
+    target 写目标标签（group:ID/private:ID），交叉群去重时按目标分开记。"""
+    try:
+        r = conn.execute(
+            "SELECT p.ocr_text AS ocr, r.content_text AS ct, r.image_paths AS ip, "
+            "r.image_path AS i1 FROM candidate_pool p "
+            "LEFT JOIN raw_messages r ON r.id = p.raw_message_id WHERE p.id=?",
+            (int(cid),)).fetchone()
+        if not r:
+            return
+        paths = _split_json_list(r["ip"])
+        if not paths and r["i1"]:
+            paths = [r["i1"]]
+        dedupe_store_add(conn, r["ct"] or "", paths, [r["ocr"] or ""], target=target)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[dedupe] 去重仓记账失败 #{cid}: {exc}")
+
+
+def dedupe_store_cleanup(conn) -> int:
+    """清掉超过 dedupe_store_days 天的哈希。"""
+    enabled, days, _t = _ds_opts()
+    if not enabled:
+        return 0
+    try:
+        since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        cur = conn.execute("DELETE FROM dedupe_store WHERE created_at<?", (since,))
+        return int(cur.rowcount or 0)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[dedupe] 清理去重仓失败: {exc}")
+        return 0
+
+
+
+_HISTORY_ACTION_OK = True
+
+
+# ---------------------------------------------------------------- 启动补采
+# 程序只处理「它在线时收到的 WS 事件」。关机、断网、重启的那段时间，群里发的东西
+# 它压根没收到——不是「判成低分扔了」，是连日志都不会有一行。用户看到的现象就是
+# 「昨晚睡前发的史，今天开机一条都没进来，翻日志也没有」。
+#
+# 这里在连上协议端之后回头翻一遍源群历史，把漏掉的补进流程，跟在线收到的一样处理。
+# 两个关键点：
+#   1) 用**原始发送时间**喂聚合器。否则几十条不同人的旧消息会在同一毫秒被当成
+#      「一个人连发」，并成一条莫名其妙的候选（详情见 sc_aggregate.feed 的 ts 参数）。
+#   2) 用**水位线**记「上次翻到哪一秒」。程序重启很频繁（面板点一下就是一个进程），
+#      没有水位线的话每次重启都要重翻 12 小时历史，重启一次就是几十次无谓下载。
+
+
+def _backfill_mark(group_id: int) -> float:
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT last_ts FROM backfill_state WHERE group_id=?",
+                               (int(group_id),)).fetchone()
+        return float(row["last_ts"] or 0) if row else 0.0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _save_backfill_mark(group_id: int, ts: float) -> None:
+    if not ts:
+        return
+    try:
+        with db() as conn:
+            conn.execute("INSERT OR REPLACE INTO backfill_state (group_id,last_ts,updated_at) "
+                         "VALUES (?,?,?)", (int(group_id), float(ts), now_str()))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _hist_to_event(msg: dict, group_id: int, self_id: int = 0) -> dict:
+    """把 get_group_msg_history 的一条消息，包装成跟 WS 推送同形的事件。
+
+    历史接口给的字段和实时推送基本一致（message 段数组 / sender / time / message_id），
+    少数协议端把 message 给成 CQ 字符串，这里一并兜住。
+    """
+    segs = msg.get("message")
+    if isinstance(segs, str):
+        segs = [{"type": "text", "data": {"text": segs}}]
+    if not isinstance(segs, list):
+        segs = []
+    sender = msg.get("sender") or {}
+    return {
+        "post_type": "message",
+        "message_type": msg.get("message_type") or "group",
+        "sub_type": msg.get("sub_type") or "normal",
+        "group_id": int(msg.get("group_id") or group_id),
+        "user_id": int(msg.get("user_id") or sender.get("user_id") or 0),
+        "self_id": int(self_id or 0),
+        "message_id": msg.get("message_id"),
+        "message": segs,
+        "raw_message": msg.get("raw_message") or "",
+        "sender": sender,
+        "time": int(msg.get("time") or 0),
+        "_backfill": True,
+    }
+
+
+def _source_ids(group_id: int) -> set:
+    """这个群已经落过库的源消息 id。
+
+    为什么不能只靠 seen_messages 的正文 hash：图片落盘的文件名带随机后缀，
+    同一条消息重下一遍，basename 就变了、hash 也就变了——图片消息的 hash 去重
+    在跨进程时是失灵的。source_msg_id 是协议端给的稳定 id，用它兜住。
+    """
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT source_msg_id FROM raw_messages WHERE source_group=? "
+                "AND source_msg_id IS NOT NULL", (int(group_id),)).fetchall()
+        return {int(r["source_msg_id"]) for r in rows}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def backfill_sources(force: bool = False, reason: str = "启动") -> dict:
+    """回头翻源群历史，把离线期间漏掉的消息补进流程。纯拉取，不花 token。"""
+    bf = _cfg.get("backfill") or {}
+    res = {"groups": 0, "fetched": 0, "taken": 0, "queued": 0, "error": ""}
+    if not bf.get("enabled", True) and not force:
+        log("[补采] 已关闭（补采 → 启动时补采源群历史）：关机期间的消息不会补")
+        return res
+    srcs = [int(g) for g in (_cfg.get("source_groups") or []) if g]
+    if not srcs:
+        return res
+    if OB is None:
+        log("[补采] 协议端还没建好，跳过")
+        return res
+    hours = max(1, int(bf.get("hours", 12) or 12))
+    per_group = max(20, min(200, int(bf.get("count", 100) or 100)))
+    _budget = bf.get("max_items", 30)
+    # 0 是合法值（不限量），不能用 `or 30` 兜底，否则「0 = 不限」会被悄悄改成 30
+    budget = 30 if _budget is None else max(0, int(_budget))
+    rounds = max(1, min(6, int(bf.get("rounds", 2) or 2)))
+    gap_s = max(0.0, min(10.0, float(bf.get("gap_seconds", 1.5) or 0)))
+    self_id = 0
+    try:
+        self_id = int((OB.call("get_login_info", {}, timeout=8) or {}).get("user_id") or 0)
+    except Exception:  # noqa: BLE001
+        pass
+    log(f"[补采] {reason}补采：{len(srcs)} 个源群 / 往前 {hours} 小时 / "
+        f"每群最多 {per_group} 条 × {rounds} 轮（间隔 {gap_s:g}s）"
+        + (f" / 本轮上限 {budget} 条" if budget else " / 不限量"))
+    total_groups = len(srcs)
+    for idx, gid in enumerate(srcs):
+        # 配额要按群「均分」。以前是一个全局计数按源群顺序吃：只要第一个群够活跃，
+        # 它一口气就能把 30 条全吃掉，排在后面的群一条也补不到——而用户关心的
+        # 往往正是后面那个群（实测：new夜店ZQ* 吃满 30，次元中转站 0 条）。
+        if budget:
+            left_budget = budget - res["taken"]
+            left_groups = total_groups - idx
+            if left_budget <= 0:
+                log(f"[补采] 本轮上限 {budget} 条已用完，剩下 {left_groups} 个源群下次启动接着补")
+                break
+            cap = max(1, (left_budget + left_groups - 1) // left_groups)
+        else:
+            cap = 0
+        try:
+            name = OB.get_group_name(gid) if OB else str(gid)
+        except Exception:  # noqa: BLE001
+            name = str(gid)
+        floor = time.time() - hours * 3600
+        mark = 0.0 if force else _backfill_mark(gid)
+        start = max(floor, mark)
+        # ---- 多轮拉取：协议端单次只肯给 per_group 条，那就分几轮要 ----
+        # 每轮用上一页最旧那条的 message_seq 当游标（OneBot 标准翻页参数），
+        # 轮间停一下再问——一串突发请求比分开来更容易被风控盯上。
+        # 两种情况立刻收手，不做无谓的重复请求：
+        #   · 已经翻到时间窗边界（更早的不要了）
+        #   · 协议端忽略游标、返回的还是同一页（SnowLuma 就是这种）
+        msgs: list = []
+        seen_mids: set = set()
+        seq = None
+        cursor_ignored = False
+        last_exc = None
+        for r in range(rounds):
+            params = {"group_id": gid, "count": per_group}
+            if seq is not None:
+                params["message_seq"] = seq
+            data = None
+            # 跟 refresh_target_index 一样兼容两种接口名：不同协议端/版本叫法不一致
+            for act in ("get_group_msg_history", "get_group_history"):
+                try:
+                    data = OB.call(act, params, timeout=30) or {}
+                    last_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+            if data is None:
+                log(f"[补采] {name} 历史拉不到（{last_exc}），这个群跳过")
+                res["error"] = str(last_exc)
+                break
+            page = data.get("messages") or []
+            if not page:
+                break
+            fresh = []
+            for m in page:
+                mid = m.get("message_id")
+                if mid is not None:
+                    try:
+                        mid = int(mid)
+                    except (TypeError, ValueError):
+                        mid = None
+                if mid is not None:
+                    if mid in seen_mids:
+                        continue
+                    seen_mids.add(mid)
+                fresh.append(m)
+            if not fresh:
+                if r > 0:
+                    cursor_ignored = True
+                break
+            msgs.extend(fresh)
+            oldest = min(page, key=lambda x: float(x.get("time") or 0))
+            if float(oldest.get("time") or 0) <= start:
+                break                                    # 已经翻过时间窗边界
+            seq = (oldest.get("message_seq") or oldest.get("real_seq")
+                   or oldest.get("message_id"))
+            if seq is None:
+                break
+            if r + 1 < rounds:
+                time.sleep(gap_s)
+        if not msgs:
+            if str(name).isdigit():
+                # get_group_name 查不到名字就退回显示群号；群号对、机器人在群里的话
+                # 名字是能查到的。查不到 + 历史 0 条，八成是群号写错了。
+                log(f"[补采] {name}：这个群一条历史都拉不到，而且查不到群名——"
+                    f"群号可能写错，或者机器人不在那个群里（面板「连接与群号 → 源群」核对一下）")
+            else:
+                log(f"[补采] {name} 拉不到历史（{last_exc or '协议端没返回消息'}），这个群跳过")
+            continue
+        if cursor_ignored:
+            log(f"[补采] {name}：协议端忽略翻页游标，只能拿到最近 {per_group} 条")
+        res["groups"] += 1
+        res["fetched"] += len(msgs)
+        known_ids = _source_ids(gid)
+        # 先挑出「该补的」，再按配额截断——顺序很重要。
+        picks = []
+        last_ts = 0.0
+        in_window = 0
+        # 协议端一般按时间倒序返回，翻成从旧到新——聚合器必须按真实先后开窗，
+        # 否则「先发图后配文」会被倒过来，配文反而另起一包。
+        for m in sorted(msgs, key=lambda x: float(x.get("time") or 0)):
+            evt = _hist_to_event(m, gid, self_id)
+            ts = float(evt.get("time") or 0)
+            if ts and ts <= start:
+                continue
+            in_window += 1
+            if ts > last_ts:
+                # 看过就算翻过了：自己发的、空消息、已经落库的也不必下次再翻一遍
+                last_ts = ts
+            if not evt["message"]:
+                continue
+            if self_id and evt["user_id"] == self_id:
+                continue
+            if _sender_ignored(evt.get("user_id")):
+                continue
+            mid = evt.get("message_id")
+            if mid is not None and int(mid) in known_ids:
+                continue
+            picks.append((ts, evt))
+        # 配额内挑「最新的」：时间窗已经挡掉太旧的，这里再砍一刀时，
+        # 砍掉的应该是更早的那些——用户刚发现漏掉的那几条，通常在窗口末尾。
+        dropped = 0
+        if cap and len(picks) > cap:
+            dropped = len(picks) - cap
+            picks = picks[-cap:]
+        taken = 0
+        for ts, evt in picks:
+            if _event_known(evt):
+                continue
+            for out in AGG.feed(evt, ts=ts or None):
+                _enqueue(out)
+                res["queued"] += 1
+            taken += 1
+            res["taken"] += 1
+        _save_backfill_mark(gid, last_ts)
+        # 每个群都留一行：用户抱怨过「日志里连一行都没有」，那就让「翻了、没有」
+        # 也变成一行可查的事实，而不是沉默。
+        line = (f"[补采] {name}：翻回 {len(msgs)} 条，时间窗内 {in_window} 条，"
+                f"补进流程 {taken} 条（{datetime.fromtimestamp(start):%m-%d %H:%M} 之后）")
+        if dropped:
+            line += f"；本轮分到 {cap} 条额度，跳过更旧的 {dropped} 条"
+        if not taken and picks:
+            line += "；都已在库里，不重复处理"
+        log(line)
+    if res["taken"]:
+        log(f"[补采] 完成：{res['taken']} 条已进打分队列（先在中转群等你放行）")
+    else:
+        log("[补采] 完成：离线期间没有漏下的内容")
+    return res
+
+
+# 每个目标群上次成功刷索引的时间。发送前用它判断「索引还新不新」。
+_INDEX_SEEN: dict = {}
+
+
+def _target_index_stale(label: str) -> bool:
+    max_age = float(_cfg.get("target_index_stale_s", 300) or 0)
+    if max_age <= 0:
+        return False
+    at, ok = _INDEX_SEEN.get(label, (0.0, False))
+    age = time.time() - at
+    return age > (max_age if ok else min(max_age, 60))
+
+
+def ensure_target_index(label: str = "") -> bool:
+    """发之前发现索引太旧就先补一次。启动那一下没刷成（协议端还没连上），
+    靠这里兜住——否则第一条就可能撞上别人几小时前发过的同款。"""
+    if not label or not _target_index_stale(label):
+        return False
+    gid = 0
+    if label.startswith("group:"):
+        try:
+            gid = int(label.split(":", 1)[1])
+        except ValueError:
+            gid = 0
+    try:
+        refresh_target_index(group_id=gid or None,
+                             max_pages=int(_cfg.get("target_history_force_pages", 2) or 2))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[dedupe] 发送前补刷失败（{label}）：{type(exc).__name__}: {exc}")
+        return False
+
+
+def _refresh_target_index(count: int | None = None, max_pages: int | None = None,
+                          group_id: int | None = None) -> int:
+    """按目标群增量建索引（文本 hash + 图片 dHash）。纯本地计算，不花 token。"""
+    if group_id is None:
+        total = 0
+        for gid in (_cfg.get("target_groups") or []):
+            total += _refresh_target_index(count, max_pages, gid)
+        return total
+    if not _HISTORY_ACTION_OK:
+        return 0
+    label = f"group:{group_id}"
+    page = int(count or _cfg.get("target_history_count", 200))
+    pages = max(1, int(max_pages or _cfg.get("target_history_max_pages", 1)))
+    img_budget = int(_cfg.get("target_history_max_images", 30))
+    with db() as conn:
+        known = {r["msg_id"] for r in conn.execute(
+            "SELECT msg_id FROM target_index WHERE msg_id IS NOT NULL AND target=?", (label,))}
+    added = scanned = 0
+    seq = None
+    used_pages = 0
+    # ⚠️ SnowLuma 忽略 message_seq 游标、单次上限 200 条，真分页拿不到，
+    # 所以保持 pages=1 + count=200，用高频刷新覆盖未读。
+    for p in range(pages):
+        used_pages = p + 1
+        params = {"group_id": group_id, "count": page}
+        if seq is not None:
+            params["message_seq"] = seq
+        data, last = None, None
+        for action in ("get_group_msg_history", "get_group_history"):
+            try:
+                data = OB.call(action, params, timeout=30)
+                break
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+        if data is None:
+            log(f"[dedupe] {label} 历史拉不到（{last}），跳过这个目标")
+            return added
+        msgs = data.get("messages") or data.get("message") or []
+        if not msgs:
+            break
+        scanned += len(msgs)
+        new_here, oldest = 0, None
+        with db() as conn:
+            for m in msgs:
+                mid = m.get("message_id")
+                sv = m.get("message_seq") or m.get("real_seq") or mid
+                if sv is not None:
+                    oldest = sv
+                if mid in known:
+                    continue
+                segs = m.get("message") or []
+                if isinstance(segs, str):
+                    text, img = CQ_RE.sub("", segs), ""
+                else:
+                    text = seg_text(segs)
+                    img = ""
+                    img_seg = first_image(segs)
+                    if img_seg and img_budget > 0:
+                        img_budget -= 1
+                        img = _fetch_tmp_image(img_seg)
+                th = norm_hash(text)
+                if not th and not img:
+                    if mid is not None:
+                        known.add(mid)
+                    continue
+                dh = dhash(img) if img else ""
+                dup = bool(th) and conn.execute(
+                    "SELECT 1 FROM target_index WHERE hash=? AND target=?", (th, label)).fetchone()
+                if not dup and dh:
+                    for row in conn.execute(
+                            "SELECT dhash FROM target_index WHERE dhash!='' AND target=?", (label,)):
+                        if hamming(dh, row["dhash"]) <= 5:
+                            dup = True
+                            break
+                if not dup:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO target_index (hash,target,kind,preview,msg_id,dhash,created_at) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (th or f"img:{uuid.uuid4().hex}", label, "history", text[:60], mid, dh, now_str()))
+                    added += 1
+                    new_here += 1
+                if mid is not None:
+                    known.add(mid)
+                if img:
+                    try:
+                        os.remove(img)
+                    except OSError:
+                        pass
+        if new_here == 0 and p > 0:
+            break
+        if oldest is None or oldest == seq:
+            break
+        seq = oldest
+        # 修改后：
+        group_name = OB.get_group_name(group_id) if OB else str(group_id)
+        log(f"[dedupe] {group_name} 增量刷新：翻 {used_pages} 页 / 扫 {scanned} 条 / 新增 {added} 条（不花 token）")
+    return added
+
+
+def refresh_target_index(count: int | None = None, max_pages: int | None = None,
+                         group_id: int | None = None) -> int:
+    """public 包装：刷新完记下时间，发送前就能判断「这份索引还新不新」。
+
+    不记时间的话只有两条路：每次发送都刷（太慢）或者永远不刷（第一条就撞车）。
+    """
+    n = _refresh_target_index(count, max_pages, group_id)
+    now = time.time()
+    groups = ([group_id] if group_id is not None
+              else list(_cfg.get("target_groups") or []))
+    for g in groups:
+        _INDEX_SEEN[f"group:{g}"] = (now, bool(_HISTORY_ACTION_OK))
+    return n
+
+
+def _fetch_tmp_image(seg: dict) -> str:
+    """只为算 dHash 临时下载，算完删掉，不落进 image_dir。"""
+    import tempfile
+    data = seg.get("data") or {}
+    url = data.get("url")
+    if not url and data.get("file"):
+        try:
+            url = (OB.call("get_image", {"file": data["file"]}) or {}).get("url")
+        except Exception:  # noqa: BLE001
+            return ""
+    if not url:
+        return ""
+    try:
+        resp = requests.get(url, timeout=15, stream=True)
+        resp.raise_for_status()
+        fd, path = tempfile.mkstemp(suffix=".img")
+        with os.fdopen(fd, "wb") as f:
+            total = 0
+            for chunk in resp.iter_content(65536):
+                total += len(chunk)
+                if total > _cfg["image_max_bytes"]:
+                    os.close(fd) if not f.closed else None
+                    return ""
+                f.write(chunk)
+        return path
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def cat_rule(cat: str) -> dict:
+    cat = sc_config.canonical_cat(cat)
+    # 关键词直通的虚拟分类：它不在 categories 配置里（否则会出现在面板分类表中），
+    # 但必须能过 pick_candidate 的分类开关与门槛。
+    if cat == "关键词":
+        return {"enabled": str((_cfg.get("mode") or {}).get("engine") or "搬史模式") != "搬史模式",
+                "weight": 1.0, "min_score": 0}
+    rules = _cfg.get("categories") or {}
+    if cat == _SCREEN_CAT and cat not in rules:
+        # 老配置里没有这一档（这个分类是后加的），别让它落进 _default 直接关死：
+        # 模型按硬规则答了「影视截图」，pool 里却挂一个投不出去的名字，
+        # 面板上只会看到一堆「分类已关」的截图。
+        return {"enabled": True, "weight": 0.6, "min_score": 7}
+    r = rules.get(cat) or rules.get("_default") or {}
+    return {
+        "enabled": bool(r.get("enabled", True)),
+        "weight": float(r.get("weight") or 0),
+        "min_score": r.get("min_score"),
+    }
+
+
+def cat_exists(cat: str) -> bool:
+    """这个分类现在还在配置里吗。
+
+    删掉或改名分类之后，旧候选还挂在老名字上；cat_rule 会回落到 _default
+    （enabled=True、门槛 0），于是它看起来完全正常、却连个合法的投放名义都没有——
+    会被投出去，卡上用一个人早就删掉的名字。投放、待投计数、面板文案三处
+    都得先问这一句。
+    """
+    if not cat:
+        return False
+    cat = sc_config.canonical_cat(cat)
+    if cat == "关键词":
+        return True          # 关键词直通是虚拟分类，本来就不在 categories 里
+    if cat == _SCREEN_CAT:
+        # 影视截图是内置档位：老配置没有它也算「还在」，否则面板会把它标成
+        # 「分类已删」，而实际投放照样按 cat_rule 的默认 7 分线在走。
+        return True
+    return cat in (_cfg.get("categories") or {})
+
+
+def _never_release_kind(kind: str, code: str = "") -> bool:
+    """这个类别在「永不发送」名单里吗。
+
+    名单管的是「发不发」，不是「删不删」：色情主体默认留在隔离区给人复核尺度，
+    但出口必须封死。以前 sc_safety 里写着「stage_candidates / release_candidate
+    都认这份名单」，其实两处都没认——隔离区里一点就能发到目标群。
+
+    code=minor 是唯一例外：报道体涉未成年在 decide() 里就已经把「永不发送」
+    这一层放宽了（拦死等于把新闻也埋了），这里不能又拦回去。
+    """
+    if str(code or "") == "minor":
+        return False
+    kinds = [str(x) for x in ((_cfg.get("sensitive") or {}).get("never_release_kinds") or [])]
+    return bool(kind) and str(kind) in kinds
+
+
+def effective_floor(cat: str) -> float:
+    """实际投放门槛 = max(全局 score_threshold, 分类 min_score)。
+
+    分类只能收紧、不能放宽：把某个分类填成 3 分不会让它更容易发出去。
+    投放、面板待投计数、候选卡的「差几分」提示三处都调这个函数，
+    以前三处各写一遍，改一处另外两处不同步，就会出现「面板说达标、实际不发」。
+    """
+    base = float(_cfg.get("score_threshold", 5) or 5)
+    ms = cat_rule(cat).get("min_score")
+    return base if ms is None else max(base, float(ms))
+
+
+def border_band() -> float:
+    """擦线带有多宽（分）。0 = 关掉这条规则，恢复「够线就发」。"""
+    try:
+        band = float((_cfg.get("share") or {}).get("border_band", 0.5) or 0)
+    except (TypeError, ValueError):
+        band = 0.5
+    return max(0.0, min(2.0, band))
+
+
+def borderline_block(score, category, engine: str = "", extra: dict | None = None) -> str:
+    """擦线（刚够线、分不出是「值得发」还是「就那样」）不自动发。返回理由，空串=可以发。
+
+    用户 2026-12-13 18:54 指出的场景：本地分擦着门槛线，内容其实就那样，
+    本地或云端又给了一点「就那样」的分，刚好踩线，于是被当成达标自动待投。
+    门槛是用来分「值得发 / 不值得发」的，踩线等于让四舍五入替人做决定。
+
+    两种擦线放行，因为它们手里有真证据：
+      · 云端定稿，且抄出了能转的原句（punch.quote 非空且不是「无」）；
+      · 分数由本地 VLM 真判（score_kind=model）——不是规则猜的，也不是下限抬的。
+    其余（规则分、下限抬分、云端自己都说不出梗在哪）一律停在待投里等人看一眼。
+    band=0 时整条规则关闭。
+    """
+    band = border_band()
+    if band <= 0:
+        return ""
+    floor = effective_floor(category)
+    d = float(score or 0) - floor
+    # 只处理「刚够线」：差一点没过的不算擦线，面板照旧显示差几分。
+    if d < -1e-9 or d >= band - 1e-9:
+        return ""
+    kind = ""
+    punch = {}
+    if isinstance(extra, dict):
+        kind = str((extra.get("local") or {}).get("kind") or "")
+        punch = extra.get("punch") or {}
+    eng = str(engine or "")
+    if eng == "cloud" or eng.startswith("cloud+"):
+        quote = str(punch.get("quote") or "").strip()
+        if quote and quote not in ("无", "无。") and punch.get("ok") is not False:
+            return ""
+        return (f"擦线 {float(score or 0):g} 分（门槛 {floor:g}），"
+                f"云端没抄出能转的梗")
+    if kind == "model":
+        return ""
+    if kind == "floor":
+        return (f"擦线 {float(score or 0):g} 分（门槛 {floor:g}），"
+                f"分是分类下限顶上来的，不是判的")
+    return (f"擦线 {float(score or 0):g} 分（门槛 {floor:g}），"
+            f"分不是云端判的（{'规则初筛' if kind in ('', 'heuristic') else kind}）")
+
+
+# 敏感类分类：命中这些就走二维判定（sc_safety）。类别清单以 sc_safety.KINDS 为准。
+SENSITIVE_KINDS = sc_safety.KINDS
+
+# 涉未成年一律连原图都不留。不放进配置、不给面板入口，是有意的。
+MINOR_NEVER_STORE = True
+
+# 状态严不严。安全预筛只能往上提，不能往下放（越靠右越严）。
+_SEVERITY = sc_safety.SEVERITY
+
+
+def _purge_images(paths) -> int:
+    """删本地图片文件，返回删掉几个。失败不抛，删不掉也不能卡住流程。"""
+    n = 0
+    for p in paths or []:
+        try:
+            if p and os.path.exists(p):
+                os.remove(p)
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+def _split_json_list(raw) -> list:
+    """把 '["a","b"]' 这种字段安全拆成 list；坏数据返回空列表，不抛异常。"""
+    try:
+        val = json.loads(raw or "[]")
+        return [str(x) for x in val if x] if isinstance(val, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _content_key(text: str, ocr_text: str = "") -> str:
+    """白名单用的内容指纹。同一段文字（含图内文字）重发一次就不再重复判。"""
+    blob = re.sub(r"[\s\u3000]+", "", (text or "")) + "|" + re.sub(r"[\s\u3000]+", "", (ocr_text or ""))
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest() if len(blob.replace("|", "")) >= 8 else ""
+
+
+def _allow_hit(key: str) -> bool:
+    if not key:
+        return False
+    try:
+        with db() as conn:
+            return bool(conn.execute("SELECT 1 FROM sensitive_allowlist WHERE hash=?", (key,)).fetchone())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _allow_add(key: str, kind: str = "", role: str = "", preview: str = "", note: str = "") -> bool:
+    if not key:
+        return False
+    with db() as conn:
+        conn.execute("INSERT OR REPLACE INTO sensitive_allowlist (hash,kind,role,preview,note,created_at) "
+                     "VALUES (?,?,?,?,?,?)",
+                     (key, kind or "", role or "", (preview or "")[:60], (note or "")[:60], now_str()))
+    return True
+
+
+def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
+             n_images: int = 0) -> dict:
+    """
+    把三路证据合成一个判定：文字分类（云端或本地）、本地视觉预筛、窄硬规则。
+
+    合并不是投票，是「取更严的那个」——安全这件事上，任何一路说危险就按危险算；
+    任何一路说不清就走 unknown（隔离），绝不给自动出口。
+
+    n_images 是这条内容实际带了几张图。纯图条目（无正文、无 OCR 文字）里
+    「附带内容」这个概念不成立：图就是全部内容，主体只能是图本身。
+    """
+    judged = judged or {}
+    sf = sf or {}
+    kind = sc_safety.norm_kind(judged.get("sensitive_kind"))
+    if not kind and category in sc_safety.KINDS:
+        kind = sc_safety.norm_kind(category)
+
+    # 文字侧：窄硬规则只看行为信号，命中就是命中，和类别无关。
+    # 这里故意不按 kind 过滤 —— 模型把「毒品教程」判成色情是常事，
+    # 按类过滤等于给错判开了个后门。规则本身足够窄，误伤面比漏判小得多。
+    _blob = (text or "") + "\n" + (ocr_text or "")
+    text_detail = sc_safety.hard_hits_detail(_blob, _cfg)
+    text_codes = [d["code"] for d in text_detail]
+    codes = list(text_codes)
+    # 视觉侧：命中的键映射到类别；minor 单独拎出来，因为它没有从宽余地
+    vl_kind = ""
+    minor_from_image = False
+    hits = [str(h) for h in (sf.get("hits") or [])]
+    if hits:
+        vl_kind = sc_local.SAFETY_TO_KIND.get(hits[0], "")
+        if "minor" in hits:
+            # 视觉侧只要报了 minor，就当作「图本身涉未成年」：这是独立证据，
+            # 哪怕文字那侧同时命中（新闻里提到未成年），也一律不放宽。
+            minor_from_image = True
+            if "minor" not in codes:
+                codes.append("minor")
+        if "gore" in hits and "gore" not in codes:
+            codes.append("gore")
+    if not kind:
+        kind = vl_kind
+
+    # 身份：主体/附带内容/提到。两路都给了就取更严的（main > side > mention）
+    order = {"main": 3, "side": 2, "mention": 1, "unknown": 0}
+    roles = [sc_safety.norm_role(judged.get("role")), sc_safety.norm_role(sf.get("role"))]
+    role = "unknown"
+    for r in roles:
+        if order.get(r, 0) > order.get(role, 0):
+            role = r
+
+    fictional = sc_safety.norm_bool(judged.get("fictional")) or sc_safety.norm_bool(sf.get("fictional"))
+
+    # 色情这一类的「附带内容」不可信 —— 2026-11-29 两张二次元裸露插画被判成
+    # 「附带内容·虚构·色情」直接放进了目标群，就是这一条漏的。两种情况一律提到主体：
+    #   · 视觉侧报了 nude：画面里确实有裸露。VL 对二次元图的 role 判得极不准
+    #     （觉得「露的是配角」就填 side），而 side 正好是「附带内容可直投」的口子。
+    #   · 纯图条目（没有正文、没有 OCR 文字）：压根没有「附带内容」可言，图就是全部内容。
+    # 提成 main 之后色情会进隔离区（默认），不会自动流向任何群。
+    if kind == "色情" and (("nude" in hits)
+                           or (n_images and not (text or "").strip()
+                               and not (ocr_text or "").strip())):
+        if order.get(role, 0) < order["main"]:
+            role = "main"
+    minor = "minor" in codes
+    allow_key = (_content_key(text, ocr_text)
+                 if bool((_cfg.get("sensitive") or {}).get("allowlist", True)) else "")
+    if kind and allow_key and not codes and _allow_hit(allow_key):
+        # 你放行过一次的同一条内容，不再反复判；硬规则（渠道/未成年/教程）不在此列，
+        # 因为那些是行为性信号，不会因为"上次放过了"就变得没问题。
+        return {"kind": kind, "role": role, "fictional": fictional, "minor": False,
+                "codes": [], "status": "pending", "code": "",
+                "why": "白名单：你放行过同一条",
+                "badge": f"{sc_safety.ROLE_LABEL.get(role, role)}·{kind} → 白名单放行",
+                "allow_key": allow_key}
+    news = sc_safety.looks_like_news((text or "") + "\n" + (ocr_text or ""))
+    med = sc_safety.looks_medical(_blob)
+    dom_pol = sc_safety.is_domestic_political(_blob, _cfg) if kind == "政治" else False
+    d = sc_safety.decide(kind, role, fictional, _cfg, codes=codes, minor=minor,
+                         cult_news=news, news=news,
+                         minor_from_image=minor_from_image, medical=med,
+                         political_domestic=dom_pol)
+    # 拦截理由里带上命中的词：只写「因【露骨性描述】被拦」，
+    # 用户看到一条病例讨论被拦会一头雾水——他需要知道是哪个字踩的线。
+    if d.get("code") and text_detail:
+        _w = (text_detail[0].get("hits") or [])[:2]
+        if _w:
+            d["why"] = f"{d['why']}（命中「{'」「'.join(_w)}」）"
+    return {"kind": kind, "role": role, "fictional": fictional, "minor": minor,
+            "codes": codes, "status": d["status"], "code": d["code"],
+            "why": d["why"], "badge": d["badge"], "allow_key": allow_key,
+            # 拦截是「连图都不留」，隔离是「留着原图等你看」——
+            # 涉未成年新闻放宽成隔离区之后，图必须留着，否则手动转发无内容可发
+            "keep_image": d["status"] != "blocked"}
+
+
+def sensitive_status(category: str, cfg: dict | None = None) -> str:
+    """只有类别、没有身份信息时的粗判。真流程请用 _verdict()，那个才看得到 role。"""
+    cfg = cfg or _cfg
+    if category not in sc_safety.KINDS:
+        return "pending"
+    return sc_safety.decide(category, "unknown", False, cfg)["status"]
+
+
+def disposition_of(status: str, score: float = 0, category: str = "",
+                   route: str = "", cfg: dict | None = None, defer: str = "",
+                   engine: str = "", extra: dict | None = None) -> str:
+    """把库里的粗状态翻成面板上的一句人话。
+
+    status 是机器状态（pending/staged/...），disposition 是给人看的解释。
+    以前前端直接拿 status 当文案，于是所有 pending 都显示"待投"，
+    但其中一大半是因为分类关着、分数不够、或者根本没投过——数字对不上就是这么来的。
+
+    defer 是库里的 defer_reason。staged 有两种：真发到中转群的，和
+    「判成仅中转但还没投递」的（defer=待发中转）。两者都说「待你确认」是假的，
+    后者在中转群里根本看不到，得先发出去。
+    """
+    cfg = cfg or _cfg
+    # 兜底值和 schema 默认保持一致（5），别在这里另写一个 6——缺键时两处说法不同，
+    # 面板显示「差 1 分」、引擎按另一条线判，就是这种小分歧攒出来的。
+    thr = float(cfg.get("score_threshold", 5) or 5)
+    st = (status or "").strip()
+    # 分类被删掉/改名后，旧候选还挂在老名字上。cat_rule 会回落到 _default
+    # （enabled=True），于是它看起来一切正常、却永远轮不到投放。面板上直接说破，
+    # 比让人对着一条不动的条目猜要好。
+    gone = bool(category) and not cat_exists(category)
+    if st == "expired":
+        if "内容时效" in str(defer or ""):
+            return str(defer or "超过内容时效，不再自动补发")
+        return "中转待审超时，本地副本已丢弃"
+    if st == "staged":
+        # 已经在群里了，状态不该被门槛改写；但门槛一改，人需要知道
+        # 「现在这条还配不配放行」。以前这里恒返回一句「仅中转待你确认」，
+        # 于是调完门槛再看列表，一个字的差别都没有，像配置没生效。
+        if defer == "待发中转":
+            # 这条还没送到中转群。说「待你确认」会让人去中转群找，找不到。
+            return "等发中转（还没进中转群）"
+        if gone:
+            return "已中转 · 分类已删"
+        if not category:
+            # 没带分类就无从算门槛（score 的默认 0 也不能当真的分数），
+            # 硬算会得出「差 5.0 分」这种看着像事实、实际是默认值的假话。
+            return "仅中转待你确认"
+        floor = effective_floor(category)
+        gap = floor - float(score or 0)
+        return f"已中转 · 差 {gap:.1f} 分" if gap > 1e-9 else "仅中转待你确认"
+    if st == "quarantined":
+        if defer == MINOR_NEWS_DEFER:
+            # 报道体里提到涉未成年：不是判不准，是等你亲手决定要不要发
+            return "涉未成年新闻 · 可发中转 / 目标群"
+        if defer == PORN_MAIN_DEFER:
+            # 判准了，留着是为了让你复核尺度。不点就永远不出去。
+            return "色情主体 · 不会自动发 · 待你处理"
+        return "本地隔离待处理"
+    if st == "blocked":
+        return "敏感已拦截"
+    if st == "published":
+        return "已投"
+    if st == "dup_target":
+        return "目标已有同款"
+    if st == "no_image":
+        return "图片丢失"
+    if st == "deferred":
+        return "等谷时精修"
+    if st == "rejected_low":
+        # 以前拿全局 score_threshold 算，但这条是路由阶段按 share.api_floor 判掉的，
+        # 两个数不是一回事，面板会显示「差 3 分」而实际只差 1 分。
+        # 现在按「它所属分类的投放门槛」算，面板说差几分就是真差几分。
+        floor = effective_floor(category) if category else thr
+        d = floor - float(score or 0)
+        if not cat_rule(category)["enabled"]:
+            # 分类关着的时候，差几分不是主要矛盾——先让人知道开关没开
+            return "分类已关 · 分数够" if d <= 1e-9 else "分类已关"
+        if d <= 1e-9:
+            # 只可能是「重判还没跑」——让人知道这条其实已经够线了，
+            # 别再当成永久废件。
+            return "分数够线·待重判"
+        return f"差 {d:.1f} 分"
+    if st == "rejected_dead":
+        return "低分丢弃"
+    if st == "pending":
+        if gone:
+            return "分类已删"
+        rule = cat_rule(category)
+        if not rule["enabled"]:
+            return "分类已关"
+        floor = effective_floor(category)
+        if float(score or 0) < floor:
+            return f"差 {floor - float(score or 0):.1f} 分"
+        if borderline_block(score, category, engine, extra):
+            # 擦线：分数刚够，但没有任何一方给出「值得发」的证据。
+            # 面板必须说清它为什么停在这，否则看起来像发不出去的 bug。
+            return f"擦线 {float(score or 0):g} 分 · 待你确认"
+        return "达标待投"
+    return st
+
+
+def _gate_signature(cfg: dict | None = None) -> tuple:
+    """门槛指纹：这三样一变，池子里每条「够不够线」的结论就都该重算。
+
+    分数是判分那一刻定死的，门槛却是随时会改的配置。把门槛状态单独抽成
+    一个可比较的元组，热更新时比一下就知道要不要重判，不用去 diff 整份配置。
+    """
+    c = cfg or _cfg
+    cats = c.get("categories") or {}
+    cat_sig = tuple(sorted(
+        (k, bool((v or {}).get("enabled", True)),
+         None if (v or {}).get("min_score") is None else round(float((v or {}).get("min_score")), 2))
+        for k, v in cats.items() if not str(k).startswith("_")))
+    return (round(float(c.get("score_threshold", 5) or 5), 2), cat_sig,
+            str((c.get("mode") or {}).get("engine") or ""))
+
+
+def regate_pool(*, dry_run: bool = False) -> dict:
+    """按当前门槛把池子里的旧条目重判一遍，够线的从 rejected_low 捞回 pending。
+
+    为什么需要这个：门槛（score_threshold / 分类 min_score）是「什么时候发」
+    的判据，不是「这条值几分」的判据。分数在判分那一刻就定死了，门槛却随时会改。
+    以前只有新消息走新门槛，老条目卡在 rejected_low 里永远出不来——把分类门槛
+    从 6 降到 5，面板上一条都不动，用户只能以为「改了没用」。
+
+    只动 rejected_low：
+      · 现在够门槛、分类也开着 → 改回 pending（复活）
+      · 分类关着 → 原样留着，等分类打开再捞
+      · 够全局及格线、但被自己分类更高的 min_score 压住 → 不动，单独报出来
+    不碰 staged / published / quarantined / blocked / deferred / dup_target：
+    这些是「已经做过动作」的状态，重判等于抹掉事实。
+
+    第三种要单独报，是因为它是「改了没反应」的另一半答案：把及格线从 5 调到 4，
+    但「搞笑」的 min_score 还是 6，有效门槛 max(4,6)=6 根本没动。用户看不到任何
+    变化，会以为重判没跑。stuck 就是告诉他「不是没跑，是被 XX 的分类门槛压着」。
+
+    返回计数给日志和面板用；dry_run 只算不改，测试拿它当断言。
+    """
+    revive, still_closed, checked = [], 0, 0
+    stuck: dict = {}          # 分类 → 被自己门槛压住的条数
+    demote: list = []         # 门槛提高后不再够线的待投
+    base = float(_cfg.get("score_threshold", 5) or 5)
+    rw = _cfg.get("resweep") or {}
+    cap = int(rw.get("max_promote_per_day", 10) or 0)
+    budget = cap
+    today = datetime.now().strftime("%Y-%m-%d")
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, category, score FROM candidate_pool WHERE status='rejected_low'").fetchall()
+        for r in rows:
+            checked += 1
+            cat = r["category"] or ""
+            if not cat_exists(cat) or not cat_rule(cat)["enabled"]:
+                still_closed += 1
+                continue
+            score = float(r["score"] or 0)
+            floor = effective_floor(cat)
+            if score + 1e-9 >= floor:
+                revive.append(int(r["id"]))
+            elif score + 1e-9 >= base:
+                # 过了及格线，却过不了这个分类自己那条更严的线
+                stuck[cat] = stuck.get(cat, 0) + 1
+
+        # 反向：门槛**提高**时，原来够线的待投要退回低分档。
+        # 不删、不静默丢——状态改成 rejected_low 并写清原因，下次门槛降回来还能捞。
+        for r in conn.execute("SELECT id, category, score FROM candidate_pool "
+                              "WHERE status='pending'").fetchall():
+            cat = r["category"] or ""
+            if not cat_exists(cat) or not cat_rule(cat)["enabled"]:
+                demote.append((int(r["id"]), "分类已关闭"))
+                continue
+            if float(r["score"] or 0) + 1e-9 < effective_floor(cat):
+                demote.append((int(r["id"]),
+                               f"{float(r['score'] or 0):g} 分低于门槛 {effective_floor(cat):g}"))
+
+        # 每日补发上限：一次放开刷屏比「漏发几条」糟糕得多
+        if cap > 0 and revive:
+            try:
+                row = conn.execute("SELECT promoted FROM resweep_day WHERE day=?", (today,)).fetchone()
+                used = int(row["promoted"] if row else 0)
+            except Exception:  # noqa: BLE001
+                used = 0
+            budget = max(0, cap - used)
+            skipped = max(0, len(revive) - budget)
+            revive = revive[:budget]
+        else:
+            skipped = 0
+
+        if revive and not dry_run:
+            for i in range(0, len(revive), 400):
+                chunk = revive[i:i + 400]
+                conn.execute("UPDATE candidate_pool SET status='pending', defer_reason='' "
+                             "WHERE id IN (%s)" % ",".join("?" * len(chunk)), tuple(chunk))
+            conn.execute("INSERT INTO resweep_day (day, promoted) VALUES (?,?) "
+                         "ON CONFLICT(day) DO UPDATE SET promoted=promoted+?",
+                         (today, len(revive), len(revive)))
+        if demote and not dry_run:
+            for cid, why in demote[:2000]:
+                conn.execute("UPDATE candidate_pool SET status='rejected_low', defer_reason=? "
+                             "WHERE id=?", (f"门槛重算：{why}", cid))
+    return {"checked": checked, "revived": len(revive), "closed": still_closed,
+            "stuck": stuck, "base": base, "ids": revive[:50],
+            "demoted": len(demote), "budget": budget, "skipped": skipped}
+
+
+def _pre_verdict(local: dict, sf: dict, category: str, body: str, ocr_text: str,
+                 n_images: int) -> dict | None:
+    """本地证据是否已经把结局定死了（拦截 / 隔离）。
+
+    定死了就别再花一次云端：主体·色情走隔离区、涉未成年直接拦，这两条路
+    一个群都发不出去，云端判它 9 分还是 3 分，结局都是「等你看一眼」。
+    这类图一天几十张，每张多付一次视觉 token，除了让面板显示成「云端定稿」、
+    让人以为本地模型没干活之外，没有任何收益。
+
+    判据不是「预筛报了 nude」，而是先拿本地证据跑一遍判定：
+    省一次调用不能把「本来该隔离的」换成「本地分直接发出去」。
+    """
+    if not ((sf or {}).get("hits") or (sf or {}).get("role")):
+        return None
+    vd = _verdict(category, local, sf, body, ocr_text, n_images=n_images)
+    if vd["status"] in ("blocked", "quarantined") and (vd["minor"] or vd["kind"]):
+        return vd
+    return None
+
+
+def should_escalate_to_cloud(route: str, local: dict, kw_hit: bool,
+                             has_images: bool = False) -> bool:
+    """本地模型不可用时，这一条该不该改走云端。
+
+    只有三种同时成立才升级：
+      · 分是启发式猜的（score_kind=heuristic），不是模型真判的
+      · 云端有 key 可用
+      · 关键词没命中（那是用户明确要的，分由配置给定，不需要模型再判一遍）
+    第三条件之外还有一条分岔，是这里最容易写错的一处：
+      · 纯文字：启发式至少读得到正文，只有「本来就走本地」时才值得再花一次云端的钱；
+      · 有图：启发式**看不见画面**，它给的分和分类都是拿配文瞎猜的。
+        这种分不能用来判死，也不能用来定名义——必须让云端看一眼图。
+        以前这里一刀切要求 route=="local"，而 3.7 分早就被判成 reject_low 了，
+        于是所有「本地模型离线时的图片消息」都带着「见闻 3.7」进了死档。
+    """
+    if kw_hit:
+        return False
+    if str((local or {}).get("score_kind") or "") != "heuristic":
+        return False
+    if not sc_vlmapi.primary(_cfg):
+        return False
+    if has_images:
+        return True
+    return route == "local"
+
+
+# 类间轮转的两个常数。分数只在分类内比，跨分类比的是「这个分类等了多久」。
+_DEBT_FULL_SEC = 6 * 3600      # 等待满额：没发过的分类按这个算，不是无限（否则新分类永远霸屏）
+_CAT_ROWS_PER_CAT = 40         # 每个分类只取自己前面的几条，避免全表扫
+
+
+def _seconds_since(ts: str, now: datetime | None = None) -> float:
+    """'YYYY-mm-dd HH:MM:SS' → 距今秒数。解析失败返回 0，坏数据不能把调度卡住。"""
+    if not ts:
+        return 0.0
+    try:
+        t = datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S")
+    except Exception:  # noqa: BLE001
+        return 0.0
+    return max(0.0, ((now or datetime.now()) - t).total_seconds())
+
+
+def category_idle(conn, now: datetime | None = None) -> dict:
+    """每个分类「上次发出距今多久」（秒）。
+
+    这是「类间不比分」的落点：同一条内容在搞笑里 7 分、在见闻里 7 分，
+    两把尺子不一样，直接比分数没有意义；但「见闻已经 3 小时没轮到」是
+    客观的、同量纲的，用它决定先发谁既公平又不会饿死低分上限的分类。
+
+    staged 一起算：stage_first 默认开着，内容进了中转群就已经占掉一次节奏，
+    不把那一次算进去，开了中转就等于轮转失效。
+    """
+    now = now or datetime.now()
+    out = {}
+    for r in conn.execute(
+            "SELECT category, MAX(published_at) AS ts FROM candidate_pool "
+            "WHERE status IN ('published','staged') "
+            "AND published_at IS NOT NULL AND published_at<>'' GROUP BY category"):
+        out[str(r["category"] or "")] = _seconds_since(r["ts"], now)
+    return out
+
+
+def _published_today_map(conn) -> dict:
+    """今天各来源群已发几条。一次查完，别在循环里逐条打 DB。"""
+    return {int(r["source_group"] or 0): int(r["c"] or 0) for r in conn.execute(
+        "SELECT source_group, COUNT(*) c FROM candidate_pool WHERE status='published' "
+        "AND date(published_at)=date('now','localtime') GROUP BY source_group")}
+
+
+def _border_skip(conn, r) -> str:
+    """擦线的条目从自动发送里摘出来。返回理由（空串=可以发）。
+
+    只写一次 defer_reason 和日志：pick_candidate 每 10 秒跑一轮，
+    同一条擦线内容会反复被扫到，不能每轮刷一行。
+    """
+    try:
+        extra = (json.loads(r["extra"] or "{}")
+                 if ("extra" in r.keys() and r["extra"]) else {})
+    except (ValueError, TypeError):
+        extra = {}
+    defer = r["defer_reason"] if "defer_reason" in r.keys() else ""
+    why = borderline_block(r["score"], r["category"], str(r["engine"] or ""), extra)
+    if not why:
+        return ""
+    if "擦线" not in str(defer or ""):
+        conn.execute("UPDATE candidate_pool SET defer_reason=? WHERE id=?", (why, r["id"]))
+        log(f"[border] 跳过 #{r['id']}（{r['category']} {float(r['score']):g} 分）：{why}")
+    return why
+
+
+_STORY_BAD = ("rejected_low", "rejected_dead", "blocked", "quarantined", "held_story")
+
+
+def _story_multi(story_key: str, agg: dict | None = None) -> bool:
+    """这条候选是不是「一张合并记录里的几份之一」。
+
+    story_key 只在合并聊天记录/转发卡上才会被写（见 process_source_event）：
+    一张卡就是一条史，拆成几组也得同进同退。搬运型连发根本拿不到 key，
+    这里直接 False —— 各判各的、各发各的（2026-12-14 用户纠正）。
+
+    两个来源都算：
+      · 这张卡被拆组、兄弟还没入库：靠 agg.split + agg.forward；
+      · 库里已经有同 story_key 的候选。
+    """
+    if agg and agg.get("split") and agg.get("forward"):
+        return True
+    if not story_key:
+        return False
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT COUNT(*) n FROM candidate_pool WHERE story_key=?",
+                               (story_key,)).fetchone()
+        return int((row["n"] if row is not None else 0)) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _story_sweep() -> int:
+    """整组收口：一张合并记录里有任何一份没过，剩下的也不发，改判「隔离」等人看。
+
+    用户 2026-12-14 定下的口径：
+      · 合并聊天记录这种「一张卡就是一条史」的，一刀切可以（缺一份就不成内容）；
+      · 但**必须进隔离**，留人工判断的余地——不能静默压在池子里谁也不知道。
+      · 搬运型连发不适用：那不是一条史，各发各的（story_key 本来就是空的）。
+
+    只动 pending；已发/已隔离的不重复推审核群。
+    """
+    n = 0
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT p.id, p.source_group, p.score, p.category, p.story_key "
+                "FROM candidate_pool p "
+                "WHERE p.status='pending' AND p.story_key<>'' AND EXISTS ("
+                "  SELECT 1 FROM candidate_pool s WHERE s.story_key=p.story_key "
+                "  AND s.id<>p.id AND s.status IN ('rejected_low','rejected_dead','blocked','quarantined')"
+                ")").fetchall()
+            rows = [dict(r) for r in rows]
+        for r in rows:
+            with db() as conn:
+                conn.execute(
+                    "UPDATE candidate_pool SET status='quarantined', route='quarantined', "
+                    "defer_reason='同一张合并记录里有一份没过（拦截/低分），整组进隔离等人看' "
+                    "WHERE id=?", (r["id"],))
+            n += 1
+        if n:
+            log(f"[story] 整组收口：{n} 条因为同一张合并记录里另有内容没过，改判隔离（推审核群）")
+            _story_notify(rows)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[story] 收口失败（不影响投放）：{exc}")
+    return n
+
+
+def _story_notify(rows: list) -> None:
+    """收口进隔离的那几条推到审核群——不然「整组隔离」只留在本机面板里。"""
+    if not rows:
+        return
+    gid = int(_cfg.get("review_group") or 0)
+    if not gid:
+        return
+    try:
+        group_name = OB.get_group_name(int(rows[0].get("source_group") or 0)) if OB else ""
+    except Exception:  # noqa: BLE001
+        group_name = ""
+    for r in rows[:3]:
+        try:
+            with db() as conn:
+                raw = conn.execute(
+                    "SELECT r.image_path, r.image_paths, r.created_at AS ra FROM candidate_pool p "
+                    "JOIN raw_messages r ON r.id=p.raw_message_id WHERE p.id=?",
+                    (r["id"],)).fetchone()
+            imgs = []
+            if raw is not None:
+                try:
+                    imgs = [p for p in json.loads(raw["image_paths"] or "[]") if p]
+                except Exception:  # noqa: BLE001
+                    imgs = [raw["image_path"]] if raw["image_path"] else []
+            txt = (f"【整组隔离】{group_name} #{r['id']}（{r.get('category') or ''} "
+                   f"{float(r.get('score') or 0):g} 分）\n"
+                   f"发送时间：{str((raw['ra'] if raw is not None else '') or '')[:19]}\n"
+                   f"同一张合并记录里另一份没过，整组按你说的不发。要发就点这一条。")
+            notify_review(txt, imgs, bundle=len(imgs) > 3, cid=int(r["id"]))
+        except Exception as exc:  # noqa: BLE001
+            log(f"[story] 推审核群失败（不影响投放）：{exc}")
+
+
+def pick_candidate(conn):
+    """从达标候选里挑一条发。
+
+    排序故意分成两层，不跨分类比分数：
+      · 类内：同一分类内按分数降序（同分看来源信用，再按先来后到）
+      · 类间：比「这个分类等了多久」，等最久的先轮上（weight 是轮转频率）
+
+    以前是全局 ORDER BY score DESC LIMIT 300 + weight 直接加在分数上：
+    9 分的搞笑会把 7 分的见闻永远压在候选集尾巴，而这两把尺子根本不可比。
+    更糟的是 LIMIT 300 先按分截断，低分上限的分类（日常最多 6）连进循环的
+    机会都没有——那不是排序，是饿死。
+    """
+    _expire_stale(conn)
+    cutoff = _stale_cutoff()
+    cats = [r["category"] for r in conn.execute(
+        "SELECT DISTINCT category FROM candidate_pool WHERE status='pending' AND category<>''")]
+    if not cats:
+        return None
+
+    idle = category_idle(conn)
+    quota = _published_today_map(conn)
+    cap = int(_cfg["max_per_source_per_day"])
+    # 打开中转时，攒批分类走批处理，不参与单条轮转
+    batch_cats = set(_cfg.get("batch_categories") or []) if _cfg.get("staging_group") else set()
+
+    best, best_key = None, None
+    # 两轮：先在所有 weight>0 的分类里轮；都没有达标时，才让 weight=0 的分类上。
+    # weight=0 的语义是「不占常规名额」，不是「永远不发」——所以放第二轮兜底。
+    for pass_no in (0, 1):
+        for cat in cats:
+            if cat in batch_cats:
+                continue
+            if not cat_exists(cat):
+                # 分类被删了/改名了：这条候选没有合法名义，别投出去
+                continue
+            rule = cat_rule(cat)
+            if not rule["enabled"]:
+                continue
+            w = float(rule["weight"] or 0)
+            if (pass_no == 0) == (w <= 0):
+                continue
+            floor = effective_floor(cat)
+            rows = conn.execute(
+                "SELECT p.*, r.content_text AS content_text, r.image_path AS image_path, "
+                "r.image_paths AS image_paths, r.video_urls AS video_urls, "
+                "r.source_msg_id AS source_msg_id, r.forward_nodes AS forward_nodes, "
+                "r.forward_summary AS forward_summary, r.seg_order AS seg_order, "
+                "COALESCE(s.credit_score,0) AS credit "
+                "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                "LEFT JOIN source_credit s ON s.group_id = p.source_group "
+                "WHERE p.status='pending' AND p.category=? AND p.score >= ? "
+                "AND COALESCE(r.created_at, p.created_at, '9999') >= ? "
+                # 整组同进同退：同一条史还有没判完的（new/deferred），这条先压着。
+                # 判完就放行；整组里有人没过，由 _story_sweep 统一改判，轮不到这里发。
+                "AND NOT EXISTS (SELECT 1 FROM candidate_pool s "
+                "  WHERE s.story_key<>'' AND s.story_key=p.story_key AND s.id<>p.id "
+                "  AND s.status IN ('new','deferred')) "
+                "ORDER BY p.score DESC, credit DESC, p.id ASC LIMIT ?",
+                (cat, floor, cutoff, _CAT_ROWS_PER_CAT)).fetchall()
+            rows = [r for r in rows if quota.get(int(r["source_group"] or 0), 0) < cap]
+            # 擦线（刚够线、没人给出「值得发」的证据）不自动发，留在待投里等人看。
+            rows = [r for r in rows if not _border_skip(conn, r)]
+            if not rows:
+                continue
+            # 等多久：发过的看「距上次发出」（发完归零，自然让位给下一个分类）；
+            # 从没发过的先给一个满额再加它最老那条的积压时间——首批里谁压得久谁先，
+            # 否则新库里所有分类 idle 都是 0，轮转等于按分类名字典序，等于没轮转。
+            if cat in idle:
+                wait = min(idle[cat], _DEBT_FULL_SEC)
+            else:
+                wait = _DEBT_FULL_SEC + _seconds_since(min((r["created_at"] or "") for r in rows))
+            key = (w * wait) if pass_no == 0 else wait
+            if best_key is None or key > best_key:
+                best, best_key = rows[0], key
+        if best is not None:
+            return best
+    return None
+
+
+
+def _disclaimer_ok() -> bool:
+    return bool((_cfg.get("legal") or {}).get("accepted"))
+
+
+def _direct_forward_all(message_id, targets, out_ids: dict | None = None) -> list:
+    """把「原合并聊天记录卡片」原样转到目标。返回成功的目标标签。
+
+    OneBot 标准没有这个动作，NapCat / SnowLuma 这类实现提供
+    forward_group_single_msg / forward_friend_single_msg。
+    调用失败不抛：调用方会回退到「重建一张卡」或「文字+图片」。
+    out_ids 传了就填 label → 目标群那张卡的 message_id，引用回复靠它反查来源。
+    """
+    ok = []
+    if not message_id or not OB:
+        if OB is None:
+            log("[fwd] 直转原卡片做不了：协议端没连上")
+        return ok
+    for t in targets or []:
+        label = f"{t['kind']}:{t['id']}"
+        try:
+            if t["kind"] == "group":
+                d = OB.call("forward_group_single_msg",
+                            {"group_id": t["id"], "message_id": int(message_id)},
+                            timeout=120) or {}
+            else:
+                d = OB.call("forward_friend_single_msg",
+                            {"user_id": t["id"], "message_id": int(message_id)},
+                            timeout=120) or {}
+            if out_ids is not None and isinstance(d, dict) and d.get("message_id"):
+                out_ids.setdefault(label, []).append(d["message_id"])
+            ok.append(label)
+            time.sleep(0.6)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[fwd] 直转原卡片到 {label} 失败: {str(exc)[:80]}")
+    return ok
+
+
+def _text_sig(text: str) -> str:
+    """文字指纹：去掉空白/标点/大小写差异，用来识别「同一条文字被转了两次」。"""
+    t = re.sub(r"[\s\u3000]+", "", str(text or ""))
+    t = re.sub(r"[，。！？!?,.;；:：、“”\"'（）()【】\[\]<>《》…~～·\-—_]+", "", t)
+    return t.lower()
+
+
+def _text_already_published(conn, text: str) -> int:
+    """同样的纯文字内容已经发过（7 天内）→ 返回旧候选 id；否则 0。"""
+    sig = _text_sig(text)
+    if len(sig) < 8:
+        return 0
+    try:
+        rows = conn.execute(
+            "SELECT id, content_text FROM candidate_pool WHERE status='published' "
+            "AND content_text IS NOT NULL AND content_text<>'' AND published_at>=? "
+            "ORDER BY id DESC LIMIT 300",
+            ((datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S"),)).fetchall()
+    except Exception:  # noqa: BLE001
+        return 0
+    for r in rows:
+        if _text_sig(r["content_text"]) == sig:
+            return int(r["id"])
+    return 0
+
+
+def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> bool:
+    # 保险丝：没在面板里确认过免责声明之前，绝不自动往外发。
+    # 这条是给「刚 clone 下来、配置还没看就双击」的场景兜底的。
+    if not _disclaimer_ok() and not force and not dry:
+        log("[pub] 免责声明尚未确认，暂停自动投放（打开面板确认后自动恢复）")
+        return False
+    targets = _cfg.get("targets") or []
+    # stage_first = 所有达标内容先落中转群，等人工点「发到目标群」。
+    # 它比 staging_only 更强：就算用户把 staging_only 关了，也不会自动投出去。
+    stage_first = bool(_cfg.get("stage_first", True))
+    staging_only = bool(_cfg.get("staging_only", False)) or stage_first
+    # 2026-12-15 用户硬要求：只要配了中转群，所有达标内容都必须**先经过中转群**再投目标群
+    # （可以在中转群引用回复查来源）。以前 single_as_card 关着时，单图/单条会 skip_card
+    # 直接发给目标群，多图还会被逐张拆开发——这正是「没走中转群 / 被拆开单独发」的原因。
+    must_stage = bool(_cfg.get("staging_group"))
+    # 只发中转模式下，targets 为空是正常的：内容进中转群等人确认，不是"没地方发"
+    if not targets and not (staging_only and _cfg.get("staging_group")):
+        log("[pub] 没配 targets，跳过")
+        return False
+    # 开了「先发中转」却没填中转群：宁可停下来，也不能悄悄直投目标群
+    if staging_only and not _cfg.get("staging_group"):
+        log("[pub] 开了「先发中转」但没填中转群，暂停投放（请先填中转群或关掉这个开关）")
+        return False
+        
+    # 发之前先确认目标群的「已发索引」是新的。启动那一下如果协议端还没连上，
+    # 索引是空的，第一条就可能把别人几小时前发过的同款再发一遍（用户 12-02 反馈）。
+    # 这里同步补刷，代价是一次历史请求；比在群里被人指出「你发过了」便宜。
+    if targets and bool(_cfg.get("dedupe_target", True)):
+        for _t in targets:
+            ensure_target_index(f"{_t['kind']}:{_t['id']}")
+
+    with db() as conn:
+        if not force and published_today(conn) >= _cfg["max_publish_per_day"]:
+            log("[pub] 今日总额度已满")
+            return False
+        row, pending_targets = None, []
+        for _ in range(20):
+            cand = pick_candidate(conn)
+            if not cand:
+                break
+            # 纯文字去重：文字截图/段子没有图片 dHash，以前只靠源消息 hash，
+            # 换了来源群就会把同一段文字再发一次。这里按「发过的文字指纹」再拦一道。
+            _cand_imgs = []
+            try:
+                _cand_imgs = [x for x in json.loads(cand["image_paths"] or "[]") if x]
+            except Exception:  # noqa: BLE001
+                _cand_imgs = []
+            try:
+                _cand_ocr = cand["ocr_text"] or ""
+            except Exception:  # noqa: BLE001
+                _cand_ocr = ""
+            _cand_paths = list(_cand_imgs) or ([cand["image_path"]] if cand["image_path"] else [])
+            if not targets and bool(_cfg.get("dedupe_store_enabled", True)):
+                # 没配目标（dry 统计等）时沿用旧的全仓检查
+                _ds_hit = dedupe_store_hit(conn, cand["content_text"] or "", _cand_paths, [_cand_ocr])
+                if _ds_hit:
+                    conn.execute("UPDATE candidate_pool SET status='dup_store', defer_reason=? WHERE id=?",
+                                 (f"去重仓：{_ds_hit}", cand["id"]))
+                    log(f"[pub] #{cand['id']} 去重仓命中：{_ds_hit}，跳过")
+                    sc_bus.bump("skipped")
+                    continue
+            if not _cand_imgs and not cand["image_path"] and (cand["content_text"] or "").strip():
+                _dup_id = _text_already_published(conn, cand["content_text"])
+                if _dup_id:
+                    conn.execute("UPDATE candidate_pool SET status='dup_text', "
+                                 "defer_reason=? WHERE id=?",
+                                 (f"与已发布的 #{_dup_id} 文字相同，跳过", cand["id"]))
+                    log(f"[pub] #{cand['id']} 与已发布的 #{_dup_id} 文字相同，跳过")
+                    sc_bus.bump("skipped")
+                    continue
+            if not targets:
+                row, pending_targets = cand, []
+                break
+            dh = dhash(cand["image_path"]) if (cand["image_path"] and os.path.exists(cand["image_path"])) else ""
+            # 第 13 条（交叉群）：按目标逐个判，A 群已有/发过不影响 B 群要不要发
+            todo, _why_dup = [], ""
+            for t in targets:
+                _lbl = f"{t['kind']}:{t['id']}"
+                if target_has_dup(conn, cand["content_text"] or "", cand["image_path"] or "", _lbl, dh):
+                    _why_dup = _why_dup or f"{_lbl} 群历史里已有同款"
+                    continue
+                _dsh = dedupe_store_hit(conn, cand["content_text"] or "", _cand_paths, [_cand_ocr],
+                                        target=_lbl)
+                if _dsh:
+                    _why_dup = _why_dup or f"{_lbl} 去重仓：{_dsh}"
+                    continue
+                todo.append(t)
+            if not todo:
+                conn.execute("UPDATE candidate_pool SET status='dup_target', defer_reason=? WHERE id=?",
+                             ((_why_dup or "所有目标都已有同款")[:120], cand["id"]))
+                log(f"[pub] #{cand['id']} 所有目标都已有同款（{_why_dup}），跳过")
+                sc_bus.bump("skipped")
+                continue
+            row, pending_targets = cand, todo
+            break
+        if not row:
+            if not quiet:
+                log("[pub] 没有达标候选")
+            return False
+
+    # 文字部分。原文是空的时候，吐槽必须自报家门，不能伪装成原群配文。
+    text_segs = []
+    _body = str(row["content_text"] or "").strip()
+    if row["roast"]:
+        text_segs.append({"type": "text", "data": {
+            "text": (str(row["roast"]).strip() if _body else ROAST_ONLY_PREFIX + str(row["roast"]).strip())}})
+    if _body:
+        text_segs.append({"type": "text", "data": {"text": _body[:1200]}})
+
+    # 图片部分
+    imgs = []
+    try:
+        imgs = json.loads(row["image_paths"] or "[]")
+    except Exception:  # noqa: BLE001
+        imgs = []
+    if not imgs and row["image_path"]:
+        imgs = [row["image_path"]]
+    imgs = [x for x in imgs if x and os.path.exists(x)][:int(_cfg.get("max_images_publish", 9))]
+
+    # 视频部分
+    vids = []
+    try:
+        vids = json.loads(row["video_urls"] or "[]")
+    except Exception:  # noqa: BLE001
+        vids = []
+    vmode = str(_cfg.get("video_mode", "off"))
+    if vids and vmode == "link":
+        text_segs.append({"type": "text", "data": {"text": chr(10).join(f"[视频] {u}" for u in vids[:3])}})
+
+    # 「按顺序一条一条发」的气泡序列：吐槽 / 群友N：原文 / 每张图 / 视频链接。
+    # 走中转群时按它发，不再把整条内容并成一个气泡。
+    pieces = _pieces(row["roast"], _body, imgs, layout=_layout_of(row))
+    if vids and vmode == "link":
+        pieces.append({"kind": "text", "text": chr(10).join(f"[视频] {u}" for u in vids[:3])})
+
+    preview = (row["roast"] or "") + " | " + (row["content_text"] or "")[:60]
+    if imgs:
+        preview += f" [图x{len(imgs)}]"
+    try:
+        kw = [k for k in (row["keywords"] or "").split(",") if k]
+    except Exception:  # noqa: BLE001
+        kw = []
+    if kw:
+        preview = _kw_text(kw, 4) + " " + preview
+    if row["share"]:
+        preview = f"{_share_brief({'share': row['share'], 'freshness': row['freshness'] or 0, 'info': row['info_gain'] or 0, 'delight': row['delight'] or 0})} " + preview
+    names = ", ".join(f"{t['kind']}:{t['id']}" for t in pending_targets)
+    
+    group_name = OB.get_group_name(row["source_group"]) if OB else str(row["source_group"])
+
+    if dry:
+        log(f"[dry] 会投 #{row['id']}（源 {group_name}，{row['score']}分）→ {names} {preview}")
+        return True
+
+    # 重建合并聊天记录卡片
+    fwd_nodes = []
+    try:
+        fwd_nodes = json.loads(row["forward_nodes"] or "[]")
+    except Exception:  # noqa: BLE001
+        fwd_nodes = []
+        
+    # 直转原合并聊天记录卡片：最省事、最不容易露破绽（卡片和原群一模一样）。
+    # 只有原消息是「合并转发」（fwd_nodes 非空）且有 source_msg_id 时才试——
+    # 普通消息直转会把原发送者昵称一起带过去，和匿名设置冲突。
+    forward_mode = str(_cfg.get("forward_mode") or "auto")
+    if (not must_stage and not staging_only and fwd_nodes and pending_targets
+            and forward_mode in ("auto", "direct")):
+        # 直转做不了必须留原因：消息号缺失在这里说明，协议端动作失败的
+        # 逐目标原因由 _direct_forward_all 逐条打出来，回退日志只做汇总。
+        if not row["source_msg_id"]:
+            log("[fwd] 直转原卡片做不了：这条没记下原消息号（source_msg_id 为空）→ 走回退链")
+        else:
+            if dry:
+                log(f"[dry] 会直转原卡片 #{row['source_msg_id']} → {len(pending_targets)} 个目标")
+                return True
+            _fids: dict = {}
+            done = _direct_forward_all(row["source_msg_id"], pending_targets, _fids)
+            if done:
+                _flat = [m for v in _fids.values() for m in (v or [])]
+                with db() as conn:
+                    conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                                 "sent_message_id=?, sent_ids=? WHERE id=?",
+                                 (now_str(), (_flat[0] if _flat else None),
+                                  json.dumps(_flat, ensure_ascii=False), row["id"]))
+                    conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,1,?) "
+                                 "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
+                                 "updated_at=excluded.updated_at", (row["source_group"], now_str()))
+                    # 2026-12-19 第 2 条：直转成功同样要记账（以前这里不写索引/去重仓，
+                    # 下一条同款就查不到，表现为「一会去重一会不能」）。
+                    _img0 = imgs[0] if imgs else ""
+                    for _lbl in done:
+                        index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl)
+                        dedupe_store_remember_cid(conn, row["id"], target=_lbl)
+                log(f"[pub] 已投 #{row['id']}（直转原卡片）→ {', '.join(done)}")
+                for _lbl in done:
+                    _mids = _fids.get(_lbl) or []
+                    if _mids:
+                        _quote_fact_to_target(row, _lbl, _mids[0])
+                return True
+            log(f"[fwd] 直转原卡片失败：{len(pending_targets)} 个目标全没成功（逐目标原因见上面）"
+                f"，按 forward_mode={forward_mode} 回退")
+
+    if not must_stage and not staging_only and fwd_nodes and forward_mode in ("auto", "rebuild"):
+        batch = max(1, int(_cfg.get("forward_batch_nodes", 30)))
+        batches = [fwd_nodes[k:k + batch] for k in range(0, len(fwd_nodes), batch)]
+        if dry:
+            log(f"[dry] 重建合并转发：{len(fwd_nodes)} 节点 / {len(batches)} 张卡 → "
+                f"{len(pending_targets)} 个目标")
+            return True
+        ok = []
+        _rids: dict = {}
+        for t in pending_targets:
+            label = f"{t['kind']}:{t['id']}"
+            base = {"group_id": t["id"]} if t["kind"] == "group" else {"user_id": t["id"]}
+            got = 0
+            for bi, nb in enumerate(batches, 1):
+                try:
+                    if bi == 1 and text_segs:
+                        act = "send_group_msg" if t["kind"] == "group" else "send_private_msg"
+                        OB.call(act, {**base, "message": text_segs}, timeout=90)
+                        time.sleep(0.6)
+                    d = OB.call("send_forward_msg", {**base, "messages": nb}, timeout=180) or {}
+                    if isinstance(d, dict) and d.get("message_id"):
+                        _rids.setdefault(label, []).append(d["message_id"])
+                    got += 1
+                    time.sleep(0.8)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[fwd] {label} 第 {bi}/{len(batches)} 张卡失败: {exc}")
+            if got:
+                ok.append(label)
+                log(f"[fwd] {label} 重建转发 {got}/{len(batches)} 张卡")
+        if ok:
+            _flat = [m for v in _rids.values() for m in (v or [])]
+            with db() as conn:
+                conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                             "sent_message_id=?, sent_ids=? WHERE id=?",
+                             (now_str(), (_flat[0] if _flat else None),
+                              json.dumps(_flat, ensure_ascii=False), row["id"]))
+                conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,1,?) "
+                             "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
+                             "updated_at=excluded.updated_at", (row["source_group"], now_str()))
+                _img0 = imgs[0] if imgs else ""
+                for _lbl in ok:
+                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl)
+                    dedupe_store_remember_cid(conn, row["id"], target=_lbl)
+            log(f"[pub] 已投 #{row['id']}（重建合并转发，{len(fwd_nodes)} 节点）→ {', '.join(ok)}")
+            for _lbl in ok:
+                _mids = _rids.get(_lbl) or []
+                if _mids:
+                    _quote_fact_to_target(row, _lbl, _mids[0])
+            return True
+        log("[pub] 重建转发失败，改走普通发送")
+
+    # 首选：中转群 + 合并转发（只要配了中转群就走）。
+    # 2026-12-15 起所有达标内容都必须过中转群；原本不是聊天记录卡的史放行时
+    # 由 forward_staged / _plain_send_rows 按「单气泡照原样、多气泡合成卡」处理。
+    if must_stage and (imgs or text_segs or pieces):
+        if dry:
+            log(f"[dry] 走中转群 {_cfg['staging_group']} 合并转发，图 x{len(imgs)}")
+            return True
+            
+        # 核心修复：如果有节点，传空文本，避免卡片内文字和单独文字重复发送
+        if fwd_nodes and forward_mode in ("auto", "rebuild"):
+            pub_res = publish_via_staging([], imgs, pending_targets, nodes=fwd_nodes,
+                                          staged_only=staging_only)
+        else:
+            pub_res = publish_via_staging(text_segs, imgs, pending_targets, nodes=None,
+                                          staged_only=staging_only, pieces=pieces,
+                                          single_msg=_single_plain_row(row))
+
+        # 只发中转：内容留在中转群等你过目，状态落 staged，图片保留（要能手动转发）
+        # published_at 一起写：它是「这条已经离池、占掉一次发布节奏」的时间戳，
+        # 类间轮转靠它算欠账。不写的话 stage_first 一开，所有分类的欠账都是满额，
+        # 轮转等于失效，又退回到谁分高谁霸屏。
+        if pub_res.get("result") == "staged":
+            batch = new_staging_batch()
+            ids = pub_res.get("ids") or []
+            with db() as conn:
+                conn.execute("UPDATE candidate_pool SET status='staged', published_at=?, "
+                             "defer_reason='仅中转待人工', staging_msg_ids=?, staging_batch=?, "
+                             "staged_until=? WHERE id=?",
+                             (now_str(), json.dumps(ids), batch,
+                              _staged_until(), row["id"]))
+            sc_bus.bump("staged")
+            log(f"[staging] #{row['id']} 已进中转群待你确认（源 {group_name}，{row['score']}分）"
+                f" 记下 {len(ids)} 条消息 · 批次 {batch}")
+            return True
+
+        if pub_res.get("result") == "published":
+            _cards = [m for v in (pub_res.get("cards") or {}).values() for m in (v or [])]
+            _bubbles = pub_res.get("ids") or []
+            with db() as conn:
+                # 目标群那张卡的 message_id 一定要落库：群里引用回复这张卡，
+                # 才能反查到来源（以前只写 published，引用等于石沉大海）。
+                # staging_msg_ids 也必须写：这几个是**中转群里的气泡 id**，一条史常常
+                # 拆成「吐槽/原文/每张图」好几个气泡。以前这条分支只写 sent_* 就返回，
+                # 于是中转群里引用任何一个气泡都查不到来源（用户 2026-12-13 22:38 实测）。
+                conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                             "sent_message_id=?, sent_ids=?, staging_msg_ids=? WHERE id=?",
+                             (now_str(), (_cards[0] if _cards else None),
+                              json.dumps(_cards, ensure_ascii=False),
+                              json.dumps(_bubbles, ensure_ascii=False), row["id"]))
+                conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,1,?) "
+                             "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
+                             "updated_at=excluded.updated_at", (row["source_group"], now_str()))
+                # 2026-12-19 第 2 条：经中转自动发出也要记账（索引 + 去重仓，按目标分开）
+                _img0 = imgs[0] if imgs else ""
+                for _t in pending_targets:
+                    _lbl = f"{_t.get('kind') or 'group'}:{_t['id']}"
+                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl)
+                    dedupe_store_remember_cid(conn, row["id"], target=_lbl)
+            if _cfg.get("delete_images_after_send", True):
+                for pth in imgs:
+                    try:
+                        os.remove(pth)
+                    except OSError:
+                        pass
+            # 带查真假旁证的候选：在各目标群引用刚发出的卡片，追一条判定+依据
+            for _lbl, _mids in (pub_res.get("cards") or {}).items():
+                if _mids:
+                    _quote_fact_to_target(row, _lbl, _mids[0])
+            log(f"[pub] 已投 #{row['id']}（中转群合并转发，图 x{len(imgs)}）源: {group_name}")
+            
+            # 【最关键的一步】：
+            # 只要中转群发送成功（已经打包成卡片发过去了），
+            # 无论 staging_only 是 true 还是 false，都必须 return True 结束当前任务！
+            # 否则继续往下走会去读已经被删掉的图片，报错 No such file or directory。
+            return True
+        else:
+            log("[pub] 中转群转发失败，退回普通发送")
+            if staging_only:
+                # 「先发中转」是一条硬约束：中转没成功就不该出现在目标群
+                log("[pub] 只进中转模式下中转发送失败，不回退到目标群")
+                return False
+
+    # 普通发送模式（逐张发图）
+    mode = str(_cfg.get("image_pack_mode", "stitch"))
+    if mode == "stitch" and len(imgs) > 1 and not _cfg.get("staging_group"):
+        merged = stitch_images(imgs)
+        if merged and os.path.exists(merged):
+            imgs = [merged]
+            log(f"[pack] 多张图已拼成一张（{os.path.getsize(merged)//1024} KB）")
+            
+    delay = max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0
+    sent_pairs, failed = [], 0
+    for t in pending_targets:
+        label = f"{t['kind']}:{t['id']}"
+        group = t["kind"] == "group"
+        action = "send_group_msg" if group else "send_private_msg"
+        base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
+        try:
+            got = None
+            if text_segs:
+                data = OB.call(action, {**base, "message": text_segs}, timeout=90) or {}
+                got = data.get("message_id")
+                time.sleep(delay)
+            for img in imgs:
+                with open(img, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                data = OB.call(action, {**base, "message": [{"type": "image", "data": {"file": f"base64://{b64}"}}]},
+                               timeout=120) or {}
+                got = got or data.get("message_id")
+                time.sleep(delay)
+            if vids and vmode == "forward":
+                for u in vids[:3]:
+                    data = OB.call(action, {**base, "message": [{"type": "video", "data": {"file": u}}]}, timeout=120) or {}
+                    got = got or data.get("message_id")
+                    time.sleep(delay)
+            if got is None and not text_segs and not imgs:
+                log(f"[pub] {label} 没有可发内容")
+                continue
+            sent_pairs.append((label, got))
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            log(f"[pub] 发往 {label} 失败: {exc}")
+            
+    if not sent_pairs:
+        log("[pub] 所有目标都发送失败，保持 pending")
+        return False
+
+    with db() as conn:
+        conn.execute("UPDATE candidate_pool SET status='published', published_at=?, sent_message_id=?, "
+                     "sent_ids=? WHERE id=?",
+                     (now_str(), sent_pairs[0][1],
+                      json.dumps([x[1] for x in sent_pairs], ensure_ascii=False), row["id"]))
+        conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,1,?) "
+                     "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
+                     "updated_at=excluded.updated_at", (row["source_group"], now_str()))
+        for label, mid in sent_pairs:
+            index_one(conn, row["content_text"] or "", row["image_path"] or "", mid, "sent", label)
+            dedupe_store_remember_cid(conn, row["id"], target=label)
+            
+    log(f"[pub] 已投放 #{row['id']}（源 {group_name}，{row['score']}分）{preview} → "
+        f"{', '.join(x[0] for x in sent_pairs)}" + (f"；失败 {failed} 个" if failed else ""))
+    for label, mid in sent_pairs:
+        if mid is not None:
+            _quote_fact_to_target(row, label, mid)
+    return True
+
+
+def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
+    """把「待放行 / 仅中转」的条目手动发到目标群。
+
+    和 publish_one 的区别：它不挑最优、不看间隔和每日额度，只认你点的那一条。
+    先试直转原卡片，不行再重建，再不行退回文字+图片——三步都失败才算失败。
+    only：只发这些目标（"group:ID"/"private:ID" 集合，审核群 /直发 12 1,3 用）；
+    None = 全部目标（老行为）。
+    """
+    if OB is None:
+        return {"ok": False, "error": "协议端没连上"}
+    with db() as conn:
+        row = conn.execute(
+            "SELECT p.*, r.content_text AS content_text, r.image_path AS image_path, "
+            "r.image_paths AS image_paths, r.video_urls AS video_urls, "
+            "r.source_msg_id AS source_msg_id, r.forward_nodes AS forward_nodes, "
+            "r.seg_order AS seg_order "
+            "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.id=?", (int(cid),)).fetchone()
+    if not row:
+        return {"ok": False, "error": "找不到这条候选"}
+    if row["status"] not in ("staged", "pending", "quarantined"):
+        return {"ok": False, "error": f"当前状态是 {row['status']}，不需要再放行"}
+    if _never_release_kind(row["sensitive_kind"] or "", row["block_reason"] or ""):
+        return {"ok": False,
+                "error": f"【{row['sensitive_kind']}】在「永不发送」名单里，隔离区只能看不能发"
+                         "（要放宽请先改配置里的 never_release_kinds）"}
+
+    targets = _cfg.get("targets") or []
+    if not targets:
+        return {"ok": False, "error": "没配投放目标（targets 为空）"}
+    if only is not None:
+        _only_set = {str(x) for x in (only or [])}
+        targets = [t for t in targets
+                   if f"{t.get('kind') or 'group'}:{t.get('id')}" in _only_set]
+        if not targets:
+            return {"ok": False, "error": "指定的目标群序号不存在（在审核群发 /发 看目标群列表）"}
+
+    imgs = []
+    try:
+        imgs = [x for x in json.loads(row["image_paths"] or "[]") if x and os.path.exists(x)]
+    except Exception:  # noqa: BLE001
+        imgs = []
+    if not imgs and row["image_path"] and os.path.exists(row["image_path"]):
+        imgs = [row["image_path"]]
+    imgs = imgs[:int(_cfg.get("max_images_publish", 9))]
+
+    text_segs = []
+    if row["roast"]:
+        text_segs.append({"type": "text", "data": {"text": row["roast"]}})
+    if row["content_text"]:
+        text_segs.append({"type": "text", "data": {"text": row["content_text"][:1200]}})
+
+    try:
+        fwd_nodes = json.loads(row["forward_nodes"] or "[]")
+    except Exception:  # noqa: BLE001
+        fwd_nodes = []
+
+    # 目标去重：已经发过同款的群跳过
+    dh = dhash(row["image_path"]) if (row["image_path"] and os.path.exists(row["image_path"])) else ""
+    with db() as conn:
+        _r_ocr = ""
+        try:
+            _r_ocr = row["ocr_text"] or ""
+        except Exception:  # noqa: BLE001
+            _r_ocr = ""
+        todo, _why_dup = [], ""
+        for t in targets:
+            _lbl = f"{t['kind']}:{t['id']}"
+            if target_has_dup(conn, row["content_text"] or "", row["image_path"] or "", _lbl, dh):
+                _why_dup = _why_dup or f"{_lbl} 历史里已有同款"
+                continue
+            _ds_r = dedupe_store_hit(conn, row["content_text"] or "", imgs, [_r_ocr], target=_lbl)
+            if _ds_r:
+                _why_dup = _why_dup or f"{_lbl} 去重仓：{_ds_r}"
+                continue
+            todo.append(t)
+        if not todo and _why_dup:
+            # 只有「所有目标都已有同款」才整体不发；部分目标缺的去补发
+            pass
+    if not todo:
+        return {"ok": False, "error": "所有目标都已有同款，没发"}
+
+    if dry:
+        return {"ok": True, "title": "演习", "message": f"会给 {len(todo)} 个目标发送 #{cid}"}
+
+    fwd_mode = str(_cfg.get("forward_mode") or "auto")
+    done, left = [], list(todo)
+    rel_ids: dict = {}        # 目标标签 → 发出去的消息/卡片 id（引用回复靠它反查）
+
+    # ① 直转原卡片。做不了要留原因：消息号缺失在这里说明，协议端动作失败
+    # 的逐目标原因由 _direct_forward_all 逐条打出来。
+    if fwd_nodes and fwd_mode in ("auto", "direct"):
+        if not row["source_msg_id"]:
+            log(f"[release] #{row['id']} 直转原卡片做不了：没记下原消息号"
+                f"（source_msg_id 为空）→ 走回退链")
+        else:
+            done = _direct_forward_all(row["source_msg_id"], left, rel_ids)
+            left = [t for t in left if f"{t['kind']}:{t['id']}" not in done]
+
+    # ② 重建卡片
+    if left and fwd_nodes and fwd_mode in ("auto", "rebuild"):
+        batch = max(1, int(_cfg.get("forward_batch_nodes", 30)))
+        batches = [fwd_nodes[k:k + batch] for k in range(0, len(fwd_nodes), batch)]
+        for t in list(left):
+            label = f"{t['kind']}:{t['id']}"
+            base = {"group_id": t["id"]} if t["kind"] == "group" else {"user_id": t["id"]}
+            got = 0
+            for nb in batches:
+                try:
+                    d = OB.call("send_forward_msg", {**base, "messages": nb}, timeout=180) or {}
+                    if isinstance(d, dict) and d.get("message_id"):
+                        rel_ids.setdefault(label, []).append(d["message_id"])
+                    got += 1
+                    time.sleep(0.8)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[release] 重建卡片到 {label} 失败: {str(exc)[:80]}")
+            if got:
+                done.append(label)
+                left.remove(t)
+
+    # ②.5 原消息是普通单条消息（单条多图 / 图文混排）：按原消息格式整条发出
+    #     （同一条消息数组里按 seg_order 排文字和图），不建卡、不拆气泡。
+    if left and _single_plain_row(row):
+        pieces_s = _pieces(row["roast"], row["content_text"], imgs, layout=_layout_of(row))
+        msgs = _single_msg_bubbles(pieces_s)
+        delay_s = max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0
+        for t in list(left):
+            label = f"{t['kind']}:{t['id']}"
+            group = t.get("kind") == "group"
+            act = "send_group_msg" if group else "send_private_msg"
+            base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
+            got = 0
+            for msg in msgs:
+                try:
+                    d = OB.call(act, {**base, "message": msg}, timeout=120) or {}
+                    if isinstance(d, dict) and d.get("message_id"):
+                        rel_ids.setdefault(label, []).append(d["message_id"])
+                    got += 1
+                    time.sleep(delay_s)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[release] #{row['id']} 单条原格式发往 {label} 失败: {str(exc)[:80]}")
+            if got:
+                done.append(label)
+                left.remove(t)
+                log(f"[release] #{row['id']} 按原消息格式发出（{got}/{len(msgs)} 条）→ {label}")
+
+    # ③ 多图 / 多条 → 合成一张合并转发卡（默认 auto）
+    # 以前这里直接掉到「文字一条、图片一张一张发」：九宫格一次发九张，
+    # 群里刷屏，搬运的人自己看着也像在刷。卡是一页能展开的，不会挤爆。
+    if left:
+        parts = 1
+        try:
+            parts = int((json.loads(row["extra"] or "{}").get("agg") or {}).get("parts") or 1)
+        except Exception:  # noqa: BLE001
+            parts = 1
+        # 2026-12-15：多图 / 图文混排（parts≥2）一律建卡，不受 single_as_card 影响
+        # ——旧逻辑关着时会把一条多图消息拆成「文字一条、图一张张发」，用户第 17 条点名要改。
+        if _release_wants_card(imgs, parts):
+            # 一页一样东西：吐槽 / 群友N：原文 / 每张图。整条塞进一页的话，
+            # 点开卡片只看到一坨文字加一堆图，分不清哪句配哪张。
+            nodes = _card_nodes(row["roast"], row["content_text"], imgs,
+                                cap=int(_cfg.get("max_images_publish", 9)),
+                                layout=_layout_of(row))
+            if nodes:
+                ok_labels, errs = _send_card_nodes(nodes, left, tag="release",
+                                                   out_ids=rel_ids)
+                for label in ok_labels:
+                    done.append(label)
+                    left[:] = [t for t in left if f"{t['kind']}:{t['id']}" != label]
+                if ok_labels:
+                    log(f"[release] #{row['id']} 合成一张卡（{len(nodes)} 页 / {len(imgs)} 图 / {parts} 条）"
+                        f" → {', '.join(ok_labels)}")
+
+    # ④ 一条一条发（建卡失败，或本来就是单图单条）
+    # 顺序同卡片：吐槽 / 群友N：原文 / 每张图，各占一个气泡，不再并成一条。
+    delay = max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0
+    seq_pieces = _pieces(row["roast"], row["content_text"], imgs, layout=_layout_of(row))
+    for t in list(left):
+        label = f"{t['kind']}:{t['id']}"
+        group = t["kind"] == "group"
+        act = "send_group_msg" if group else "send_private_msg"
+        base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
+        try:
+            for pc in seq_pieces:
+                if pc["kind"] == "text":
+                    msg = [{"type": "text", "data": {"text": _bubble_text(pc)[:800]}}]
+                    tmo = 90
+                else:
+                    with open(pc["path"], "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode()
+                    msg = [{"type": "image", "data": {"file": f"base64://{b64}"}}]
+                    tmo = 120
+                d = OB.call(act, {**base, "message": msg}, timeout=tmo) or {}
+                if isinstance(d, dict) and d.get("message_id"):
+                    rel_ids.setdefault(label, []).append(d["message_id"])
+                time.sleep(delay)
+            if seq_pieces:
+                done.append(label)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[release] 发往 {label} 失败: {str(exc)[:80]}")
+
+    if not done:
+        return {"ok": False, "error": "所有目标都发送失败，保持原状态"}
+
+    with db() as conn:
+        _rel = [m for v in rel_ids.values() for m in (v or [])]
+        conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                     "defer_reason='', sent_message_id=?, sent_ids=? WHERE id=?",
+                     (now_str(), (_rel[0] if _rel else None),
+                      json.dumps(_rel, ensure_ascii=False), row["id"]))
+        conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,1,?) "
+                     "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
+                     "updated_at=excluded.updated_at", (row["source_group"], now_str()))
+        for label in done:
+            index_one(conn, row["content_text"] or "", row["image_path"] or "", None, "sent", label)
+            dedupe_store_remember_cid(conn, row["id"], target=label)
+    log(f"[release] #{row['id']} 已放行 → {', '.join(done)}")
+    for label in done:
+        _mids = rel_ids.get(label) or []
+        if _mids:
+            _quote_fact_to_target(row, label, _mids[0])
+    return {"ok": True, "title": "已放行", "message": f"#{row['id']} 已发到 {', '.join(done)}"}
+
+
+def find_target_candidate(evt: dict):
+    segments = evt.get("message") or []
+    reply_id = None
+    for seg in segments:
+        if seg.get("type") == "reply":
+            try:
+                reply_id = int((seg.get("data") or {}).get("id"))
+            except (TypeError, ValueError):
+                reply_id = None
+    with db() as conn:
+        if reply_id:
+            row = conn.execute("SELECT * FROM candidate_pool WHERE sent_message_id=?", (reply_id,)).fetchone()
+            if not row:
+                row = conn.execute("SELECT * FROM candidate_pool WHERE sent_ids LIKE ?",
+                                   (f"%{reply_id}%",)).fetchone()
+            if row:
+                return row, "reply"
+        row = conn.execute("SELECT * FROM candidate_pool WHERE status='published' "
+                           "AND published_at >= datetime('now','localtime','-6 hours') "
+                           "ORDER BY published_at DESC LIMIT 1").fetchone()
+        return (row, "window") if row else (None, None)
+
+
+# ---------------------------------------------------------------- 审核群指令
+# 隔离区只留在本机，人得开电脑才能放行。审核群是「手机上的复核台」：
+# 推送过去时记下 msg_id → 条目号，群里**引用那条推送消息**直接回指令就能处理，
+# 不用再打编号（2026-12-19）：
+#   （引用推送）回 /发        ← 直发到全部目标群
+#   （引用推送）回 /发 1,3    ← 只发指定目标群
+#   （引用推送）回 /撤        ← 撤回这条直发出去的消息（2 分钟内）
+#   （引用推送）回 /丢        ← 后台销毁
+#   （引用推送）回 /看        ← 重发详情
+# 老写法 /发 12、/发 12 1,3、/撤 12、/丢 12、/看 12 继续兼容；
+# /发 不带编号且没引用 → 列目标群名单。
+_REVIEW_CMD_RX = re.compile(
+    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|撤回|撤)\s*#?\s*(\d{1,9})([^\r\n]*)", re.IGNORECASE)
+# 引用推送消息回复时：指令后面可带群序号（/发 1,3），也可什么都不带（/发、/撤、/丢、/看）
+_REVIEW_QUOTE_RX = re.compile(
+    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|撤回|撤)\s*(.*)$", re.IGNORECASE | re.DOTALL)
+# 没引用、也没写编号，只回了「/撤」「/丢」「/看」→ 提醒要引用哪条消息
+_REVIEW_BARE_RX = re.compile(
+    r"^\s*[/／]\s*(直发|发|丢|删|看|详情|撤回|撤)\s*[?？]?\s*$")
+# 不带序号：/发、/直发、/目标群 … → 回目标群名单 + 用法
+_REVIEW_DIRECT_LIST_RX = re.compile(
+    r"^\s*[/／]?\s*(?:直发|目标群|目标列表|发)\s*(?:列表)?\s*[?？]?\s*$")
+_RECALL_WINDOW_S = 120   # QQ 群/私聊普通消息的撤回时限（2 分钟）
+
+
+def _review_targets() -> list:
+    """当前配置的目标群/私聊，按顺序编号 1..N（/直发 的群聊序号就是它）。"""
+    out = []
+    for t in (_cfg.get("targets") or []):
+        if not isinstance(t, dict):
+            continue
+        kind = str(t.get("kind") or "group")
+        try:
+            tid = int(t.get("id") or 0)
+        except Exception:  # noqa: BLE001
+            tid = 0
+        if not tid:
+            continue
+        name = ""
+        if kind == "group" and OB is not None:
+            try:
+                name = str(OB.get_group_name(tid) or "")
+            except Exception:  # noqa: BLE001
+                name = ""
+        out.append({"idx": len(out) + 1, "kind": kind, "id": tid,
+                    "label": f"{kind}:{tid}",
+                    "name": name or str(tid)})
+    return out
+
+
+def _review_direct_help() -> str:
+    """「/发」不带序号时回到审核群的目标群清单 + 用法（第 14 条）。"""
+    ts = _review_targets()
+    if not ts:
+        return "当前没有配置投放目标群（去面板「连接与群号」里填 targets）"
+    lines = ["当前目标群（/发 后面跟的群聊序号）："]
+    for t in ts:
+        if t["kind"] == "group":
+            lines.append(f"{t['idx']}. 群「{t['name']}」({t['id']})")
+        else:
+            lines.append(f"{t['idx']}. 私聊 {t['name']}")
+    lines += [
+        "用法（在审核群引用机器人的那条推送，直接回复指令即可，不用打编号）：",
+        "· /发 → 发到全部目标群",
+        "· /发 1,3 → 只发指定群（多个用英文逗号、顿号或空格隔开；写「群1」也认）",
+        "· /撤 → 撤回已直发出去的消息（QQ 限发出后 2 分钟内）",
+        "· /丢 → 后台删掉该条",
+        "老写法仍可用：/发 条目号 [群序号]、/撤 条目号、/丢 条目号。",
+    ]
+    return "\n".join(lines)
+
+
+def _parse_target_pick(rest: str):
+    """解析「/直发 12 1,3」里的群聊序号。返回 (labels|None, err)。
+
+    None = 没写序号（发全部）；labels 是 'kind:ID' 列表。分隔符：中英文逗号、
+    顿号、分号、空格都行；序号前写「群」也认（群1）。写错/超范围返回说明文字。
+    """
+    rest = str(rest or "").strip()
+    if not rest:
+        return None, ""
+    parts = [x for x in re.split(r"[,，、;；/\s]+", rest) if x]
+    ts = _review_targets()
+    keys, bad = [], []
+    for p in parts:
+        q = p.lstrip("群#＃").strip()
+        if not q.isdigit():
+            bad.append(p)
+            continue
+        i = int(q)
+        if 1 <= i <= len(ts):
+            if ts[i - 1]["label"] not in keys:
+                keys.append(ts[i - 1]["label"])
+        else:
+            bad.append(p)
+    if bad:
+        return [], (f"群聊序号「{'、'.join(bad[:5])}」无效（当前共 {len(ts)} 个目标，"
+                    f"发 /发 看列表）")
+    if not keys:
+        return [], "没给要发的群聊序号（发 /发 看列表）"
+    return keys, ""
+
+
+def _quote_strip_cid(rest: str, cid: int) -> str:
+    """引用回复里有人还按老习惯写「/发 12 1,3」或「/发 12」：把开头的条目号剥掉。
+
+    · 后面还有内容且开头数字 == 引用条目号 → 剥掉，余下当群序号（12 → 23 这种不是同一条，不动）；
+    · 只有数字且 == 引用条目号、又明显不可能是群序号（条目号 > 目标群数量）→ 当「全部目标」；
+    · 其余原样返回，交给 _parse_target_pick 当群序号解析（引用回复下「/发 1」= 1 号目标群）。
+    """
+    mm = re.match(r"^[#＃]?(\d{1,9})(?:\s+(.*))?$", str(rest or "").strip())
+    if not mm:
+        return rest
+    n = int(mm.group(1))
+    tail = (mm.group(2) or "").strip()
+    if tail:
+        return tail if n == int(cid) else rest
+    if n == int(cid):
+        try:
+            n_tgt = len(_review_targets())
+        except Exception:  # noqa: BLE001
+            n_tgt = 0
+        if int(cid) > n_tgt:
+            return ""
+    return rest
+
+
+def _review_reply(gid: int, text: str) -> None:
+    try:
+        OB.call("send_group_msg", {"group_id": int(gid),
+                                   "message": [{"type": "text", "data": {"text": str(text)[:600]}}]},
+                timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[review] 回执发送失败: {exc}")
+
+
+def _review_perm_ok(uid: int) -> bool:
+    """谁能操作审核群里的条目。
+
+    优先 review_admin，退回 admin_qq；两个都没配就放行整个群
+    （审核群是自己建的，成员本来就该能复核），并在回执里提醒去配一个。
+    """
+    owner = int(_cfg.get("review_admin") or 0) or int(_cfg.get("admin_qq") or 0)
+    return True if not owner else int(uid) == owner
+
+
+def _review_cmd_do(gid: int, cmd: str, cid: int, only=None) -> None:
+    """真正执行。放后台线程跑：发群、发目标群都是网络操作，不能卡住 WS 心跳。
+    only：/直发 指定的目标标签列表（None = 全部目标，老行为）。"""
+    try:
+        if cmd in ("看", "详情"):
+            _review_resend(gid, cid)
+            return
+        if cmd in ("撤", "撤回"):
+            _review_recall(gid, cid)
+            return
+        # 直接复用面板那三套动作，逻辑只有一份：
+        #   发 / 直发 → 目标群（按状态分流：已在中转的走合并转发，隔离的现发）
+        #   丢 / 删   → 删图 + 标 destroyed
+        # 2026-12-19 第 2 条：/发 就是原来的 /直发（不再有「进中转」的群指令）；
+        # /直发 保留为老写法兼容。
+        action = {"发": "quarantine_send",
+                  "直发": "quarantine_send",
+                  "丢": "quarantine_destroy",
+                  "删": "quarantine_destroy"}.get(cmd, "quarantine_destroy")
+        payload = {"ids": [int(cid)]}
+        if cmd in ("直发", "发") and only:
+            payload["only"] = list(only)
+        r = panel_action(action, payload)
+        if r.get("ok"):
+            msg = f"#{cid} {r.get('title') or '已处理'}"
+            if r.get("message"):
+                msg += f"：{r.get('message')}"
+            _review_reply(gid, msg)
+            log(f"[review] 审核群指令「{cmd} #{cid}」→ {r.get('title') or 'ok'}")
+        else:
+            _review_reply(gid, f"#{cid} 没做成：{r.get('error') or '未知原因'}")
+            log(f"[review] 审核群指令「{cmd} #{cid}」失败：{r.get('error')}")
+    except Exception as exc:  # noqa: BLE001
+        _review_reply(gid, f"#{cid} 执行出错：{exc}")
+        log(f"[review] 审核群指令「{cmd} #{cid}」异常: {exc}")
+
+
+def _review_resend(gid: int, cid: int) -> None:
+    """把某条候选的详情 + 原图重发一遍（群里翻不到、图刷掉了时用）。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT p.*, r.image_path AS ip, r.image_paths AS ips "
+            "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.id=?", (int(cid),)).fetchone()
+    if not row:
+        _review_reply(gid, f"#{cid} 找不到这条（可能已被清理）")
+        return
+    status = row["status"] or ""
+    tip = {"quarantined": "隔离中", "blocked": "已拦截（原图已删）",
+           "destroyed": "已销毁", "staged": "在中转群", "published": "已投放",
+           "pending": "待放行"}.get(status, status or "未知")
+    txt = _review_text(None, category=row["category"] or "", score=row["score"] or 0,
+                       reason=row["defer_reason"] or row["reason"] or "",
+                       group_name=str(row["source_group"] or ""),
+                       group=row["source_group"] or "", nickname="（详情）",
+                       title=f"#{cid} · {tip}", cid=int(cid))
+    imgs = [p for p in ([row["ip"]] + _split_json_list(row["ips"])) if p and os.path.exists(p)]
+    notify_review(txt, imgs, cid=int(cid))
+
+
+def _recall_forget_dedupe(conn, row) -> None:
+    """撤回成功后，把这条记在目标去重索引 / 去重仓里的账抹掉，否则重新 /直发 到同一个群
+    会被当成「历史已有同款」拦下。图片发出后可能已被清理、算不出 dHash，那部分只能漏掉；
+    文字类的仍然能清掉。"""
+    try:
+        ct = row["content_text"] or ""
+        th = norm_hash(ct)
+        paths = _split_json_list(row["image_paths"]) or ([row["image_path"]] if row["image_path"] else [])
+        if th:
+            conn.execute("DELETE FROM target_index WHERE kind='sent' AND hash=?", (th,))
+        dhs = []
+        for p in paths:
+            dh = dhash(p) if (p and os.path.exists(p)) else ""
+            if dh and dh not in dhs:
+                dhs.append(dh)
+                conn.execute("DELETE FROM target_index WHERE kind='sent' AND dhash=?", (dh,))
+        # 去重仓：与 dedupe_store_add 同一套键（t:<norm_hash> / t:<ocr hash> / i:<dh>）
+        _en, _days, tmin = _ds_opts()
+        if th and len(ct.strip()) >= tmin:
+            conn.execute("DELETE FROM dedupe_store WHERE hash=?", ("t:" + th,))
+        oh = _ds_ocr_hash(row["ocr_text"] or "")
+        if oh:
+            conn.execute("DELETE FROM dedupe_store WHERE hash=?", ("t:" + oh,))
+        for dh in dhs:
+            conn.execute("DELETE FROM dedupe_store WHERE hash=?", ("i:" + dh,))
+    except Exception as exc:  # noqa: BLE001
+        log(f"[review] 撤回后清去重记账失败（不影响撤回）：{exc}")
+
+
+def _review_recall(gid: int, cid: int) -> None:
+    """第 14 条：撤回「/直发」发出去的消息。
+
+    · 消息 id 来自 candidate_pool.sent_ids / sent_message_id（直发 / 放行时落的库）；
+    · QQ 撤回时效 2 分钟：超时仍然尝试一次（协议端 / 群管理可能还能删），失败了照实回报；
+    · 全部撤回成功 → 状态退回 quarantined（可再引用推送回 /发 重新选群发，或老写法 /发 cid [群序号]），清 sent_ids；
+    · 部分成功 → 只把撤回来的 id 从 sent_ids 里去掉，状态不动，失败原因写回执。
+    """
+    if OB is None:
+        _review_reply(gid, f"#{cid} 撤回失败：协议端没连上")
+        return
+    with db() as conn:
+        row = conn.execute(
+            "SELECT p.id AS id, p.status AS status, p.sent_message_id AS sent_message_id, "
+            "p.sent_ids AS sent_ids, p.published_at AS published_at, p.ocr_text AS ocr_text, "
+            "r.content_text AS content_text, r.image_paths AS image_paths, r.image_path AS image_path "
+            "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.id=?", (int(cid),)).fetchone()
+    if not row:
+        _review_reply(gid, f"#{cid} 找不到这条（可能已被清理）")
+        return
+    try:
+        mids = [int(x) for x in json.loads(row["sent_ids"] or "[]") if str(x).strip()]
+    except Exception:  # noqa: BLE001
+        mids = []
+    sm = int(row["sent_message_id"] or 0)
+    if sm and sm not in mids:
+        mids.insert(0, sm)
+    mids = list(dict.fromkeys(mids))
+    if not mids:
+        _review_reply(gid, f"#{cid} 没有记录到已发出的消息（当前状态：{row['status'] or '未知'}），"
+                           f"没有可撤回的")
+        return
+    age = _seconds_since(row["published_at"] or "")
+    warn = ""
+    if age > _RECALL_WINDOW_S:
+        warn = (f"⚠ 这条是 {int(age // 60)} 分 {int(age % 60)} 秒前发的，"
+                f"已超过 QQ 的 2 分钟撤回时效，仍尝试撤回…\n")
+    ok_ids, fails = [], []
+    for mid in mids:
+        try:
+            OB.call("delete_msg", {"message_id": int(mid)}, timeout=20)
+            ok_ids.append(mid)
+        except Exception as exc:  # noqa: BLE001
+            fails.append((mid, str(exc)[:80]))
+    remain = [m for m in mids if m not in set(ok_ids)]
+    with db() as conn:
+        if ok_ids and not fails:
+            conn.execute("UPDATE candidate_pool SET status='quarantined', sent_message_id=NULL, "
+                         "sent_ids='[]', published_at=NULL, defer_reason='已撤回（审核群指令）' "
+                         "WHERE id=?", (int(cid),))
+        elif ok_ids:
+            conn.execute("UPDATE candidate_pool SET sent_ids=?, sent_message_id=? WHERE id=?",
+                         (json.dumps(remain, ensure_ascii=False),
+                          (remain[0] if remain else None), int(cid)))
+        if ok_ids:
+            _recall_forget_dedupe(conn, row)
+    if ok_ids and not fails:
+        msg = (f"#{cid} 已撤回 {len(ok_ids)} 条消息（状态已退回隔离区，"
+               f"可用 /发 {cid} 群序号 重新选群发）")
+    elif ok_ids:
+        detail = "；".join(f"{m}：{why}" for m, why in fails[:3])
+        msg = (f"#{cid} 部分撤回：成功 {len(ok_ids)} 条，失败 {len(fails)} 条（{detail}）。"
+               f"失败的多半是超过 2 分钟时效 / 消息已被删 / 协议端报错，可去目标群手动撤回")
+    else:
+        detail = "；".join(f"{m}：{why}" for m, why in fails[:3])
+        msg = (f"#{cid} 撤回失败（{detail}）。超过 2 分钟的消息 QQ 不允许撤回，"
+               f"只能让群管理员手动删除或忽略")
+    _review_reply(gid, warn + msg)
+    log(f"[review] 审核群指令「撤回 #{cid}」：成功 {len(ok_ids)}/{len(mids)}，失败 {len(fails)}")
+
+
+def handle_review_cmd(evt: dict) -> None:
+    """审核群里的一句话指令（斜杠可省、全角也行）。
+
+    新玩法（2026-12-19）：**引用机器人推的那条审核消息**，在引用里回复指令即可，
+    不用打编号：
+      引用 + /发 → 全部目标群；引用 + /发 1,3 → 只发指定群；
+      引用 + /撤 → 撤回；引用 + /丢 → 销毁；引用 + /看 → 重发详情。
+    老写法继续兼容：/发 12、/发 12 1,3、/撤 12、/丢 12、/看 12。
+    /发（不带编号、不引用）→ 列目标群名单。
+    其他聊天一律不碰——审核群里也会有人闲聊。
+    """
+    segs = evt.get("message") or []
+    text = seg_text(segs)
+    gid = int(evt.get("group_id") or 0)
+    uid = int(evt.get("user_id") or 0)
+
+    # [1] 引用回复：从被引用的那条推送消息反查条目号，指令里不用再写编号
+    qcid = _review_reply_cid(evt)
+    if qcid:
+        qm = _REVIEW_QUOTE_RX.match((text or "").strip())
+        if not qm:
+            return                                   # 引用了但没在说指令 → 不插嘴
+        cmd = qm.group(1)
+        rest = (qm.group(2) or "").strip()
+        if not _review_perm_ok(uid):
+            _review_reply(gid, f"#{qcid} 只能由管理员操作"
+                               f"（在「连接与群号」页填审核管理员，或配 admin_qq）")
+            return
+        target_cid = qcid
+        only = None
+        if cmd in ("直发", "发"):
+            rest = _quote_strip_cid(rest, qcid)
+            if rest:
+                only, err = _parse_target_pick(rest)
+                if err:
+                    _review_reply(gid, err)
+                    return
+        elif rest:
+            # 撤/丢/看 后面跟了数字：老习惯显式指定条目号（比如引用 12 却要处理 15）就认它；
+            # 跟的是别的话（「这个不错」之类）说明不是指令，静默略过。
+            rm = re.fullmatch(r"[#＃]?\s*(\d{1,9})", rest)
+            if not rm:
+                return
+            target_cid = int(rm.group(1))
+        threading.Thread(target=_review_cmd_do,
+                         args=(gid, cmd, target_cid, only), daemon=True).start()
+        return
+
+    # [2] /发（不带编号、没引用）→ 目标群名单 + 用法
+    if _REVIEW_DIRECT_LIST_RX.match(text or ""):
+        if not _review_perm_ok(uid):
+            _review_reply(gid, "目标群列表只能由管理员查看"
+                               "（在「连接与群号」页填审核管理员，或配 admin_qq）")
+            return
+        _review_reply(gid, _review_direct_help())
+        return
+
+    # [3] 老写法：/发 12、/发 12 1,3、/撤 12、/丢 12、/看 12
+    m = _REVIEW_CMD_RX.match(text or "")
+    if m:
+        cmd, cid = m.group(1), int(m.group(2))
+        rest = (m.group(3) or "").strip()
+        if not _review_perm_ok(uid):
+            _review_reply(gid, f"#{cid} 只能由管理员操作"
+                               f"（在「连接与群号」页填审核管理员，或配 admin_qq）")
+            return
+        only = None
+        if cmd in ("直发", "发") and rest:
+            only, err = _parse_target_pick(rest)
+            if err:
+                _review_reply(gid, err)
+                return
+        threading.Thread(target=_review_cmd_do, args=(gid, cmd, cid, only), daemon=True).start()
+        return
+
+    # [4] 只回了 /撤、/丢、/看 却既没引用也没写编号 → 教一下怎么用
+    if _REVIEW_BARE_RX.match(text or ""):
+        _review_reply(gid, "引用机器人推的那条审核消息再回指令就行（不用打编号）："
+                           "/发 发全部群 · /发 1,3 只发指定群 · /撤 撤回 · /丢 删掉")
+
+
+def _index_target_msg(evt: dict, gid: int) -> None:
+    """把目标群里收到的一条消息写进去重索引（文本 hash + 图片 dHash）。
+
+    为什么要实时写：定期重扫有 10 分钟间隔，别人在这个窗口里发过的内容
+    程序根本不知道，搬过去就是「当着人再发一遍」。这里在消息到达时就记一笔，
+    成本只有一次哈希（图要下载一次算 dHash，算完删掉）。
+    失败只记日志，绝不影响消息处理——去重是减法，不能因为它挂掉正事。
+    """
+    if not _cfg.get("dedupe_target", True) or not _cfg.get("dedupe_index_others", True):
+        return
+    try:
+        segs = evt.get("message") or []
+        if isinstance(segs, str):
+            text, img_seg = CQ_RE.sub("", segs), None
+        else:
+            text = seg_text(segs)
+            img_seg = first_image(segs)
+        if not text and not img_seg:
+            return
+        img = ""
+        if img_seg:
+            img = _fetch_tmp_image(img_seg)
+        try:
+            th = norm_hash(text)
+            dh = dhash(img) if img else ""
+            if not th and not dh:
+                return
+            label = f"group:{int(gid)}"
+            with db() as conn:
+                if th and conn.execute("SELECT 1 FROM target_index WHERE hash=? AND target=?",
+                                       (th, label)).fetchone():
+                    return
+                if dh:
+                    for row in conn.execute(
+                            "SELECT dhash FROM target_index WHERE dhash!='' AND target=?", (label,)):
+                        if hamming(dh, row["dhash"]) <= 5:
+                            return
+                conn.execute(
+                    "INSERT OR IGNORE INTO target_index "
+                    "(hash,target,kind,preview,msg_id,dhash,created_at) VALUES (?,?,?,?,?,?,?)",
+                    (th or f"img:{uuid.uuid4().hex}", label, "seen", (text or "")[:60],
+                     evt.get("message_id"), dh, now_str()))
+        finally:
+            if img:
+                try:
+                    os.remove(img)
+                except OSError:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        log(f"[dedupe] 目标群 {gid} 实时收录失败（不影响搬运）：{exc}")
+
+
+def handle_feedback(evt: dict) -> None:
+    text = seg_text(evt.get("message") or [])
+    if "/好活" not in text and "/烂活" not in text:
+        return
+    positive = "/好活" in text
+    row, how = find_target_candidate(evt)
+    if not row:
+        log("[fb] 没有可关联的投放，忽略")
+        return
+    cid = row["id"]
+    with db() as conn:
+        dup = conn.execute("SELECT 1 FROM feedback WHERE candidate_id=? AND user_id=? AND created_at>=?",
+                           (cid, int(evt.get("user_id") or 0),
+                            (datetime.now() - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"))).fetchone()
+        if dup:
+            return
+        conn.execute("INSERT INTO feedback (candidate_id,feedback_type,user_id,created_at) VALUES (?,?,?,?)",
+                     (cid, "good" if positive else "bad", int(evt.get("user_id") or 0), now_str()))
+        delta = 3 if positive else -3
+        col = "total_positive" if positive else "total_negative"
+        conn.execute(
+            f"INSERT INTO source_credit (group_id,credit_score,{col},updated_at) VALUES (?,?,1,?) "
+            f"ON CONFLICT(group_id) DO UPDATE SET credit_score=credit_score+?, "
+            f"{col}={col}+1, updated_at=excluded.updated_at",
+            (row["source_group"], delta, now_str(), delta))
+    log(f"[fb] {'好活' if positive else '烂活'} → #{cid}（{how} 关联，源 {row['source_group']}）")
+
+
+# ---------------------------------------------------------------- 日报 / 清理
+def _day_bump(k: str, n: int = 1, day: str = "") -> None:
+    """按「指定日（默认今天）」累加一个计数（史报「今日拦截」、史报各目标送达状态等）。失败静默。"""
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    try:
+        with db() as conn:
+            conn.execute("INSERT INTO day_counters (day,k,n) VALUES (?,?,?) "
+                         "ON CONFLICT(day,k) DO UPDATE SET n = n + excluded.n",
+                         (day, str(k), int(n)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _day_get(k: str, day: str = "") -> int:
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    try:
+        with db() as conn:
+            r = conn.execute("SELECT n FROM day_counters WHERE day=? AND k=?",
+                             (day, str(k))).fetchone()
+            return int(r[0]) if r and r[0] is not None else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _report_targets() -> list:
+    """史报投放目标：所有配置的投放目标（群 + 私聊都发，和内容投放一致）。
+    老配置没有 targets 结构时退回 target_groups / target_group。"""
+    out = []
+    for t in (_cfg.get("targets") or []):
+        if isinstance(t, dict) and t.get("kind") in ("group", "private") and t.get("id"):
+            out.append({"kind": t["kind"], "id": int(t["id"])})
+        elif isinstance(t, (str, int)) and str(t).strip().isdigit():
+            out.append({"kind": "group", "id": int(str(t).strip())})
+    if not out:
+        out = [{"kind": "group", "id": int(g)} for g in (_cfg.get("target_groups") or []) if g]
+    if not out and _cfg.get("target_group"):
+        out = [{"kind": "group", "id": int(_cfg["target_group"])}]
+    return out
+
+
+def daily_report(day: str = "", force: bool = False) -> dict:
+    """发每日史报：逐个目标发，记每个目标送达状态（day_counters report_sent:<kind>:<id>）。
+    之前只要 sent>0 就把整天标成已发 → 某个群被踢/网络失败后永远补不上（12-17 只到了 1/2 个群）。
+    现在：送过的跳过，没送到的调度器会按 5 分钟间隔重试；全部送达才标记 report 完成。"""
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    targets = _report_targets()
+    res = {"ok": False, "total": len(targets), "sent": 0, "already": 0,
+           "failed": 0, "failed_targets": []}
+    if not targets:
+        log("[report] 没有配置任何投放目标，史报未发")
+        return res
+    with db() as conn:
+        raw = conn.execute("SELECT COUNT(*) c FROM raw_messages WHERE date(created_at)=?", (day,)).fetchone()["c"]
+        pub = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE status='published' "
+                           "AND date(published_at)=?", (day,)).fetchone()["c"]
+        usage = conn.execute("SELECT COALESCE(SUM(COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0)),0) t "
+                             "FROM api_logs WHERE date(created_at)=?", (day,)).fetchone()
+        saved = conn.execute("SELECT COALESCE(SUM(token_saved),0) s FROM candidate_pool "
+                             "WHERE date(created_at)=?", (day,)).fetchone()["s"]
+        # 最佳源群：按「当天投放条数」最多的源群（史报要的是当天的量，不是历史信用分）
+        top = conn.execute("SELECT source_group g, COUNT(*) c FROM candidate_pool "
+                           "WHERE status='published' AND date(published_at)=? "
+                           "AND source_group IS NOT NULL GROUP BY source_group "
+                           "ORDER BY c DESC, source_group ASC LIMIT 1", (day,)).fetchone()
+        topcats = conn.execute("SELECT category, COUNT(*) c FROM candidate_pool "
+                               "WHERE status='published' AND date(published_at)=? "
+                               "AND category<>'' GROUP BY category ORDER BY c DESC, category ASC LIMIT 3",
+                               (day,)).fetchall()
+        ugly = conn.execute("SELECT COUNT(*) c FROM raw_messages WHERE status='skipped_ugly' "
+                            "AND date(created_at)=?", (day,)).fetchone()["c"]
+        # 云端拦截 = 云端判拦截/隔离（送隔离区）的条数
+        cloud_block = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE status='quarantined' "
+                                   "AND date(created_at)=? AND lower(COALESCE(route,''))='cloud'",
+                                   (day,)).fetchone()["c"]
+    # 史报只报条数和 token；不再报钱（账单整套已移除，不在这里估一个数）。
+    # 2026-12-17 第 6 条：屎报→史报 + 用户要的格式（图6）。
+    lines = [f"今日史报 {day}",
+             f"采集 {raw} / 投放 {pub}",
+             f"token消耗约 {int(usage['t'] or 0):,} ｜ 本地省下约 {int(saved or 0):,}"]
+    if top:
+        gname = OB.get_group_name(int(top["g"])) if OB.alive else str(top["g"])
+        lines.append(f"最佳源群：{gname}（{top['c']}条）")
+    if topcats:
+        lines.append("投放 Top3：" + " / ".join(f"{r['category']} {r['c']}" for r in topcats))
+    lines.append(f"今日拦截：不符合审美 {int(ugly or 0)} ｜ 云端拦截 {int(cloud_block or 0)} ｜ "
+                 f"表情包 {_day_get('meme', day)} ｜ "
+                 f"器官检测拦截 {_day_get('organ', day)} ｜ 敏感信息拦截 {_day_get('sens', day)}")
+    text = "\n".join(lines)
+    msg = [{"type": "text", "data": {"text": text}}]
+    for t in targets:
+        label = f"{t['kind']}:{t['id']}"
+        skey = "report_sent:" + label
+        if not force and _day_get(skey, day) > 0:
+            res["already"] += 1
+            continue
+        if t["kind"] == "private":
+            act, params = "send_private_msg", {"user_id": t["id"], "message": msg}
+        else:
+            act, params = "send_group_msg", {"group_id": t["id"], "message": msg}
+        try:
+            if OB is None:
+                raise RuntimeError("OneBot 未连接")
+            OB.call(act, params)
+            _day_bump(skey, 1, day)
+            res["sent"] += 1
+        except Exception as exc:  # noqa: BLE001
+            res["failed"] += 1
+            res["failed_targets"].append(label)
+            log(f"[report] 史报发送到 {label} 失败: {exc}")
+    done = res["sent"] + res["already"]
+    if res["failed"] == 0:
+        if _day_get("report", day) == 0:
+            _day_bump("report", 1, day)
+        res["ok"] = True
+    if done:
+        tail = (f"，未送达 {'、'.join(res['failed_targets'])}（稍后重试）"
+                if res["failed"] else "")
+        log(f"[report] 史报已送达 {done}/{res['total']} 个目标（本次新发 {res['sent']}）{tail}")
+    return res
+
+
+def cleanup() -> dict:
+    """按保留期清库：候选 → 原始消息 → 图片，一路删到底。
+
+    以前只删 raw_messages，而且 `status='scored'` 的一律跳过，
+    候选池等于只进不出，图也一张不删——跑一个月 data 目录就是几个 G，
+    面板上翻十条全是上辈子的史。现在三样都有自己的期限：
+
+      · 候选（待投/隔离/低分）：candidate_retention_days，默认 7 天
+      · 已投放的候选：跟原始消息一起走 retention_days，留着算日报
+      · 图片：没人引用就删（1 小时内的新图先放过，可能正在判）
+    """
+    days = max(1, int(_cfg.get("retention_days") or 30))
+    cdays = max(1, int(_cfg.get("candidate_retention_days") or 7))
+    now = datetime.now()
+    raw_cut = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    cand_cut = (now - timedelta(days=cdays)).strftime("%Y-%m-%d %H:%M:%S")
+    out = {"candidates": 0, "raw": 0, "files": 0, "days": days, "candidate_days": cdays}
+
+    with db() as conn:
+        doomed = conn.execute(
+            "SELECT p.id, r.image_path AS ip, r.image_paths AS ips FROM candidate_pool p "
+            "LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE (p.status != 'published' AND p.created_at < ?) "
+            "   OR (p.status = 'published' AND COALESCE(p.published_at, p.created_at) < ?)",
+            (cand_cut, raw_cut)).fetchall()
+        if doomed:
+            ids = [int(r["id"]) for r in doomed]
+            for i in range(0, len(ids), 400):
+                chunk = ids[i:i + 400]
+                conn.execute("DELETE FROM candidate_pool WHERE id IN (%s)"
+                             % ",".join("?" * len(chunk)), tuple(chunk))
+            out["candidates"] = len(ids)
+
+        # 候选还引用着的原始消息不删：删了面板上那条就成了「无正文」的孤儿
+        cur = conn.execute(
+            "DELETE FROM raw_messages WHERE created_at < ? AND id NOT IN "
+            "(SELECT raw_message_id FROM candidate_pool WHERE raw_message_id IS NOT NULL)",
+            (raw_cut,))
+        out["raw"] = max(0, cur.rowcount or 0)
+
+        conn.execute("DELETE FROM seen_messages WHERE created_at < ?", (raw_cut,))
+        conn.execute("DELETE FROM image_hashes WHERE created_at < ?", (raw_cut,))
+        out["dedupe_store"] = dedupe_store_cleanup(conn)
+
+        keep = set()
+        for r in conn.execute("SELECT image_path, image_paths FROM raw_messages").fetchall():
+            if r["image_path"]:
+                keep.add(r["image_path"])
+            keep.update(_split_json_list(r["image_paths"]))
+
+    # 图片：没人引用的一律删。1 小时内的新图跳过，可能正有一条消息在判它。
+    idle_before = time.time() - 3600
+    try:
+        names = os.listdir(_cfg["image_dir"])
+    except OSError:
+        names = []
+    for name in names:
+        path = os.path.join(_cfg["image_dir"], name)
+        if path in keep:
+            continue
+        try:
+            if os.path.getmtime(path) < idle_before:
+                os.remove(path)
+                out["files"] += 1
+        except OSError:
+            pass
+
+    if out["candidates"] or out["raw"] or out["files"]:
+        log(f"[clean] 候选 -{out['candidates']} 条（>{cdays} 天）、原始 -{out['raw']} 条"
+            f"（>{days} 天）、图片 -{out['files']} 张")
+    return out
+
+
+# ---------------------------------------------------------------- 主循环
+ROAST_ONLY_PREFIX = "吐槽："
+
+
+def _publish_caption(roast, content_text) -> str:
+    """发出去的文字部分。
+
+    原文没有配文时，吐槽不能冒充配文。以前攒批把「吐槽 + 原文」拼起来，
+    原文是空的就只剩一句模型自己写的话，看起来像是原群的配文——
+    用户的原话是「也没有相关配文啊」。现在加一个前缀，谁写的清清楚楚。
+    """
+    body = str(content_text or "").strip()
+    joke = str(roast or "").strip()
+    if body and joke:
+        return joke + chr(10) + body
+    if body:
+        return body
+    if joke:
+        return ROAST_ONLY_PREFIX + joke
+    return ""
+
+
+_ANON_NAMES = {"群友", "某群友", ""}
+
+# 合并转发里每段的发言人前缀。以前自己写「用户1：」，协议端节点名又叫「群友1」，
+# 落到群里就是「群友1：用户1：…」——既重复又不统一（2026-11-29 用户反馈）。
+# 现在一律读成「群友N」，写出去也只有这一个叫法。
+# 行内也可能挤着好几个前缀：老版本把「用户1：…。用户1：…」按句号拼成了一行。
+_SPEAKER_INLINE_RE = re.compile(r"(?:用户|群友|某群友)\s*([0-9]{1,3}|[A-Z])\s*[：:]")
+_FWD_INNER_MARK = "〔内嵌转发〕"
+
+
+def _split_inline(ln: str) -> list:
+    """一行里可能塞了好几条「群友1：…」，按前缀切开。返回 [(编号 or None, 内容)]。"""
+    hits = list(_SPEAKER_INLINE_RE.finditer(ln))
+    if not hits:
+        return [(None, ln.strip())]
+    out = []
+    head = ln[:hits[0].start()].strip()
+    if head:
+        out.append((None, head))
+    for i, m in enumerate(hits):
+        end = hits[i + 1].start() if i + 1 < len(hits) else len(ln)
+        body = ln[m.end():end].strip()
+        if body:
+            out.append((m.group(1), body))
+    return out
+
+
+def _split_speakers(text: str) -> list:
+    """把正文拆成 [(发言人, 这一条的内容), ...]，发言人统一叫「群友N」。
+
+    · 行首已经是「用户2：」「群友 2 :」的，读成群友2 —— 原编号保留，
+      同一个人在内层外层、在文字和节点名之间都是同一个号。
+    · 老数据里几条消息被「。」并成了一行，行内前缀也切开。
+    · 没有前缀的行（纯文本消息、连发聚合拼起来的正文）算同一个人，
+      一起拿下一个空号。
+    · 「〔内嵌转发〕」是解包时插的分隔标记，读者不需要它，去掉即可。
+    """
+    pairs = []          # [编号 or None, 内容]
+    used = set()
+    for raw in str(text or "").replace("\r\n", "\n").split("\n"):
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.startswith(_FWD_INNER_MARK):
+            ln = ln[len(_FWD_INNER_MARK):].strip()
+            if not ln:
+                continue
+        for num, body in _split_inline(ln):
+            if not body:
+                continue
+            if num and num.isdigit():
+                used.add(int(num))
+            pairs.append([num, body])
+
+    # 没有编号的行（以及「群友：」这种无号写法）统一分一个新号，
+    # 且从已有最大号往后排，避免和原文里的群友2 撞号。
+    next_num = max(used, default=0) + 1
+    anon_num = None
+    for p in pairs:
+        if p[0] is None:
+            if anon_num is None:
+                anon_num = next_num
+                next_num += 1
+            p[0] = str(anon_num)
+    return [(f"群友{p[0]}", p[1]) for p in pairs]
+
+
+def _formalize_body(text: str) -> str:
+    """落库前的正文：保行、去重，已有的「用户N：」统一改叫「群友N：」。
+
+    只改**已有的**发言人前缀，不给纯文本硬加编号——一条正常配文变成
+    「群友1：今天…」很怪，而且卡片节点名还会再显示一次同样的编号。
+    """
+    out = []
+    for ln in dedupe_lines(text).split("\n"):
+        ln = ln.strip()
+        if not ln:
+            continue
+        for num, body in _split_inline(ln):
+            if not body:
+                continue
+            out.append(f"群友{num}：{body}" if num else body)
+    return "\n".join(out)
+
+
+def _bubble_text(pc: dict) -> str:
+    """气泡里的一行：群聊没有节点名，发言人只能写在正文开头。"""
+    spk = str(pc.get("speaker") or "").strip()
+    body = str(pc.get("text") or "").strip()
+    if pc.get("roast"):
+        return ROAST_ONLY_PREFIX + body
+    if not spk:
+        return body
+    return f"{spk}：{body}"
+
+
+def _build_seg_order(segments, images, sender=0, nickname="", n_top_downloaded=None) -> str:
+    """按原消息顺序记下「文字段 / 图片段」的排列，供转发时还原图文顺序。
+
+    只记本地已下载成功的图在 image_paths 里的下标；文字段走同样的 anonymize，
+    避免把昵称/QQ 号带进展示文案。格式：
+        [{"t":"text","x":"..."}, {"t":"img","i":0}, ...]
+    顶层图片数量与下载成功数对不上（失败/超预算）时返回空串，转发退回旧顺序，
+    宁可按老顺序发也不把图配错位置。
+    """
+    segs = [s for s in (segments or []) if isinstance(s, dict)]
+    n_top = sum(1 for s in segs if s.get("type") == "image")
+    if n_top_downloaded is not None and n_top != n_top_downloaded:
+        return ""
+    toks = []
+    img_i = 0
+    n_imgs = len(images or [])
+    for seg in segs:
+        typ = seg.get("type")
+        if typ == "image":
+            if img_i < n_imgs:
+                toks.append({"t": "img", "i": img_i})
+            img_i += 1
+        elif typ in ("text", "at", "face", "mface", "json", "xml"):
+            tx = text_norm(seg_text([seg]))
+            if tx:
+                toks.append({"t": "text",
+                             "x": anonymize(_formalize_body(tx), sender, nickname)})
+    # 合并记录里追加下载的图排在末尾，不能丢
+    for k in range(img_i, n_imgs):
+        toks.append({"t": "img", "i": k})
+    return json.dumps(toks, ensure_ascii=False) if toks else ""
+
+
+def _layout_of(row) -> list:
+    """从行/JSON 里取图文顺序；没有或坏了返回 []（调用方退回老顺序）。"""
+    try:
+        raw = row["seg_order"] if (hasattr(row, "keys") and "seg_order" in row.keys()) else row
+    except Exception:  # noqa: BLE001
+        return []
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return raw
+    try:
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _pieces(roast, body, paths, layout=None) -> list:
+    """把一条候选拆成「按顺序一条一条发」的气泡序列。
+
+    顺序：吐槽 → 原消息内容（按原消息里的图文顺序，layout 有值时严格照它排）
+    → 末尾补上没被 layout 覆盖的图。
+
+    以前固定成「所有文字在前、所有图在后」：原消息是「图—文字—图」时，
+    转发出去会变成「文字—图—图」，配文和图的对应关系全乱了。2026-12-15
+    用户要求单条消息内多图/图文混排的原始顺序在转发时不可改变。
+
+    返回的 text 项是**纯内容**，不带「群友N：」前缀：气泡由 _bubble_text 拼前缀，
+    卡片直接拿 speaker 当节点名——两边各写各的，才不会出现「群友1：用户1：」。
+    """
+    out = []
+    joke = str(roast or "").strip()
+    if joke:
+        out.append({"kind": "text", "speaker": "吐槽", "text": joke, "roast": True})
+    paths = list(paths or [])
+    lay = layout if isinstance(layout, list) else []
+    last_spk = "群友1"
+    if lay:
+        used: set = set()
+        had_text = False
+        for tok in lay:
+            if not isinstance(tok, dict):
+                continue
+            t = tok.get("t")
+            if t == "text":
+                tx = str(tok.get("x") or "").strip()
+                if not tx:
+                    continue
+                for spk, ln in _split_speakers(tx):
+                    last_spk = spk
+                    had_text = True
+                    out.append({"kind": "text", "speaker": spk, "text": ln})
+            elif t == "img":
+                try:
+                    idx = int(tok.get("i", -1))
+                except (TypeError, ValueError):
+                    idx = -1
+                if 0 <= idx < len(paths) and idx not in used:
+                    used.add(idx)
+                    out.append({"kind": "image", "path": paths[idx], "speaker": last_spk})
+        # 兜底：layout 里没文字但正文有内容（极旧/手改数据）时仍要把正文带上
+        if not had_text and str(body or "").strip():
+            for spk, ln in _split_speakers(body):
+                last_spk = spk
+                out.append({"kind": "text", "speaker": spk, "text": ln})
+        # 没被 layout 覆盖的图（例如后续追加/截断后剩余的）按原顺序补在末尾
+        for idx, p in enumerate(paths):
+            if idx not in used:
+                out.append({"kind": "image", "path": p, "speaker": last_spk})
+        return out
+    said = _split_speakers(body)
+    for spk, ln in said:
+        last_spk = spk
+        out.append({"kind": "text", "speaker": spk, "text": ln})
+    for p in paths:
+        out.append({"kind": "image", "path": p, "speaker": last_spk})
+    return out
+
+
+def _single_plain_row(row) -> bool:
+    """原消息是不是「一条普通单条消息」（不是合并聊天记录卡、不是连发聚合多条）。
+
+    这种单条消息里的多图 / 图文混排，转发时必须保持原消息格式（同一条消息里
+    按原顺序排文字和图），不能拆成气泡也不能变成合并转发卡。
+    """
+    try:
+        if not _plain_history_row(row):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
+    parts = 1
+    if "extra" in keys:
+        try:
+            parts = int((json.loads(row["extra"] or "{}").get("agg") or {}).get("parts") or 1)
+        except Exception:  # noqa: BLE001
+            parts = 1
+    return parts <= 1
+
+
+def _single_msg_bubbles(pieces: list) -> list:
+    """单条原消息的 pieces → 一串「单条消息」的 OneBot 段数组（保持原文图文顺序）。
+
+    吐槽（如果有）单独一条；原消息内容里的文字/图片按 seg_order 顺序放进
+    同一条消息数组：单条多图 → [图, 图…]；图文混排 → [文字, 图] 等。
+    """
+    out, cur = [], []
+    for pc in (pieces or []):
+        if pc.get("roast"):
+            if cur:
+                out.append(cur)
+                cur = []
+            out.append([{"type": "text", "data": {"text": _bubble_text(pc)[:800]}}])
+            continue
+        if pc.get("kind") == "text":
+            tx = _bubble_text(pc)
+            if tx:
+                cur.append({"type": "text", "data": {"text": tx[:800]}})
+        elif pc.get("kind") == "image":
+            try:
+                with open(pc["path"], "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+            except Exception as exc:  # noqa: BLE001
+                log(f"[single] 读图失败: {exc}")
+                continue
+            cur.append({"type": "image", "data": {"file": f"base64://{b64}"}})
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _card_nodes(roast, body, paths, cap: int = 9, layout=None) -> list:
+    """一条候选 → 合并卡的若干页，顺序和「一条一条发」完全一致。
+
+    每页一个 node，发言人写「群友N」；图片页沿用同一编号——
+    这样卡片点开是一页一页往上翻，不是一坨文字加一堆图。
+    正文里不再重复写一遍发言人：节点名已经显示了，内容里再来一次就是
+    「群友1：用户1：…」（2026-11-29 用户反馈的重复）。
+    """
+    nodes = []
+    for pc in _pieces(roast, body, list(paths or [])[:cap], layout=layout):
+        spk = str(pc.get("speaker") or "群友1")
+        if pc["kind"] == "text":
+            nd = _card_node([{"type": "text", "data": {"text": pc["text"][:800]}}], [], spk)
+        else:
+            nd = _card_node([], [pc["path"]], spk)
+        if nd:
+            nodes.append(nd)
+    return nodes
+
+
+def index_refresher() -> None:
+    every = max(60, int(_cfg.get("target_index_refresh_minutes", 10)) * 60)
+    # 启动后先等协议端连上：连不上时 refresh 会立刻失败，然后睡 10 分钟，
+    # 于是「开机后第一条」永远查不了重。这里最多等 60 秒，连上就立刻刷一次。
+    for _ in range(120):
+        if OB.alive:
+            break
+        time.sleep(0.5)
+    while True:
+        if _PAUSED.is_set():
+            # 急停：不向协议端拉目标群历史，等恢复/停止
+            time.sleep(1.0)
+            continue
+        try:
+            refresh_target_index()
+            wait = every
+        except Exception as exc:  # noqa: BLE001
+            log(f"[dedupe] 刷新异常: {exc}")
+            wait = 60
+        time.sleep(wait)
+
+
+def _digest_skip_reason(row) -> str:
+    """攒批要不要跳过这一条。返回空串 = 可以发；返回文字 = 原因（直接写进日志）。
+
+    抽成函数是为了能测：以前的 bug 就是攒批完全不看门槛，
+    把 3 分的二次元图跟着一批一起发进了中转群。
+    """
+    cat = str(row["category"] or "")
+    if not cat_exists(cat):
+        return "分类已不存在"
+    try:
+        if not cat_rule(cat)["enabled"]:
+            return "分类已关闭"
+        floor = effective_floor(cat)
+    except Exception:  # noqa: BLE001
+        return "分类已不存在"
+    score = float(row["score"] or 0)
+    if score < floor:
+        return f"{row['score']} 分低于门槛 {floor:.1f}"
+    return ""
+
+
+# 上一次 _stage_rows 的结果。为什么用模块级而不是返回值：
+# 四个调用点都只解两个值，改成三元组要同时动四处，风险比这个状态大。
+#   failed          真的没发出去（网络/限流/参数错）
+#   uncertain       协议端说「发出去了但没回执」——不能重试，重试会刷屏
+#   uncertain_rows  这些候选要按「已进中转」处理，否则下一轮会再发一遍
+_STAGE_LAST: dict = {"failed": 0, "uncertain": 0, "uncertain_rows": [], "error": ""}
+# 攒批失败后的退避时间点。调度器 10 秒一轮，不设退避的话同一批会一直撞。
+_DIGEST_BACKOFF = {"until": 0.0}
+
+
+def _is_receipt_gap(exc) -> bool:
+    """协议端「消息发出去了但没拿到 QQ 回执」——不是没发出去。
+
+    SnowLuma 在群消息没有回执时会返回 status=failed / wording 里带
+    "delivery was not confirmed … no message receipt"。这时候重试的后果
+    是同一批内容在中转群出现两遍，比失败一次更糟。所以按「已发送、待人工确认」处理。
+    """
+    s = str(exc or "").lower()
+    return ("not confirmed" in s or "no message receipt" in s
+            or "回执" in s or "未确认" in s)
+
+
+def _stage_rows(rows) -> tuple:
+    """把一批候选逐条发到中转群，返回 (全部 message_id, {候选 id: [自己的 message_id]})。
+
+    逐条发是刻意的：一条一条进中转群，才能按原始顺序合并成一张卡。
+    每条内容再拆成「吐槽 / 群友N：原文 / 每张图」，各自一个气泡，
+    图片不再配「群友：[图片]」那行占位文字。
+    """
+    ids: list = []
+    row_ids: dict = {}
+    _STAGE_LAST.update({"failed": 0, "uncertain": 0, "uncertain_rows": [], "error": ""})
+    sg = int(_cfg.get("staging_group", 0) or 0)
+    if not sg or OB is None:
+        return [], row_ids
+    delay = max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0
+    for r in rows:
+        if _PAUSED.is_set():
+            log("[stage] 急停：停在当前这一条之后，这一批剩下的下次调度再发")
+            break
+        mine: list = []
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
+        roast = r["roast"] if "roast" in keys else ""
+        # 第 1 条（2026-12-17）：已经进过中转群的（staging_msg_ids 非空）直接复用 id，
+        # 绝不重发——中转群同一内容出现两遍就是这么来的。
+        try:
+            if "staging_msg_ids" in keys and r["staging_msg_ids"]:
+                mine = [int(x) for x in json.loads(r["staging_msg_ids"] or "[]") if str(x).strip()]
+        except Exception:  # noqa: BLE001
+            mine = []
+        if not mine:
+            try:
+                with db() as conn:
+                    _ex = conn.execute(
+                        "SELECT staging_msg_ids FROM candidate_pool WHERE id=?",
+                        (int(r["id"]),)).fetchone()
+                if _ex:
+                    mine = [int(x) for x in json.loads(_ex["staging_msg_ids"] or "[]")
+                            if str(x).strip()]
+            except Exception:  # noqa: BLE001
+                mine = []
+        if mine:
+            row_ids[int(r["id"])] = mine
+            ids.extend(mine)
+            continue
+        try:
+            paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
+        except Exception:  # noqa: BLE001
+            paths = []
+        pieces_r = _pieces(roast, r["content_text"],
+                           paths[:int(_cfg.get("max_images_publish", 50))],
+                           layout=_layout_of(r))
+        if _single_plain_row(r):
+            # 单条消息的图文混排 / 多图：按原消息格式发成同一条气泡（保持原文顺序），
+            # 不再拆成「文字一条、图各一条」。
+            msgs = _single_msg_bubbles(pieces_r)
+        else:
+            msgs = []
+            for pc in pieces_r:
+                if pc["kind"] == "text":
+                    msgs.append([{"type": "text", "data": {"text": _bubble_text(pc)[:800]}}])
+                else:
+                    try:
+                        with open(pc["path"], "rb") as f:
+                            b64 = base64.b64encode(f.read()).decode()
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[stage] 读图失败: {str(exc)[:60]}")
+                        continue
+                    msgs.append([{"type": "image", "data": {"file": f"base64://{b64}"}}])
+        for msg in msgs:
+            tmo = 120 if any(x.get("type") == "image" for x in msg) else 90
+            try:
+                d = OB.call("send_group_msg", {"group_id": sg, "message": msg}, timeout=tmo) or {}
+            except Exception as exc:  # noqa: BLE001
+                # 一条发不出去不能把整批带走：以前这里是裸调用，第一条失败就直接
+                # 冒到调度器，整批 0 条、下一轮又从头再来——用户看到的就是
+                # 「聚合连发失败」每 10 秒刷一次，实际一条都没进中转群。
+                if _is_receipt_gap(exc):
+                    # 消息很可能已经到群里了，只是 QQ 没给回执。重试 = 重复刷屏。
+                    _STAGE_LAST["uncertain"] += 1
+                    _STAGE_LAST["uncertain_rows"].append(int(r["id"]))
+                    try:
+                        _brief = str(r["content_text"] or "")[:16]
+                    except Exception:  # noqa: BLE001
+                        _brief = f"#{r['id']}"
+                    log(f"[stage] 「{_brief}…」回执缺失"
+                        f"（{str(exc)[:60]}）→ 按已发送处理，不重试；请去中转群看一眼")
+                else:
+                    _STAGE_LAST["failed"] += 1
+                    _STAGE_LAST["error"] = str(exc)[:120]
+                    log(f"[stage] 发送失败（{str(exc)[:80]}）→ 这条跳过，继续下一条")
+                break
+            if d.get("message_id") is not None:
+                mine.append(d["message_id"])
+            time.sleep(delay)
+        row_ids[int(r["id"])] = mine
+        ids.extend(mine)
+        # 发完立刻落库：后面的 _plain_send_rows / 下一轮调度回库查得到，不会再补发一遍
+        if mine:
+            try:
+                with db() as conn:
+                    conn.execute("UPDATE candidate_pool SET staging_msg_ids=? WHERE id=? "
+                                 "AND IFNULL(staging_msg_ids,'') IN ('','[]')",
+                                 (json.dumps(mine), int(r["id"])))
+            except Exception as exc:  # noqa: BLE001
+                log(f"[stage] 记录中转 id 失败（{str(exc)[:60]}），下轮可能重发")
+    if _STAGE_LAST["failed"] or _STAGE_LAST["uncertain"]:
+        log(f"[stage] 本批结果：正常 {len(ids)} 条 / 失败 {_STAGE_LAST['failed']} 条 / "
+            f"回执缺失 {_STAGE_LAST['uncertain']} 条")
+    return ids, row_ids
+
+
+def stage_candidates(cids: list, dry: bool = False) -> dict:
+    """把候选（含隔离区里的）手动送进中转群，状态落 staged，等「发到目标群」。
+
+    和 publish_one 的区别：不看门槛、不看额度、不看分类开关，只认你点的那几条。
+    存在的主要理由是「判定上不该自动放行、但你看过之后想让它出去」——
+    报道体涉未成年（台版游戏被检方起诉那类新闻截图）就是典型。
+
+    拦截状态（原图已删）的条目直接拒绝：发出去只会剩一个文字空壳。
+    已经在中转群里的（staged 且记着 message_id）也跳过，避免中转群出现两份。
+    """
+    sg = int(_cfg.get("staging_group", 0) or 0)
+    if not sg:
+        return {"ok": False, "error": "没配中转群，发不过去"}
+    if OB is None and not dry:
+        return {"ok": False, "error": "协议端没连上"}
+    ids = [int(x) for x in (cids or [])][:100]
+    if not ids:
+        return {"ok": False, "error": "没选中条目"}
+    qmarks = ",".join("?" * len(ids))
+    with db() as conn:
+        rows = conn.execute(
+            f"SELECT p.id, p.status, p.sensitive_kind AS sensitive_kind, "
+            f"p.block_reason AS block_reason, p.roast AS roast, "
+            f"p.staging_msg_ids AS staging_msg_ids, p.extra AS extra, "
+            f"r.content_text AS content_text, r.image_paths AS image_paths, "
+            f"r.image_path AS image_path, r.seg_order AS seg_order, "
+            f"r.forward_nodes AS forward_nodes "
+            f"FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            f"WHERE p.id IN ({qmarks})", tuple(ids)).fetchall()
+
+    todo, skip = [], []
+    for r in rows:
+        if r["status"] in ("blocked", "destroyed"):
+            skip.append(int(r["id"]))
+            continue
+        if _never_release_kind(r["sensitive_kind"] or "", r["block_reason"] or ""):
+            # 「永不发送」的类别连中转群都不进：进了中转群就等于离目标群只差一次合并转发
+            skip.append(int(r["id"]))
+            continue
+        try:
+            already = bool([x for x in json.loads(r["staging_msg_ids"] or "[]") if x])
+        except Exception:  # noqa: BLE001
+            already = False
+        if r["status"] == "staged" and already:
+            skip.append(int(r["id"]))
+            continue
+        try:
+            paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
+        except Exception:  # noqa: BLE001
+            paths = []
+        if not paths and r["image_path"] and os.path.exists(r["image_path"]):
+            paths = [r["image_path"]]
+        body = r["content_text"] or ""
+        if not paths and not body.strip() and not (r["roast"] or "").strip():
+            skip.append(int(r["id"]))
+            continue
+        todo.append({"id": int(r["id"]), "roast": r["roast"] or "",
+                     "content_text": body, "image_paths": json.dumps(paths),
+                     "extra": r["extra"] or "", "forward_nodes": r["forward_nodes"] or "[]",
+                     "seg_order": r["seg_order"] or ""})
+
+    if dry:
+        return {"ok": True, "title": "演习", "refresh": False,
+                "message": f"会把 {len(todo)} 条发到中转群" + (f"；{len(skip)} 条跳过" if skip else "")}
+    if not todo:
+        return {"ok": False, "refresh": True,
+                "error": "没有可发的条目（已拦截的没有原图，已经在中转群的不用再发）"}
+
+    sent_ids, row_ids = _stage_rows(todo)
+    unc = set(_STAGE_LAST.get("uncertain_rows") or [])
+    if not sent_ids and not unc:
+        return {"ok": False, "error": "一条都没发出去，看日志里的 [stage]"}
+
+    batch = new_staging_batch()
+    until = _staged_until()
+    ok_n = 0
+    with db() as conn:
+        for item in todo:
+            mine = row_ids.get(item["id"]) or []
+            if not mine and item["id"] in unc:
+                conn.execute(
+                    "UPDATE candidate_pool SET status='staged', published_at=?, "
+                    "defer_reason='仅中转待人工（回执缺失·去中转群确认）', "
+                    "staging_msg_ids='[]', staging_batch=?, staged_until=? WHERE id=?",
+                    (now_str(), batch, until, item["id"]))
+                ok_n += 1
+                continue
+            if not mine:
+                continue
+            ok_n += 1
+            conn.execute(
+                "UPDATE candidate_pool SET status='staged', published_at=?, "
+                "defer_reason='仅中转待人工', staging_msg_ids=?, staging_batch=?, "
+                "staged_until=? WHERE id=?",
+                (now_str(), json.dumps(mine), batch, until, item["id"]))
+    sc_bus.bump("staged", ok_n)
+    log(f"[staging] 手动发中转 {ok_n} 条（{len(sent_ids)} 个气泡），批次 {batch}"
+        + (f"；{_STAGE_LAST['failed']} 条失败" if _STAGE_LAST["failed"] else ""))
+    return {"ok": True, "title": "已发到中转群",
+            "message": f"{ok_n} 条已进中转群（批次 {batch}）；确认没问题再点「发到目标群」"
+                       + (f"；{len(skip)} 条跳过（已拦截或已在中转群）" if skip else "")
+                       + (f"；{len(unc)} 条回执缺失，请去中转群核对" if unc else "")
+                       + (f"；{_STAGE_LAST['failed']} 条没发出去" if _STAGE_LAST["failed"] else ""),
+            "refresh": True}
+
+
+def _direct_card_publish(rows, targets, out_ids: dict | None = None) -> int:
+    """第 9 条（2026-12-18）：不经过中转群，直接用本地内容拼好一张合并聊天记录卡发目标群。
+
+    以前每批都要先把每条拆成「吐槽 / 原文 / 每张图」逐条发进中转群，再拿气泡 id
+    合成卡片发目标群——中转群里先刷一长串。这里跳过中转：每条按原图文顺序占若干页，
+    整批拼成一张卡一次 send_forward_msg。返回成功发出的目标数。
+    """
+    if OB is None or not targets:
+        return 0
+    # 中转群也一样只收**一张卡**（不再逐条气泡刷屏）：它仍是留痕/引用查来源的地方。
+    _tlist = list(targets)
+    _sg = int(_cfg.get("staging_group", 0) or 0)
+    if _sg and not any(t.get("kind") == "group" and int(t.get("id") or 0) == _sg for t in _tlist):
+        _tlist.append({"kind": "group", "id": _sg})
+    nodes = []
+    cap = int(_cfg.get("max_images_publish", 9) or 9)
+    for r in rows:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
+        roast = r["roast"] if "roast" in keys else ""
+        try:
+            paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
+        except Exception:  # noqa: BLE001
+            paths = []
+        if not paths and "image_path" in keys and r["image_path"] and os.path.exists(r["image_path"]):
+            paths = [r["image_path"]]
+        nodes.extend(_card_nodes(roast, r["content_text"], paths, cap=cap, layout=_layout_of(r)))
+    if not nodes:
+        return 0
+    ok_labels, _errs = _send_card_nodes(nodes, _tlist, tag="direct", out_ids=out_ids)
+    _want = {f"{t.get('kind')}:{t.get('id')}" for t in targets}
+    return sum(1 for lb in ok_labels if lb in _want)
+
+
+def _forward_card(ids: list, targets: list, out_ids: dict | None = None) -> int:
+    """把一串中转消息合并成卡片发出去，返回发出的卡数。
+
+    out_ids 传了就把「目标标签 → 卡片 message_id」填进去（目标群查真假引用要用）。
+    """
+    if not ids or OB is None:
+        return 0
+    batch = max(1, int(_cfg.get("forward_batch_nodes", 30)))
+    cards = 0
+    for t in targets or []:
+        label = f"{t.get('kind')}:{t.get('id')}"
+        base = {"group_id": t["id"]} if t.get("kind") == "group" else {"user_id": t["id"]}
+        for k in range(0, len(ids), batch):
+            nb = [{"type": "node", "data": {"id": str(i)}} for i in ids[k:k + batch]]
+            try:
+                d = OB.call("send_forward_msg", {**base, "messages": nb}, timeout=180) or {}
+                if out_ids is not None and isinstance(d, dict) and d.get("message_id") is not None:
+                    out_ids.setdefault(label, []).append(d.get("message_id"))
+                cards += 1
+                time.sleep(0.8)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[fwd] 合并转发失败: {str(exc)[:80]}")
+    return cards
+
+
+def _mark_published(rows, ids: list, cards: int, row_ids: dict | None = None,
+                    sent_ids: list | None = None) -> None:
+    """一批内容发出去后的落库收尾：状态、索引、来源信用、删本地图。
+
+    中转群那几条气泡的 id 一定要落库（staging_msg_ids）：这批内容虽然已经
+    合并转发走了，但用户回中转群引用任意一个气泡查来源时，靠的就是它。
+    以前这里只写 status/published_at，攒批/定时转发出去的条目在中转群
+    引用等于石沉大海（用户 2026-12-13 22:38 实测）。
+    """
+    now = now_str()
+    with db() as conn:
+        for r in rows:
+            mine = (row_ids or {}).get(int(r["id"])) or []
+            if sent_ids is not None:
+                # 直发合并卡（不经中转）：没有中转气泡，把卡片的 message_id 记进
+                # sent_message_id/sent_ids，目标群/中转群里引用这张卡仍能反查来源。
+                _flat = [m for m in (sent_ids or []) if m]
+                conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                             "defer_reason='', staging_msg_ids=?, sent_message_id=?, sent_ids=? WHERE id=?",
+                             (now, json.dumps(mine, ensure_ascii=False),
+                              (_flat[0] if _flat else None),
+                              json.dumps(_flat, ensure_ascii=False), r["id"]))
+            elif mine:
+                conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                             "defer_reason='', staging_msg_ids=? WHERE id=?",
+                             (now, json.dumps(mine, ensure_ascii=False), r["id"]))
+            else:
+                # 没有中转气泡可记（例如走 _plain_send_rows 自己发的中转）：别把
+                # 已经落库的 staging_msg_ids 覆盖成空，留着才能引用查来源。
+                conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                             "defer_reason='' WHERE id=?", (now, r["id"]))
+            try:
+                paths = json.loads(r["image_paths"] or "[]")
+            except Exception:  # noqa: BLE001
+                paths = []
+            for label in (f"{t.get('kind')}:{t['id']}" for t in (_cfg.get("targets") or [])):
+                index_one(conn, r["content_text"] or "", paths[0] if paths else "",
+                          None, "sent", label)
+                dedupe_store_remember_cid(conn, r["id"], target=label)
+        conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
+                     "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
+                     "updated_at=excluded.updated_at",
+                     (rows[0]["source_group"], len(rows), now, len(rows)))
+    if _cfg.get("delete_images_after_send", True):
+        del_fail = 0
+        for r in rows:
+            try:
+                for pth in json.loads(r["image_paths"] or "[]"):
+                    os.remove(pth)
+            except Exception:  # noqa: BLE001
+                del_fail += 1
+        if del_fail:
+            # 删不掉不影响发布，但图片会一直堆在 data/images 里把磁盘撑满，
+            # 而用户只会觉得「程序越跑越占地方」。留一行痕迹。
+            log(f"[digest] 攒批结束后有 {del_fail} 条记录的图片没删掉（磁盘会慢慢涨）")
+
+
+def digest_tick() -> bool:
+    """美图类攒批：够 10 张或等满 60 分钟就合并成一条聊天记录发出去。
+
+    这里以前是「按分类抓 pending，抓到就发」——不看分数、不看门槛、不看开关，
+    于是 3 分的二次元图、4 分的日常照、被关掉的分类，全都跟着攒批一起进了中转群。
+    用户看到的就是「发了一堆按提示词和参数根本过不了的东西」。
+    现在每一步都和单条投放用同一把尺子：分类还开着吗、分够这个分类的门槛吗、
+    今天额度还有吗。不够的当场判低分落库，不再留着一个「下次攒批说不定能混出去」的念想。
+    """
+    if not _disclaimer_ok():
+        return False
+    # 上一轮整批失败后的退避：不发的话这次直接跳过，避免每 10 秒撞一次。
+    if time.time() < _DIGEST_BACKOFF["until"]:
+        return False
+    cats = _cfg.get("batch_categories") or []
+    if not cats or not _cfg.get("staging_group"):
+        return False
+    with db() as conn:
+        if published_today(conn) >= _cfg["max_publish_per_day"]:
+            log("[digest] 今日额度已满，攒批暂停")
+            return False
+        _expire_stale(conn)
+        cutoff = _stale_cutoff()
+        rows = conn.execute(
+            "SELECT p.*, r.content_text AS content_text, r.image_paths AS image_paths, "
+            "r.image_path AS image_path, r.seg_order AS seg_order, "
+            "r.forward_nodes AS forward_nodes "
+            "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.status='pending' AND p.category IN (%s) "
+            "AND COALESCE(r.created_at, p.created_at, '9999') >= ? "
+            "ORDER BY p.id ASC LIMIT 90"
+            % ",".join("?" * len(cats)), tuple(cats) + (cutoff,)).fetchall()
+        if not rows:
+            return False
+
+        # 门槛与开关：和 pick_candidate 一致，差一分都不进这批
+        kept, low = [], []
+        for r in rows:
+            why = _digest_skip_reason(r)
+            if why:
+                low.append((r, why))
+                continue
+            # 擦线不并进攒批：它够线但没有「值得发」的证据，合进一张卡更看不出来。
+            # 不动状态，留给单条轮转/面板人工确认；上面多取 60 行就是给它留的位。
+            if _border_skip(conn, r):
+                continue
+            kept.append((r, ""))
+        for r, why in low:
+            conn.execute("UPDATE candidate_pool SET status='rejected_low', defer_reason=? WHERE id=?",
+                         (f"攒批：{why}", r["id"]))
+            # 原始消息同步标低分：不然它在 raw_messages 里还是 pending，
+            # 下次统计/清理会把它当成「还没处理」的内容。
+            conn.execute("UPDATE raw_messages SET status='rejected_low' WHERE id=?",
+                         (r["raw_message_id"],))
+            log(f"[digest] 跳过 #{r['id']}（{r['category']} {r['score']} 分）：{why}")
+        if low:
+            sc_bus.bump("rejected", len(low))
+        rows = [r for r, _ in kept][:30]
+        if not rows:
+            return False
+
+        alive, dead = [], []
+        for r in rows:
+            try:
+                paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
+            except Exception:  # noqa: BLE001
+                paths = []
+            (alive if paths else dead).append(r)
+        for r in dead:
+            conn.execute("UPDATE candidate_pool SET status='no_image' WHERE id=?", (r["id"],))
+        if dead:
+            log(f"[digest] 跳过 {len(dead)} 条图片已丢失的候选")
+        rows = alive
+        if not rows:
+            return False
+        total = 0
+        for r in rows:
+            try:
+                total += len([x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)])
+            except Exception:  # noqa: BLE001
+                pass
+        oldest = min((r["batch_hold_at"] or r["created_at"]) for r in rows)
+        try:
+            waited = (datetime.now() - datetime.strptime(oldest, "%Y-%m-%d %H:%M:%S")).total_seconds() / 60
+        except Exception:  # noqa: BLE001
+            waited = 0
+        if total < int(_cfg.get("batch_images_threshold", 10)) and waited < float(_cfg.get("batch_flush_minutes", 60)):
+            for r in rows:
+                if not r["batch_hold_at"]:
+                    conn.execute("UPDATE candidate_pool SET batch_hold_at=? WHERE id=?", (now_str(), r["id"]))
+            return False
+
+    cap = int(_cfg.get("batch_max_items", 6))
+    rows = rows[:cap]
+    log(f"[digest] 触发攒批：{len(rows)} 条候选 / {total} 张图 / 已等 {waited:.0f} 分钟")
+    # 只发中转：攒批内容留在中转群，标 staged，不转发目标（BUG-2 同类问题）。
+    # stage_first 也要算进来：以前这里只读 staging_only，等于 stage_first 开着的
+    # 用户攒批时会被绕过人工审核直接发目标群。
+    staging_mode = (bool(_cfg.get("stage_first", True))
+                    or bool(_cfg.get("staging_only", False)))
+    ids, row_ids, unc = [], {}, set()
+    # 中转群那条腿（先逐条进中转拿气泡 id）只在真要经过中转时才发：
+    # 只发中转模式 / 老流程拼卡；直发合并卡（第 9 条）不再在发之前先刷一遍中转群。
+    _need_stage = staging_mode or not bool((_cfg.get("forward") or {}).get("direct_card", True))
+
+    def _stage_once():
+        nonlocal ids, row_ids, unc
+        ids, row_ids = _stage_rows(rows)
+        unc = set(_STAGE_LAST.get("uncertain_rows") or [])
+        if not ids and not unc:
+            # 一条都没进中转群：退避几分钟，别每 10 秒把同一批再撞一遍。
+            # 这是「聚合连发失败」刷屏的直接来源——以前失败后立刻重来，
+            # 每次都从第一条开始，失败日志十秒一条，人以为程序在无限重试。
+            _DIGEST_BACKOFF["until"] = time.time() + 180
+            log(f"[digest] 中转群一条都没发出去（{_STAGE_LAST.get('error') or '协议端没回执'}），"
+                f"3 分钟内不再重试；先确认协议端在线")
+            return False
+        _DIGEST_BACKOFF["until"] = 0.0
+        return True
+
+    if _need_stage and not _stage_once():
+        return False
+    batch = max(1, int(_cfg.get("forward_batch_nodes", 30)))
+    if staging_mode:
+        one_batch = new_staging_batch()   # 一整批共用批次号：将来一次合并成一张卡
+        until = _staged_until()
+        done, lost = 0, 0
+        with db() as conn:
+            for r in rows:
+                cid = int(r["id"])
+                mine = row_ids.get(cid) or []
+                # 回执缺失的按「已进中转」落库：不落的话下一轮会再发一遍，
+                # 中转群里就会出现两份一模一样的内容。理由里写清楚让人去核对。
+                if not mine and cid in unc:
+                    conn.execute("UPDATE candidate_pool SET status='staged', published_at=?, "
+                                 "defer_reason='仅中转待人工（回执缺失·去中转群确认）', "
+                                 "staging_msg_ids='[]', staging_batch=?, staged_until=? WHERE id=?",
+                                 (now_str(), one_batch, until, cid))
+                    done += 1
+                    continue
+                if not mine:
+                    lost += 1        # 真没发出去：保持原状态，下轮再来
+                    continue
+                conn.execute("UPDATE candidate_pool SET status='staged', published_at=?, "
+                             "defer_reason='仅中转待人工', staging_msg_ids=?, staging_batch=?, "
+                             "staged_until=? WHERE id=?",
+                             (now_str(), json.dumps(mine), one_batch, until, cid))
+                done += 1
+        sc_bus.bump("staged", done)
+        log(f"[digest] 只发中转：{done} 条已留中转群（{len(ids)} 节点，批次 {one_batch}）"
+            + (f"，{lost} 条没发出去、下轮重试" if lost else "")
+            + (f"，{len(unc)} 条回执缺失待核对" if unc else "")
+            + "，不转发目标")
+        return done > 0
+    # 攒批到点但这一批不到 5 条：不拼「查看 N 条转发消息」，逐条直发到目标群。
+    # 中转群那几条在上面已经发过（审核缓冲照常），这里只是不再合成卡片。
+    min_merge = max(1, int((_cfg.get("forward") or {}).get("batch_min_merge", 5) or 5))
+    if len(rows) < min_merge:
+        ok_rows = _plain_send_rows(rows, _cfg.get("targets") or [])
+        if ok_rows:
+            _mark_published(ok_rows, [], 0,
+                            {int(r["id"]): (row_ids.get(int(r["id"])) or []) for r in ok_rows})
+            log(f"[digest] 只攒到 {len(rows)} 条（<{min_merge}），不打包，"
+                f"逐条直发 {len(ok_rows)} 条")
+            return True
+        log(f"[digest] 只攒到 {len(rows)} 条（<{min_merge}），逐条直发没成功，下轮重试")
+        _DIGEST_BACKOFF["until"] = time.time() + 180
+        return False
+    # 第 9 条（2026-12-18）：不再先逐条刷中转群——直接用本地内容拼一张合并卡发目标群。
+    # 发卡失败（例如协议端不认内联图片节点）才退回老流程：进中转群再拿气泡 id 拼卡。
+    if bool((_cfg.get("forward") or {}).get("direct_card", True)):
+        _card_ids: dict = {}
+        _cards = _direct_card_publish(rows, _cfg.get("targets") or [], out_ids=_card_ids)
+        if _cards:
+            # 带查真假旁证的条目：在各目标群引用刚发出的卡，追一条判定+依据
+            _tl = {f"{t.get('kind')}:{t.get('id')}" for t in (_cfg.get("targets") or [])}
+            for _r in rows:
+                for _lbl, _mids in _card_ids.items():
+                    if _lbl in _tl and _mids:
+                        _quote_fact_to_target(_r, _lbl, _mids[-1])
+            _flat = [m for v in _card_ids.values() for m in (v or [])]
+            _mark_published(rows, [], _cards, {}, sent_ids=_flat)
+            log(f"[digest] 直发合并卡：{len(rows)} 条合成 1 张卡发到 {_cards} 个目标（不经中转群）")
+            return True
+        log("[digest] 直接合成卡片失败（协议端可能不认内联图片节点）→ 退回中转群拼卡")
+        if not ids and not _stage_once():
+            return False
+    cards = 0
+    gaps = 0
+    _fallback_ids: dict = {}
+    for t in (_cfg.get("targets") or []):
+        label = f"{t.get('kind')}:{t.get('id')}"
+        base = {"group_id": t["id"]} if t["kind"] == "group" else {"user_id": t["id"]}
+        for k in range(0, len(ids), batch):
+            nb = [{"type": "node", "data": {"id": str(i)}} for i in ids[k:k + batch]]
+            try:
+                d = OB.call("send_forward_msg", {**base, "messages": nb}, timeout=180) or {}
+                if isinstance(d, dict) and d.get("message_id") is not None:
+                    _fallback_ids.setdefault(label, []).append(d.get("message_id"))
+                cards += 1
+                time.sleep(0.8)
+            except Exception as exc:  # noqa: BLE001
+                # 和单条发送同一个坑：QQ 侧经常「消息到了、回执没回」。
+                # 当成失败去重发，目标群里就是同一张卡出现两遍——比漏发一次更糟。
+                if _is_receipt_gap(exc):
+                    cards += 1
+                    gaps += 1
+                    log(f"[digest] 合并转发回执缺失（{str(exc)[:60]}）"
+                        f"→ 按已发送处理，不重试；请去 {t['id']} 看一眼这张卡在不在")
+                    continue
+                log(f"[digest] 转发失败: {exc}")
+    if not ids:
+        # 一条消息 id 都没拿到（全批都回执缺失）：没有节点就没法拼卡，重试也拼不出来。
+        # 以前这里 return False，于是这一条每两分钟被重新发一遍——中转群里
+        # 同一段内容出现十几次，日志每轮刷「回执缺失 1 条」。按已发出处理，停手。
+        if unc:
+            with db() as conn:
+                for r in rows:
+                    if int(r["id"]) in unc:
+                        conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                                     "defer_reason='回执缺失·已按发出处理，请去中转群核对' WHERE id=?",
+                                     (now_str(), int(r["id"])))
+            log(f"[digest] {len(unc)} 条回执缺失、又没有消息 id，无法合并转发；"
+                f"已按已发送处理，不再重试（去中转群看一眼）")
+        return False
+    if not cards:
+        return False
+    # 直发目标群时，只把「真的有消息 id」的条目算已投：没发出去的那几条
+    # 以前也会被一起标 published，等于永久丢掉（下轮不会再尝试）。
+    ok_rows = [r for r in rows if (row_ids.get(int(r["id"])) or [])]
+    # 回执缺失的那条没有自己的 message_id，进不了卡，但内容确实发进中转群了。
+    # 标成「仅中转待人工」而不是留在原状态：留在原状态每轮都会被重新发一遍。
+    gap_rows = [r for r in rows
+                if not (row_ids.get(int(r["id"])) or []) and int(r["id"]) in unc]
+    if not ok_rows and not gap_rows:
+        return False
+    if gap_rows:
+        with db() as conn:
+            for r in gap_rows:
+                conn.execute("UPDATE candidate_pool SET status='staged', published_at=?, "
+                             "defer_reason='仅中转待人工（回执缺失·去中转群确认）', "
+                             "staging_msg_ids='[]', staged_until=? WHERE id=?",
+                             (now_str(), _staged_until(), int(r["id"])))
+        log(f"[digest] {len(gap_rows)} 条回执缺失、没有消息 id，进不了合并卡；"
+            f"已留在中转群待人工，不再自动重发")
+    with db() as conn:
+        for r in ok_rows:
+            # 中转群气泡 id 必须留下：投出去之后回中转群引用任意一条，还要能反查来源。
+            conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                         "staging_msg_ids=? WHERE id=?",
+                         (now_str(),
+                          json.dumps(row_ids.get(int(r["id"])) or [], ensure_ascii=False),
+                          r["id"]))
+            for label in (f"{t['kind']}:{t['id']}" for t in (_cfg.get("targets") or [])):
+                try:
+                    paths = json.loads(r["image_paths"] or "[]")
+                except Exception:  # noqa: BLE001
+                    paths = []
+                index_one(conn, r["content_text"] or "", paths[0] if paths else "",
+                          None, "sent", label)
+        conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
+                     "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
+                     "updated_at=excluded.updated_at",
+                     (ok_rows[0]["source_group"], len(ok_rows), now_str(), len(ok_rows)))
+    if _cfg.get("delete_images_after_send", True):
+        # 只删真发出去的那几条的图：失败的那条下轮还要发，图删了就成空壳。
+        for r in ok_rows:
+            try:
+                for pth in json.loads(r["image_paths"] or "[]"):
+                    os.remove(pth)
+            except Exception:  # noqa: BLE001
+                pass
+    log(f"[digest] 已投 {len(ok_rows)} 条 / {len(ids)} 节点 / {cards} 张卡"
+        + (f"；{len(rows) - len(ok_rows)} 条没发出去，留到下轮" if len(ok_rows) < len(rows) else ""))
+    for _r in ok_rows:
+        for _lbl, _mids in _fallback_ids.items():
+            if _mids:
+                _quote_fact_to_target(_r, _lbl, _mids[-1])
+    return True
+
+# 定时转发：上次真正发过一批的时间。放模块级是因为要跨调度轮次保留。
+_SCHED = {"last": 0.0, "last_why": ""}
+
+
+_RANGE_RE = re.compile(r"^\s*(\d{1,2}:\d{2})\s*[-~—到]\s*(\d{1,2}:\d{2})\s*$")
+
+
+def _parse_ranges(lines) -> list:
+    """['12:00-13:30'] → [('12:00','13:30')]。写错的整行忽略，不抛。"""
+    out = []
+    for ln in lines or []:
+        m = _RANGE_RE.match(str(ln or ""))
+        if not m:
+            continue
+        a, b = m.group(1), m.group(2)
+        try:
+            a = "%02d:%s" % (int(a.split(":")[0]), a.split(":")[1])
+            b = "%02d:%s" % (int(b.split(":")[0]), b.split(":")[1])
+        except (ValueError, IndexError):
+            continue
+        out.append((a, b))
+    return out
+
+
+def _bad_range_lines(lines) -> list:
+    """哪些行根本没解析出来。写错了不能悄悄当成「没有限制」。"""
+    return [str(x).strip() for x in (lines or [])
+            if str(x).strip() and not _RANGE_RE.match(str(x))]
+
+
+def _in_ranges(hhmm: str, ranges: list) -> bool:
+    """在不在时段里。支持跨午夜（23:00-01:00）。"""
+    for a, b in ranges:
+        if a <= b:
+            if a <= hhmm < b:
+                return True
+        elif hhmm >= a or hhmm < b:
+            return True
+    return False
+
+
+def _max_age_seconds() -> float:
+    """内容时效上限（秒）。0 = 不限。"""
+    try:
+        h = float((_cfg.get("publish") or {}).get("max_age_hours", 6.0))
+    except (TypeError, ValueError, AttributeError):
+        h = 6.0
+    return max(0.0, h * 3600.0)
+
+
+def _stale_cutoff() -> str:
+    """早于这个时间戳（源消息时间）的待投 = 超时效，不再自动补发。空串=不限。"""
+    lim = _max_age_seconds()
+    if lim <= 0:
+        return ""
+    return (datetime.now() - timedelta(seconds=lim)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _expire_stale(conn) -> int:
+    """把压到超时效的 pending 转『过期未发』留档，别在几天后当新内容补发。
+
+    2026-12-17 用户：border_band 调 0 后积压的 6 分全解锁，pick_candidate 只按
+    分数/轮转挑、完全不看内容多旧，于是 00:13–00:53 一条接一条把 12-13/12-15
+    的旧候选发了出去（#649 #788 #810 等）。按源消息时间设闸：
+    超过 publish.max_age_hours（默认 6h）的 pending 不再自动发，转 expired 留档
+    （不删图、不进中转、面板仍能看到）。面板手动点发不受限；defer_reason='人工放行'
+    的条目也不动（人工明确点的）。只跑一次更新，调用于各自动投放入口。
+    """
+    cutoff = _stale_cutoff()
+    if not cutoff:
+        return 0
+    try:
+        rows = conn.execute(
+            "SELECT p.id, p.category, p.score, "
+            "COALESCE(r.created_at, p.created_at) AS ts "
+            "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.status='pending' AND IFNULL(p.defer_reason,'') <> '人工放行' "
+            "AND COALESCE(r.created_at, p.created_at) < ? ORDER BY p.id", (cutoff,)).fetchall()
+        if not rows:
+            return 0
+        lim_h = _max_age_seconds() / 3600.0
+        for r in rows:
+            conn.execute(
+                "UPDATE candidate_pool SET status='expired', defer_reason=? WHERE id=?",
+                (f"超过内容时效 {lim_h:g} 小时（源消息 {str(r['ts'] or '')[:16]}）→ 不自动补发",
+                 r["id"]),
+            )
+        newest = max(str(r["ts"] or "") for r in rows)
+        oldest = min(str(r["ts"] or "") for r in rows)
+        log(f"[age] {len(rows)} 条待投超过内容时效 {lim_h:g} 小时（源消息 {oldest[:16]} ~ "
+            f"{newest[:16]}）→ 转「过期未发」，不再自动补发")
+        try:
+            sc_bus.bump("expired", len(rows))
+        except Exception:  # noqa: BLE001
+            pass
+        return len(rows)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[age] 时效清理失败（不影响本轮投放）：{exc}")
+        return 0
+
+
+def _eligible_pending(conn, limit: int = 300) -> list:
+    """待投里「现在真能发」的那些：分类开着、分够门槛、来源额度没满、没过时效。"""
+    _expire_stale(conn)
+    cutoff = _stale_cutoff()
+    rows = conn.execute(
+        "SELECT p.*, r.content_text AS content_text, r.image_paths AS image_paths, "
+        "r.image_path AS image_path, r.seg_order AS seg_order, "
+        "r.forward_nodes AS forward_nodes FROM candidate_pool p "
+        "LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+        "WHERE p.status='pending' "
+        "AND COALESCE(r.created_at, p.created_at, '9999') >= ? "
+        "ORDER BY p.score DESC, p.id ASC LIMIT ?",
+        (cutoff, limit)).fetchall()
+    quota = _published_today_map(conn)
+    cap = int(_cfg.get("max_per_source_per_day", 200) or 200)
+    out = []
+    for r in rows:
+        cat = str(r["category"] or "")
+        if not cat_exists(cat) or not cat_rule(cat)["enabled"]:
+            continue
+        if float(r["score"] or 0) + 1e-9 < effective_floor(cat):
+            continue
+        if quota.get(int(r["source_group"] or 0), 0) >= cap:
+            continue
+        out.append(r)
+    return out
+
+
+_RANGE_WARNED: set = set()
+
+
+def _warn_ranges_once(bad: list) -> None:
+    """同一个写错的行只吼一次，别每 30 秒刷一条日志。"""
+    key = tuple(bad[:3])
+    if key in _RANGE_WARNED:
+        return
+    if len(_RANGE_WARNED) > 20:
+        _RANGE_WARNED.clear()
+    _RANGE_WARNED.add(key)
+    log(f"[sched] 投放时间窗有 {len(bad)} 行看不懂：「{bad[0]}」已忽略（格式 06:00-23:00）")
+
+
+def publish_gate(now: datetime | None = None) -> dict:
+    """现在能不能发，为什么不能。面板状态条也用这个，口径只有一份。"""
+    now = now or datetime.now()
+    sc = (_cfg.get("publish") or {}).get("scheduled") or {}
+    hhmm = now.strftime("%H:%M")
+    quiet = _parse_ranges(sc.get("quiet_text"))
+    if _in_ranges(hhmm, quiet):
+        return {"allowed": False, "why": f"{hhmm} 在安静时段", "hhmm": hhmm}
+    wins = _parse_ranges(sc.get("windows_text"))
+    # 时间窗写错时，旧逻辑会当成「没设时间窗」= 全天都能发。用户以为限了时段，
+    # 实际在裸奔。这里把「没解析出来的行」明说出来，别让它悄悄变成全天。
+    bad = _bad_range_lines(sc.get("windows_text"))
+    if bad and not wins:
+        why = (f"时间窗没有一行能解析（{bad[0]}），实际按「全天」在发；"
+               f"格式应该是 06:00-23:00")
+        _warn_ranges_once(bad)
+        return {"allowed": True, "why": why, "hhmm": hhmm, "windows": [], "bad_windows": bad}
+    if bad:
+        _warn_ranges_once(bad)
+    if wins and not _in_ranges(hhmm, wins):
+        return {"allowed": False, "why": f"{hhmm} 不在投放时段", "hhmm": hhmm,
+                "windows": [f"{a}-{b}" for a, b in wins], "bad_windows": bad}
+    return {"allowed": True, "why": "在投放时段", "hhmm": hhmm,
+            "windows": [f"{a}-{b}" for a, b in wins], "bad_windows": bad}
+
+
+def scheduled_tick(dry: bool = False, quiet: bool = False) -> dict:
+    """定时转发（方案第十一节）。返回 {"sent": n, "why": "..."}。
+
+    规则优先级：
+      安静时段 → 不发
+      不在时间窗 → 不发
+      有时效内容（新鲜度 ≥ urgent_freshness）→ 立刻发一条，不等攒批
+      没到检查间隔 → 等
+      条数不够且有得等 → 等；等太久（max_wait）→ 单条兜底
+      够一批 → 取 max_batch 条，合成一张卡（as_digest）或逐条发
+    """
+    sc = (_cfg.get("publish") or {}).get("scheduled") or {}
+    gate = publish_gate()
+    if not gate["allowed"]:
+        return {"sent": 0, "why": gate["why"]}
+
+    with db() as conn:
+        rows = _eligible_pending(conn)
+        if not rows:
+            return {"sent": 0, "why": "没有可发的待投"}
+        urgent_fs = float(sc.get("urgent_freshness", 8.5) or 0)
+        urgent = [r for r in rows if float(r["freshness"] or 0) >= urgent_fs] if urgent_fs < 10 else []
+        min_batch = max(1, int(sc.get("min_batch", 2) or 1))
+        max_batch = max(1, int(sc.get("max_batch", 5) or 5))
+        max_wait = float(sc.get("max_wait_minutes", 180) or 180)
+        check = max(1.0, float(sc.get("check_interval_minutes", 30) or 30))
+
+        oldest = rows[-1]["created_at"] or rows[0]["created_at"] or now_str()
+        try:
+            waited = (datetime.now() - datetime.strptime(oldest, "%Y-%m-%d %H:%M:%S")).total_seconds() / 60
+        except Exception:  # noqa: BLE001
+            waited = 0.0
+
+        if urgent:
+            log(f"[sched] 时效豁免：#{urgent[0]['id']} 新鲜度 {float(urgent[0]['freshness'] or 0):g} 达标，立刻发")
+        else:
+            if time.time() - _SCHED["last"] < check * 60:
+                return {"sent": 0, "why": f"距上次 < {check:g} 分钟"}
+            if len(rows) < min_batch and waited < max_wait:
+                return {"sent": 0, "why": f"只攒到 {len(rows)}/{min_batch} 条，已等 {waited:.0f} 分钟"}
+
+        n = 1 if urgent and len(rows) < min_batch else min(max_batch, len(rows))
+        pick = rows[:n]
+        _SCHED["last"] = time.time()
+
+        if dry:
+            log(f"[dry] 定时转发会发 {n} 条（{gate['hhmm']}，已等 {waited:.0f} 分钟）")
+            return {"sent": n, "why": "演习"}
+
+        # 只发中转 / 先发中转：和单条投放同一条规则，绝不绕过人工审核
+        staging_mode = (bool(_cfg.get("stage_first", True))
+                        or bool(_cfg.get("staging_only", False)))
+        if staging_mode:
+            ids, row_ids = _stage_rows(pick)
+            unc = set(_STAGE_LAST.get("uncertain_rows") or [])
+            if not ids and not unc:
+                return {"sent": 0, "why": "中转群没发出去"}
+            one_batch, until = new_staging_batch(), _staged_until()
+            ok_n = 0
+            with db() as conn2:
+                for r in pick:
+                    cid = int(r["id"])
+                    mine = row_ids.get(cid) or []
+                    if not mine and cid in unc:
+                        conn2.execute(
+                            "UPDATE candidate_pool SET status='staged', published_at=?, "
+                            "defer_reason='仅中转待人工（回执缺失·去中转群确认）', "
+                            "staging_msg_ids='[]', staging_batch=?, staged_until=? WHERE id=?",
+                            (now_str(), one_batch, until, cid))
+                        ok_n += 1
+                        continue
+                    if not mine:
+                        continue
+                    conn2.execute(
+                        "UPDATE candidate_pool SET status='staged', published_at=?, "
+                        "defer_reason='仅中转待人工', staging_msg_ids=?, staging_batch=?, "
+                        "staged_until=? WHERE id=?",
+                        (now_str(), json.dumps(mine), one_batch, until, cid))
+                    ok_n += 1
+            sc_bus.bump("staged", ok_n)
+            log(f"[sched] 定时转发：{ok_n} 条已进中转群（批次 {one_batch}），等你确认"
+                + (f"；{len(unc)} 条回执缺失" if unc else ""))
+            return {"sent": ok_n, "why": "已进中转"}
+
+        if bool(sc.get("as_digest", True)):
+            min_merge = max(1, int((_cfg.get("forward") or {}).get("batch_min_merge", 5) or 5))
+            if len(pick) < min_merge:
+                # 攒批到点但只攒到几条：合成一张「查看 N 条转发消息」在群里
+                # 又碎又占地方，不如逐条发。走的是和「关掉 as_digest」同一条
+                # 逐条投放路径，不重开会话、不重判（2026-12-14 用户要求）。
+                sent = 0
+                for _ in range(n):
+                    if publish_one(dry=dry, quiet=quiet):
+                        sent += 1
+                log(f"[sched] 定时转发：只攒到 {len(pick)} 条（<{min_merge}），"
+                    f"不打包，逐条发 {sent} 条")
+                return {"sent": sent, "why": "条数不足，逐条"}
+            if bool((_cfg.get("forward") or {}).get("direct_card", True)):
+                # 第 9 条：直接拼卡发目标群（中转群只收一张卡），不再逐条刷中转群。
+                _card_ids: dict = {}
+                _cards = _direct_card_publish(pick, _cfg.get("targets") or [], out_ids=_card_ids)
+                if _cards:
+                    _tl = {f"{t.get('kind')}:{t.get('id')}" for t in (_cfg.get("targets") or [])}
+                    for _r in pick:
+                        for _lbl, _mids in _card_ids.items():
+                            if _lbl in _tl and _mids:
+                                _quote_fact_to_target(_r, _lbl, _mids[-1])
+                    _flat = [m for v in _card_ids.values() for m in (v or [])]
+                    _mark_published(pick, [], _cards, {}, sent_ids=_flat)
+                    log(f"[sched] 定时转发：{len(pick)} 条直接合成卡发到 {_cards} 个目标（不经中转群）")
+                    return {"sent": len(pick), "why": f"{_cards} 张卡（直发）"}
+                log("[sched] 直接合成卡片失败 → 退回中转群拼卡")
+            ids, _row_ids = _stage_rows(pick)
+            if not ids:
+                # 回执缺失时手里没有 message_id，合并转发无从谈起；
+                # 直接说清楚，别让它重试到天荒地老。
+                return {"sent": 0, "why": ("中转群回执缺失，无法合并转发；请去中转群确认"
+                                           if _STAGE_LAST.get("uncertain")
+                                           else "中转群没发出去")}
+            _sched_ids: dict = {}
+            cards = _forward_card(ids, _cfg.get("targets") or [], out_ids=_sched_ids)
+            if not cards:
+                return {"sent": 0, "why": "合并转发失败"}
+            for _r in pick:
+                for _lbl, _mids in _sched_ids.items():
+                    if _mids:
+                        _quote_fact_to_target(_r, _lbl, _mids[0])
+            _mark_published(pick, ids, cards, _row_ids)
+            log(f"[sched] 定时转发：{len(pick)} 条合成 {cards} 张卡发往目标群")
+            return {"sent": len(pick), "why": f"{cards} 张卡"}
+
+        sent = 0
+        for _ in range(n):
+            if publish_one(dry=dry, quiet=quiet):
+                sent += 1
+        log(f"[sched] 定时转发：逐条发了 {sent}/{n} 条")
+        return {"sent": sent, "why": "逐条"}
+
+
+def staged_tick() -> int:
+    """中转待审的超时处理（E2：staged 流程细化）。
+
+    进「仅中转」的条目以前只有两种结局：你点了转发，或者永远躺在池子里。
+    现在按 staged.ttl_hours 记一个到期时间，到点按 staged.on_expire 处理：
+      drop    → 删本地图片、状态记 expired（中转群里那几条消息仍然在，不删）
+      publish → 直接合并转发到目标群（中转只是缓冲、你一定会发的场景）
+      keep    → 续期，只记一行日志
+    """
+    try:
+        mode = str((_cfg.get("staged") or {}).get("on_expire", "drop") or "drop")
+        ttl = float((_cfg.get("staged") or {}).get("ttl_hours", 72) or 0)
+    except (TypeError, ValueError):
+        mode, ttl = "drop", 72.0
+    if ttl <= 0:
+        return 0
+    now = now_str()
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT p.id, r.image_paths AS image_paths FROM candidate_pool p "
+            "LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.status='staged' AND IFNULL(p.staged_until,'')<>'' AND p.staged_until<=? "
+            "ORDER BY p.id ASC LIMIT 200", (now,)).fetchall()
+    if not rows:
+        return 0
+    ids = [int(r["id"]) for r in rows]
+
+    if mode == "keep":
+        until = _staged_until()
+        with db() as conn:
+            for cid in ids:
+                conn.execute("UPDATE candidate_pool SET staged_until=? WHERE id=?", (until, cid))
+        log(f"[staging] {len(ids)} 条中转待审已超 {ttl:g} 小时，按配置续期（不丢弃）")
+        return 0
+
+    if mode == "publish":
+        fr = forward_staged(ids)
+        if fr.get("ok"):
+            log(f"[staging] {len(ids)} 条中转待审超时，已自动合并转发：{fr.get('message')}")
+            return len(ids)
+        log(f"[staging] 中转待审超时自动转发失败：{fr.get('error')}")
+        return 0
+
+    # drop：删本地图片，状态记 expired。候选行留着给日报/排查用，
+    # 由 candidate_retention_days 统一清理，不在这里硬删。
+    removed = 0
+    with db() as conn:
+        for r in rows:
+            try:
+                paths = json.loads(r["image_paths"] or "[]")
+            except Exception:  # noqa: BLE001
+                paths = []
+            for pth in paths:
+                try:
+                    if pth and os.path.exists(pth):
+                        os.remove(pth)
+                        removed += 1
+                except OSError:
+                    pass
+            conn.execute("UPDATE candidate_pool SET status='expired', "
+                         "defer_reason='中转待审超时未处理' WHERE id=?", (r["id"],))
+    log(f"[staging] {len(ids)} 条中转待审超过 {ttl:g} 小时未处理，已丢弃本地副本"
+        f"（图片 {removed} 张；中转群里那几条消息还在）")
+    return len(ids)
+
+
+def scheduler_loop() -> None:
+    """调度器：每轮重新读配置，所以面板一保存，下一轮就用新参数。"""
+    next_pub = time.time() + 10
+    next_staged = 0.0
+    next_report = 0.0
+    done_cleanup = ""
+    last_phase = ""
+    log("[sched] 调度器启动（配置热更新已启用）")
+
+    while not _STOP.is_set():
+        if _PAUSED.is_set():
+            # 急停：不投放、不攒批、不补处理；每秒醒一次看是否恢复/重启/停止
+            if _STOP.wait(1.0):
+                break
+            continue
+        try:
+            now = datetime.now()
+            interval = max(5.0, float(_cfg["min_interval_minutes"]) * 60.0)
+            # 只进中转时没有「刷屏」风险：中转群只有你自己，早一秒发出来就早一秒能审。
+            # 把间隔压到 15 秒，让达标内容几乎立刻出现在待放行列表里。
+            staging_mode = bool(_cfg.get("stage_first", True)) or bool(_cfg.get("staging_only", False))
+            if staging_mode:
+                interval = max(5.0, min(15.0, interval))
+            tick = max(1.0, float(_cfg.get("scheduler_tick_seconds", 3)))
+
+            # ---- 峰谷状态机：进谷时先补处理挂起项
+            p = sc_pricing.info(_cfg)
+            if p["phase"] != last_phase:
+                if last_phase:
+                    if p["phase"] == "offpeak":
+                        log(f"[峰谷] 进入谷时（{p['start']}–{p['end']}，约 {p['discount']:.0%} 价），开始批量补处理")
+                    else:
+                        log(f"[峰谷] 回到峰时，只放行分 ≥ {p['peak_min_share']:.1f} 的内容")
+                last_phase = p["phase"]
+                sc_bus.emit("phase", p)
+            if p["enabled"] and p["phase"] == "offpeak":
+                n = flush_deferred()
+                if n:
+                    log(f"[峰谷] 谷时补处理 {n} 条挂起候选")
+
+            # 敏感中转：判成「附带内容/提到」的条目发到私聊/小群等你确认
+            deliver_staged_sensitive()
+
+            # ---- 中转待审超时处理（E2）：每 30 秒查一次有没有过期的
+            if time.time() >= next_staged:
+                try:
+                    staged_tick()
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[staging] 超时检查失败：{exc}")
+                next_staged = time.time() + 30
+
+            if time.time() >= next_pub:
+                # 整组收口先跑：同一条史里有一份没过，剩下的先改判「整组不发」，
+                # 否则这一轮就可能把半条史发出去。
+                try:
+                    _story_sweep()
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[story] 收口出错（不影响本轮投放）：{exc}")
+                # 2026-12-12：原来的 publish.mode（immediate/scheduled 下拉框）
+                # 换成一个总开关 publish.scheduled.enabled，老配置在 sc_config.normalize 里迁移。
+                _sched_on = bool((((_cfg.get("publish") or {}).get("scheduled") or {})
+                                  .get("enabled", False)))
+                if _sched_on:
+                    # 定时模式的节奏由它自己控制（时间窗/攒批/检查间隔），
+                    # 这里只负责每轮问一次「现在该不该发」。
+                    try:
+                        scheduled_tick(dry=bool(_cfg.get("dry_run")), quiet=staging_mode)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[sched] 定时转发出错：{exc}")
+                elif not digest_tick():
+                    publish_one(dry=bool(_cfg.get("dry_run")), quiet=staging_mode)
+                next_pub = time.time() + interval
+
+            report_at = str(_cfg.get("daily_report_time") or "23:00")
+            # 2026-12-17 第 6 条：以前用「当前分钟 == 设定时间」精确比对，调度器一轮
+            # 几秒~几分钟、稍一错开就整天不发（12-16 起史报就断了）。改成「过了设定
+            # 时间且当天还没全部送达」，用 day_counters 记已送达目标，重启也不会重复发。
+            # 2026-12-18：某目标发送失败（如被移出群/风控）不再当作已发，5 分钟后重试；
+            # 跨过 0 点后仍会补前一天未送完的史报（最多补 6 小时，按前一天数据生成）。
+            try:
+                _rh, _rm = (int(x) for x in report_at.split(":")[:2])
+            except Exception:  # noqa: BLE001
+                _rh, _rm = 23, 0
+            _rdt = now.replace(hour=_rh, minute=_rm, second=0, microsecond=0)
+            if now >= _rdt:
+                _rday = now.strftime("%Y-%m-%d")
+            else:
+                _rday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+                _rdt = _rdt - timedelta(days=1)
+            if (_day_get("report", _rday) == 0
+                    and (now - _rdt).total_seconds() <= 6 * 3600
+                    and time.time() >= next_report):
+                try:
+                    _rr = daily_report(_rday)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[report] 史报发送出错：{exc}")
+                    _rr = {"ok": False}
+                # 没全部送达 → 5 分钟后再试（当天已送达的目标不会重复收到）
+                next_report = 0.0 if _rr.get("ok") else time.time() + 300
+
+            if now.strftime("%H:%M") == "04:00" and done_cleanup != now.strftime("%Y-%m-%d"):
+                cleanup()
+                done_cleanup = now.strftime("%Y-%m-%d")
+
+        except Exception as exc:  # noqa: BLE001
+            log(f"[sched] {exc}")
+        # 用 wait 而不是 sleep：点「停止」后最多等一个 tick 就能退出，
+        # 不用等满 min_interval 那么久。
+        if _STOP.wait(tick):
+            break
+
+    # 走到这里说明是优雅停止（不是崩溃）。把最后的状态说清楚再返回。
+    log(f"[sched] 调度器已停止{('：' + _STOP_REASON) if _STOP_REASON else ''}")
+
+
+def print_stats() -> None:
+    with db() as conn:
+        rows = [
+            ("原始消息", "SELECT COUNT(*) c FROM raw_messages"),
+            ("候选", "SELECT COUNT(*) c FROM candidate_pool"),
+            ("待投", "SELECT COUNT(*) c FROM candidate_pool WHERE status='pending'"),
+            ("已投放", "SELECT COUNT(*) c FROM candidate_pool WHERE status='published'"),
+            ("目标群重复跳过", "SELECT COUNT(*) c FROM candidate_pool WHERE status='dup_target'"),
+            ("目标群索引条数", "SELECT COUNT(*) c FROM target_index"),
+            ("今日投放", "SELECT COUNT(*) c FROM candidate_pool WHERE status='published' AND date(published_at)=date('now','localtime')"),
+            ("今日 token", "SELECT COALESCE(SUM(prompt_tokens),0) c FROM api_logs WHERE date(created_at)=date('now','localtime')"),
+            ("今日缓存命中", "SELECT COALESCE(SUM(cache_hit_tokens),0) c FROM api_logs WHERE date(created_at)=date('now','localtime')"),
+        ]
+        for label, sql in rows:
+            print(f"{label}: {conn.execute(sql).fetchone()['c']}")
+        print("--- 待投分类 ---")
+        for row in conn.execute("SELECT category, COUNT(*) c FROM candidate_pool "
+                                "WHERE status='pending' GROUP BY category ORDER BY c DESC"):
+            rule = cat_rule(row["category"])
+            mark = "转发" if rule["enabled"] else "不发"
+            print(f"  {row['category']}: {row['c']} 条 [{mark}] weight={rule['weight']} min={rule['min_score']}")
+        print("--- 源群信用 ---")
+        for row in conn.execute("SELECT group_id,credit_score,total_published,total_positive,"
+                                "total_negative FROM source_credit ORDER BY credit_score DESC"):
+            print(f"  {row['group_id']}: {row['credit_score']} 分 "
+                  f"(投{row['total_published']} 好{row['total_positive']} 烂{row['total_negative']})")
+
+
+# ---------------------------------------------------------------- 面板桥接
+def _group_name_of(gid) -> str:
+    if not gid:
+        return ""
+    try:
+        if OB is not None:
+            return OB.get_group_name(int(gid))
+    except Exception:  # noqa: BLE001
+        pass
+    return str(gid)
+
+
+def _mask_uin(uin) -> str:
+    """面板上展示的发送者号。
+
+    隐私开着就只留头尾各两位——够认人，不够被抄走；
+    privacy.anonymize_sender 关掉才显示完整 QQ。正文那边始终走 anonymize()。
+    """
+    s = str(uin or "").strip()
+    if not s or s == "0":
+        return ""
+    if _priv_on("anonymize_sender") and len(s) >= 7:
+        return s[:2] + "***" + s[-2:]
+    return s
+
+
+_IMG_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+
+
+def panel_image(rid: int, idx: int) -> dict:
+    """给面板读一张原图：按 (raw_message_id, 第几张) 定位，不接任意路径。
+
+    路径只从库里取，且必须落在 image_dir 下——面板端口对外是关的，
+    但「本地端口 + 任意路径读文件」仍然是个不该留的口子。
+    """
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT image_path, image_paths FROM raw_messages WHERE id=?",
+                               (int(rid),)).fetchone()
+    except Exception:  # noqa: BLE001
+        return {}
+    if not row:
+        return {}
+    paths = _split_json_list(row["image_paths"])
+    if not paths and row["image_path"]:
+        paths = [row["image_path"]]
+    if not (0 <= int(idx) < len(paths)):
+        return {}
+    path = paths[int(idx)]
+    try:
+        if not os.path.isfile(path):
+            return {}
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in _IMG_EXTS:
+            return {}
+        base = _cfg.get("image_dir") or "data/images"
+        if not os.path.isabs(base):
+            base = os.path.join(ROOT, base)
+        base = os.path.realpath(base)
+        real = os.path.realpath(path)
+        if os.path.commonpath([base, real]) != base:
+            log(f"[panel] 拒绝读取 image_dir 之外的图片：{path}")
+            return {}
+    except (OSError, ValueError):
+        return {}
+    return {"path": path}
+
+
+def panel_heartbeat() -> dict:
+    try:
+        ws_ok = bool(OB and OB.alive)
+    except Exception:  # noqa: BLE001
+        ws_ok = False
+    deferred = 0
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE status='deferred'").fetchone()
+            deferred = int(row["c"] if row else 0)
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "ws": ws_ok,
+        "ws_name": "SnowLuma",
+        # 仅面板模式（--panel-only）根本没去连协议端，这时候红点说"未连接"是误导，
+        # 前端按 mode 显示成"仅面板模式"。
+        "mode": "panel-only" if OB is None else "running",
+        "groups": len(_cfg.get("source_groups") or []),
+        "api_key": bool(sc_vlmapi.primary(_cfg)),
+        "queue": SCORE_QUEUE.qsize(),
+        "deferred": deferred,
+        "dry_run": bool(_cfg.get("dry_run")),
+        "panel_port": _SESSION.get("panel_port", 0),
+        "targets": len(_cfg.get("targets") or []),
+        # 投放闸门（时间是「现在能不能发」），面板状态条直接显示 why。
+        # 时间窗写错时 why 会明说「实际按全天在发」，不然用户以为限了时段。
+        "gate": _gate_brief(),
+    }
+
+
+def _gate_brief() -> dict:
+    try:
+        g = publish_gate()
+        return {"allowed": bool(g.get("allowed")), "why": g.get("why") or "",
+                "bad_windows": g.get("bad_windows") or []}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def staged_count() -> int:
+    """还有多少条躺在中转群等人工确认。面板保存配置时用它提醒。"""
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE status='staged'").fetchone()
+        return int(row["c"] if row else 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def panel_stats() -> dict:
+    """面板要的一切数字，一次查完。"""
+    TODAY = "date(created_at)=date('now','localtime')"
+    TODAY_P = "date(published_at)=date('now','localtime')"
+    # 面板上隐藏的分类：只在展示层挡掉，判分和投放一点都不受影响。
+    # 这个开关的用途是「把面板截图/发给别人的那份」做得干净，所以后端也得挡一次——
+    # 只在前端过滤的话，翻一下接口照样看得见。
+    hidden = [str(x) for x in ((_cfg.get("panel") or {}).get("hide_categories") or []) if str(x)]
+    with db() as conn:
+        def val(sql: str, args=()):
+            row = conn.execute(sql, args).fetchone()
+            if not row:
+                return 0
+            return row[0] if row[0] is not None else 0
+
+        # 条数 = 原始消息去重后的条数（一条消息带多张图只算 1 条）
+        published = int(val(f"SELECT COUNT(DISTINCT COALESCE(raw_message_id, -id)) FROM candidate_pool WHERE status='published' AND {TODAY_P}") or 0)
+        scored = int(val(f"SELECT COUNT(*) FROM candidate_pool WHERE {TODAY}") or 0)
+        avg_share = val(f"SELECT AVG(share) FROM candidate_pool WHERE {TODAY} AND share > 0")
+        calls = int(val(f"SELECT COUNT(*) FROM api_logs WHERE {TODAY}") or 0)
+        # 谷时调用占比：以前这里显示「谷时省下 ¥x」，那个数同样是按手填单价估的。
+        # 现在只报事实——今天多少次调用落在谷时窗口，钱由官方用量导出给。
+        off_calls = int(val(f"SELECT COUNT(*) FROM api_logs WHERE phase='offpeak' AND {TODAY}") or 0)
+        tokens = int(val(f"SELECT COALESCE(SUM(prompt_tokens+completion_tokens),0) FROM api_logs WHERE {TODAY}") or 0)
+        saved_tokens = int(val(f"SELECT COALESCE(SUM(token_saved),0) FROM candidate_pool WHERE {TODAY}") or 0)
+        pending_raw = int(val("SELECT COUNT(*) FROM candidate_pool WHERE status='pending'") or 0)
+        # 「待投」必须真的能投：分类开着 + 分数达标 + 源群今天没超额度。
+        # 以前直接拿 status='pending' 的行数当待投，于是分类关着、差两分的全算进去，
+        # 面板说"待投 58 条"但一条也发不出去——数字和实际对不上就是这么来的。
+        pending = 0
+        batched = 0
+        # 攒批分类（batch_categories）不参与单条投放，pick_candidate 里会跳过它们。
+        # 计数必须跟着跳，否则面板说「待投 2 条」、实际只发 1 条——
+        # A5 就是用「面板待投 vs 看排序达标之和」抓出来的这个不一致。
+        batch_cats = set(_cfg.get("batch_categories") or []) if _cfg.get("staging_group") else set()
+        for r in conn.execute("SELECT category, score, source_group FROM candidate_pool WHERE status='pending'"):
+            if not cat_exists(r["category"]):
+                continue      # 和 pick_candidate 同一条规则：分类没了就不算待投
+            rule = cat_rule(r["category"])
+            if not rule["enabled"]:
+                continue
+            # 面板计数必须和实际投放用同一套门槛，否则又会出现「显示 58 条待投、一条也发不出去」
+            if float(r["score"] or 0) < effective_floor(r["category"]):
+                continue
+            if source_published_today(conn, r["source_group"]) >= _cfg["max_per_source_per_day"]:
+                continue
+            if r["category"] in batch_cats:
+                batched += 1          # 攒够一批才发成合集，不算「待投单条」
+                continue
+            pending += 1
+        deferred = int(val("SELECT COUNT(*) FROM candidate_pool WHERE status='deferred'") or 0)
+        staged = int(val("SELECT COUNT(*) FROM candidate_pool WHERE status='staged'") or 0)
+        quarantined = int(val("SELECT COUNT(*) FROM candidate_pool WHERE status='quarantined'") or 0)
+        dup = int(val("SELECT COUNT(*) FROM candidate_pool WHERE status='dup_target'") or 0)
+        raw_today = int(val(f"SELECT COUNT(*) FROM raw_messages WHERE {TODAY}") or 0)
+        skipped = int(val(f"SELECT COUNT(*) FROM raw_messages WHERE status LIKE 'skipped%' AND {TODAY}") or 0)
+        # ---- 2026-12-17 第 5 条：今日投放细分 + 云端分析细分（全是本地 SQL，0 token）----
+        pub_images = pub_texts = cloud_images = cloud_texts = 0
+        for r in conn.execute(
+                "SELECT r.image_paths AS ip, r.image_path AS ip1 FROM candidate_pool p "
+                "LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                "WHERE p.status='published' AND date(p.published_at)=date('now','localtime')"):
+            _imgs = _split_json_list(r["ip"] or "") or ([r["ip1"]] if r["ip1"] else [])
+            if _imgs:
+                pub_images += len(_imgs)
+            else:
+                pub_texts += 1
+        for r in conn.execute(
+                "SELECT r.image_paths AS ip, r.image_path AS ip1, r.content_text AS ct FROM candidate_pool p "
+                "LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                "WHERE date(p.created_at)=date('now','localtime') "
+                "AND lower(COALESCE(p.route,''))='cloud'"):
+            _imgs = _split_json_list(r["ip"] or "") or ([r["ip1"]] if r["ip1"] else [])
+            if _imgs:
+                cloud_images += len(_imgs)                 # 云端分析的图片：总张数
+            else:
+                cloud_texts += len((r["ct"] or "").strip())  # 云端分析的文字：总字数
+        cloud_out_chars = int(val(f"SELECT COALESCE(SUM(completion_chars),0) FROM api_logs WHERE {TODAY}") or 0)
+
+        hist = [0] * 10
+        for r in conn.execute(
+                f"SELECT CAST(MIN(9,MAX(0,CAST(share AS INT))) AS INT) b, COUNT(*) c "
+                f"FROM candidate_pool WHERE {TODAY} AND share IS NOT NULL GROUP BY b"):
+            try:
+                hist[int(r["b"])] = int(r["c"])
+            except Exception:  # noqa: BLE001
+                pass
+
+        cats = [{"category": r["category"], "n": int(r["c"])} for r in conn.execute(
+            f"SELECT category, COUNT(*) c FROM candidate_pool WHERE {TODAY} "
+            "GROUP BY category ORDER BY c DESC LIMIT 6")]
+
+        # keywords.in_panel 关掉：标签云不查库，条目上的标签也一并清空（前端再挡一层）
+        kw_panel = sc_ocr.kw_opts(_cfg)["in_panel"]
+        kw_count: dict = {}
+        if kw_panel:
+            for r in conn.execute(f"SELECT keywords FROM candidate_pool WHERE {TODAY} AND keywords != '' "
+                                  "ORDER BY id DESC LIMIT 200"):
+                for k in (r["keywords"] or "").split(","):
+                    k = k.strip()
+                    if k:
+                        kw_count[k] = kw_count.get(k, 0) + 1
+        keywords = [{"word": k, "n": n} for k, n in
+                    sorted(kw_count.items(), key=lambda x: -x[1])[:16]]
+
+        recent = []
+        for r in conn.execute(
+                "SELECT p.*, r.content_text AS content_text, r.id AS raw_id, "
+                "r.image_path AS image_path, r.image_paths AS image_paths, "
+                "r.sender_name AS sender_name, r.sender_uin AS sender_uin, "
+                "r.source_msg_id AS source_msg_id FROM candidate_pool p "
+                "LEFT JOIN raw_messages r ON r.id = p.raw_message_id ORDER BY p.id DESC LIMIT 15"):
+            try:
+                ev = json.loads(r["extra"] or "{}") if "extra" in r.keys() else {}
+            except Exception:  # noqa: BLE001
+                ev = {}
+            recent.append({
+                "id": r["id"], "score": r["score"], "category": r["category"],
+                # 副标签：这条内容同时还像哪些分类，前端显示成 +见闻 这种小字
+                "tags": [t for t in (r["tags"] or "").split(",") if t],
+                "share": r["share"], "freshness": r["freshness"], "info": r["info_gain"],
+                "delight": r["delight"], "reason": r["reason"], "roast": r["roast"],
+                "keywords": ([k for k in (r["keywords"] or "").split(",") if k] if kw_panel else []),
+                "status": r["status"], "route": r["route"], "engine": r["engine"],
+                "agg": ev.get("agg") or {}, "screenshot": ev.get("screenshot") or {},
+                "text_only": ev.get("text_only") or {},
+                # 笑点：模型抄的那句 + 梗型 + 原文核对结果（ok=false 表示它编的）
+                "punch": ev.get("punch") or {},
+                # 本地裁判这一票 + 路由原因：面板上要能回答「本地在跑，为什么还上云」
+                "local": ev.get("local") or {}, "route_why": ev.get("route_why") or "",
+                # 本该交云端复核、但因为没配 key 成了本地终审的，单独带一条提醒
+                "vt_no_review": ev.get("vt_no_review") or "",
+                "disposition": disposition_of(r["status"], r["score"], r["category"], r["route"],
+                                              defer=(r["defer_reason"] or ""),
+                                              engine=str(r["engine"] or ""), extra=ev),
+                "source_group": r["source_group"], "group_name": _group_name_of(r["source_group"]),
+                "created_at": (r["created_at"] or "")[5:16],
+                "created_full": r["created_at"] or "",
+                # 候选卡也要能看图、能定位：只看一句 reason 判断不了「这条值不值得发」
+                "text": (r["content_text"] or "")[:1200],
+                "images": [{"rid": r["raw_id"], "i": i}
+                           for i in range(min(len(_split_json_list(r["image_paths"])
+                                                or ([r["image_path"]] if r["image_path"] else [])), 9))],
+                "sender_name": r["sender_name"] or "",
+                "sender_uin": _mask_uin(r["sender_uin"]),
+                "msg_id": r["source_msg_id"] or 0,
+            })
+
+        latest = None
+        _skip = ""
+        _sargs: tuple = ()
+        if hidden:
+            _skip = " AND p.category NOT IN (%s)" % ",".join("?" * len(hidden))
+            _sargs = tuple(hidden)
+        row = conn.execute(
+            "SELECT p.* FROM candidate_pool p WHERE p.share IS NOT NULL" + _skip
+            + " ORDER BY p.id DESC LIMIT 1", _sargs).fetchone()
+        if row:
+            latest = {
+                "id": row["id"], "share": row["share"], "freshness": row["freshness"],
+                "info": row["info_gain"], "delight": row["delight"], "category": row["category"],
+                "engine": row["engine"], "reason": row["reason"],
+                "keywords": ([k for k in (row["keywords"] or "").split(",") if k] if kw_panel else []),
+                "ts": (row["created_at"] or "")[11:16],
+            }
+
+    hidden_recent = 0
+    if hidden:
+        hidden_set = set(hidden)
+        before = len(recent)
+        recent = [c for c in recent if (c.get("category") or "") not in hidden_set]
+        hidden_recent = before - len(recent)
+        cats = [c for c in cats if c.get("category") not in hidden_set]
+    return {
+        "today": {
+            "published": published, "scored": scored,
+            "avg_share": round(float(avg_share), 1) if avg_share else None,
+            "api_calls": calls, "off_calls": off_calls,
+            "tokens": tokens, "tokens_saved": saved_tokens, "raw": raw_today, "skipped": skipped,
+            # 第 5 条：今日投放的图片总数 / 文字类消息总数；云端分析的图片条数 / 文字条数；
+            # 云端输出文字总数（api_logs.completion_chars 累加，老记录为 0）
+            "pub_images": pub_images, "pub_texts": pub_texts,
+            "cloud_images": cloud_images, "cloud_texts": cloud_texts,
+            "cloud_out_chars": cloud_out_chars,
+        },
+        "pending": pending, "pending_raw": pending_raw, "batched": batched,
+        "deferred": deferred, "staged": staged, "quarantined": quarantined, "dup": dup,
+        "share_hist": hist, "cats": cats, "keywords": keywords, "recent": recent, "latest": latest,
+        "kw_panel": kw_panel,
+        # 正在攒的连发组数：面板上能看到「有几组还没结清」，不用猜为什么某条还没出现
+        "agg_pending": AGG.pending(),
+        # 保留期：面板要把「几天后自动删」写在列表头上，不然用户看见条目消失会以为丢数据
+        "retention": {
+            "candidate_days": int(_cfg.get("candidate_retention_days") or 7),
+            "raw_days": int(_cfg.get("retention_days") or 30),
+            "cleanup_at": "04:00",
+        },
+        "phase": sc_pricing.info(_cfg),
+        # 挡掉了多少：列表条数少于「库里有」时，人得知道是隐藏而不是丢了
+        "hidden": {"categories": hidden, "recent": hidden_recent},
+    }
+
+
+def _request_stop(reason: str = "") -> None:
+    """置位停止标记。调度器会在当前任务收尾后自行退出，不 kill 进程。"""
+    global _STOP_REASON
+    if _STOP.is_set():
+        return
+    _STOP_REASON = reason or "手动停止"
+    log(f"[stop] 收到停止指令（{_STOP_REASON}）：当前任务收尾后退出，不再接新内容")
+    _STOP.set()
+
+
+def _emergency_stop(reason: str = "控制台紧急停止指令") -> None:
+    """急停（QQ 控制台 /急停）：只停「搬屎的业务动作」，不停 QQ 协议端。
+
+    停掉的：
+      · 新消息不再进流程（采集入队 / 连发聚合 / 判分 / 打标 / 隔离推送全停）；
+      · 调度器不再投放、攒批、定点冲刺；
+      · 打分线程不再取新活（队列里的任务原样留着，恢复后接着判）。
+    不停掉的：
+      · OneBot WS 连接与 SnowLuma 协议端——会话保持在线，/恢复 或 /重启 后
+        启动补采能立刻把暂停期间的消息翻回来（协议断了就没法补采了）；
+      · 进程本身、面板、QQ 控制台（/恢复、/重启 仍然收得到）。
+    正在进行的操作：
+      · 已经发出的那一次协议调用不追回（单次调用最长 120 秒超时）；
+      · 多步投放（逐行/逐批发中转、逐组转发）在每一步开始前检查 _PAUSED，
+        命中就停下，已发出的不回滚、没发出的保留原状态，/恢复 后接着发；
+      · 连发聚合缓冲留在内存与 agg_buffer 表里不动，恢复后按原时间继续计时。
+    """
+    global _STOP_REASON
+    _STOP_REASON = reason
+    _PAUSED.set()
+    _write_pause_flag(reason)
+    log(f"[stop] 急停（{reason}）：业务已暂停（不采集/不判分/不投放），"
+        f"QQ 协议连接保持在线；/恢复 继续，/重启 重启搬屎")
+    # 本地占资源的进程/模型立即释放：视觉子进程（风格+图库+器官+人形）、OCR 引擎、
+    # 由本进程拉起的本地 VLM 服务（LM Studio / Ollama）。释放后下次用到会自动重新加载，
+    # /恢复 或 /重启 都不受影响。放后台线程做：杀进程/停服务可能要等几秒，
+    # 别把 WS 线程（还要收 /恢复 /重启）卡住。
+    threading.Thread(target=_release_local_resources, args=(reason,), daemon=True,
+                     name="rel-local").start()
+
+
+def _release_local_resources(reason: str = "") -> None:
+    """急停时把本地模型/子进程占的内存、显存还给系统（可逆，不影响重启）。"""
+    freed = []
+    try:
+        import sc_vision
+        r = sc_vision.release_all() or {}
+        if r.get("released") or r.get("memory"):
+            freed.append("本地鉴图子进程/器官/人形模型")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stop] 释放本地鉴图资源失败（忽略）：{exc}")
+    try:
+        import sc_ocr
+        sc_ocr.release()
+        freed.append("OCR 引擎")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stop] 释放 OCR 引擎失败（忽略）：{exc}")
+    try:
+        import sc_local
+        if sc_local.stop_server():
+            freed.append("本地 VLM 服务")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stop] 停止本地 VLM 服务失败（忽略）：{exc}")
+    try:
+        import gc
+        gc.collect()
+    except Exception:  # noqa: BLE001
+        pass
+    log(f"[stop] 急停释放完成（{reason}）：{('、'.join(freed) if freed else '本机没有在跑的本地模型/子进程')}")
+
+
+def _write_pause_flag(reason: str = "") -> None:
+    """急停标记落盘：进程被重启后还能知道「上一次是急停着退出的」。"""
+    try:
+        os.makedirs(os.path.dirname(_PAUSE_FLAG), exist_ok=True)
+        with open(_PAUSE_FLAG, "w", encoding="utf-8") as f:
+            f.write((now_str() + " " + (reason or "")).strip())
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stop] 写急停标记失败（忽略，不影响本次急停）：{exc}")
+
+
+def _clear_pause_flag() -> None:
+    try:
+        os.remove(_PAUSE_FLAG)
+    except FileNotFoundError:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stop] 清急停标记失败（忽略）：{exc}")
+
+
+def _read_pause_flag() -> str:
+    try:
+        with open(_PAUSE_FLAG, encoding="utf-8") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _resume_business() -> None:
+    """恢复（控制台 /恢复）：撤掉急停，业务从下一轮调度继续。"""
+    _clear_pause_flag()
+    if not _PAUSED.is_set():
+        return
+    _PAUSED.clear()
+    log("[stop] 已恢复（控制台 /恢复）：采集/判分/投放继续，聚合缓冲按原时间接着算")
+
+
+def _restart_engine(reason: str = "控制台重启指令") -> None:
+    """重启（控制台 /重启）：正常收尾（落库、关面板）后自动拉起新进程。
+
+    协议端（SnowLuma）不动。新进程启动后照常走启动补采，把这几秒里源群的消息翻回来。
+    """
+    if _RESTART.is_set():
+        return
+    _RESTART.set()
+    _PAUSED.clear()
+    _clear_pause_flag()
+    log(f"[stop] 重启指令（{reason}）：收尾后自动拉起新进程（QQ 协议端保持在线）")
+    _request_stop(reason)
+
+
+def _commit_config(new: dict, reason: str) -> dict:
+    """把一份已经规范化好的完整配置落盘 + 热更新。
+
+    单独抽出来是因为有两种改法：
+      · 改的是 schema 里的字段 → _save_paths 用「扁平键」合并；
+      · 改的是分类的 desc / rule → 那些不是 schema 字段，merge_patch 根本不认，
+        只能直接改 cfg["categories"][名字]，再走同一个落盘口。
+    """
+    changed = sc_config.diff_paths(_cfg, new)
+    if not changed:
+        return {"ok": True, "title": reason, "message": "内容没变化，不用保存",
+                "changed": [], "refresh": False}
+    sc_config.save(new, CFG_PATH)
+    r = apply_config(new) or {}
+    try:
+        sc_bus.emit("config", {"changed": changed, "restart": r.get("restart") or []})
+    except Exception:  # noqa: BLE001
+        pass
+    log(f"[config] {reason}：{len(changed)} 项已保存并热更新")
+    return {"ok": True, "title": reason,
+            "message": f"{len(changed)} 项已写入 config.yaml，下一轮判定就按新的来",
+            "changed": changed, "refresh": True,
+            "config": sc_config.flatten_values(new)}
+
+
+def _save_paths(patch: dict, reason: str) -> dict:
+    """面板上「词库 / 提示词」这类零散编辑的落盘通道。
+
+    /api/config 走的是整份配置；这里只有几个键在变，但必须做同样三件事：
+    规范化 → 写 config.yaml（带备份）→ 热更新。少一样就会出现
+    「面板上改了、重启就没了」或者「文件改了、引擎还用旧的」。
+    """
+    new = sc_config.normalize(sc_config.merge_patch(_cfg, patch))
+    return _commit_config(new, reason)
+
+
+def panel_action(name: str, payload: dict) -> dict:
+    """面板上的按钮都走这里。每个动作都必须快速返回，慢活丢线程。"""
+    if name == "stop":
+        _request_stop("面板点了「停止搬屎」")
+        return {"ok": True, "title": "正在停止",
+                "message": "已收到停止指令：正在发的那条会发完，最多等几秒。停止后不再接新内容、不再投放。",
+                "detail": {"stopping": True}, "refresh": True}
+    if name == "quarantine_list":
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT p.*, r.id AS raw_id, r.content_text AS content_text, "
+                "r.image_path AS image_path, r.image_paths AS image_paths, "
+                "r.sender_uin AS sender_uin, r.sender_name AS sender_name, "
+                "r.source_msg_id AS source_msg_id FROM candidate_pool p "
+                "LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                # blocked 也要列出来：被敏感规则直接拦掉的条目只留一条脱敏记录，
+                # 以前不进这个列表，用户在隔离区怎么翻都找不到，只能猜「是不是没抓到」。
+                "WHERE p.status IN ('quarantined','staged','blocked') "
+                "ORDER BY p.id DESC LIMIT 100").fetchall()
+        items = []
+        for r in rows:
+            full = r["content_text"] or ""
+            kind = r["sensitive_kind"] or ""
+            role = r["safety_role"] or "unknown"
+            paths = _split_json_list(r["image_paths"])
+            if not paths and r["image_path"]:
+                paths = [r["image_path"]]
+            items.append({
+                "id": r["id"], "category": r["category"], "score": r["score"],
+                "share": r["share"], "reason": r["reason"],
+                "created_at": r["created_at"],
+                # 折叠态给前 12 字，展开态给全文：只给 12 字等于逼人回源群翻记录
+                "excerpt": full[:12] + ("…" if len(full) > 12 else ""),
+                "text": full[:2000],
+                "ocr": (r["ocr_text"] or "")[:400],
+                "has_image": bool(paths),
+                "images": [{"rid": r["raw_id"], "i": i} for i in range(min(len(paths), 9))],
+                "image_count": len(paths),
+                # ---- 定位消息源：群 / 发送者 / 消息 ID / 精确时间，缺一就得靠猜 ----
+                "group_id": r["source_group"],
+                "group_name": _group_name_of(r["source_group"]),
+                "sender_name": r["sender_name"] or "",
+                "sender_uin": _mask_uin(r["sender_uin"]),
+                "msg_id": r["source_msg_id"] or 0,
+                "source_group": r["source_group"],
+                # 卡上那句「附带内容·色情 → 已隔离」，鼠标悬停看命中哪条理由码
+                "badge": sc_safety.badge(kind, role, r["status"], bool(r["fictional"]),
+                                         r["block_reason"] or "") if (kind or r["block_reason"]) else "",
+                "block_reason": r["block_reason"] or "",
+                "block_label": sc_safety.code_label(r["block_reason"] or ""),
+                "sensitive_kind": kind, "safety_role": role,
+                "fictional": bool(r["fictional"]),
+                "status": r["status"],
+                # 已拦截的条目没有原文、没有图（记录是在下载图片之前写的），
+                # 面板要说清「只能看，不能放行」，否则点放行会像没反应
+                "blocked": r["status"] == "blocked",
+                "sent": (r["defer_reason"] or "").startswith("已发中转"),
+            })
+        blocked_n = sum(1 for it in items if it["blocked"])
+        return {"ok": True, "items": items, "count": len(items),
+                "counts": {"total": len(items), "blocked": blocked_n,
+                           "pending_review": len(items) - blocked_n},
+                "enforcement": (_cfg.get("sensitive") or {}).get("enforcement", "quarantine")}
+
+    if name == "quarantine_destroy":
+        ids = [int(x) for x in (payload.get("ids") or [])][:200]
+        if not ids:
+            return {"ok": False, "error": "没选中条目"}
+        qmarks = ",".join("?" * len(ids))
+        removed_files = 0
+        with db() as conn:
+            rows = conn.execute(
+                f"SELECT p.id, r.image_path AS ip, r.image_paths AS ips FROM candidate_pool p "
+                f"LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                f"WHERE p.id IN ({qmarks})", tuple(ids)).fetchall()
+            for r in rows:
+                for pth in [r["ip"]] + _split_json_list(r["ips"]):
+                    if pth and os.path.exists(pth):
+                        try:
+                            os.remove(pth)
+                            removed_files += 1
+                        except OSError:
+                            pass
+            conn.execute(f"UPDATE candidate_pool SET status='destroyed' WHERE id IN ({qmarks})",
+                         tuple(ids))
+        log(f"[隔离] 销毁 {len(ids)} 条（删除图片 {removed_files} 个）")
+        return {"ok": True, "title": "已销毁", "message": f"{len(ids)} 条已删除，图片 {removed_files} 个",
+                "refresh": True}
+
+    if name == "quarantine_stage":
+        # 隔离区 → 中转群。判定上不该自动放的（报道体涉未成年）靠这个人工送出去；
+        # 送进中转群之后就能用「发到目标群」合并转发，两条出口都留给人。
+        return stage_candidates([int(x) for x in (payload.get("ids") or [])][:100],
+                                dry=bool(_cfg.get("dry_run")))
+
+    if name == "quarantine_release":
+        ids = [int(x) for x in (payload.get("ids") or [])][:50]
+        if not ids:
+            return {"ok": False, "error": "没选中条目"}
+        # to=staging：面板上「发到中转群」直接复用放行这个入口，
+        # 免得前端为「勾了就发中转」再传一套参数
+        if str(payload.get("to") or "") == "staging":
+            return stage_candidates(ids, dry=bool(_cfg.get("dry_run")))
+        remember = bool(payload.get("remember", False))
+        qmarks = ",".join("?" * len(ids))
+        wanted = 0
+        moved = 0
+        send_ids: list = []
+        news_minor: list = []
+        with db() as conn:
+            # 一起发过来的「已拦截」条目只能看不能放：拦截发生在下载图片之前，
+            # 本地只有一条脱敏记录，放行等于发一条空消息
+            blocked_n = int(conn.execute(
+                f"SELECT COUNT(*) FROM candidate_pool WHERE id IN ({qmarks}) AND status='blocked'",
+                tuple(ids)).fetchone()[0] or 0)
+            rows = conn.execute(
+                f"SELECT p.id, p.status, p.sensitive_kind, p.safety_role, p.block_reason, "
+                f"r.content_text AS ct, p.ocr_text AS ocr FROM candidate_pool p "
+                f"LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                f"WHERE p.id IN ({qmarks}) AND p.status IN ('quarantined','staged')", tuple(ids)).fetchall()
+            for r in rows:
+                code = r["block_reason"] or ""
+                # 报道体涉未成年：判定本身没变，打回队列只会被再判一次隔离，白转一圈。
+                # 这种条目想出去就明确点「发到中转群」或「发到目标群」。
+                if code == "minor" and r["status"] == "quarantined":
+                    news_minor.append(int(r["id"]))
+                    continue
+                if code in sc_safety.CODES:
+                    continue          # 行为性硬规则不放行：放行它等于放行「怎么做」
+                if remember:
+                    key = _content_key(r["ct"] or "", r["ocr"] or "")
+                    if _allow_add(key, r["sensitive_kind"] or "", r["safety_role"] or "",
+                                  r["ct"] or ""):
+                        wanted += 1
+                # 已经在「仅中转」的条目，放行 = 真发目标群；
+                # 否则设回 pending 会被调度器再次送进中转，来回打转。
+                if r["status"] == "staged":
+                    send_ids.append(int(r["id"]))
+                    continue
+                conn.execute("UPDATE candidate_pool SET status='pending', defer_reason='人工放行' "
+                             "WHERE id=?", (r["id"],))
+                moved += 1
+        sent, errs = 0, []
+        # 「仅中转」的条目走 forward_staged：把中转群那几条**原样合并成一张卡**，
+        # 而不是重新发一遍再把新的打包。同一批（staging_batch 相同）的多条合成一张。
+        if send_ids:
+            fr = forward_staged(send_ids, dry=bool(_cfg.get("dry_run")))
+            if fr.get("ok"):
+                sent = len(send_ids)
+                errs.extend(fr.get("errors") or [])
+            else:
+                errs.append(fr.get("error") or "合并转发失败")
+        log(f"[隔离] 人工放行 {len(rows)} 条：{moved} 条回到待投队列，{sent} 条直接发往目标群"
+            + (f"；{wanted} 条记入白名单" if wanted else "")
+            + (f"；{len(news_minor)} 条报道体涉未成年待定" if news_minor else "")
+            + (f"；{blocked_n} 条已拦截跳过" if blocked_n else ""))
+        if not rows:
+            if blocked_n:
+                return {"ok": False, "refresh": True,
+                        "error": f"选中的 {blocked_n} 条是「已拦截」：拦截发生在下载图片之前，"
+                                 f"本地只留了一条脱敏记录，放行也没有内容可发。"
+                                 f"要清理请用「销毁」。"}
+            return {"ok": False, "error": "没有可放行的条目", "refresh": True}
+        if not sent and not moved:
+            if news_minor:
+                return {"ok": False, "refresh": True,
+                        "error": f"{len(news_minor)} 条是「报道体·涉未成年」：判定不会因为放行而改变，"
+                                 f"打回队列只会被再判一次隔离。想发请点「发到中转群」"
+                                 f"或「发到目标群」。"}
+            return {"ok": False, "error": "；".join(errs) or "没有可放行的条目", "refresh": True}
+        return {"ok": True, "title": "已放行",
+                "message": (f"{moved} 条回到待投队列" if moved else "")
+                           + (f"，{sent} 条已发目标群" if sent else "")
+                           + (f"；{wanted} 条按内容记住，下次同一条不再隔离" if wanted else "")
+                           + (f"；{len(news_minor)} 条报道体涉未成年没动，"
+                              f"要发请用「发到中转群 / 发到目标群」" if news_minor else "")
+                           + (f"；{blocked_n} 条已拦截的已跳过" if blocked_n else "")
+                           + ("；" + "；".join(errs) if errs else ""),
+                "refresh": True}
+
+    if name == "candidate_destroy":
+        # 候选队列手动删：面板上条目一多，光靠保留期要等七天，人已经看不下去了
+        ids = [int(x) for x in (payload.get("ids") or [])][:300]
+        if not ids:
+            return {"ok": False, "error": "没选中条目"}
+        today = datetime.now().strftime("%Y-%m-%d")
+        qmarks = ",".join("?" * len(ids))
+        files = 0
+        with db() as conn:
+            rows = conn.execute(
+                f"SELECT p.id, p.status, p.published_at, p.created_at, "
+                f"r.image_path AS ip, r.image_paths AS ips FROM candidate_pool p "
+                f"LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                f"WHERE p.id IN ({qmarks})", tuple(ids)).fetchall()
+            gone, keep_pub = [], 0
+            for r in rows:
+                # 已投放且是今天的：删了日报就少一条，先留着
+                if r["status"] == "published" and (r["published_at"] or r["created_at"] or "")[:10] >= today:
+                    keep_pub += 1
+                    continue
+                gone.append(int(r["id"]))
+                for pth in [r["ip"]] + _split_json_list(r["ips"]):
+                    if pth and os.path.exists(pth):
+                        try:
+                            os.remove(pth)
+                            files += 1
+                        except OSError:
+                            pass
+            if gone:
+                for i in range(0, len(gone), 400):
+                    chunk = gone[i:i + 400]
+                    conn.execute("DELETE FROM candidate_pool WHERE id IN (%s)"
+                                 % ",".join("?" * len(chunk)), tuple(chunk))
+        if not gone:
+            return {"ok": False, "title": "没删",
+                    "error": f"选中的 {keep_pub} 条都是今天已投放的，删了日报就少一条。明天起再删。",
+                    "refresh": True}
+        log(f"[候选] 手动删除 {len(gone)} 条（图片 {files} 张）"
+            + (f"；{keep_pub} 条今天已投放的保留" if keep_pub else ""))
+        return {"ok": True, "title": "已删除",
+                "message": f"{len(gone)} 条已删除，图片 {files} 张"
+                           + (f"；{keep_pub} 条今天已投放的留着算日报" if keep_pub else ""),
+                "refresh": True}
+
+    if name == "regate_pool":
+        # 手动重判：改了门槛、或者不信自动那一跑，点一下把池子按现值重新过一遍。
+        r = regate_pool()
+        log(f"[重判] 查 {r['checked']} 条低分，捞回 {r['revived']} 条"
+            + (f"，{r['closed']} 条因分类关闭未动" if r["closed"] else "")
+            + (f"，{sum(r['stuck'].values())} 条被分类门槛压着" if r["stuck"] else ""))
+        # 「一条都没捞回」最容易让人以为按钮坏了。把原因拆开写：分类关着 / 分类门槛更严。
+        why = []
+        if r["closed"]:
+            why.append(f"{r['closed']} 条在关闭的分类里")
+        if r["stuck"]:
+            who = "、".join(f"{c}（{n} 条）" for c, n in
+                            sorted(r["stuck"].items(), key=lambda kv: -kv[1])[:4])
+            why.append(f"{sum(r['stuck'].values())} 条被分类自己的门槛压着：{who}。"
+                       f"它们的门槛比及格线 {r['base']:g} 更严，"
+                       f"要去「分类」里把那条门槛降到 {r['base']:g} 才会被捞回")
+        if not r["revived"]:
+            return {"ok": True, "title": "重判完成",
+                    "message": f"查了 {r['checked']} 条低分记录，按当前门槛没有能捞回来的"
+                               + ("；" + "；".join(why) if why else "") + "。",
+                    "refresh": True}
+        return {"ok": True, "title": "已重判",
+                "message": f"{r['revived']} 条回到待投（共查 {r['checked']} 条）"
+                           + (f"；{r['closed']} 条分类关着，先不动" if r["closed"] else "")
+                           + (f"；另有 {sum(r['stuck'].values())} 条被分类门槛压着" if r["stuck"] else ""),
+                "refresh": True}
+
+    if name == "cleanup_now":
+        # 真删可能涉及几百条和一堆图，别卡住面板请求
+        import threading as _th
+
+        def _run():
+            try:
+                r = cleanup()
+                sc_bus.emit("cleanup", r)
+                sc_bus.emit_log(f"[clean] 手动清理完成：候选 -{r['candidates']}、"
+                                f"原始 -{r['raw']}、图片 -{r['files']}")
+            except Exception as exc:  # noqa: BLE001
+                sc_bus.emit_log(f"[clean] 手动清理失败：{exc}")
+
+        _th.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "title": "正在清理",
+                "message": f"候选超过 {int(_cfg.get('candidate_retention_days') or 7)} 天、"
+                           f"原始超过 {int(_cfg.get('retention_days') or 30)} 天的会删掉，图片一起删。"
+                           f"结果看日志。",
+                "refresh": True}
+
+    if name == "allow_list":
+        with db() as conn:
+            rows = conn.execute("SELECT * FROM sensitive_allowlist ORDER BY created_at DESC LIMIT 200").fetchall()
+        return {"ok": True, "enabled": bool((_cfg.get("sensitive") or {}).get("allowlist", True)),
+                "items": [{"hash": r["hash"], "kind": r["kind"], "role": r["role"],
+                           "preview": r["preview"], "note": r["note"],
+                           "created_at": r["created_at"]} for r in rows],
+                "count": len(rows)}
+
+    if name == "allow_del":
+        hashes = [str(x) for x in (payload.get("hashes") or []) if x][:200]
+        if not hashes:
+            return {"ok": False, "error": "没选中条目"}
+        qmarks = ",".join("?" * len(hashes))
+        with db() as conn:
+            conn.execute(f"DELETE FROM sensitive_allowlist WHERE hash IN ({qmarks})", tuple(hashes))
+        log(f"[白名单] 删除 {len(hashes)} 条")
+        return {"ok": True, "title": "已删除", "message": f"{len(hashes)} 条不再自动放行", "refresh": True}
+
+    if name == "env_refresh":
+        root = (_cfg.get("local_model") or {}).get("models_root", "")
+        ms = sc_models.scan(root)
+        env = sc_panel.env_payload(_cfg, ms, force=True)
+        return {"ok": True, "title": "本机体检完成",
+                "message": "；".join((env.get("advice") or [])[:2]) or "探测完成",
+                "detail": env, "refresh": True}
+
+    if name == "model_scan":
+        root = (_cfg.get("local_model") or {}).get("models_root", "")
+        ms = sc_models.scan(root)
+        ov = str((_cfg.get("local_model") or {}).get("override_file") or "")
+        if ov and os.path.exists(ov):
+            ms = sc_models.merge_override(ms, sc_models.load_override(ov))
+        est = sc_models.estimate_table(ms, _cfg)
+        # 预估占用直接挂在模型上，面板不用自己再算一遍（算的地方一多就会漂）
+        by_path = {r["path"]: r for r in est.get("rows") or []}
+        for m in ms:
+            e = by_path.get(m.get("path")) or {}
+            m["est_vram"] = e.get("need_gb")
+            m["est_level"] = e.get("level")
+            m["est_ctx"] = e.get("ctx")
+        return {"ok": True, "title": f"扫描到 {len(ms)} 个模型",
+                "message": f"目录 {root}", "models": ms, "estimate": est, "refresh": True}
+
+    if name == "model_load":
+        target = str(payload.get("path") or "")
+        # ① 先看有没有人已经把服务跑起来了：LM Studio 里点过 Start Server、
+        #    Ollama 在后台、或者用户自己起过 llama-server。
+        #    「载入」的意思是「让本地模型可用」，不是「必须由我生一个进程」——
+        #    用户明明已经开好了，面板还回一句「没找到 llama-server」，
+        #    是把自己的实现细节当成用户的责任了。
+        run = sc_models.probe_running(_cfg)
+        if run.get("ok"):
+            r = sc_models.manager(_cfg).attach(run)
+            models = run.get("models") or []
+            pick = next((x for x in models if os.path.basename(target).split(".")[0][:12].lower()
+                         in x.lower()), run.get("model") or "")
+            # 接管完立刻真连一次。这一步是给「上次是离线」的缓存翻案：
+            # 不刷新的话，面板顶栏还会挂着「本地模型离线」，而每条消息也因此
+            # 继续按启发式判、继续改送云端——用户看到的「载入了却没生效」就是它。
+            lm_now = sc_local.detect(_cfg, force=True)
+            tail = "" if lm_now.get("ok") else f"；但试聊失败：{lm_now.get('error') or '未知原因'}"
+            log(f"[model] 接管已在运行的服务 {run.get('base')}（{run.get('backend')}），"
+                f"模型 {pick or run.get('model')}，试聊{'成功' if lm_now.get('ok') else '失败：' + str(lm_now.get('error'))}")
+            sc_bus.emit("local_server", {"ok": bool(lm_now.get("ok")), "port": run.get("port"), "model": pick,
+                                         "message": f"已接管 {run.get('base')}{tail}"})
+            return {"ok": True, "title": "已接管",
+                    "message": f"检测到 {run.get('base')} 上已经跑着服务，直接用它"
+                               f"（{pick or run.get('model') or '未知模型'}）。"
+                               f"不用再起 llama-server，也不用再点一次载入。{tail}",
+                    "detail": {**r, "models": models, "local": lm_now}, "refresh": True}
+        root = (_cfg.get("local_model") or {}).get("models_root", "")
+        ms = sc_models.scan(root)
+        model = next((m for m in ms if os.path.normcase(m["path"]) == os.path.normcase(target)), None)
+        if model is None:
+            return {"ok": False, "error": "找不到这个模型（可能刚被移走或改过名）"}
+        free = float((sc_env.gpu() or {}).get("free_gb") or 8.0)
+        r = sc_models.manager(_cfg).start(model, free)
+        if r.get("ok"):
+            lm = _cfg.get("local_model") or {}
+            base = f"http://127.0.0.1:{r['port']}/v1"
+            # backend=auto 会自己去 1234 上找，不用用户改任何东西；只有写死了才需要提醒
+            auto = str(lm.get("backend") or "auto") == "auto"
+            same = auto or str(lm.get("base") or "").rstrip("/").replace("/v1", "") == base.replace("/v1", "")
+            log(f"[model] 已载入 {model['name']} → :{r['port']} ctx {r['ctx']} ngl {r['ngl']}"
+                + ("" if same else f"（配置里 base 还是 {lm.get('base')}，要改成 {base}）"))
+            lm_now = sc_local.detect(_cfg, force=True)
+            tail = "" if lm_now.get("ok") else f"；但试聊失败：{lm_now.get('error') or '未知原因'}"
+            sc_bus.emit("local_server", {"ok": bool(lm_now.get("ok")), "port": r["port"], "model": model["name"],
+                                         "message": f"{model['name']} 已就绪 → 127.0.0.1:{r['port']}{tail}"})
+            return {"ok": True, "title": "已载入",
+                    "message": f"{model['name']} · 127.0.0.1:{r['port']} · ctx {r['ctx']} · 约 {r['est_vram']}G"
+                               + ("" if same else f"　← 记得把「本地模型 → 服务地址」改成 {base}") + tail,
+                    "detail": {**r, "local": lm_now}, "refresh": True}
+        return {"ok": False, "error": r.get("error", "载入失败"), "detail": r}
+
+    if name == "model_unload":
+        st = sc_models.manager(_cfg).status()
+        sc_models.manager(_cfg).stop()
+        # 外部起的服务我们杀不掉，但至少要「说卸载就真不用」：
+        # detach 之后 detect() 不会再偷偷接回去，判分/看图/预筛全部停用。
+        lm_now = sc_local.detach()
+        if st.get("external"):
+            log("[model] 已从搬屎卸载（外部服务还在，模型文件没动）")
+            sc_bus.emit("local_server", {"ok": False, "message": "已从搬屎卸载"})
+            return {"ok": True, "title": "已从搬屎卸载",
+                    "message": f"搬屎这边已经不再使用 {st.get('base')}，判分改走规则初筛。"
+                               f"它本身是 LM Studio 起的服务，模型还占着显存——要真释放，去 LM Studio 里 Eject / Stop Server；"
+                               f"模型文件没有删。想重新用：点「载入」或「重新体检」。",
+                    "refresh": True}
+        log("[model] 已从搬屎卸载本地模型，显存释放")
+        sc_bus.emit("local_server", {"ok": False, "message": "已从搬屎卸载，显存已释放"})
+        return {"ok": True, "title": "已从搬屎卸载",
+                "message": "显存已释放，判分改走规则初筛。模型文件没有删，"
+                           "想重新用点「载入」即可。",
+                "refresh": True}
+
+    if name == "guard_check":
+        # 手动跑一次：不等到超线，也能看清现在离保留线还有多远。
+        r = sc_guard.check(_cfg, force=True)
+        s = r.get("sample") or {}
+        head = ("已卸载：" + "、".join(r.get("done") or [])) if r.get("fired") else "没到保留线"
+        msg = (f"可用内存 {s.get('mem_free_mb')}MB / 共 {s.get('mem_total_mb')}MB"
+               f"（保留线 {s.get('mem_floor_mb')}MB）\n"
+               f"空闲显存 {s.get('vram_free_mb')}MB（保留线 {s.get('vram_floor_mb')}MB）\n"
+               f"本进程 {s.get('rss_mb')}MB\n{head}")
+        if r.get("fired"):
+            log(f"[guard] 手动检查触发卸载：{r.get('reason')} → {'、'.join(r.get('done') or [])}")
+        return {"ok": True, "title": "资源检查", "message": msg,
+                "detail": r, "refresh": True}
+
+    if name == "vlm_probe":
+        # 面板上点「探活」：强制重打一遍，不用缓存的 60 秒结果。
+        r = sc_vlmapi.probe_all(_cfg, force=True)
+        rows = r.get("rows") or []
+        if not rows:
+            return {"ok": True, "title": "没有可探的 API",
+                    "message": r.get("why") or "先在参数页填一行「名称 | 地址 | 模型 | key」",
+                    "refresh": True}
+        good = [x for x in rows if x.get("ok")]
+        bad = [x for x in rows if not x.get("ok")]
+        lines = [f"✓ {x['name']}（{x['ms']}ms，{x['model']}）" for x in good]
+        lines += [f"✗ {x['name']}：{x['error']}" for x in bad]
+        log(f"[vlmapi] 手动探活：{len(good)}/{len(rows)} 可用")
+        return {"ok": True, "title": f"探活完成：{len(good)}/{len(rows)} 可用",
+                "message": "\n".join(lines), "detail": r, "refresh": True}
+
+    if name == "vision_selftest":
+        # 鉴图自检：把「环境能不能起子进程」「worker 为什么秒退」一次问清（2026-12-14）
+        r = sc_vision.selftest()
+        wk = r.get("worker") or {}
+        log(f"[vt] 自检：control={r.get('control', {}).get('ok')} "
+            f"worker_rc={wk.get('rc')} alive={wk.get('alive')} "
+            f"err_new={wk.get('err_new_bytes')}")
+        return {"ok": bool(wk.get("alive")), "title": "鉴图自检",
+                "message": str(r.get("hint") or ""), "detail": r, "refresh": True}
+
+    if name == "vision_release":
+        r = sc_vision.release_all()
+        log(f"[vt] 手动释放鉴图模型：{'、'.join(r.get('released') or []) or '本来就没载入'}")
+        return {"ok": True, "title": "已释放鉴图模型",
+                "message": ("释放了 " + "、".join(r.get("released") or [])) if r.get("released")
+                           else "本来就没有载入，显存没变化",
+                "refresh": True}
+
+    if name == "model_status":
+        return {"ok": True, "status": sc_models.manager(_cfg).status()}
+
+    if name == "model_log":
+        p = str(sc_models.manager(_cfg).status().get("log") or "")
+        if not p or not os.path.exists(p):
+            return {"ok": False, "error": "还没有日志（模型没通过面板起过）"}
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()[-60:]
+        return {"ok": True, "title": "模型日志（末 60 行）", "message": p,
+                "detail": {"path": p, "lines": [ln.rstrip() for ln in lines]}}
+
+    if name == "lex_test":
+        kind = str(payload.get("kind") or "ad")
+        text = str(payload.get("text") or "")
+        r = sc_lex.test(kind, text, _cfg)
+        return {"ok": bool(r.get("ok")), "title": f"{r['label']}测试",
+                "message": ("命中 " + "、".join(r.get("hits") or [])) if r.get("hits")
+                           else (r.get("error") or "没有命中"),
+                "detail": r, "refresh": False}
+
+    # ---- 词库：面板上逐词增删改 / 整表恢复默认 -------------------------
+    # 只改 config.yaml 里的追加与停用清单，不动代码里的内置表——
+    # 这样「恢复默认」永远回得去，版本升级带来的新词也不会被冻结。
+    if name in ("lex_save", "lex_reset"):
+        kind = str(payload.get("kind") or "")
+        if kind not in sc_lex.KINDS:
+            return {"ok": False, "error": f"没有这张词表：{kind}"}
+        if kind == "sensitive":
+            return {"ok": False, "error": "敏感词表不开放编辑：它只认内置表，"
+                                          "写进 config.yaml 会让分发和截图变成事故"}
+        patch = {
+            f"lex.{kind}_words": [],
+            f"lex.{kind}_drop": [],
+            f"lex.{kind}_no_builtin": False,
+            f"lex.{kind}_extra": "",
+        } if name == "lex_reset" else None
+        if patch is None:
+            p = sc_lex.plan(kind, payload.get("words") or [], _cfg)
+            patch = {f"lex.{kind}_words": p["custom"],
+                     f"lex.{kind}_drop": p["drop"],
+                     f"lex.{kind}_no_builtin": False}
+            if "extra" in payload:
+                patch[f"lex.{kind}_extra"] = str(payload.get("extra") or "")
+        r = _save_paths(patch, ("词库·" + sc_lex.label(kind))
+                        + ("·恢复默认" if name == "lex_reset" else ""))
+        r["detail"] = {"kind": kind, "status": sc_lex.status(_cfg).get(kind, {})}
+        return r
+
+    # ---- 必拦规则：面板上逐词增删、逐条开关 ---------------------------
+    # 和词库一样只改 config.yaml 里的「追加 / 停用 / 关掉哪条」三份清单，
+    # 内置规则不动，所以「恢复默认」永远回得去。
+    if name == "hard_save":
+        code = str(payload.get("code") or "")
+        on = bool(payload.get("on", True))
+        try:
+            patch = sc_safety.plan_hard(code, payload.get("words") or [], on, _cfg)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        r = _save_paths({f"sensitive.{k}": v for k, v in patch.items()},
+                        "必拦规则·" + sc_safety.code_label(code))
+        r["detail"] = {"rules": sc_safety.rules_view(_cfg)}
+        return r
+
+    if name == "hard_reset":
+        r = _save_paths({"sensitive.hard_rule_off": [],
+                         "sensitive.hard_words_extra": [],
+                         "sensitive.hard_words_drop": []},
+                        "必拦规则·全部恢复默认")
+        r["detail"] = {"rules": sc_safety.rules_view(_cfg)}
+        return r
+
+    if name == "prompt_save":
+        text = str(payload.get("text") or "")
+        if len(text) > 4000:
+            return {"ok": False, "error": f"太长了（{len(text)} 字）。补充规则写 4000 字以内，"
+                                          "太长的提示词会把模型的注意力摊薄，反而判不准"}
+        r = _save_paths({"llm.system_prompt": text}, "云端补充提示词")
+        # 「必须归类为色情」+ 色情分类关着 = 模型被要求填一个不存在的名字。
+        # 不拦（这是用户的写法自由），但必须说破，否则这条规则一直在帮倒忙。
+        dead = _closed_cats_mentioned(text)
+        if dead and r.get("ok", True):
+            r["message"] = (r.get("message") or "") + \
+                "｜提醒：规则里点了「" + "、".join(dead) + "」，但这个分类当前是关的，" \
+                "模型看到的候选里没有它——它会写进 sensitive_kind，或者造个名字被改成 见闻。" \
+                "要么把分类打开，要么把规则改成「归到最贴近的分类，用 sensitive_kind 标出来」。"
+        return r
+
+    if name == "prompt_reset":
+        return _save_paths({"llm.system_prompt": ""}, "云端提示词恢复默认")
+
+    if name == "prompt_preview":
+        # 分段返回：内置 / 你追加的 / 收尾。前端按段渲染，只有中间那段高亮——
+        # 以前是「从『你追加的规则』一直标到结尾」，把收尾指令也圈进去了。
+        parts = build_prompt_parts()
+        v = validate_prompt_template(prompt_template_raw())
+        return {"ok": True, "title": "系统提示词预览",
+                "message": f"现在 {len(parts['text'])} 字"
+                           f"（内置 {len(parts['builtin'])} + 你写的 {len(parts['extra'])}）",
+                "detail": {"text": parts["text"], "segments": parts["segments"],
+                           "has_custom": parts["has_custom"],
+                           "using_default": parts["using_default"],
+                           "broken": bool(v["errors"]),
+                           "errors": v["errors"], "warnings": v["warnings"]},
+                "refresh": False}
+
+    if name == "prompt_check":
+        # 只检查不保存：改内置模板前先按一下，比存完发现模型不吐 JSON 再回滚便宜。
+        # 传进来的是「编辑稿」（三段正文已摊开），先拆回模板再校验。
+        try:
+            tpl, _b, _c = split_prompt_edit(str(payload.get("text") or ""))
+        except ValueError as exc:
+            return {"ok": False, "title": "格式不对", "error": str(exc), "refresh": False}
+        v = validate_prompt_template(tpl)
+        if v["errors"]:
+            return {"ok": False, "title": "模板不能保存",
+                    "error": "；".join(v["errors"]), "detail": v, "refresh": False}
+        return {"ok": True, "title": "模板检查通过",
+                "message": ("格式契约和占位符都在，可以保存"
+                            + ("；另有提醒：" + "；".join(v["warnings"]) if v["warnings"] else "")),
+                "detail": v, "refresh": False}
+
+    if name == "prompt_save_builtin":
+        text = str(payload.get("text") or "")
+        try:
+            tpl, blocks, cat_patch = split_prompt_edit(text)
+        except ValueError as exc:
+            return {"ok": False, "title": "没保存", "error": str(exc)}
+        v = validate_prompt_template(tpl)
+        if v["errors"]:
+            return {"ok": False, "title": "没保存",
+                    "error": "；".join(v["errors"]), "detail": v}
+        if len(tpl) > 8000:
+            return {"ok": False, "error": f"太长了（{len(tpl)} 字），8000 字以内"}
+        # 三段正文：只有真的跟「当前生效值」不一样才写回。
+        # 原样保存不该把内置默认文案抄进 config.yaml——抄进去以后内置更新就跟不上了。
+        try:
+            ctx = _prompt_ctx(prompt_categories(has_images=True), "", True)
+        except Exception:  # noqa: BLE001
+            ctx = {}
+        patches = {"llm.system_prompt_builtin": tpl.strip()}
+        touched = []
+        for var, path, label in EDIT_BLOCKS:
+            if path not in blocks:
+                continue
+            cur = str(ctx.get(var) or "").strip()
+            val = blocks[path]
+            # 三种「没改」都不写：
+            #  · 跟当前生效值一样；
+            #  · 这段当前本来就不注入（比如查真假开关关着），而他停在默认文案上——
+            #    这时候写进配置等于把内置文案抄死，以后内置更新跟不上。
+            if val == cur:
+                continue
+            if not cur and val == str(_EDIT_DEFAULT_BODY.get(var) or "").strip():
+                continue
+            patches[path] = val
+            touched.append(label)
+        # 分类含义 / 判定口径：这两段是从每个分类的 desc / rule 拼出来的，
+        # 在编辑框里改了就按分类写回去——左栏「分类规则」的 ✎ 里看到的就是同一份。
+        # 注意：categories.<名字>.desc 不是 schema 字段，merge_patch 会直接丢掉，
+        # 所以这里改成先合并 schema 键、再直接改 categories 字典，最后一起归一化。
+        new = sc_config.normalize(sc_config.merge_patch(_cfg, patches))
+        need_cat = bool(cat_patch.get("desc") or cat_patch.get("rule"))
+        for name, val in (cat_patch.get("desc") or {}).items():
+            new.setdefault("categories", {}).setdefault(name, {})["desc"] = val
+            touched.append(name + "·含义")
+        for name, val in (cat_patch.get("rule") or {}).items():
+            new.setdefault("categories", {}).setdefault(name, {})["rule"] = val
+            touched.append(name + "·口径")
+        if need_cat:
+            # 再归一化一次：长度上限（含义 120 / 口径 400）、老分类名都在这层兜
+            new = sc_config.normalize(new)
+        msg = "内置提示词" + ("恢复默认" if not tpl.strip() else "（高级）")
+        if touched:
+            head = "、".join(touched[:8]) + ("等" if len(touched) > 8 else "")
+            msg += "｜改动写入：" + head
+        r = _commit_config(new, msg)
+        # 存完把「按新配置展开的那一版」发回前端：用户能当场看见口径已经落到分类里，
+        # 不用刷新页面猜自己改没改成功。
+        try:
+            editor = build_prompt_edit()
+            cats_now = _cfg.get("categories") or {}
+        except Exception:  # noqa: BLE001
+            editor, cats_now = "", {}
+        r["detail"] = {"default": build_prompt_edit(use_default_blocks=True),
+                       "template": tpl.strip(),
+                       "editor": editor,
+                       "categories": cats_now,
+                       "using_default": not tpl.strip()}
+        if v["warnings"]:
+            r["message"] = (r.get("message") or "") + "；提醒：" + "；".join(v["warnings"])
+        return r
+
+    if name == "prompt_block_save":
+        # 两个自动段落（{beauty_block} / {screenshot_block}）的正文。
+        # 以前它们只写在 _prompt_ctx 里：面板上看不见、改不了，想调一句措辞只能改代码。
+        which = str(payload.get("which") or "")
+        text = str(payload.get("text") or "").strip()
+        target = {"beauty": ("llm.prompt_beauty_block", "美图判定段"),
+                  "screenshot": ("llm.prompt_screenshot_block", "影视截图判定段")}.get(which)
+        if not target:
+            return {"ok": False, "error": f"不认识的段落：{which}"}
+        if len(text) > 2000:
+            return {"ok": False,
+                    "error": f"太长了（{len(text)} 字）。这段是往提示词里插的，2000 字以内；"
+                             "写太长模型会抓不住重点，反而判得更差"}
+        r = _save_paths({target[0]: text},
+                        target[1] + ("恢复默认" if not text else "（自定义）"))
+        if r.get("ok") is False:
+            return r
+        r["message"] = (r.get("message") or "") + (
+            "｜已恢复内置文案，将来内置更新会自动跟随" if not text
+            else f"｜{len(text)} 字，下一轮云端判定生效")
+        return r
+
+    if name == "ws_probe":
+        r = probe_ws_token(cfg=_cfg)
+        tok = r.get("token") or ""
+        if tok:
+            msg = (f"在 {r['matched']} 找到 token（{len(tok)} 位，端口"
+                   f"{'对得上' if r['port_ok'] else '对不上'}）")
+        else:
+            msg = r.get("reason") or "没找到"
+        return {"ok": bool(tok), "title": "协议端 token 探测", "message": msg,
+                "detail": {"ws_url": r["ws_url"], "want_port": r["want_port"],
+                           "searched": r["searched"], "profiles": r["profiles"],
+                           "matched": r["matched"], "port_ok": r["port_ok"],
+                           "token_len": len(tok), "reason": r["reason"]},
+                "refresh": False}
+
+    if name == "test_safety":
+        path = str(payload.get("path") or "")
+        if not path:
+            # 没指定就拿最近的一张：面板上只点一下就能知道这套预筛到底有没有效果
+            with db() as conn:
+                row = conn.execute(
+                    "SELECT image_path FROM raw_messages WHERE image_path != '' "
+                    "ORDER BY id DESC LIMIT 1").fetchone()
+            path = (row["image_path"] if row else "") or ""
+        if not path or not os.path.exists(path):
+            return {"ok": False, "error": "找不到可测的图片（先搬一条带图的，或指定路径）"}
+        r = sc_local.safety_screen(path, _cfg)
+        if r.get("skipped"):
+            return {"ok": False, "error": r.get("error") or "安全预筛没跑起来",
+                    "detail": r,
+                    "title": "预筛被跳过",
+                    "message": "没指派「安全预筛」的多模态模型，或本地模型没在跑。不影响搬运。"}
+        hits = r.get("hits") or []
+        return {"ok": True,
+                "title": f"安全预筛：{'命中 ' + '、'.join(hits) if hits else '干净'}",
+                "message": f"风险 {r.get('risk')} · {r.get('why') or '无说明'} · "
+                           f"{r.get('model')} · {r.get('ms')}ms",
+                "detail": {"path": path, **r}, "refresh": False}
+
+    if name == "test_local":
+        r = sc_local.self_test(_cfg)
+        st = r.get("status") or {}
+        return {"ok": True, "title": f"本地打分：{r.get('share')} 分",
+                "message": f"{r.get('engine')} · 新{r.get('freshness')}/增{r.get('info')}/乐{r.get('delight')} · {r.get('total_ms')}ms",
+                "summary": (r.get("comment") or "") + "｜" + "、".join(r.get("keywords") or []),
+                "detail": {"status": st, "keywords": r.get("keywords"),
+                           "latency": st.get("latency_ms")}}
+    if name == "test_ocr":
+        r = sc_ocr.self_test()
+        msg = (f"{r.get('engine')} · {r.get('chars')} 字 · {r.get('quality')} 分 · {r.get('ms')}ms"
+               if r.get("ok") else (r.get("error") or "未识别到文字"))
+        kw = "、".join(r.get("keywords") or []) or (r.get("text") or "")[:40]
+        return {"ok": bool(r.get("ok")), "title": "OCR 自检", "message": msg, "summary": kw,
+                "detail": {"path": r.get("path"), "keywords": r.get("keywords")}}
+    if name == "test_llm":
+        api = sc_vlmapi.primary(_cfg)
+        if not api:
+            return {"ok": False, "error": "API 池没启用或没填行（面板「视觉语言 API 池」），当前是纯本地模式"}
+        if not api.get("model"):
+            return {"ok": False, "error": f"池中第一家（{api.get('name') or api['base']}）没写模型名，先点「探活」让它自动补"}
+        key = api["key"]
+        t0 = time.time()
+        try:
+            resp = requests.post(
+                f"{api['base']}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={"model": api["model"],
+                      "messages": [{"role": "user", "content": "只回复两个字：在的"}],
+                      "max_tokens": 24, "temperature": 0,
+                      **({"thinking": {"type": "disabled"}} if _cfg.get("disable_thinking", True) else {})},
+                timeout=25)
+            ms = int((time.time() - t0) * 1000)
+            if resp.status_code != 200:
+                _SESSION["api_ok"] = False
+                _SESSION["api_error"] = f"HTTP {resp.status_code}"
+                return {"ok": False, "error": f"HTTP {resp.status_code}: {resp.text[:160]}"}
+            data = resp.json()
+            usage = data.get("usage") or {}
+            record_usage(usage)
+            _SESSION["api_ok"] = True
+            _SESSION["api_error"] = ""
+            text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+            return {"ok": True, "title": "云端连接正常",
+                    "message": f"{api['model']} · {ms}ms · 回复「{text.strip()[:12]}」",
+                    "summary": f"prompt {usage.get('prompt_tokens', 0)} / completion {usage.get('completion_tokens', 0)}"}
+        except Exception as exc:  # noqa: BLE001
+            _SESSION["api_ok"] = False
+            _SESSION["api_error"] = str(exc)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if name == "test_ws":
+        try:
+            if not OB or not OB.alive:
+                return {"ok": False, "error": "协议端未连接（检查 SnowLuma 是否在跑、端口/令牌是否对）"}
+            info = OB.call("get_login_info", {}, timeout=8) or {}
+            nick = info.get("nickname") or info.get("user_id") or "未知"
+            return {"ok": True, "title": "协议端在线", "message": f"已登录：{nick}",
+                    "summary": f"源群 {len(_cfg.get('source_groups') or [])} 个 · 目标 {len(_cfg.get('targets') or [])} 个"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if name == "release_candidate":
+        ids = [int(x) for x in (payload.get("ids") or [])][:20]
+        if not ids:
+            return {"ok": False, "error": "没选中条目"}
+        ok, msgs, errs = 0, [], []
+        for cid in ids:
+            r = release_candidate(cid, dry=bool(_cfg.get("dry_run")))
+            if r.get("ok"):
+                ok += 1
+                msgs.append(r.get("message") or f"#{cid} 已放行")
+            else:
+                errs.append(f"#{cid}：{r.get('error')}")
+        if not ok:
+            return {"ok": False, "error": "；".join(errs) or "发送失败", "refresh": True}
+        return {"ok": True, "title": f"已放行 {ok} 条",
+                "message": "；".join(msgs + errs)[:300], "refresh": True}
+    if name == "quarantine_send":
+        # 隔离区/中转里的「发到目标群」。一条命令里按状态分流：
+        # 已在中转的走 forward_staged（拿群里那几条合并成一张卡，不重发）；
+        # 还隔离着的走 release_candidate（本地内容现发）。
+        # 以前前端先调 staged_forward、失败再调 release_candidate——只要选中的
+        # 有一条是 staged，前者就返回成功，隔离的那几条被静默漏掉。
+        ids = [int(x) for x in (payload.get("ids") or [])][:200]
+        if not ids:
+            return {"ok": False, "error": "没选中条目"}
+        qmarks = ",".join("?" * len(ids))
+        with db() as conn:
+            rows = conn.execute(f"SELECT id, status FROM candidate_pool WHERE id IN ({qmarks})",
+                                tuple(ids)).fetchall()
+        staged_ids = [int(r["id"]) for r in rows if r["status"] == "staged"]
+        other_ids = [int(r["id"]) for r in rows
+                     if r["status"] in ("quarantined", "pending", "rejected_low")]
+        ok_n, msgs, errs = 0, [], []
+        # 第 14 条：审核群 /直发 12 1,3 → 只发选中的目标（only 是 'kind:ID' 列表）；不传 = 全部
+        _only = payload.get("only")
+        only = ([str(x) for x in _only]
+                if isinstance(_only, (list, tuple, set)) and _only else None)
+        if staged_ids:
+            r = forward_staged(staged_ids, dry=bool(_cfg.get("dry_run")), only=only)
+            if r.get("ok"):
+                ok_n += len(staged_ids)
+                msgs.append(r.get("message") or f"{len(staged_ids)} 条已合并转发")
+            else:
+                errs.append(r.get("error") or "合并转发失败")
+        for cid in other_ids:
+            r = release_candidate(cid, dry=bool(_cfg.get("dry_run")), only=only)
+            if r.get("ok"):
+                ok_n += 1
+                msgs.append(r.get("message") or f"#{cid} 已发")
+            else:
+                errs.append(f"#{cid}：{r.get('error')}")
+        if not ok_n:
+            return {"ok": False, "error": "；".join(errs) or "没有可发的条目", "refresh": True}
+        return {"ok": True, "title": f"已发到目标群 {ok_n} 条",
+                "message": "；".join(msgs + errs)[:300], "refresh": True}
+
+    if name == "staged_forward":
+        # 把中转群里已有的那几条**原样合并成一张卡**发出去，不重发一遍。
+        ids = [int(x) for x in (payload.get("ids") or [])][:200]
+        if not ids:
+            return {"ok": False, "error": "没选中条目"}
+        r = forward_staged(ids, dry=bool(_cfg.get("dry_run")))
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error") or "合并转发失败", "refresh": True}
+        return {"ok": True, "title": r.get("title") or "已发到目标群",
+                "message": r.get("message") or "", "refresh": True}
+    if name == "staged_list_ids":
+        # 面板上「中转群还有 N 条」那个按钮：一次把全部待确认的都取出来
+        with db() as conn:
+            rows = conn.execute("SELECT id FROM candidate_pool WHERE status='staged' "
+                                "ORDER BY id ASC LIMIT 200").fetchall()
+        return {"ok": True, "ids": [int(x["id"]) for x in rows], "refresh": False}
+    if name == "backfill_now":
+        # 面板上的「补采历史」：不改配置就能立刻回头翻一遍源群。
+        # 走强制模式（忽略水位线），所以点一次就是「按当前时间窗全部重翻」——
+        # 重复内容由 seen_messages 的正文 hash 兜住，不会重复进候选池。
+        if not OB or not OB.alive:
+            return {"ok": False, "error": "协议端未连接，补采要先连上（看顶栏「连接」那行）"}
+        if not (_cfg.get("source_groups") or []):
+            return {"ok": False, "error": "源群还没填（连接与群号 → 源群）"}
+        threading.Thread(target=backfill_sources, kwargs={"force": True, "reason": "手动"},
+                         name="backfill", daemon=True).start()
+        hours = int((_cfg.get("backfill") or {}).get("hours", 12) or 12)
+        return {"ok": True, "title": "开始补采",
+                "message": f"正在回翻各源群最近 {hours} 小时的历史，进度和结果看日志（数据与日志 → 打开日志）"}
+    if name == "publish_now":
+        ok = publish_one(force=True, dry=bool(_cfg.get("dry_run")))
+        return {"ok": bool(ok), "title": "投放一次", "message": "已尝试投放，细节看日志"}
+    if name == "dry_run_now":
+        ok = publish_one(force=True, dry=True)
+        return {"ok": bool(ok), "title": "演习一次", "summary": "只打印不发送"}
+    if name == "open_data":
+        try:
+            os.startfile(os.path.dirname(_cfg["db_path"]))  # type: ignore[attr-defined]
+            return {"ok": True, "message": "已打开数据目录"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+    if name == "open_log":
+        try:
+            os.startfile(_cfg["log_file"])  # type: ignore[attr-defined]
+            return {"ok": True, "message": "已打开日志文件"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+    if name == "reset_stats":
+        return {"ok": True, "message": "统计不会重置（数据留着复盘更有用）"}
+    return {"ok": False, "error": f"未知动作：{name}"}
+
+
+def _open_browser(port: int) -> None:
+    import webbrowser
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(20):
+        try:
+            import socket
+            with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                break
+        except Exception:  # noqa: BLE001
+            time.sleep(0.25)
+    try:
+        webbrowser.open(url)
+        log(f"[panel] 已打开浏览器 {url}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[panel] 打开浏览器失败：{exc}，手动访问 {url}")
+
+
+def start_panel(args) -> None:
+    panel_cfg = _cfg.get("panel") or {}
+    if getattr(args, "no_panel", False) or not panel_cfg.get("enabled", True):
+        return
+    sc_panel.HOOKS.update({
+        "get_cfg": lambda: _cfg,
+        "apply_cfg": apply_config,
+        "stats": panel_stats,
+        "action": panel_action,
+        "heartbeat": panel_heartbeat,
+        "staged_count": staged_count,
+        "image": panel_image,
+        # 页面关掉 → 跟点「停止搬屎」走同一条收尾路径：断 WS、落库、关面板。
+        "shutdown": lambda reason: _request_stop(reason or "控制台页面已关闭"),
+    })
+    port = int(getattr(args, "port", 0) or panel_cfg.get("port", 8765))
+    real = sc_panel.start(port)
+    _SESSION["panel_port"] = real
+    log(f"[panel] 控制台就绪 → http://127.0.0.1:{real}  （只监听本机）")
+    if real != port:
+        log(f"[panel] 端口 {port} 被占用，已顺延到 {real}")
+    if panel_cfg.get("open_browser", True) and not getattr(args, "no_browser", False):
+        threading.Thread(target=_open_browser, args=(real,), daemon=True).start()
+
+
+def _idle_forever(reason: str) -> None:
+    """出问题时别让进程直接死掉：面板还开着，用户能自己改配置。
+
+    但不能睡死在 time.sleep(3600) 上——关掉控制台页面、或者点了停止，
+    这个循环也得能醒过来收尾，否则进程会以「看不见」的方式赖在后台。
+    """
+    log(f"[idle] {reason}（面板保持在线，改完配置保存即可，无需重启）")
+    try:
+        while not _STOP.wait(5):
+            pass
+    except KeyboardInterrupt:
+        _request_stop("Ctrl+C")
+    log("[idle] 收到停止指令，开始收尾")
+
+
+def _graceful_shutdown() -> None:
+    """优雅退出：断 WS → 落库 → 通知面板 → 关面板。
+
+    顺序有讲究：先断 WS，否则关了面板还在收消息；落库在关面板之前，
+    因为面板停止后进程就准备返回了。
+    """
+    log("[exit] 开始收尾…")
+
+    # 1) 断开协议端：不再收新消息，也不会再有新的 publish
+    try:
+        if OB is not None and getattr(OB, "alive", False):
+            OB.stop()
+            log("[exit] 协议端连接已断开")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[exit] 断 WS 时出错（忽略，继续收尾）: {exc}")
+
+    # 2) 把 SQLite 的 WAL 落盘，避免刚投的记录丢在 -wal 里
+    try:
+        with db() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        log("[exit] 数据已落库")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[exit] 落库检查失败（忽略）: {exc}")
+
+    # 2.5) 连发缓冲结清。
+    # 停之前已经收到、但还没攒够静默时间的消息，如果直接丢在内存里，
+    # 用户重启后就永远看不到那几条了——先放行让它们走完流程，来不及判的也已落库。
+    # 紧急停止跳过：用户要的是"现在立刻别干了"，不是再把缓冲里的内容判一遍。
+    if _EMERGENCY.is_set():
+        log("[exit] 紧急停止：跳过连发缓冲结清与面板停止动画")
+    else:
+        try:
+            left = AGG.flush_all("退出前结清")
+            if left:
+                log(f"[exit] 连发缓冲还有 {len(left)} 组，已放行处理")
+                for evt in left:
+                    try:
+                        process_source_event(evt)
+                    except Exception:  # noqa: BLE001
+                        pass
+        except Exception as exc:  # noqa: BLE001
+            log(f"[exit] 结清连发缓冲失败（忽略）: {exc}")
+
+    # 3) 通知前端进入「已停止」态。留 2.5 秒让浏览器把遮罩画出来再关服务，
+    #    否则用户只会看到「无法连接」，不知道是正常停止还是崩了。紧急停止不等动画。
+    if not _EMERGENCY.is_set():
+        try:
+            sc_bus.emit("stopping", {"reason": _STOP_REASON, "at": now_str(),
+                                     "panel_port": _SESSION.get("panel_port", 0)})
+            time.sleep(2.5)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 4) 关面板
+    try:
+        sc_panel.stop()
+        log("[exit] 面板已关闭")
+    except Exception:  # noqa: BLE001
+        pass
+
+    _SESSION["stopped_at"] = now_str()
+    log("[exit] 已完全停止。要重新开始：双击「启动搬屎.bat」")
+    # 控制台 /重启：收尾完成后再拉起新进程（协议端 SnowLuma 不动）。
+    if _RESTART.is_set():
+        try:
+            global _LOCK_FH
+            if _LOCK_FH is not None:
+                try:
+                    _LOCK_FH.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                _LOCK_FH = None
+            exe = sys.executable or ""
+            pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            if exe and os.path.exists(pyw):
+                exe = pyw
+            flags = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED | NEW_GROUP | NO_WINDOW
+            subprocess.Popen(
+                [exe, os.path.join(ROOT, "shicurator.py")], cwd=ROOT,
+                creationflags=flags, close_fds=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            log("[exit] 重启：已拉起新进程（原协议端连接由新进程自动重连）")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[exit] 重启拉起新进程失败：{exc}，请手动双击「启动搬屎.bat」")
+
+
+def main() -> None:
+    global _cfg, OB
+    parser = argparse.ArgumentParser(description="ShiCurator v3 —— 本地优先的搬屎副官")
+    parser.add_argument("--once", action="store_true", help="立刻投放一次后退出")
+    parser.add_argument("--dry-run", action="store_true", help="只看会投什么，不发")
+    parser.add_argument("--stats", action="store_true", help="打印统计后退出")
+    parser.add_argument("--force", action="store_true", help="忽略每日额度")
+    parser.add_argument("--panel", action="store_true", help="（默认已开）启动可视化面板")
+    parser.add_argument("--no-panel", action="store_true", help="不启动面板，回到黑窗口模式")
+    parser.add_argument("--panel-only", action="store_true", help="只开面板，不连协议端")
+    parser.add_argument("--backfill", action="store_true",
+                        help="启动时强制补采源群历史（忽略水位线，把时间窗内全部重翻一遍）")
+    parser.add_argument("--no-browser", action="store_true", help="启动面板但不自动开浏览器")
+    parser.add_argument("--port", type=int, default=0, help="面板端口（默认读配置）")
+    args = parser.parse_args()
+
+    _cfg = load_config()
+    _open_log(_cfg["log_file"])
+    init_db()
+    _pf = _read_pause_flag()
+    if _pf:
+        _PAUSED.set()
+        log(f"[stop] 上次急停还没恢复（{_pf[:80]}）→ 本次启动保持暂停；"
+            f"发 /恢复 继续，发 /重启 清掉急停状态再重启")
+
+    # 资源看门狗：爆内存/爆显存之前先卸模型。原来只有「自拉 llama-server」
+    # 那条路有看门狗，attach 到 Ollama / LM Studio 时没有——这条补的就是那个空档。
+    try:
+        sc_guard.start(lambda: _cfg, targets=[
+            ("视觉鉴图（SigLIP 子进程）", 10, sc_vision.release_all),
+            ("器官/人体检测", 20,
+             lambda: (sc_organ.release(), sc_person.release())),
+            ("本地 VLM（从搬屎卸载）", 30,
+             lambda: sc_local.detach("资源看门狗：可用内存/显存过低，已从搬屎卸载")),
+        ])
+        log("[guard] 资源看门狗已启动（可用内存/显存低于保留线时按序卸模型）")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[guard] 启动失败：{exc}")
+
+    # 视觉语言 API 池：启动时后台探一次（3 秒超时、并发跑）。
+    # 放线程里是刻意的——启动流程不该为了「看看哪几个 key 还有额度」多等 N 秒；
+    # 面板上会显示「探活中」，结果一到就刷新。
+    try:
+        if sc_vlmapi.opts(_cfg)["enabled"]:
+            sc_vlmapi.warm(_cfg)
+            log("[vlmapi] 后台探活已启动（3 秒超时）")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[vlmapi] 探活启动失败：{exc}")
+
+    if args.stats:
+        print_stats()
+        return
+    if args.dry_run:
+        _cfg["dry_run"] = True
+
+    if args.once and not args.no_panel:
+        args.no_panel = True
+
+    lock = None
+    if not args.panel_only:
+        global _LOCK_FH
+        lock = acquire_single_instance()
+        _LOCK_FH = lock
+        if lock is None and not (args.once or args.dry_run):
+            port = int(args.port or (_cfg.get("panel") or {}).get("port", 8765))
+            log(f"！已有一个 ShiCurator 在跑；本次只打开面板 http://127.0.0.1:{port}")
+            if not args.no_browser:
+                _open_browser(port)
+            return
+
+    start_panel(args)
+    threading.Thread(target=hot_reload_loop, daemon=True, name="hotreload").start()
+
+    if args.panel_only:
+        _idle_forever("仅面板模式（--panel-only），未连接协议端")
+        _graceful_shutdown()
+        return
+
+    if not _cfg["source_groups"]:
+        _idle_forever("source_groups 是空的，先在面板「连接与群号」里填源群")
+        _graceful_shutdown()
+        return
+    if not _cfg["target_group"]:
+        log("！target_group 没填，只能采集不能投放")
+    _api0 = sc_vlmapi.primary(_cfg)
+    if not _api0:
+        log("！API 池没启用或没填行，走纯本地模式（能跑，但文案朴素）")
+    else:
+        log(f"[cloud] 云端定稿用池子第一家：{_api0.get('name') or _api0['base']} · {_api0.get('model') or '模型名待探活补上'}")
+
+    OB = OneBot(_cfg["snowluma_ws"], _cfg["snowluma_token"], handle_event)
+    OB.start()
+
+    # 聚合器：先把上次没结清的缓冲捞回来，再起心跳线程
+    AGG.bind_store(_agg_save, _agg_load, _agg_clear)
+    restored = AGG.restore()
+    if restored:
+        log(f"[agg] 上次退出时还有 {restored} 组连发没结清，已恢复并优先处理")
+    threading.Thread(target=agg_loop, daemon=True, name="agg").start()
+
+    workers = max(1, int(_cfg.get("score_workers", 3)))
+    for i in range(workers):
+        threading.Thread(target=scorer_worker, args=(str(i + 1),), daemon=True).start()
+    log(f"[queue] 打分线程 {workers} 个")
+
+    if not (args.once or args.dry_run):
+        threading.Thread(target=index_refresher, daemon=True).start()
+
+    deadline = time.time() + 15
+    while time.time() < deadline and not OB.alive:
+        time.sleep(0.5)
+    if not OB.alive:
+        log("[ws] 15 秒内没连上，仍继续（后台会重连）")
+
+    # 启动补采：把「关机/断网那段时间群里发的」翻回来。
+    # 必须等协议端连上才拉得到历史，所以放在这个位置；放后台线程，别让 30 秒的
+    # 历史请求把启动流程卡住（面板这时已经在浏览器里打开了）。
+    if not (args.once or args.dry_run):
+        if _PAUSED.is_set():
+            log("[补采] 急停中：启动补采跳过；/恢复 后发 /重启 会把这段时间的翻回来")
+        else:
+            threading.Thread(target=backfill_sources,
+                             kwargs={"reason": "启动", "force": args.backfill},
+                             name="backfill", daemon=True).start()
+
+    if args.once or args.dry_run:
+        time.sleep(1)
+        refresh_target_index()
+        publish_one(force=args.force, dry=args.dry_run)
+        print_stats()
+        return
+
+    log("ShiCurator 已启动（面板里可以改所有参数；Ctrl+C 或面板「停止搬屎」退出）")
+    try:
+        scheduler_loop()
+    except KeyboardInterrupt:
+        _request_stop("Ctrl+C")
+    finally:
+        _graceful_shutdown()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except Exception:  # noqa: BLE001
+        # pythonw 没有控制台，异常必须落到文件里，否则就是「双击没反应」
+        import traceback
+        tb = traceback.format_exc()
+        try:
+            os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+            with open(os.path.join(ROOT, "logs", "boot_error.log"), "a", encoding="utf-8") as f:
+                f.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====\n{tb}\n")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if sys.stdout is not None:
+                print(tb)
+        except Exception:  # noqa: BLE001
+            pass

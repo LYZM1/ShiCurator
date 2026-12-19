@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>搬史控制台 · ShiCurator</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <!-- ============================ 顶栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">史</div>
+      <div>
+        <div class="brand-name">搬史控制台 <small id="ver">v3.0</small></div>
+        <div class="brand-sub">SHICURATOR · 本地优先 · 云端克制</div>
+      </div>
+    </div>
+    <div class="pills" id="pills">
+      <span class="pill" id="pill-ws"><i class="dot"></i>协议端</span>
+      <span class="pill" id="pill-api"><i class="dot"></i>云端</span>
+      <span class="pill" id="pill-local" title="Ollama / LM Studio 里的大模型（初分、看图、写理由）"><i class="dot"></i>本地VLM</span>
+      <span class="pill" id="pill-ocr"><i class="dot"></i>OCR</span>
+      <span class="pill phase" id="pill-phase"><i class="dot"></i>峰谷</span>
+    </div>
+    <div class="spacer"></div>
+    <div class="top-actions">
+      <button class="btn ghost sm" id="btn-help" title="装到跑、每个页签干什么、出问题怎么查 —— 左侧有目录和搜索，当工具书用">使用说明（项目百科）</button>
+      <button class="btn ghost sm" id="btn-disclaimer" title="查看使用须知与免责声明">免责声明</button>
+      <button class="btn ghost sm" id="btn-guide" title="重新打开新用户配置引导（填管理员/协议端/群号/云端 API）">配置引导</button>
+      <button class="btn ghost sm" id="btn-reload" title="丢弃未保存修改，从 config.yaml 重新读取">重新读取</button>
+      <button class="btn ghost sm" id="btn-export-cfg" title="导出配置 JSON（自动隐去 QQ 号、群号、令牌、API key）">导出配置</button>
+      <button class="btn ghost sm" id="btn-import-cfg" title="导入之前导出的配置 JSON（留空的隐私项保留本机值）">导入配置</button>
+      <input type="file" id="cfg-import-file" accept=".json,application/json" hidden>
+      <button class="btn primary" id="btn-save" disabled>
+        保存并热更新 <span class="kbd">Ctrl+S</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ============================ 主体 -->
+  <main class="layout">
+    <!-- 左：参数 -->
+    <aside class="config">
+      <div class="config-head">
+        <div class="config-title">
+          <h2>参数配置</h2>
+          <span id="field-count">— 项</span>
+        </div>
+        <div class="search" id="search-wrap">
+          <span class="icon">⌕</span>
+          <input id="search" type="text" placeholder="搜索参数，例如：峰时 / OCR / 阈值">
+          <span class="clr" id="search-clr">✕</span>
+        </div>
+        <div class="config-tools">
+          <button class="btn xs ghost" id="btn-fold-all" title="把所有分节收起来，只留目录">全部收起</button>
+          <button class="btn xs ghost" id="btn-unfold-all" title="展开所有分节（想逐段找参数时用）">全部展开</button>
+        </div>
+        <div class="navchips" id="navchips"></div>
+      </div>
+      <div class="config-body" id="sections">
+        <div class="empty-c">正在读取配置…</div>
+      </div>
+    </aside>
+
+    <div class="splitter" id="splitter" title="拖动调整参数栏宽度 · 双击恢复默认"></div>
+
+    <!-- 右：舞台 -->
+    <section class="stage">
+      <div class="banner hide" id="banner"></div>
+
+      <div class="kpis" id="kpis">
+        <div class="kpi gold">
+          <div class="k-label">今日投放</div>
+          <div class="k-value" id="k-pub">0<small>条</small></div>
+          <div class="k-sub" id="k-pub-sub">上限 — 条</div>
+          <div class="k-sub" id="k-pub-split" title="今日投放条数（按原始消息去重，一条消息多张图算 1 条）；投放细分：图片总张数 / 纯文字条数；云端分析：图片总张数 / 文字总字数；云端输出：总字数（本地统计，不消耗 token）"></div>
+        </div>
+        <div class="kpi teal">
+          <div class="k-label">平均分</div>
+          <div class="k-value" id="k-share">—<small>/10</small></div>
+          <div class="k-sub" id="k-share-sub">今日入库 0 条</div>
+        </div>
+        <div class="kpi blue">
+          <div class="k-label">待你处理</div>
+          <div class="k-value" id="k-cost">—<small>条</small></div>
+          <div class="k-sub" id="k-cost-sub">隔离 — · 中转待放行 —</div>
+        </div>
+        <div class="kpi purple">
+          <div class="k-label">省下的 token</div>
+          <div class="k-value" id="k-save">0<small>k</small></div>
+          <div class="k-sub" id="k-save-sub">本地 OCR / 本地视觉拦截</div>
+        </div>
+      </div>
+
+      <div class="dash">
+        <div class="card">
+          <h4>分数仪表盘 <span class="tag" id="gauge-tag">最近一条</span></h4>
+          <div class="gauge-wrap">
+            <div class="gauge">
+              <svg viewBox="0 0 168 100" width="168" height="100">
+                <defs>
+                  <linearGradient id="gg" x1="0" x2="1">
+                    <stop offset="0%" stop-color="#3ecfb2"/>
+                    <stop offset="55%" stop-color="#f0b429"/>
+                    <stop offset="100%" stop-color="#ff6b6b"/>
+                  </linearGradient>
+                </defs>
+                <path d="M14 88 A70 70 0 0 1 154 88" fill="none" stroke="#1a2230" stroke-width="10" stroke-linecap="round"/>
+                <path id="g-arc" d="M14 88 A70 70 0 0 1 154 88" fill="none" stroke="url(#gg)" stroke-width="10"
+                      stroke-linecap="round" stroke-dasharray="0 220" opacity="0"/>
+                <line id="g-needle" x1="84" y1="88" x2="84" y2="26" stroke="#e7edf6" stroke-width="2" stroke-linecap="round" opacity=".85"/>
+                <circle cx="84" cy="88" r="4" fill="#0d121a" stroke="#e7edf6" stroke-width="2"/>
+              </svg>
+              <div class="g-val" id="g-val">—</div>
+              <div class="g-cap" id="g-cap">等待第一条候选</div>
+            </div>
+            <div class="dims">
+              <div class="dim">
+                <div class="d-top"><span>分类</span><b id="d-cat">—</b></div>
+                <div class="bar"><i id="b-cat" style="width:0%"></i></div>
+              </div>
+              <div class="dim">
+                <div class="d-top"><span>该分类门槛</span><b id="d-floor">—</b></div>
+                <div class="bar info"><i id="b-floor" style="width:0%"></i></div>
+              </div>
+              <div class="dim">
+                <div class="d-top"><span>超线</span><b id="d-margin">—</b></div>
+                <div class="bar delight"><i id="b-margin" style="width:0%"></i></div>
+              </div>
+              <div class="dim-legend" id="d-legend">同一条内容只有一个分，门槛取「及格线」和「分类门槛」里更严的那个。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h4>今日分数分布 <span class="tag" id="hist-total">0 条</span></h4>
+          <div class="hist" id="hist"></div>
+          <div class="hist-x"><span>0</span><span>2</span><span>4</span><span>6</span><span>8</span><span>10</span></div>
+          <div class="catbars" id="catbars"></div>
+        </div>
+
+        <div class="card">
+          <h4>链路状态 <span class="live"><i></i>LIVE</span></h4>
+          <div class="status-list">
+            <div class="status-item"><span class="si-name">协议端</span><span class="si-val" id="s-ws">—</span><span class="badge-sm" id="s-ws-b">—</span></div>
+            <div class="status-item"><span class="si-name" title="Ollama / LM Studio 里的那个大模型，负责初分、看图和写理由">本地VLM</span><span class="si-val" id="s-lm">—</span><span class="badge-sm" id="s-lm-b">—</span></div>
+            <div class="status-item"><span class="si-name" title="SigLIP 图库 23 类 + 风格模型 + NSFW，纯本地判图，0 token">本地鉴图官</span><span class="si-val" id="s-vt">—</span><span class="badge-sm" id="s-vt-b">—</span></div>
+            <div class="status-item"><span class="si-name" title="云端文本终审的模型 = 「视觉语言 API 池」里第一个探活通畅的。改池子 5 秒内跟着变">云端文本</span><span class="si-val" id="s-cloud-txt">—</span><span class="badge-sm" id="s-cloud-txt-b">—</span></div>
+            <div class="status-item"><span class="si-name" title="看图兜底顺序：本地 VLM 在就用本地；本地不在线时落到 API 池里第一个通的。池子状态跟着「探活」按钮更新">看图兜底</span><span class="si-val" id="s-cloud-img">—</span><span class="badge-sm" id="s-cloud-img-b">—</span></div>
+            <div class="status-item"><span class="si-name">OCR</span><span class="si-val" id="s-ocr">—</span><span class="badge-sm" id="s-ocr-b">—</span></div>
+            <div class="status-item"><span class="si-name">队列</span><span class="si-val" id="s-q">—</span><span class="badge-sm" id="s-q-b">—</span></div>
+          </div>
+          <div class="kwcloud" id="kwcloud"></div>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab active" data-tab="log">实时日志 <span class="ct" id="log-count">0</span></button>
+        <button class="tab" data-tab="cands">候选队列 <span class="ct" id="cand-count">0</span></button>
+        <button class="tab" data-tab="quarantine">隔离区 <span class="ct" id="q-count">0</span></button>
+        <button class="tab" data-tab="models">本地模型</button>
+        <button class="tab" data-tab="lex" title="词库决定哪些内容被免费挡住；云端提示词决定剩下的怎么分类、打几分">词库与云端AI提示词</button>
+        <button class="tab" data-tab="token" title="真正决定花不花钱的那些参数，集中一页：门槛 / 时段 / 上云带图数 / 本地兜底 / 单价 / 每日上限">Token 消耗</button>
+        <button class="tab" data-tab="strategy" title="赛博人格：主策略单选 + 副策略多选，一键预配置参数；冲突自动拦截，套用前先看沙盘">赛博人格</button>
+        <div class="spacer"></div>
+        <span class="badge-sm" id="save-state">配置已同步</span>
+      </div>
+
+      <!-- 日志 -->
+      <div class="pane active" id="pane-log">
+        <div class="logbar">
+          <div class="seg" id="level-seg">
+            <button data-level="all" class="on">全部</button>
+            <button data-level="good">打分</button>
+            <button data-level="warn">拦截</button>
+            <button data-level="error">错误</button>
+          </div>
+          <input id="log-search" type="text" placeholder="在日志里搜…（群名 / 关键词 / 分数）">
+          <button class="btn sm ghost" id="btn-pause" title="暂停自动滚动">暂停</button>
+          <button class="btn sm ghost" id="btn-clear">清屏</button>
+          <span class="cnt" id="log-cnt">0 行</span>
+        </div>
+        <div class="log" id="log">
+          <div class="empty">还没有日志。引擎跑起来后，这里会像黑窗口一样刷屏 —— 但好看得多。</div>
+        </div>
+      </div>
+
+      <!-- 候选 -->
+      <div class="pane" id="pane-cands">
+        <div class="qbar">
+          <div class="qinfo">
+            <b>候选队列</b>
+            <span id="cbar-desc">最近 15 条</span>
+          </div>
+          <div class="spacer"></div>
+          <span class="cnt" id="csel-count">未选</span>
+          <button class="btn sm ghost" id="c-selectall">全选</button>
+          <button class="btn sm danger" id="c-destroy"
+                  title="直接删掉选中的候选（连带本地图片），今天已投放的会保留给日报">删除选中</button>
+          <button class="btn sm ghost" id="c-clean"
+                  title="立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片">清理过期</button>
+          <button class="btn sm ghost" id="c-regate"
+                  title="按当前门槛把低分记录重新判一遍：够线的捞回待投。改了及格线或分类门槛后点它">按现门槛重判</button>
+          <button class="btn sm ghost" id="c-backfill"
+                  title="回头翻一遍源群历史，把程序没在线时群里发的内容补进来（关机、断网、重启那段的漏网）。重复内容会自动跳过，不会重复进候选">补采历史</button>
+        </div>
+        <div class="cands" id="cands"><div class="empty-c">候选池还是空的。</div></div>
+      </div>
+
+      <!-- 隔离区 -->
+      <div class="pane" id="pane-quarantine">
+        <div class="qbar">
+          <div class="qinfo">
+            <b>敏感内容隔离区</b>
+            <span id="q-desc">命中敏感分类的内容不会发到任何目标群 / 中转群；配了审核群时只推一份到审核群给人看。</span>
+          </div>
+          <div class="spacer"></div>
+          <button class="btn sm ghost" id="q-refresh">刷新</button>
+          <button class="btn sm ghost" id="q-selectall">全选</button>
+          <label class="qremember" title="放行时顺便按文字指纹记住：同一条再来就不再隔离。行为性硬规则（渠道/未成年/教程）不受影响">
+            <input type="checkbox" id="q-remember"> 记住
+          </label>
+          <button class="btn sm danger" id="q-destroy">销毁选中</button>
+          <button class="btn sm" id="q-stage" title="把选中的条目发进中转群（逐条气泡，和正常投放同一种格式）。判定上被隔离、但你看过觉得能发的，用这里。发完再点「发到目标群」就能合并成一张卡">发到中转群</button>
+          <button class="btn sm" id="q-send" title="把选中的「仅中转」条目按批次合并成卡片发到目标群；用的是中转群已有的消息，不会重复发送。没有中转记录的老数据会用本地内容拼一张卡（多条合成同一张）">发到目标群</button>
+          <button class="btn sm ghost" id="q-send-all" title="中转群里所有待确认的条目，按批次各合成一张卡发出去">全部合并转发</button>
+          <button class="btn sm primary" id="q-release">放行选中</button>
+        </div>
+        <div class="callout warn" id="q-tip" style="margin:0 12px 8px">
+          「发到中转群」只进你的中转群，你确认后再「发到目标群」；「放行选中」是把条目打回待投队列按正常规则走。
+          销毁会同时删除本地图片。
+        </div>
+        <div class="qlist" id="q-list"><div class="empty-c">隔离区是空的。这是好事。</div></div>
+      </div>
+
+      <!-- 模型 -->
+      <div class="pane" id="pane-models">
+        <div class="models" id="models">
+          <div class="callout">正在探测本地模型…</div>
+        </div>
+      </div>
+
+      <!-- 词库 -->
+      <div class="pane" id="pane-lex">
+        <div class="models" id="lex">
+          <div class="callout">正在读词库…</div>
+        </div>
+      </div>
+
+      <!-- Token 消耗 -->
+      <div class="pane" id="pane-token">
+        <div class="models" id="token-page">
+          <div class="callout">正在读参数…</div>
+        </div>
+      </div>
+
+      <!-- 赛博人格（个性化配置策略） -->
+      <div class="pane" id="pane-strategy">
+        <div class="models strat-page" id="strategy-page">
+          <div class="callout">正在读策略…</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="savebar" id="savebar">
+    <button class="btn danger sm" id="btn-stop" title="停止接新内容、停止投放；正在发的那条会发完">■ 停止搬屎</button>
+    <div class="txt">
+      <b id="dirty-count">配置已同步</b>
+      <small id="dirty-hint">保存后立即生效，无需重启（标注「需重启」的除外）</small>
+    </div>
+    <button class="btn sm ghost" id="btn-discard">丢弃</button>
+    <button class="btn sm primary" id="btn-save-2">保存</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<!-- ============================ 已停止遮罩 -->
+<div class="stopped-mask" id="stopped-mask" hidden>
+  <div class="stopped-box">
+    <div class="stopped-icon">■</div>
+    <h2>已停止搬屎</h2>
+    <p id="stopped-reason">程序已优雅退出：不再接收新消息，也不会再投放。</p>
+    <ul class="stopped-list">
+      <li>正在发送的那一条已经发完，状态已落库</li>
+      <li>协议端连接已断开</li>
+      <li>参数和记录都保留在本地，下次启动照常读</li>
+    </ul>
+    <div class="stopped-actions">
+      <button class="btn primary" id="btn-stopped-close">知道了，关掉这页</button>
+    </div>
+    <p class="stopped-tip">想重新开始：双击文件夹里的「启动搬屎.bat」</p>
+  </div>
+</div>
+
+<!-- ============================ Token 消耗提醒（只有云端可用时） -->
+<div class="modal" id="tk-modal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="tk-modal-title">现在只有云端在干活</h3>
+      <span class="x" id="tk-modal-x">✕</span>
+    </div>
+    <div class="modal-body" id="tk-modal-body"></div>
+    <div class="modal-foot">
+      <span class="scrollhint">每次启动只提醒一次，之后可在「Token 消耗」页复核</span>
+      <button class="btn ghost" id="tk-modal-later">先这样跑</button>
+      <button class="btn primary" id="tk-modal-go">去调 Token 参数</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============================ 免责声明 -->
+<div class="modal" id="modal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="modal-head-title">使用须知与免责声明</h3>
+      <span class="x" id="modal-x">✕</span>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-foot">
+      <label class="agree" id="agree-row"><input type="checkbox" id="agree"> 我已阅读并理解以上全部条款</label>
+      <span class="scrollhint" id="scrollhint">请先滚动到底部</span>
+      <button class="btn primary" id="btn-agree" disabled>开始使用</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

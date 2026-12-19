@@ -1,0 +1,5783 @@
+/* ==========================================================================
+   ShiCurator 控制台 · 前端逻辑
+   零依赖：原生 DOM + fetch + SSE。所有参数都由服务端 schema 驱动渲染。
+   ========================================================================== */
+"use strict";
+
+const S = {
+  schema: null,
+  tokenGroups: [],
+  cfg: {},
+  cats: {},
+  catOrder: [],
+  catMeta: {},
+  status: {},
+  metrics: {},
+  stats: {},
+  dirty: {},
+  catDirty: {},
+  latest: null,
+  cands: [],
+  logs: [],
+  logPaused: false,
+  level: "all",
+  q: "",
+  tab: "log",
+  disclaimer: "",
+  needAgree: false,
+  lastSave: 0,
+  spark: [],
+  savedCfg: {},
+  savedCats: {},
+  strat: null,          // 赛博人格策略目录（/api/bootstrap 的 strategies）
+  stratPick: null,      // 当前勾选：{main, subs:[]}（未必已套用）
+  stratState: null,     // 持久化状态：{pick, applied, ack}
+  stratDev: [],         // 套用后被手动改掉的项
+  stratConf: {},        // 其中真正与策略冲突的字段：path -> {why,...}
+};
+
+/* ------------------------------------------------------------------ 工具 */
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, html) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (html !== undefined) n.innerHTML = html;
+  return n;
+};
+// 提示词编辑框一律按内容撑高：这几个框里放的是完整段落，固定高度会把它裁成
+// 「只看得到一半」——用户当场就问「怎么没显示全」。撑不到视口高度的一半以上，
+// 太长的才交给滚动，免得把整页顶到几米长。
+function autoGrow(ta, cap) {
+  if (!ta) return;
+  const limit = cap || Math.round(window.innerHeight * 0.62);
+  const prev = ta.style.height;
+  ta.style.height = "auto";
+  const need = ta.scrollHeight + 2;
+  // 页签没激活时元素是隐藏的，scrollHeight 是 0——照这个值写高度会把框压成 2px，
+  // 等切到这一页就只剩一条缝。放着不动，切页签重渲染时会重新撑。
+  if (need < 24) { ta.style.height = prev; return; }
+  ta.style.height = Math.min(need, limit) + "px";
+  ta.style.overflowY = need > limit ? "auto" : "hidden";
+}
+
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const num = (v, d = 1) => (v === null || v === undefined || isNaN(Number(v)) ? "—" : Number(v).toFixed(d));
+const fmtInt = (v) => Number(v || 0).toLocaleString("zh-CN");
+
+function toast(msg, kind = "", detail = "", ms = 3600) {
+  const t = el("div", "toast " + kind, esc(msg) + (detail ? `<small>${esc(detail)}</small>` : ""));
+  $("toast").appendChild(t);
+  setTimeout(() => {
+    t.style.transition = "opacity .25s, transform .25s";
+    t.style.opacity = "0";
+    t.style.transform = "translateX(10px)";
+    setTimeout(() => t.remove(), 260);
+  }, ms);
+}
+
+async function api(path, opt) {
+  const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opt || {}));
+  const txt = await r.text();
+  let data = {};
+  try { data = JSON.parse(txt); } catch (e) { data = { error: txt.slice(0, 200) }; }
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+/* ------------------------------------------------------------------ 启动 */
+const NO_LIVE = new URLSearchParams(location.search).get("nolive") === "1";
+
+async function boot() {
+  try {
+    const b = await api("/api/bootstrap");
+    S.schema = b.schema;
+    S.tokenGroups = b.token_groups || [];
+    S.strat = b.strategies || null;
+    stratBoot();
+    S.cfg = b.config || {};
+    S.cfgHash = b.cfg_hash || "";
+    S.cats = b.categories || {};
+    S.savedCfg = JSON.parse(JSON.stringify(S.cfg));
+    S.savedCats = JSON.parse(JSON.stringify(S.cats));
+    S.catOrder = b.schema.category_order || [];
+    S.catMeta = b.schema.category_meta || {};
+    S.status = b.status || {};
+    S.metrics = b.metrics || {};
+    S.disclaimer = b.disclaimer || "";
+    S.needAgree = !(b.legal && b.legal.accepted && b.legal.disclaimer_version >= b.disclaimer_version);
+    $("ver").textContent = "v" + (b.status.version || "3.0");
+    renderPills();
+    initSplitter();
+    renderSections();
+    renderCats();
+    refreshStrategyConflicts();
+    $("field-count").textContent = `${countFields()} 项参数`;
+    await refreshStats();
+    renderBanner();
+    if (!NO_LIVE) connect();
+    // 保活计时器：动一下就重置，闲置超时由 _armIdle 自己断 SSE
+    ["mousemove", "keydown", "click", "wheel", "touchstart"].forEach((ev) =>
+      window.addEventListener(ev, _wake, { passive: true }));
+    _armIdle();
+    // ?tab=models 这种直链：方便截图、也方便把某个页签单独发给别人看
+    const wantTab = new URLSearchParams(location.search).get("tab");
+    // ?open=ad,explicit 直接展开某几张表 / 某几条必拦规则：截图和「把这个词表发给别人看」用。
+    const _open = new URLSearchParams(location.search).get("open");
+    if (_open) {
+      _open.split(",").map((x) => x.trim()).filter(Boolean).forEach((k) => {
+        LEX.hardOpen.add(k);
+        LEX.open.add(k);
+      });
+    }
+    if (wantTab && wantTab !== "log") switchTabTo(wantTab);
+    else openModelsTab(false);   // 预热一下模型库，切页时不用再等
+    if (S.needAgree) showDisclaimer(true);
+    else {
+      maybeWarnCloudOnly();
+      // 第 5 条：免责声明确认过之后 → 还没做过配置引导就弹 4 步向导；
+      // 做过了才退回老的「缺项小提醒」。?onboard=1 / ?guide=1 是预览用。
+      const _ob = new URLSearchParams(location.search).get("onboard") === "1";
+      const _gd = new URLSearchParams(location.search).get("guide") === "1";
+      setTimeout(async () => {
+        await loadOnboard();
+        if (_gd || (S.onboard && !S.onboard.done)) showGuide();
+        else maybeOnboard(_ob);
+      }, 900);
+    }
+    // 5 秒一次：以前 12 秒，引擎那边自己把条目挪走（隔离、过期、投放）时，
+    // 面板要等十来秒才变，「候选队列清空了这里还是 3 条」就是这么来的。
+    setInterval(refreshStats, 5000);
+    setInterval(tickPhase, 1000);
+    startHeartbeat();
+  } catch (e) {
+    $("sections").innerHTML = `<div class="empty-c">读取配置失败：${esc(e.message)}<br><br>请确认引擎已启动（面板与引擎同进程）。</div>`;
+    toast("面板加载失败", "err", e.message, 8000);
+  }
+}
+
+function countFields() {
+  // 只数左栏看得见的；hidden 的（词库那 29 项）在右边「词库与云端AI提示词」页编辑
+  return (S.schema?.sections || []).filter((s) => !s.hidden)
+    .reduce((n, s) => n + s.fields.length, 0);
+}
+
+/* ------------------------------------------------------------------ 页面存活心跳
+   目标：**关掉页面 = 收工**，但「切去干别的、页面还开着」绝不能被当成关闭。
+
+   以前的坑：只按「45 秒没收到心跳」判死。后台标签页的 setInterval 会被浏览器
+   节流到每分钟一次，人去看个视频/写个文档，回来发现搬史已经自己停了。
+
+   现在改成三层：
+   ① 每个标签页有自己的 id，每 10 秒报一次到，带上「前台/后台」。
+      前台 3 分钟没动静才认为这个标签页没了；后台给足 6 小时（浏览器节流 + 电脑休眠）。
+   ② 真正关页面时 pagehide 会触发，用 sendBeacon 发一个 bye，服务端立刻摘掉这个
+      标签页；只剩 0 个标签页才退出。刷新也算 pagehide，但新页面 10 秒内就报到，
+      服务端有 5 秒缓冲，所以刷新不会误杀。
+   ③ sendBeacon 优先：页面正在卸载时 fetch 会被浏览器掐掉，beacon 专为此设计。 */
+const HEARTBEAT = {
+  timer: 0,
+  interval: 10000,
+  on: true,
+  id: "t" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
+};
+
+function heartbeatBody(extra) {
+  return new Blob([JSON.stringify(Object.assign({
+    id: HEARTBEAT.id,
+    hidden: document.visibilityState === "hidden",
+  }, extra || {}))], { type: "application/json" });
+}
+
+function heartbeatOnce(extra) {
+  if (!HEARTBEAT.on) return;
+  try {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon("/api/heartbeat", heartbeatBody(extra));
+      return;
+    }
+    fetch("/api/heartbeat", {
+      method: "POST",
+      keepalive: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({
+        id: HEARTBEAT.id,
+        hidden: document.visibilityState === "hidden",
+      }, extra || {})),
+    }).catch(() => {});
+  } catch (e) {
+    /* 心跳发不出去不该影响页面：顶多服务端晚点才收工 */
+  }
+}
+
+function startHeartbeat() {
+  stopHeartbeat();
+  heartbeatOnce();
+  HEARTBEAT.timer = setInterval(() => heartbeatOnce(), HEARTBEAT.interval);
+}
+
+function stopHeartbeat() {
+  if (HEARTBEAT.timer) clearInterval(HEARTBEAT.timer);
+  HEARTBEAT.timer = 0;
+}
+
+/* ------------------------------------------------------------------ 顶栏状态 */
+function renderPills() {
+  const st = S.status || {};
+  const eng = st.engine || {};
+  const wsOk = !!eng.ws;
+  const apiOk = !!eng.api_key;
+  const lm = st.local_model || {};
+  const ocr = st.ocr || {};
+  const ph = st.phase || {};
+
+  const panelOnly = (eng.mode || "") === "panel-only";
+  setPill("pill-ws", wsOk ? "ok" : (panelOnly ? "" : "bad"),
+    wsOk ? `协议端 ${eng.ws_name || "已连接"}`
+      : (panelOnly ? "仅面板模式（没连协议端）" : "协议端未连接"));
+  const cloud = st.cloud || {};
+  setPill("pill-api", apiOk ? "ok" : "warn",
+    apiOk ? `云端 ${shortModel(cloud.text_model) || "已配置"}` : "云端 未配置（纯本地）");
+  // 服务在、但试跑没答上来 ≠ 离线：那是「模型正忙/刚被挤出显存」，
+  // 下一条还会继续试本地。当成离线会让用户以为本地彻底不干活了。
+  const lmBusy = lm.ok && lm.warm === false;
+  const lmOff = String(lm.error || "").includes("卸载");
+  setPill("pill-local", !lm.ok ? "warn" : (lmBusy ? "warn" : "ok"),
+    !lm.ok ? (lmOff ? "本地VLM已卸载" : "本地VLM离线")
+      : `本地VLM ${shortModel(lm.text_model || lm.model)}${lmBusy ? "（未答话）" : ""}`);
+  if ($("pill-local")) {
+    $("pill-local").title = lm.ok
+      ? `本地视觉语言模型（Ollama/LM Studio）：${lm.note || (lmBusy ? "服务在线，试跑没答上来（模型可能正忙）" : "服务在线")}。`
+        + "它负责初分、看图兜底；和「本地图片分类」不是一回事"
+      : `本地视觉语言模型没连上：${lm.error || "没启动"}。图片分类（图片分类模型/NSFW）可能照常在跑`;
+  }
+  setPill("pill-ocr", (ocr.usable || []).length ? "ok" : "bad",
+    (ocr.usable || []).length ? `OCR ${ocr.loaded || ocr.usable[0]}` : "OCR 未安装");
+
+  const pill = $("pill-phase");
+  pill.className = "pill phase" + (ph.phase === "offpeak" ? " valley" : "");
+  pill.innerHTML = `<i class="dot"></i>${esc(ph.label || "峰谷")}`;
+  pill.title = ph.enabled ? `谷时 ${ph.start}–${ph.end}，${ph.next_change} 切换` : "峰谷调度已关闭";
+
+  // 链路卡
+  $("s-ws").textContent = wsOk ? `${eng.ws_name || "OK"} · ${eng.groups ?? 0} 个源群` : "未连接（后台重连中）";
+  $("s-ws-b").className = "badge-sm " + (wsOk ? "ok" : "bad");
+  $("s-ws-b").textContent = wsOk ? "在线" : "离线";
+
+  const lmName = lm.ok ? (lm.text_model || lm.model || "") : (lm.error || "未运行");
+  $("s-lm").textContent = lm.ok ? `${shortModel(lmName)} · ${lm.latency_ms || 0}ms` : lmName;
+  $("s-lm-b").className = "badge-sm " + (lm.ok ? "ok" : "warn");
+  $("s-lm-b").textContent = lm.ok ? "可用" : "降级";
+
+  // 本地图片分类：SigLIP 图片分类模型 + 风格 + 器官检测。它和对话模型是两套东西，
+  // 常年「VLM 离线、图片分类在跑」，所以必须分开显示。
+  const vt = st.vision || {};
+  const vtOrgan = !!(vt.organ && vt.organ.enabled);
+  const vtOn = !!vt.enabled && (vt.style || vt.gallery || vtOrgan);
+  const vtParts = [
+    vt.style ? "风格" : "", vt.gallery ? "图片分类模型23类" : "", vtOrgan ? "器官检测" : "",
+  ].filter(Boolean);
+  if ($("s-vt")) {
+    $("s-vt").textContent = vtOn
+      ? (vtParts.join("+") || "已配置") + (vt.worker && vt.worker.rss_mb ? ` · ${Math.round(vt.worker.rss_mb)}MB` : "")
+      : (vt.enabled ? "模型没配全" : "已关闭");
+  }
+  if ($("s-vt-b")) {
+    $("s-vt-b").className = "badge-sm " + (vtOn ? "ok" : "warn");
+    $("s-vt-b").textContent = vtOn ? (vt.worker && vt.worker.pid ? "在跑" : "待命") : "降级";
+  }
+
+  const ocrName = (ocr.usable || []).length ? (ocr.loaded || ocr.usable[0]) : (ocr.error || "未安装");
+  $("s-ocr").textContent = ocrName;
+  $("s-ocr-b").className = "badge-sm " + ((ocr.usable || []).length ? "ok" : "bad");
+  $("s-ocr-b").textContent = (ocr.usable || []).length ? "可用" : "缺失";
+
+  // 云端模型：文本终审（DeepSeek）+ 看图兜底链。st.cloud 每 5 秒随 /api/stats 来，
+  // 池子改了（增删行 / 换模型）下一次刷新就跟着变，不用重启。
+  const prim = cloud.primary || {};
+  const txtOk = !!cloud.text_key;
+  if ($("s-cloud-txt")) {
+    $("s-cloud-txt").textContent =
+      (shortModel(cloud.text_model) || "—") + (txtOk ? "" : " · key未配");
+    const b = $("s-cloud-txt-b");
+    if (b) {
+      b.className = "badge-sm " + (txtOk ? "ok" : "warn");
+      b.textContent = txtOk ? "已配置" : "纯本地";
+    }
+  }
+  if ($("s-cloud-img")) {
+    const items = cloud.items || [];
+    const alive = items.filter(it => it.ok === true);
+    const dead = items.filter(it => it.ok === false);
+    let imgTxt, imgKind;
+    if (cloud.local_ok) {
+      imgTxt = `本地VLM` + (items.length ? ` + 池${items.length}条备用` : "");
+      imgKind = "ok";
+    } else if (cloud.pool_enabled && prim.model) {
+      // 只报「当前这家」，和上面「云端文本」同一个来源——
+      // 以前这里读的是 items 里第一个通的，和文本那行不是同一个来源，
+      // 池子一换顺序就显示成两个不同模型。
+      imgTxt = `${prim.name || "池"} · ${shortModel(prim.model) || "自动挑"}`;
+      imgKind = "ok";
+    } else if (cloud.pool_enabled && items.length) {
+      imgTxt = `池${items.length}条 · 未探活`;
+      imgKind = "warn";
+    } else {
+      imgTxt = cloud.pool_enabled ? "池是空的" : "仅本地VLM";
+      imgKind = "warn";
+    }
+    $("s-cloud-img").textContent = imgTxt;
+    const b2 = $("s-cloud-img-b");
+    if (b2) {
+      b2.className = "badge-sm " + imgKind;
+      b2.textContent = imgKind === "ok" ? "可用" : "降级";
+    }
+  }
+
+  const q = eng.queue ?? 0;
+  $("s-q").textContent = `${q} 条待打分 · 挂起 ${eng.deferred ?? 0} 条`;
+  $("s-q-b").className = "badge-sm " + (q > 30 ? "warn" : "ok");
+  $("s-q-b").textContent = q > 30 ? "积压" : "通畅";
+}
+
+function shortModel(name) {
+  if (!name) return "—";
+  return String(name).replace(/\.gguf$/i, "").replace(/-Q\d.*$/i, "").slice(0, 26);
+}
+
+function setPill(id, kind, text) {
+  const p = $(id);
+  if (!p) return;
+  p.className = "pill " + kind;
+  p.innerHTML = `<i class="dot"></i>${esc(text)}`;
+}
+
+function tickPhase() {
+  const ph = S.status?.phase;
+  if (!ph || !ph.enabled) return;
+  const left = Math.max(0, (ph.next_change_in || 0) - 1);
+  ph.next_change_in = left;
+  if (left <= 0) { refreshStats(); return; }
+  const h = Math.floor(left / 3600), m = Math.floor((left % 3600) / 60), s = left % 60;
+  const txt = h > 0 ? `${h}h${String(m).padStart(2, "0")}m` : `${m}:${String(s).padStart(2, "0")}`;
+  const pill = $("pill-phase");
+  if (pill) pill.innerHTML = `<i class="dot"></i>${esc(ph.label)} <b>${txt}</b>`;
+}
+
+/* ------------------------------------------------------------------ 左栏宽度 */
+// 424 太窄：参数名 + 输入框 + 说明挤一行，说明常折三行。默认 480，可拖 380–620。
+function initSplitter() {
+  const sp = $("splitter");
+  const root = document.documentElement;
+  if (!sp) return;
+  const MIN = 380, MAX = 620, MIN_STAGE = 520;
+  // want 是「用户想要的宽度」，clamp 只在渲染时做。
+  // 小窗口里被压到 380 时不能把这个值存下来，否则窗口放大后还是窄的。
+  let want = parseInt(localStorage.getItem("sc.leftW") || "0", 10) || 480;
+
+  const clampW = (px) => {
+    const room = window.innerWidth - MIN_STAGE - 24 - 12;
+    return Math.max(MIN, Math.min(Math.min(MAX, room), Math.round(px)));
+  };
+  const apply = () => root.style.setProperty("--left-w", clampW(want) + "px");
+  const cur = () => parseInt(getComputedStyle(root).getPropertyValue("--left-w"), 10) || 480;
+
+  apply();
+
+  let dragging = false, startX = 0, startW = 0;
+  sp.addEventListener("mousedown", (e) => {
+    dragging = true; startX = e.clientX; startW = cur();
+    sp.classList.add("on");
+    document.body.classList.add("resizing");
+    e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    want = startW + e.clientX - startX;
+    apply();
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    want = clampW(want);
+    localStorage.setItem("sc.leftW", String(want));
+    sp.classList.remove("on");
+    document.body.classList.remove("resizing");
+  });
+  // 双击复位：拖歪了不用清缓存
+  sp.addEventListener("dblclick", () => {
+    want = 480;
+    localStorage.removeItem("sc.leftW");
+    apply();
+  });
+  window.addEventListener("resize", apply);
+}
+
+/* ------------------------------------------------------------------ 参数渲染 */
+// 折叠状态存在本地：各人习惯不同，换机器不该同步
+const CLOSED_KEY = "sc.closedSections";
+// 默认全部收起：一屏 19 段、150+ 项糊在脸上没人看得下去，先给目录，点哪段开哪段。
+// （旧版是「默认展开 6 段」，改用目录式之后那条规则已废，别再照老清单去改。）
+
+function closedSet() {
+  const raw = localStorage.getItem(CLOSED_KEY);
+  if (raw === null) {
+    // 首次打开：schema 里每一段 + 分类表都收起
+    const ids = (S.schema?.sections || []).filter((s) => !s.hidden).map((s) => s.id);
+    return new Set([...ids, "categories"]);
+  }
+  try {
+    return new Set(JSON.parse(raw) || []);
+  } catch (e) {
+    return new Set();
+  }
+}
+
+function persistClosed(id, isClosed) {
+  const s = closedSet();
+  if (isClosed) s.add(id); else s.delete(id);
+  localStorage.setItem(CLOSED_KEY, JSON.stringify([...s]));
+}
+
+/* 一键收起 / 展开：19 段逐个点太累。只改折叠状态，不动任何参数值。 */
+function foldAllSections(closed) {
+  const ids = [];
+  document.querySelectorAll("#sections .section").forEach((sec) => {
+    const id = sec.dataset.sec;
+    if (!id) return;
+    ids.push(id);
+    sec.classList.toggle("closed", closed);
+    const head = sec.querySelector(".section-head");
+    if (head) head.title = closed ? "单击展开" : "单击收起";
+  });
+  // 空数组 = 全部展开：closedSet() 见数组为空就是「没有收起的」
+  localStorage.setItem(CLOSED_KEY, JSON.stringify(closed ? ids : []));
+  toast(closed ? "已全部收起" : "已全部展开", "ok",
+        closed ? "只留分节标题，点哪段开哪段" : "19 段都摊开了，滚动会变长", 2600);
+}
+
+function renderSections() {
+  const host = $("sections");
+  host.innerHTML = "";
+  const chips = $("navchips");
+  chips.innerHTML = "";
+  const closed = closedSet();
+  // hidden 的分节不在左栏出现（词库/提示词挪到右边独立页了）
+  const sections = (S.schema.sections || []).filter((s) => !s.hidden);
+
+  sections.forEach((sec, i) => {
+    const wrap = el("div", "section");
+    wrap.dataset.sec = sec.id;
+    if (closed.has(sec.id)) wrap.classList.add("closed");
+    const head = el("div", "section-head");
+    head.innerHTML = `<span class="caret">▾</span><h3>${esc(sec.title)}</h3><span class="badge">${sec.fields.length}</span>`;
+    // 收起状态下整行给一句提示：不然新用户以为这几行是死的
+    const syncTip = () => {
+      head.title = wrap.classList.contains("closed") ? "单击展开" : "单击收起";
+    };
+    syncTip();
+    head.onclick = () => {
+      wrap.classList.toggle("closed");
+      persistClosed(sec.id, wrap.classList.contains("closed"));
+      syncTip();
+    };
+    wrap.appendChild(head);
+    if (sec.desc) wrap.appendChild(el("div", "section-desc", esc(sec.desc).replace(/\n/g, "<br>")));
+    const fields = el("div", "fields");
+    // 合并后的段里还有小组（比如「日常截图」分界面/影视）：插一行小标题，
+    // 用户才知道哪几个参数是一伙的，改的时候不用来回找。
+    // 一组里如果全是「卡片在管、左栏不露脸」的隐藏字段，就别留一个空的小组标题：
+    // 「必拦规则」那 4 项都是隐藏项，标题下面空白一片，看着像页面坏了。
+    const visGroup = new Set(
+      sec.fields.filter((f) => !f.hidden && f.group).map((f) => f.group));
+    let curGroup = null;
+    sec.fields.forEach((f) => {
+      if (f.group && f.group !== curGroup && visGroup.has(f.group)) {
+        fields.appendChild(el("div", "group-title", esc(f.group)));
+      }
+      curGroup = f.group || null;
+      fields.appendChild(renderField(f));
+    });
+    wrap.appendChild(fields);
+    host.appendChild(wrap);
+    // 云端模型这一段：把「探活」按钮和上一轮结果直接放在填 key 的下面。
+    // 说明文案里写着「先用探活按钮」，但按钮原来只在「本地模型」页，
+    // 用户 2026-12-13 17:58 就是在这段里找不到（截图问「哪里有探活按钮」）。
+    if (sec.id === "model") wrap.appendChild(cloudProbeCard());
+    if (sec.id === "rhythm") syncBatchDim(wrap);
+
+    // 顶栏目录用短标题：括号里那句是解释，放进 chip 只会把整行撑爆
+    const chip = el("button", "chip", esc(String(sec.title).split("（")[0]));
+    chip.onclick = () => {
+      document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      wrap.classList.remove("closed");
+      persistClosed(wrap.dataset.sec, false);
+      syncTip();
+      wrap.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+    chips.appendChild(chip);
+  });
+
+  // 云端模型的探活卡：填完 key / 地址 / 模型名，点一下就知道哪行通。
+  // 结果只读缓存（后端 probe_snapshot），不会因为面板每 5 秒刷新就把额度打光。
+  function cloudProbeCard() {
+    const box = el("div", "callout");
+    box.id = "cloud-probe";
+    paintCloudProbe(box);
+    return box;
+  }
+
+  // 分类表（不是普通字段，单独渲染）
+  const wrap = el("div", "section");
+  wrap.dataset.sec = "categories";
+  if (closed.has("categories")) wrap.classList.add("closed");
+  const head = el("div", "section-head");
+  head.innerHTML = `<span class="caret">▾</span><h3>分类规则</h3><span class="badge">${Object.keys(S.cats).length}</span>`;
+  const syncCatTip = () => {
+    head.title = wrap.classList.contains("closed") ? "单击展开" : "单击收起";
+  };
+  syncCatTip();
+  head.onclick = () => {
+    wrap.classList.toggle("closed");
+    persistClosed("categories", wrap.classList.contains("closed"));
+    syncCatTip();
+  };
+  wrap.appendChild(head);
+  wrap.appendChild(el("div", "section-desc",
+    "一条内容只有一个分，是它作为整体的质量；分类只决定名头和门槛，各分类的分之间不互相比较。"
+    + "类内比分、类间比「谁等得更久」，权重就是轮转频率。门槛只能比「及格线」更严（留空 = 跟及格线一致）。"));
+  const box = el("div", "fields");
+  box.id = "cat-host";
+  wrap.appendChild(box);
+  host.appendChild(wrap);
+
+  const chip = el("button", "chip", "分类");
+  chip.onclick = () => {
+    document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+    chip.classList.add("active");
+    wrap.classList.remove("closed");
+    wrap.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  chips.appendChild(chip);
+}
+
+function paintCloudProbe(box) {
+  if (!box) return;
+  const cloud = (S.stats || {}).cloud || {};
+  const rows = cloud.rows || [];
+  const items = cloud.items || [];
+  const on = !!S.cfg["vlm_api.enabled"];
+  const good = rows.filter((r) => r.ok).length;
+  const head = !on ? "总开关关着（填了也不会调用）"
+    : (rows.length ? `${good}/${rows.length} 行通`
+                   : (items.length ? `${items.length} 行未探活` : "一行都没填"));
+  const list = (rows.length ? rows : items.map((it) => ({ name: it.name, model: it.model, ok: it.ok })));
+  box.innerHTML = `<b>探活</b>　<span style="color:var(--muted)">${esc(head)}</span>`
+    + (list.length
+      ? `<div style="margin-top:6px">` + list.map((r) => {
+          const mark = r.ok === true ? "✓" : (r.ok === false ? "✗" : "·");
+          const color = r.ok === true ? "var(--muted)" : (r.ok === false ? "var(--red)" : "var(--muted)");
+          const tail = r.ok === false ? `　${esc(r.error || "不通")}`
+            : (r.ok === true && r.ms ? `　${r.ms}ms` : "");
+          return `<div><span style="color:${color}">${mark}</span> ${esc(r.name || "（没名字）")}`
+            + ` <code>${esc(r.model || "自动挑")}</code><span style="color:${color}">${tail}</span></div>`;
+        }).join("") + `</div>`
+      : "")
+    + `<div style="color:var(--muted);margin-top:6px">填好上面「视觉语言 API 池」一行再点：`
+    + `每个地址并发打一遍 /models，404 的补一次最小对话（约几个 token）。</div>`;
+  const b = mkBtn("探活（3 秒/个）", "primary", async () => {
+    b.disabled = true;
+    b.textContent = "探活中…";
+    try {
+      const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "vlm_probe" }) });
+      toast(r.title || "探活完成", r.ok === false ? "err" : "ok", r.message || "", 7000);
+      await refreshStats();
+    } catch (e) {
+      toast("探活失败", "err", e.message, 7000);
+    }
+    paintCloudProbe(box);
+  });
+  b.title = "并发打一遍每个地址的 /models；返回 404 的再补一个最小对话请求，约花几个 token";
+  box.appendChild(b);
+}
+
+/* 定时攒批关着的时候，攒批那几个数暂时不起作用。
+   淡掉而不是藏起来：藏了用户会以为配置丢了，回头在别的页面上看到「最多攒多久 180 分钟」又要问。 */
+const _BATCH_KEEP = new Set(["publish.scheduled.enabled",
+                             "publish.scheduled.windows_text",
+                             "publish.scheduled.quiet_text"]);
+function syncBatchDim(scope) {
+  // 开关刚被点时 S.cfg 可能还没写回，先看 DOM 上的勾选状态
+  const box = document.querySelector('[data-path="publish.scheduled.enabled"] input[type="checkbox"]');
+  const on = box ? !!box.checked : !!S.cfg["publish.scheduled.enabled"];
+  (scope || document).querySelectorAll('[data-path^="publish.scheduled."]').forEach((row) => {
+    if (_BATCH_KEEP.has(row.dataset.path)) return;
+    row.classList.toggle("is-off", !on);
+    row.title = on ? "" : "定时攒批关着：这一项现在不起作用";
+  });
+}
+
+function renderField(f) {
+  const row = el("div", "field");
+  row.dataset.path = f.path;
+  // 由面板专门卡片维护的字段不在这里露脸：直接摆一排 channel / minor 代号，
+  // 普通用户只会一脸问号。改由「必拦规则」卡片用中文名 + 开关 + 词表来管。
+  if (f.hidden) {
+    row.classList.add("hide");
+    return row;
+  }
+  const isBool = f.type === "bool";
+  if (isBool) row.classList.add("inline");
+
+  const top = el("div", "field-top");
+  const label = el("div", "field-label");
+  label.innerHTML = esc(f.label) + (f.restart ? ' <span class="restart" title="修改后需要重启引擎">需重启</span>' : "");
+  top.appendChild(label);
+  const reset = el("button", "reset-btn", "↺ 默认");
+  reset.title = "恢复默认值：" + String(f.default);
+  reset.onclick = (e) => {
+    e.preventDefault();
+    setValue(f, f.default, true);
+  };
+  top.appendChild(reset);
+
+  const main = el("div", "field-main");
+  main.appendChild(top);
+
+  const ctl = el("div", "ctl");
+  ctl.appendChild(buildControl(f));
+  main.appendChild(ctl);
+
+  if (isBool) {
+    const sw = buildControl(f);
+    ctl.innerHTML = "";
+    main.insertBefore(sw, top);
+    main.removeChild(top);
+    main.appendChild(top);
+    top.style.marginTop = "5px";
+  }
+
+  if (f.hint) main.appendChild(el("div", "hint", esc(f.hint).replace(/\n/g, "<br>")));
+  if (f.advice) main.appendChild(el("div", "advice", `<b>建议</b> · ${esc(f.advice).replace(/\n/g, "<br>")}`));
+
+  row.appendChild(main);
+  return row;
+}
+
+function buildControl(f) {
+  const val = S.cfg[f.path];
+  if (f.type === "bool") {
+    const lab = el("label", "switch");
+    const inp = el("input");
+    inp.type = "checkbox";
+    inp.checked = !!val;
+    inp.onchange = () => {
+      lab.querySelector(".state").textContent = inp.checked ? "开" : "关";
+      setValue(f, inp.checked);
+    };
+    lab.appendChild(inp);
+    lab.appendChild(el("span", "track"));
+    lab.appendChild(el("span", "state", inp.checked ? "开" : "关"));
+    return lab;
+  }
+  if (f.type === "select") {
+    const sel = el("select");
+    const labels = f.labels || {};
+    (f.options || []).forEach((o) => {
+      // 选项值必须还是英文代号（配置里存的就是它），但显示给人看的是中文。
+      // 以前下拉框直接显示 auto / always / never，用户不知道那是什么。
+      const op = el("option", "", esc(labels[o] || o));
+      op.value = o;
+      if (String(val) === o) op.selected = true;
+      sel.appendChild(op);
+    });
+    sel.onchange = () => setValue(f, sel.value);
+    return sel;
+  }
+  if (f.type === "password") {
+    const wrap = el("div", "input-row");
+    const inp = el("input");
+    inp.type = "password";
+    inp.value = val || "";
+    inp.placeholder = f.placeholder || "留空 = 不使用";
+    inp.autocomplete = "off";
+    inp.oninput = () => setValue(f, inp.value);
+    const eye = el("button", "btn sm ghost", "👁");
+    eye.type = "button";
+    eye.onclick = (e) => {
+      e.preventDefault();
+      inp.type = inp.type === "password" ? "text" : "password";
+    };
+    wrap.appendChild(inp);
+    wrap.appendChild(eye);
+    return wrap;
+  }
+  if (f.type === "time") {
+    const inp = el("input");
+    inp.type = "time";
+    inp.value = val || "";
+    inp.onchange = () => setValue(f, inp.value);
+    return inp;
+  }
+  if (f.type === "targetlist") {
+    const ta = el("textarea");
+    ta.rows = 3;
+    ta.value = (val || []).map((t) => (t && t.kind === "private" ? `private:${t.id}` : String((t && t.id) || t))).join("\n");
+    ta.placeholder = "123456789\nprivate:100001";
+    ta.oninput = () => setValue(f, ta.value.split(/\n+/).map((x) => x.trim()).filter(Boolean));
+    return ta;
+  }
+  if (f.type === "multiselect") {
+    // 多选块：选项来自当前分类表，新增类别会自动出现（不用手填、也不会拼错名字）
+    const wrap = el("div", "chips-pick");
+    const cur = new Set((val || []).map(String));
+    const pool = (f.options && f.options.length) ? f.options : Object.keys(S.cats || {});
+    // 策略包可能写入当前分类表里没有的类别（例如 never_release_kinds 的「毒品」「赌博」）：
+    // 已选中的值要照样显示成可点掉的标签，否则面板上看不见它，用户没法取消。
+    const _pool = Array.from(new Set([...pool, ...(val || []).map(String)]));
+    if (!_pool.length) wrap.appendChild(el("span", "hint", "还没有可选类别"));
+    _pool.forEach((o) => {
+      const b = el("button", "pick" + (cur.has(o) ? " on" : ""), esc(o));
+      b.type = "button";
+      b.onclick = () => {
+        if (cur.has(o)) cur.delete(o); else cur.add(o);
+        b.classList.toggle("on", cur.has(o));
+        setValue(f, Array.from(cur));
+      };
+      wrap.appendChild(b);
+    });
+    return wrap;
+  }
+  if (f.type === "strlist") {
+    // 一行一条：词表要能核对，谷时段更是必须按行填
+    // （"22:00-01:00 0.5" 中间有空格，单行逗号输入会被切碎）
+    const ta = el("textarea", "list-ta");
+    ta.rows = Math.min(10, Math.max(3, (val || []).length + 1));
+    ta.value = (val || []).join("\n");
+    ta.placeholder = f.placeholder || "一行一个";
+    ta.oninput = () => setValue(f, ta.value
+      .split(/\n+/)
+      .flatMap((line) => line.split(/[,，、]/))
+      .map((x) => x.trim())
+      .filter(Boolean));
+    return ta;
+  }
+  if (f.type === "intlist") {
+    // 2026-12-19 第 10 条：源群 / 黑名单这类号码清单改文本框，一行一个、不用填分隔符。
+    // 换行、逗号、顿号、空格都认（后端 intlist 的 coerce 同样这么切），粘贴进来也能直接用。
+    const ta = el("textarea", "list-ta");
+    const _n = (val || []).length;
+    ta.rows = Math.min(10, Math.max(3, _n + 1));
+    ta.value = (val || []).join("\n");
+    ta.placeholder = f.placeholder || "一行一个号码，例如：\n123456789\n987654321";
+    ta.oninput = () => setValue(f, ta.value
+      .split(/\n+/)
+      .flatMap((line) => line.split(/[,，、;；\s]+/))
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .map((x) => Number(x.replace(/[^\d]/g, "")) || 0)
+      .filter(Boolean));
+    return ta;
+  }
+  if (f.type === "int" || f.type === "float") {
+    const wrap = el("div", "input-row");
+    const inp = el("input");
+    inp.type = "number";
+    inp.value = val;
+    if (f.min !== undefined) inp.min = f.min;
+    if (f.max !== undefined) inp.max = f.max;
+    inp.step = f.step || (f.type === "int" ? 1 : 0.05);
+    inp.oninput = () => setValue(f, f.type === "int" ? Math.round(Number(inp.value)) : Number(inp.value));
+    wrap.appendChild(inp);
+    const unit = f.unit || unitOf(f.path);
+    if (unit) wrap.appendChild(el("span", "unit", unit));
+    if (f.path.includes("price") || f.path.includes("pricing")) wrap.appendChild(el("span", "price-tag", "元/百万"));
+    return wrap;
+  }
+  if (f.type === "text") {
+    const ta = el("textarea");
+    ta.rows = 4;
+    ta.value = val == null ? "" : val;
+    ta.placeholder = f.placeholder || "留空 = 只用内置提示词";
+    ta.oninput = () => setValue(f, ta.value);
+    return ta;
+  }
+  const inp = el("input");
+  inp.type = "text";
+  inp.value = val == null ? "" : val;
+  inp.placeholder = f.placeholder || "";
+  inp.oninput = () => setValue(f, inp.value);
+  return inp;
+}
+
+function unitOf(path) {
+  const map = {
+    "min_interval_minutes": "分钟", "scheduler_tick_seconds": "秒", "score_workers": "线程",
+    "max_publish_per_day": "条/天", "max_per_source_per_day": "条/天", "retention_days": "天",
+    "ocr.max_images": "张", "ocr.max_side": "px", "ocr.min_chars": "字", "keywords.top": "个",
+    "text_only.min_chars": "字", "text_only.cloud_min_share": "分",
+    "aggregate.gap_done": "秒", "aggregate.image_wait_gap": "秒",
+    "aggregate.join_gap": "秒", "aggregate.max_window": "秒",
+    "aggregate.max_parts": "条", "aggregate.max_images": "张",
+    "aggregate.context_max_msgs": "条", "aggregate.context_chars": "字",
+    "forward.batch_min_merge": "条",
+    "screenshot.ocr_chars_below": "字", "screenshot.ocr_boxes_max": "个",
+    "screenshot.min_hits": "条", "screenshot.low_cap": "分",
+    "screenshot.no_cloud_min_hits": "条",
+    "vision_triage.sample_max": "张", "vision_triage.sample_similar": "px",
+    "vision_triage.idle_release_s": "秒", "vision_triage.timeout_s": "秒",
+    "vision.max_images": "张", "vision.token_estimate": "token/图",
+    "offpeak.defer_max_hours": "小时", "offpeak.defer_batch_per_tick": "条/轮",
+    "local_model.timeout": "秒", "local_model.max_chars": "字", "local_model.cache_ttl_minutes": "分钟",
+    "score_threshold": "分", "offpeak.peak_api_min_share": "分", "offpeak.offpeak_api_min_share": "分",
+    "panel.port": "端口", "panel.max_log_lines": "行", "image_send_delay_ms": "毫秒",
+    "batch_images_threshold": "张", "batch_flush_minutes": "分钟", "batch_max_items": "条",
+    "target_history_count": "条", "target_history_max_pages": "页", "target_history_max_images": "张",
+    "target_index_stale_s": "秒", "target_history_force_pages": "页", "dedupe_fuzzy_scan": "条",
+    "max_images_per_message": "张", "max_images_publish": "张", "llm_max_images": "张",
+    "image_max_side": "px", "forward_batch_nodes": "条/卡",
+  };
+  return map[path] || "";
+}
+
+function setValue(f, v, fromReset) {
+  S.cfg[f.path] = v;
+  S.dirty[f.path] = v;
+  // 同一项可能同时出现在左栏分节和「Token 消耗」页，两处都要标脏，
+  // 否则用户在 Token 页改完，切回左栏看还是旧值、也没「未保存」提示。
+  document.querySelectorAll(`.field[data-path="${f.path}"]`)
+    .forEach((row) => row.classList.add("dirty"));
+  // 及格线一动，每个分类门槛「是否生效」的结论就全变了：
+  // 4 分的门槛在 5 分及格线下是假的，在 3 分及格线下是真的。重画一遍，
+  // 别让人对着一张已经过期的分类表调参数。
+  if (f.path === "score_threshold") renderCats();
+  if (fromReset) {
+    // 重置后重建这一行，保证控件显示与值一致。两处出现时都重建：
+    // 只换第一处的话，Token 页上那个开关会停在旧状态。
+    const rows = [...document.querySelectorAll(`.field[data-path="${f.path}"]`)];
+    rows.forEach((row) => {
+      const fresh = renderField(f);
+      fresh.classList.add("dirty");
+      row.replaceWith(fresh);
+    });
+  }
+  syncSaveBar();
+  if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
+}
+
+function syncSaveBar() {
+  const n = Object.keys(S.dirty).length + Object.keys(S.catDirty).length;
+  const bar = $("savebar");
+  bar.classList.toggle("dirty", n > 0);
+  $("dirty-count").textContent = n === 0 ? "配置已同步" : `${n} 项未保存`;
+  const restart = Object.keys(S.dirty).filter((p) => (S.schema.restart_paths || []).includes(p));
+  $("dirty-hint").textContent = n === 0
+    ? "改完点保存，绝大部分参数不用重启"
+    : (restart.length
+      ? `其中 ${restart.length} 项需要重启引擎才生效，其余保存后立即生效`
+      : "保存后立即生效，无需重启");
+  // 不再 disabled：按钮点不动、又不说明为什么，用户只会以为界面卡死了。
+  // 没改动时点它给一句「没有未保存的修改」，比一个死按钮有用。
+  const btn = $("btn-save");
+  btn.disabled = false;
+  btn.classList.toggle("idle", n === 0);
+  btn.innerHTML = n === 0 ? "保存并热更新" : `保存 ${n} 项 <span class="kbd">Ctrl+S</span>`;
+  const btn2 = $("btn-save-2");
+  if (btn2) {
+    btn2.disabled = false;
+    btn2.classList.toggle("idle", n === 0);
+    btn2.textContent = n === 0 ? "保存" : `保存 ${n} 项`;
+  }
+  $("save-state").textContent = n === 0 ? "配置已同步" : "有未保存修改";
+  $("save-state").className = "badge-sm " + (n === 0 ? "" : "warn");
+}
+
+/* ------------------------------------------------------------------ 分类表 */
+function catSafeSet() {
+  return new Set(S.schema?.category_safe || []);
+}
+function catHiddenSet() {
+  return new Set(S.cfg["panel.hide_categories"] || []);
+}
+
+function renderCats() {
+  const host = $("cat-host");
+  if (!host) return;
+  host.innerHTML = "";
+  const safe = catSafeSet();
+  const hide = catHiddenSet();
+  const head = el("div", "cat-head");
+  head.innerHTML = `<span>分类</span>
+    <span title="轮转频率：越高越常轮到。不同分类的分不可比，所以这里不调分，只调「多久轮到一次」。要让某个分类彻底不发，关掉左边的开关。">权重 ⓘ</span>
+    <span title="这个分类最低多少分才允许投出去。只能比「及格线」更严，填得比它小不生效。">门槛 ⓘ</span>
+    <span class="ch-op"></span>`;
+  host.appendChild(head);
+  const table = el("div", "cat-table");
+
+  const names = S.catOrder
+    .filter((c) => S.cats[c])
+    .concat(Object.keys(S.cats).filter((c) => !S.catOrder.includes(c) && !c.startsWith("_")))
+    .filter((c) => !hide.has(c));
+  names.forEach((name) => {
+    const rule = S.cats[name] || { enabled: false, weight: 0, min_score: 6 };
+    const meta = S.catMeta[name] || {};
+    const row = el("div", "cat-row" + (rule.enabled ? "" : " off"));
+    row.title = (rule.desc || meta.desc || "") + (meta.advice ? "\n建议：" + meta.advice : "");
+
+    const nm = el("div", "cname");
+    const lab = el("label", "switch");
+    const inp = el("input");
+    inp.type = "checkbox";
+    inp.checked = !!rule.enabled;
+    inp.onchange = () => {
+      row.classList.toggle("off", !inp.checked);
+      setCat(name, "enabled", inp.checked);
+    };
+    lab.appendChild(inp);
+    lab.appendChild(el("span", "track"));
+    nm.appendChild(lab);
+    nm.appendChild(el("span", "nm", esc(name)));
+    const brief = rule.desc || meta.desc;
+    // 2026-12-17：不再写死截 8 个字（「露骨性内容」这种短定义改了也看不出变化）。
+    // 完整文字进 DOM，CSS 用省略号截断，悬停 row.title 看全文+建议。
+    if (brief) nm.appendChild(el("small", "", esc(String(brief))));
+    row.appendChild(nm);
+
+    const w = el("input");
+    w.type = "number";
+    w.min = 0; w.max = 2; w.step = 0.1;
+    w.value = rule.weight;
+    w.title = Number(rule.weight) === 0
+      ? "权重 0 = 不抢常规名额，等别的分类都没得发时才轮到它。想彻底不发，关掉左边的开关。"
+      : "轮转频率：越高越常轮到。它不给内容加分，只决定这个分类多久轮到一次。";
+    w.oninput = () => setCat(name, "weight", Number(w.value));
+    row.appendChild(w);
+
+    const m = el("input");
+    m.type = "number";
+    m.min = 0; m.max = 10;
+    m.value = rule.min_score;
+    m.title = "这个分类自己最低要几分。只能比「及格线」更严，填得比它小不生效——"
+      + "想放宽就调低「分数与及格线」那一段。";
+    // 「改了没反应」最常见的一种：分类门槛填 4、全局及格线是 5，
+    // 实际生效的是 5。数字看着变了，判定一点没动。这里灰掉 + 说明白。
+    const _base = Number(S.dirty["score_threshold"] ?? S.cfg["score_threshold"] ?? 5) || 0;
+    const _ms = Number(rule.min_score);
+    if (rule.min_score !== null && rule.min_score !== undefined && _ms < _base) {
+      m.classList.add("weak");
+      m.title += `\n⚠ 现在填的 ${_ms} 比及格线 ${_base} 还低，这个值不生效（分类只能更严，不能更松）。`;
+    }
+    m.oninput = () => setCat(name, "min_score", Math.round(Number(m.value)));
+    row.appendChild(m);
+
+    // 含义 / 判定口径：以前面板上只有「名字 + 权重 + 门槛」，想调一句措辞只能改 yaml
+    // 或者删了重建。desc 进提示词的「含义」图例，rule 进「判定口径」段——这两行
+    // 直接决定模型怎么认这个分类，改不了，分类就只能靠名字硬猜。
+    const edit = el("button", "cedit", "✎");
+    edit.title = "改「含义」和「判定口径」（会写进提示词）";
+    edit.onclick = () => toggleCatEdit(row, name);
+
+    // 安全分类锁死：删掉它，提示词里「这类 <= 1 分」的口径就没了，模型会给高分放行
+    const isSafe = safe.has(name);
+    const del = el("button", "cdel" + (isSafe ? " locked" : ""), isSafe ? "🔒" : "×");
+    del.title = isSafe
+      ? "安全分类不能删。删掉它，提示词里「这类内容 <= 1 分」的判定口径就一起没了，"
+        + "模型会把擦边内容归到「搞笑」给高分。不想让它出现在面板上，"
+        + "去「可视化面板 → 面板上隐藏的分类」填它的名字。"
+      : "删除这个分类";
+    if (!isSafe) del.onclick = () => removeCat(name);
+
+    const ops = el("div", "cat-ops");
+    ops.appendChild(edit);
+    ops.appendChild(del);
+    row.appendChild(ops);
+
+    table.appendChild(row);
+  });
+
+  const add = el("button", "btn sm ghost", "+ 新增分类");
+  add.onclick = () => showCatAdd(table);
+  table.appendChild(add);
+  host.appendChild(table);
+
+  const badge = document.querySelector('.section[data-sec="categories"] .badge');
+  if (badge) badge.textContent = names.length;
+}
+
+/* 分类的「含义 / 判定口径」编辑器：点 ✎ 在金行下面摊开一块，改完保存即写进分类配置。
+   这两项不是可有可无的注释——desc 会拼进提示词的「含义」图例，rule 会拼进「判定口径」段，
+   云端和本地模型共用同一份。面板上改不了，用户就只能去手改 config.yaml。 */
+function toggleCatEdit(row, name) {
+  const opened = row.nextElementSibling;
+  if (opened && opened.classList.contains("cat-edit") && opened.dataset.cat === name) {
+    opened.remove();
+    return;
+  }
+  // 同时只开一个：17 个分类全摊开能把面板拉成好几屏，改完一个再改下一个更顺手。
+  document.querySelectorAll(".cat-edit").forEach((n) => n.remove());
+
+  const rule = S.cats[name] || {};
+  const meta = S.catMeta[name] || {};
+  const box = el("div", "cat-edit");
+  box.dataset.cat = name;
+
+  const dLab = el("label", "ce-lab");
+  dLab.appendChild(el("span", "ce-k", "含义"));
+  const dI = el("input", "ce-input");
+  dI.value = rule.desc || meta.desc || "";
+  dI.maxLength = 120;
+  dI.placeholder = "一句话说清这个分类指什么（写进提示词图例）";
+  dLab.appendChild(dI);
+
+  const rLab = el("label", "ce-lab");
+  rLab.appendChild(el("span", "ce-k", "判定口径"));
+  const rI = el("textarea", "ce-ta");
+  rI.rows = 4;
+  rI.value = rule.rule || meta.rule || "";
+  rI.maxLength = 400;
+  rI.placeholder = "什么情况算这类、给几分。留空 = 用内置口径。";
+  rLab.appendChild(rI);
+
+  const bar = el("div", "ce-bar");
+  bar.appendChild(el("span", "ce-hint",
+    "含义不能空——空描述模型认不出这个分类，永远不会选它。判定口径留空 = 恢复内置。"));
+  const ok = el("button", "btn sm primary", "保存");
+  const no = el("button", "btn sm ghost", "取消");
+  bar.appendChild(ok);
+  bar.appendChild(no);
+
+  box.appendChild(dLab);
+  box.appendChild(rLab);
+  box.appendChild(bar);
+
+  ok.onclick = () => {
+    const d = String(dI.value || "").trim();
+    if (!d) {
+      dI.focus();
+      return toast("含义不能空", "warn", `否则模型不知道「${name}」指什么，永远不会选它`, 5000);
+    }
+    setCat(name, "desc", d.slice(0, 120));
+    // 留空 = 用内置口径：存空串，后端那句 `own or CATEGORY_RULES[...]` 会自动回落。
+    setCat(name, "rule", String(rI.value || "").trim().slice(0, 400));
+    renderCats();
+    syncSaveBar();
+    toast(`已改「${name}」`, "ok", "点右下「保存并热更新」才真正写进配置", 4200);
+  };
+  no.onclick = () => box.remove();
+
+  row.after(box);
+  dI.focus();
+}
+
+function removeCat(name) {  const refs = [];
+  if ((S.cfg["batch_categories"] || []).includes(name)) refs.push("参与攒批的分类");
+  if ((S.cfg["panel.hide_categories"] || []).includes(name)) refs.push("面板上隐藏的分类");
+  let msg = `删除分类「${name}」？\n\n历史候选里归到这个分类的条目会退回默认权重，已经发出去的内容不受影响。`;
+  if (refs.length) msg += `\n\n关联项也会一起清理：${refs.join("、")}。`;
+  if (!confirm(msg)) return;
+  delete S.cats[name];
+  S.catDirty[name] = null;
+  // 关联项不能留悬空引用：删了分类却把名字留在攒批/隐藏列表里，
+  // 面板上看不见它、配置里又一直挂着，下次排查会以为见鬼了。
+  if (refs.includes("参与攒批的分类")) {
+    setValue({ path: "batch_categories" }, (S.cfg["batch_categories"] || []).filter((x) => x !== name));
+  }
+  if (refs.includes("面板上隐藏的分类")) {
+    setValue({ path: "panel.hide_categories" }, (S.cfg["panel.hide_categories"] || []).filter((x) => x !== name));
+  }
+  renderCats();
+  syncSaveBar();
+  if (refs.length) toast(`已删「${name}」`, "ok", `同时移出：${refs.join("、")}`, 4000);
+}
+
+function showCatAdd(table) {
+  const old = table.querySelector(".cat-add");
+  if (old) { old.querySelector(".cn-name").focus(); return; }
+  const box = el("div", "cat-add");
+  const nameI = el("input", "cn-name");
+  nameI.placeholder = "分类名";
+  const descI = el("input", "cn-desc");
+  descI.placeholder = "一句描述（必填，会写进提示词图例）";
+  const ruleI = el("input", "cn-rule");
+  ruleI.placeholder = "判定口径（可选）：什么情况算这个分类、给几分";
+
+  const opts = el("div", "cn-opts");
+  const wWrap = el("label", "cn-num");
+  wWrap.innerHTML = `<span>权重</span>`;
+  const wI = el("input");
+  wI.type = "number"; wI.min = 0; wI.max = 2; wI.step = 0.1; wI.value = 1;
+  wWrap.appendChild(wI);
+  const mWrap = el("label", "cn-num");
+  mWrap.innerHTML = `<span>门槛</span>`;
+  const mI = el("input");
+  mI.type = "number"; mI.min = 0; mI.max = 10; mI.value = 5;
+  mI.placeholder = "继承";
+  mI.title = "这个分类自己最低要几分。留空 = 跟及格线一致；"
+    + "填得比及格线小不生效（分类只能更严，不能更松）。";
+  mWrap.appendChild(mI);
+  const bWrap = el("label", "cn-batch");
+  const bI = el("input");
+  bI.type = "checkbox";
+  bWrap.appendChild(bI);
+  bWrap.appendChild(document.createTextNode(" 参与攒批"));
+  bWrap.title = "勾上会同时写进「参与攒批的分类」，多张图可以合成一条再发";
+  // 「只有图才有意义」：以前这张名单写死在代码里（二次元图/表情包/影视截图），
+  // 新加一个只有图才成立的分类（漫画、截图集）没法声明，纯文字消息里也会
+  // 冒出一个注定选不中的选项，模型偶尔真去选它。
+  const iWrap = el("label", "cn-batch");
+  const iI = el("input");
+  iI.type = "checkbox";
+  iWrap.appendChild(iI);
+  iWrap.appendChild(document.createTextNode(" 只有图才有意义"));
+  iWrap.title = "勾上之后，纯文字消息不会把这个分类当候选（漫画、截图集这类选它）；"
+    + "不勾 = 纯文字也认这个分类";
+  opts.appendChild(wWrap);
+  opts.appendChild(mWrap);
+  opts.appendChild(bWrap);
+  opts.appendChild(iWrap);
+
+  const btns = el("div", "cn-btns");
+  const ok = el("button", "btn sm primary", "添加");
+  const no = el("button", "btn sm ghost", "取消");
+  btns.appendChild(ok);
+  btns.appendChild(no);
+
+  const doAdd = () => {
+    const n = nameI.value.trim().replace(/[|,，、\s]/g, "");
+    if (!n) return toast("分类名不能空", "warn");
+    if (n.startsWith("_")) return toast("名字不能以下划线开头（那是内部键）", "warn");
+    if (S.cats[n]) return toast(`「${n}」已经存在`, "warn");
+    const d = descI.value.trim().slice(0, 60);
+    if (!d) {
+      descI.focus();
+      return toast("描述必须填", "warn", "没有描述，模型不知道「" + n + "」指什么，永远不会用它", 6000);
+    }
+    const mv = mI.value.trim();
+    S.cats[n] = {
+      enabled: true,
+      weight: Number(wI.value) || 0,
+      // 留空 = 继承及格线。以前空值会写成 0，等于「这个分类没有门槛」，
+      // 单尺之后 0 会被及格线顶住，看着没差，但配置里留个假 0 会让人看不懂。
+      min_score: mv === "" ? null : Math.round(Number(mv) || 0),
+      desc: d,
+    };
+    const rule = ruleI.value.trim().slice(0, 200);
+    if (rule) S.cats[n].rule = rule;
+    if (iI.checked) S.cats[n].image_only = true;
+    S.catDirty[n] = S.cats[n];
+    if (bI.checked) {
+      const cur = S.cfg["batch_categories"] || [];
+      if (!cur.includes(n)) setValue({ path: "batch_categories" }, cur.concat(n));
+    }
+    renderCats();
+    syncSaveBar();
+    toast(`已加分类「${n}」`, "ok",
+      bI.checked ? "已同时加入攒批；点保存后生效" : "点保存后模型才会开始用它", 4000);
+  };
+  ok.onclick = doAdd;
+  descI.onkeydown = (e) => { if (e.key === "Enter") ruleI.focus(); };
+  ruleI.onkeydown = (e) => { if (e.key === "Enter") doAdd(); };
+  nameI.onkeydown = (e) => { if (e.key === "Enter") descI.focus(); };
+  no.onclick = () => box.remove();
+
+  box.appendChild(nameI);
+  box.appendChild(descI);
+  box.appendChild(ruleI);
+  box.appendChild(opts);
+  box.appendChild(btns);
+  table.appendChild(box);
+  nameI.focus();
+}
+
+function setCat(name, key, val) {
+  S.cats[name] = Object.assign({ enabled: true, weight: 1, min_score: 5 }, S.cats[name] || {});
+  S.cats[name][key] = val;
+  S.catDirty[name] = S.cats[name];
+  if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
+  syncSaveBar();
+}
+
+/* ------------------------------------------------------------------ 保存 */
+/* 第 9 条（2026-12-19）：会放宽拦截/进入敏感判定的配置项，保存前弹窗提醒；
+   可勾选「以后这类操作不再提示」——按「配置路径 + 目标值」/「分类+开启」分别记住，
+   只对同一种操作生效，其他风险操作仍会弹。 */
+const RISK_ACK_KEY = "shicurator.riskAck.v1";
+function _riskAckSet() {
+  try { return new Set(JSON.parse(localStorage.getItem(RISK_ACK_KEY) || "[]")); } catch (e) { return new Set(); }
+}
+function _riskAckSave(set) {
+  try { localStorage.setItem(RISK_ACK_KEY, JSON.stringify(Array.from(set).slice(-300))); } catch (e) {}
+}
+function _fieldMeta(path) {
+  const secs = (S.schema && S.schema.sections) || [];
+  for (const s of secs) for (const f of (s.fields || [])) if (f.path === path) return f;
+  return null;
+}
+function _showVal(v) {
+  if (Array.isArray(v)) return v.length ? v.join("、") : "（空）";
+  if (v === true) return "开";
+  if (v === false) return "关";
+  return String(v === null || v === undefined ? "（空）" : v);
+}
+function _riskItems() {
+  const acked = _riskAckSet();
+  const out = [];
+  const saved = S.savedCfg || {};
+  Object.keys(S.dirty || {}).forEach((p) => {
+    const f = _fieldMeta(p);
+    if (!f || !f.risk) return;
+    const nv = S.dirty[p], ov = saved[p];
+    if (JSON.stringify(nv) === JSON.stringify(ov)) return;
+    const key = "cfg:" + p + ":" + (Array.isArray(nv) ? nv.join("|") : String(nv));
+    if (acked.has(key)) return;
+    out.push({ key, label: f.label || p, change: _showVal(ov) + " → " + _showVal(nv), risk: f.risk });
+  });
+  const savedCats = S.savedCats || {};
+  Object.keys(S.catDirty || {}).forEach((name) => {
+    const oldRule = savedCats[name] || {}, newRule = S.cats[name] || {};
+    if (!!oldRule.enabled === !!newRule.enabled) return;
+    const risk = ((S.schema && S.schema.category_risk) || {})[name];
+    if (!risk) return;
+    if (!newRule.enabled) return;            // 只提醒「打开」；关闭只会更严，不属放宽风险
+    const key = "cat:" + name + ":on";
+    if (acked.has(key)) return;
+    out.push({ key, label: "分类开关 · " + name, change: "关 → 开", risk });
+  });
+  return out;
+}
+function showRiskModal(items) {
+  return new Promise((resolve) => {
+    const mask = el("div", "");
+    mask.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;";
+    const box = el("div", "");
+    box.style.cssText = "background:#1b1f27;color:#e8ecf3;max-width:580px;width:calc(100% - 32px);max-height:82vh;overflow:auto;border-radius:10px;padding:18px 20px;box-shadow:0 10px 40px rgba(0,0,0,.55);font-size:13px;line-height:1.65;";
+    const hd = el("div", "", "⚠ 风险提醒");
+    hd.style.cssText = "font-size:16px;font-weight:700;margin-bottom:8px;color:#ffb454;";
+    box.appendChild(hd);
+    box.appendChild(el("div", "", "以下操作会放宽对应模块对内容的拦截 / 判定，每一条都写明了具体影响，请确认后再继续："));
+    const ack = [];
+    items.forEach((it) => {
+      const card = el("div", "");
+      card.style.cssText = "margin:10px 0;padding:10px 12px;border:1px solid #3a4250;border-radius:8px;background:#141820;";
+      card.appendChild(el("div", "", "<b>" + esc(it.label) + "</b> <span style=\"color:#8b98a8\">（" + esc(it.change) + "）</span>"));
+      const rk = el("div", "", esc(it.risk));
+      rk.style.cssText = "margin-top:4px;color:#ffd28a;";
+      card.appendChild(rk);
+      const lab = el("label");
+      lab.style.cssText = "display:flex;gap:6px;align-items:center;margin-top:6px;color:#aab6c6;cursor:pointer;";
+      const cb = el("input"); cb.type = "checkbox";
+      lab.appendChild(cb); lab.appendChild(el("span", "", it.ackText || "以后执行这类操作时不再提示"));
+      card.appendChild(lab);
+      box.appendChild(card);
+      ack.push([cb, it.key]);
+    });
+    const foot = el("div", "", "提醒：把违规或敏感内容转发到群里等同于对外公开发布，可能承担相应法律责任，也可能触发平台风控、群聊限制或账号处罚。");
+    foot.style.cssText = "margin-top:10px;padding:8px 10px;border-radius:6px;background:rgba(255,180,84,.08);color:#ffcf8a;font-size:12px;";
+    box.appendChild(foot);
+    const bar = el("div", "");
+    bar.style.cssText = "display:flex;justify-content:flex-end;gap:10px;margin-top:14px;";
+    const mk = (text, bg, fg) => {
+      const b = el("button", "", text);
+      b.type = "button";
+      b.style.cssText = "padding:6px 16px;border-radius:6px;border:none;cursor:pointer;background:" + bg + ";color:" + fg + ";";
+      return b;
+    };
+    const cancel = mk("取消", "#39414d", "#dfe6ef");
+    const okb = mk("我已了解，继续", "#c2410c", "#ffffff");
+    cancel.onclick = () => { mask.remove(); resolve({ ok: false, ack: [] }); };
+    okb.onclick = () => { mask.remove(); resolve({ ok: true, ack: ack.filter((x) => x[0].checked).map((x) => x[1]) }); };
+    bar.appendChild(cancel); bar.appendChild(okb);
+    box.appendChild(bar);
+    mask.appendChild(box);
+    document.body.appendChild(mask);
+  });
+}
+/* 单项敏感操作的统一入口：同一 key 记过「不再提示」就直接放行，不重复弹窗。 */
+async function _askRiskOne(key, label, change, risk, ackText) {
+  if (_riskAckSet().has(key)) return { ok: true, ack: [] };
+  const res = await showRiskModal([{ key, label, change, risk, ackText }]);
+  if (res.ok && res.ack.length) {
+    const set = _riskAckSet();
+    res.ack.forEach((k) => set.add(k));
+    _riskAckSave(set);
+  }
+  return res;
+}
+/* 必拦规则：说明按规则名 + 这条到底拦什么来写，不套通用句。 */
+function _hardRiskText(r, action, word, isB) {
+  const name = r.name || r.code || "这条规则";
+  const what = String(r.what || r.desc || "").replace(/[。.\s]+$/, "");
+  const tail = "转发违规内容等同于对外公开发布，可能承担相应法律责任，也可能引发平台风控、群聊限制或账号处罚。";
+  if (action === "off") {
+    return `关闭「${name}」必拦规则后，`
+      + (what ? `命中该规则的内容（${what}）` : "命中这条规则的内容")
+      + `不再直接拦截（不下图、不留档、不隔离），会继续进入后续判定并可能被转发到群聊；${tail}`;
+  }
+  return `在「${name}」规则里${isB ? "停用" : "删掉"}词「${word}」后，只命中这个词的内容不再按本规则直接拦截，`
+    + `会继续进入后续判定并可能被转发到群聊；${tail}`;
+}
+/* 词库（含广告词表）：按词库名 + 命中后的处理写，换词库就换一条说明。 */
+function _lexWordRiskText(label, kind, w, isB) {
+  const st = LEX.status[kind] || {};
+  const happen = String(((st.doc || {}).happen) || "").replace(/[。.\s]+$/, "");
+  let effect;
+  if (kind === "ad") effect = "只命中这个词的广告不再被直接丢弃（0 token 放行）";
+  else if (happen) effect = `不再按「${label}」这张表处理（原规则：${happen}）`;
+  else effect = `不再按「${label}」这张表处理`;
+  return `在「${label}」词库里${isB ? "停用" : "删掉"}词「${w}」后，${effect}，`
+    + `可能让原本会被处理的内容照常进入判定甚至群聊；转发违规内容等同于对外公开发布，可能承担相应法律责任，也可能引发平台风控、群聊限制或账号处罚。`;
+}
+
+async function save() {
+  const n = Object.keys(S.dirty).length + Object.keys(S.catDirty).length;
+  if (!n) {
+    toast("没有未保存的修改", "ok", "左侧参数改完会自动记成「待保存」，那时再点这一下", 2600);
+    return;
+  }
+  const risky = _riskItems();
+  if (risky.length) {
+    const res = await showRiskModal(risky);
+    if (!res.ok) { toast("已取消保存", "", "", 2200); return; }
+    if (res.ack.length) {
+      const set = _riskAckSet();
+      res.ack.forEach((k) => set.add(k));
+      _riskAckSave(set);
+    }
+  }
+  await _saveNow();
+}
+
+async function _saveNow() {
+  const btn = $("btn-save");
+  btn.disabled = true;
+  // 2026-12-19 第 9 条：自己这笔保存会触发后端 config 事件（SSE 往往比 POST 响应先到）。
+  // 以前事件到达时 dirty 还没清、S.cfg 还是旧值 → 判成「配置在别处被改了」并弹提示让人去重新读取。
+  // 现在保存期间把 config 事件先收着，响应回来后按新配置对齐，不再弹这个冤枉提示。
+  _cfgSaving = true;
+  _cfgPendingEvt = null;
+  const patch = Object.assign({}, S.dirty);
+  // targets 在 schema 里是 targetlist，提交数组即可
+  const body = { patch };
+  if (Object.keys(S.catDirty).length) {
+    body.categories = S.cats;
+    // 整体替换：没在 S.cats 里的分类就是被删了。
+    // 不带这个标记的话后端只做「逐项覆盖」，面板上删了等于白删。
+    body.categories_mode = "replace";
+  }
+  try {
+    const r = await api("/api/config", { method: "POST", body: JSON.stringify(body) });
+    S.dirty = {}; S.catDirty = {};
+    document.querySelectorAll(".field.dirty").forEach((f) => f.classList.remove("dirty"));
+    if (r.config) S.cfg = r.config;
+    if (r.categories) S.cats = r.categories;
+    S.savedCfg = JSON.parse(JSON.stringify(S.cfg || {}));
+    S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
+    // 保存后按服务端归一化后的值重画一遍：越界值被夹回、多行列表被清洗等都会立刻显示真实生效值。
+    try { renderSections(); renderCats(); syncSaveBar(); } catch (e) {}
+    if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
+    if (body.categories) {
+      // 分类的含义 / 判定口径改了，右边「内置提示词」里那两段是按分类拼出来的，
+      // 不重画就还是旧文案，用户会以为「左边改了右边没跟着变」。
+      // 补充提示词草稿（LEX.draft）和编辑稿草稿（LEX.builtinDraft）都会保留。
+      try { await loadLex(true); } catch (e) {}
+    }
+    // 保存期间收到的 config 事件（包括自己这笔的回推）：静默对齐，不弹「在别处被改」。
+    _cfgSaving = false;
+    if (_cfgPendingEvt) {
+      const d = _cfgPendingEvt;
+      _cfgPendingEvt = null;
+      try {
+        if (d.config && JSON.stringify(d.config) !== JSON.stringify(S.cfg || {})) {
+          S.cfg = d.config;
+          if (d.categories) S.cats = d.categories;
+          S.savedCfg = JSON.parse(JSON.stringify(S.cfg || {}));
+          S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
+          renderSections(); renderCats(); syncSaveBar();
+        }
+      } catch (e) { /* 静默 */ }
+    }
+    if (r.status) { S.status = r.status; renderPills(); }
+    syncSaveBar();
+    if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
+    const restart = r.restart || [];
+    const rg = r.regated || {};
+    // 门槛变了会顺带重判池子：把「捞回了几条」说清楚，
+    // 否则用户只看到候选数字跳了一下，不知道是自己改的门槛起了作用。
+    // 一条都没捞回时更要说：多半是被某个分类自己更严的 min_score 压着，
+    // 光降总及格线不会动，得连分类那条一起降——不说明就是「改了没反应」。
+    let gateMsg = "";
+    if (rg.revived) {
+      gateMsg = `；门槛变化 → ${rg.revived} 条低分捞回待投`;
+    } else if (rg.demoted) {
+      gateMsg = `；门槛提高 → ${rg.demoted} 条待投不再够线，已退回低分档（没删）`;
+    } else if (rg.stuck && Object.keys(rg.stuck).length) {
+      const who = Object.entries(rg.stuck).sort((a, b) => b[1] - a[1]).slice(0, 3)
+        .map(([c, n]) => `${c}(${n}条)`).join("、");
+      gateMsg = `；门槛变了但没捞回：${who} 的分类门槛比及格线 ${rg.base} 更严`;
+    } else if (rg.closed) {
+      gateMsg = `；门槛变了，但 ${rg.closed} 条都在关着的分类里，先开分类`;
+    }
+    if (r.staged_pending) {
+      gateMsg += `；中转群还有 ${r.staged_pending} 条待确认，可在「隔离区」一次合并转发`;
+    }
+    if (restart.length) {
+      toast(`已保存，${r.changed.length} 项立即生效${gateMsg}`, "warn",
+        `需要重启才生效：${restart.join("、")}`, 7000);
+    } else {
+      toast(`已热更新 ${r.changed.length} 项参数${gateMsg}`, "ok",
+        "下一秒的调度就会用新参数", 3500);
+    }
+    refreshStats();
+  } catch (e) {
+    _cfgSaving = false;
+    _cfgPendingEvt = null;
+    toast("保存失败", "err", e.message, 8000);
+    btn.disabled = false;
+  }
+}
+
+async function reloadConfig() {
+  if (Object.keys(S.dirty).length && !confirm("有未保存的修改，确定丢弃并从 config.yaml 重新读取？")) return;
+  try {
+    const r = await api("/api/read_config", { method: "POST", body: "{}" });
+    S.cfg = r.config; S.cats = r.categories; S.dirty = {}; S.catDirty = {};
+    S.savedCfg = JSON.parse(JSON.stringify(S.cfg || {}));
+    S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
+    renderSections(); renderCats(); syncSaveBar();
+    if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
+    if (r.status) { S.status = r.status; renderPills(); }
+    toast("已从 config.yaml 重新读取", "ok");
+  } catch (e) {
+    toast("读取失败", "err", e.message);
+  }
+}
+
+/* ------------------------------------------------------------------ 仪表盘 */
+// 单尺之后没有「新鲜度/信息量/乐子」三条维度了，这里改成「这条为什么发得出去」：
+// 分数、该分类的门槛、超线多少。门槛前端能自己算（和 shicurator.effective_floor 同一口径）。
+function effFloor(cat) {
+  // 及格线只有一个来源：score_threshold（面板「分数与及格线」段）。
+  // 以前读的是 share.threshold，那是旧的及格线字段，引擎从来没读过它，
+  // 于是面板上改门槛、后端不认账。现在两边都认这一个。
+  const base = Number(S.cfg["score_threshold"] ?? 5) || 0;
+  const ms = (S.cats[cat] || {}).min_score;
+  return ms === null || ms === undefined ? base : Math.max(base, Number(ms) || 0);
+}
+
+function renderGauge(c) {
+  if (!c) return;
+  // 单尺之后 score 是唯一的分数；share 是老列，兜底用，避免历史数据没值时仪表盘归零
+  const share = Number(c.score ?? c.share ?? 0);
+  const frac = Math.max(0, Math.min(1, share / 10));
+  const len = 219.9;
+  const arc = $("g-arc");
+  arc.setAttribute("stroke-dasharray", `${(frac * len).toFixed(1)} 220`);
+  arc.setAttribute("opacity", frac > 0.01 ? "1" : "0");
+  $("g-needle").setAttribute("transform", `rotate(${-90 + frac * 180} 84 88)`);
+  $("g-val").innerHTML = `${share.toFixed(1)}<small>/10</small>`;
+  const cat = c.category || "—";
+  $("g-cap").textContent = cat + " · " + (c.engine || "").split("(")[0];
+
+  const floor = effFloor(c.category);
+  const margin = share - floor;
+  $("d-cat").textContent = cat;
+  $("d-floor").textContent = floor.toFixed(1);
+  $("d-margin").textContent = (margin >= 0 ? "+" : "") + margin.toFixed(1);
+  $("b-cat").style.width = `${Math.min(100, share * 10)}%`;
+  $("b-floor").style.width = `${Math.min(100, floor * 10)}%`;
+  // 超线那条不按绝对分画，否则 6 分和 9 分看着都满。3 分余量就画满。
+  $("b-margin").style.width = `${Math.max(0, Math.min(100, (margin / 3) * 100))}%`;
+  $("gauge-tag").textContent = c.ts ? `${c.ts} 最新` : "最近一条";
+  const kws = (c.keywords || []).slice(0, 4);
+  $("d-legend").innerHTML = kws.length
+    ? kws.map((k) => `<span class="kw hot">${esc(k)}</span>`).join(" ")
+    : esc(c.reason || "门槛取「及格线」和「分类门槛」里更严的那个。");
+  S.latest = c;
+}
+
+async function refreshStats() {
+  try {
+    const r = await api("/api/stats");
+    S.stats = r.stats || {};
+    S.metrics = r.metrics || {};
+    S.status = r.status || S.status;
+    // 第 4 条：配置在别处被改了（QQ 控制台 / 导入 / 另一标签页）→ 把 token 页和
+    // 左栏参数同步过来。有未保存草稿时不动，避免把用户正在改的值冲掉。
+    if (r.cfg_hash && S.cfgHash && r.cfg_hash !== S.cfgHash
+        && !Object.keys(S.dirty || {}).length && !Object.keys(S.catDirty || {}).length) {
+      S.cfgHash = r.cfg_hash;
+      try {
+        const b = await api("/api/bootstrap");
+        S.schema = b.schema || S.schema;
+        S.tokenGroups = b.token_groups || S.tokenGroups;
+        if (b.strategies) S.strat = b.strategies;
+        S.cfg = b.config || S.cfg;
+        S.cats = b.categories || S.cats;
+        S.catMeta = (b.schema && b.schema.category_meta) || S.catMeta;
+        S.cfgHash = b.cfg_hash || S.cfgHash;
+        renderSections();
+        renderCats();
+        if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
+        if (typeof renderTokenPage === "function" && $("token-page")) renderTokenPage();
+        if (typeof renderLex === "function") { try { renderLex(); } catch (e) {} }
+      } catch (e) { /* 静默 */ }
+      updateTokenKpis();
+    }
+    renderPills();
+    renderKPIs();
+    renderHist();
+    renderKw();
+    if (r.stats?.latest) renderGauge(r.stats.latest);
+    if (r.stats?.recent) { S.cands = r.stats.recent; renderCands(); }
+    updateTokenKpis();
+    renderBanner();
+    // 云端模型段的探活结果跟着 stats 刷新（只读后端缓存，不额外打接口）
+    const _cp = $("cloud-probe");
+    if (_cp) paintCloudProbe(_cp);
+  } catch (e) { /* 静默，别用错误弹窗淹没日志 */ }
+}
+
+function renderKPIs() {
+  const st = S.stats || {};
+  const today = st.today || {};
+  $("k-pub").innerHTML = `${fmtInt(today.published)}<small>条</small>`;
+  // 待投 = 真的点得动的那部分；库里剩下的 pending 单独说明，免得数字和实际对不上
+  const _pendRaw = Number(st.pending_raw ?? st.pending ?? 0);
+  const _pendBad = Math.max(0, _pendRaw - Number(st.pending || 0) - Number(st.batched || 0));
+  // 攒批分类（二次元/三次元图）不参与单条投放，单独报数——
+  // 混进「待投」会变成「显示 2 条待投、实际只发 1 条」。
+  const _batch = Number(st.batched || 0);
+  // 投放闸门：时间窗写错时，那一行会被忽略 → 等于「不限时段」，全天都在发。
+  // 不在状态条上说一句，用户会以为限了时段、实际在裸奔。
+  const gate = S.status?.gate || S.status?.engine?.gate || {};
+  const gateNote = (gate.bad_windows?.length)
+    ? ` · 时段写错 ${gate.bad_windows.length} 行（按全天发）`
+    : (gate.allowed === false ? ` · ${gate.why}` : "");
+  // 「先发中转 / 只发中转群」任一开着时，达标内容只会进中转群，永远不会自己到目标群。
+  // 这个状态以前面板上完全看不出来，人只会觉得「一条都没发出去」。
+  const stageNote = (S.cfg.stage_first || S.cfg.staging_only)
+    ? ` · 只进中转（等人工放行）` : "";
+  const _today = st.today || {};
+  const _pubSplit = `投放细分：图片 ${fmtInt(_today.pub_images)} 张 / 文字 ${fmtInt(_today.pub_texts)} 条`
+    + ` · 云端分析：图 ${fmtInt(_today.cloud_images)} 张 / 文字 ${fmtInt(_today.cloud_texts)} 字`
+    + ` · 云端输出 ${fmtInt(_today.cloud_out_chars)} 字`;
+  $("k-pub-sub").textContent = `上限 ${fmtInt(S.cfg.max_publish_per_day)} 条 · 待投 ${fmtInt(st.pending)} 条`
+    + (_batch ? ` · 攒批 ${fmtInt(_batch)} 条` : "")
+    + (_pendBad ? `（另有 ${fmtInt(_pendBad)} 条未达标）` : "")
+    + stageNote + gateNote;
+  const _kps = $("k-pub-split");
+  if (_kps) _kps.textContent = _pubSplit;
+  const avg = today.avg_share;
+  $("k-share").innerHTML = `${avg != null ? Number(avg).toFixed(1) : "—"}<small>/10</small>`;
+  const _extra = Number(st.staged || 0) + Number(st.quarantined || 0);
+  const _agg = Number(st.agg_pending || 0);
+  // 「门口丢弃」：源群里收到了、但没进判分流程的条数（空消息/重复/太短…）。
+  // 以前这些一律静默，用户只能觉得「消息老漏，日志还没记录」。鼠标悬停看按群明细。
+  const _drops = S.metrics?.drops || {};
+  let _dropN = 0;
+  const _dropLines = [];
+  for (const [g, detail] of Object.entries(_drops)) {
+    if (!detail || typeof detail !== "object") continue;
+    const pairs = Object.entries(detail);
+    const sub = pairs.reduce((a, [, v]) => a + (Number(v) || 0), 0);
+    _dropN += sub;
+    _dropLines.push(`${g}：${sub} 条（${pairs.map(([k, v]) => `${k} ${v}`).join("、")}）`);
+  }
+  $("k-share-sub").textContent = `今日入库 ${fmtInt(today.scored)} 条 · 挂起 ${fmtInt(st.deferred)} 条`
+    + (_agg ? ` · 连发缓冲 ${fmtInt(_agg)} 组` : "")
+    + (_extra ? ` · 待确认 ${fmtInt(_extra)} 条` : "")
+    + (_dropN ? ` · 门口丢弃 ${fmtInt(_dropN)} 条` : "");
+  $("k-share-sub").title = _dropN
+    ? "本次运行里没进判分流程的消息：\n" + _dropLines.join("\n")
+    : "";
+  // 账单已从面板移除：这一格换成「待你处理」——隔离区 + 中转群里等你点头的条数，
+  // 比「今天花了多少钱」更用得上（钱的问题由本地日志兜着，不用天天看）。
+  const _todo = Number(st.quarantined || 0) + Number(st.staged || 0);
+  $("k-cost").innerHTML = `${fmtInt(_todo)}<small>条</small>`;
+  $("k-cost-sub").textContent = `隔离 ${fmtInt(st.quarantined)} · 中转待放行 ${fmtInt(st.staged)}`;
+  $("k-cost").title = "隔离区里的内容不会自动发出去；中转群里的等你点「发到目标群」。";
+  const saved = Number(today.tokens_saved || 0);
+  $("k-save").innerHTML = `${(saved / 1000).toFixed(1)}<small>k</small>`;
+  $("k-save-sub").textContent = `少送 ${fmtInt(saved)} token · OCR/本地视觉拦截`;
+  S.spark.push(Number(today.published || 0));
+  if (S.spark.length > 30) S.spark.shift();
+}
+
+function renderHist() {
+  const hist = S.stats?.share_hist || [];
+  const host = $("hist");
+  host.innerHTML = "";
+  const max = Math.max(1, ...hist);
+  for (let i = 0; i < 10; i++) {
+    const v = hist[i] || 0;
+    const b = el("div", "hb" + (i >= 6 ? " hot" : ""));
+    b.style.height = `${Math.max(2, (v / max) * 56)}px`;
+    b.title = `${i}–${i + 1} 分：${v} 条`;
+    host.appendChild(b);
+  }
+  $("hist-total").textContent = `${fmtInt(hist.reduce((a, b) => a + b, 0))} 条 / 今日`;
+  const cats = S.stats?.cats || [];
+  const host2 = $("catbars");
+  host2.innerHTML = "";
+  const cmax = Math.max(1, ...cats.map((c) => c.n));
+  cats.slice(0, 4).forEach((c) => {
+    const row = el("div", "catbar");
+    row.innerHTML = `<span class="cn" title="${esc(c.category)}">${esc(c.category)}</span>
+      <span class="cb"><i style="width:${(c.n / cmax) * 100}%"></i></span>
+      <span class="cv">${c.n}</span>`;
+    host2.appendChild(row);
+  });
+  if (!cats.length) host2.innerHTML = `<div class="catbar"><span class="cn">暂无</span></div>`;
+}
+
+function renderKw() {
+  const kws = S.stats?.keywords || [];
+  const host = $("kwcloud");
+  host.innerHTML = "";
+  if (S.stats && S.stats.kw_panel === false) {
+    host.innerHTML = `<span class="kw">关键词显示已关闭（配置 → 关键词 · 面板显示关键词）</span>`;
+    return;
+  }
+  kws.slice(0, 14).forEach((k, i) => {
+    host.appendChild(el("span", "kw" + (i < 4 ? " hot" : ""), esc(k.word || k) + (k.n ? ` ${k.n}` : "")));
+  });
+  if (!kws.length) host.innerHTML = `<span class="kw">关键词会在识别到图内文字后出现</span>`;
+}
+
+/* ------------------------------------------------------------------ 日志 */
+/* 面板保活：「页面无操作后仍保活（分钟）」的落点。
+   >0 时，闲置超过这么多分钟就断开 SSE，有人动一下再连回来。
+   本机面板不缺这一点 CPU，但长期挂在后台的页面每秒都在 appendLog、重排版，
+   低配机器上能拖出卡顿；这个参数以前只写在配置里，没有任何代码读它。 */
+let _idleTimer = null, _slept = false, _lastWake = 0;
+
+function _idleMinutes() {
+  const v = Number(S.cfg["panel.keep_awake_minutes"] ?? 0);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function _armIdle() {
+  const mins = _idleMinutes();
+  if (_idleTimer) { clearTimeout(_idleTimer); _idleTimer = null; }
+  if (!mins) return;
+  _idleTimer = setTimeout(() => {
+    if (S.es) { S.es.close(); S.es = null; }
+    if (!_slept) {
+      _slept = true;
+      toast("面板休眠", "warn", `已 ${mins} 分钟没操作，实时日志先停了；动一下鼠标就接回来`, 5000);
+    }
+  }, mins * 60000);
+}
+
+function _wake() {
+  // mousemove 一秒能来几十次，每次重建定时器太浪费；2 秒一次足够准
+  const now = Date.now();
+  if (now - _lastWake > 2000) { _lastWake = now; _armIdle(); }
+  if (_slept) { _slept = false; connect(); }
+}
+
+function connect() {
+  if (S.es) { try { S.es.close(); } catch (e) { /* 已经关了 */ } }
+  const es = new EventSource("/api/stream");
+  S.es = es;
+  es.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    if (msg.type === "log") appendLog(msg.data);
+    else if (msg.type === "event") handleEvent(msg.data);
+    else if (msg.type === "hello") {
+      if (msg.data?.status) { S.status = msg.data.status; renderPills(); }
+      if (msg.data?.metrics) S.metrics = msg.data.metrics;
+    }
+  };
+  es.onerror = () => {
+    if (S.es === es) S.es = null;
+    try { es.close(); } catch (e) { /* ignore */ }
+    setTimeout(() => { if (!_slept) connect(); }, 4000);
+  };
+}
+
+function appendLog(item) {
+  S.logs.push(item);
+  if (S.logs.length > 900) S.logs.shift();
+  const host = $("log");
+  if (host.querySelector(".empty")) host.innerHTML = "";
+  const line = buildLine(item);
+  host.appendChild(line);
+  while (host.childElementCount > 700) host.firstElementChild.remove();
+  $("log-cnt").textContent = `${S.logs.length} 行`;
+  $("log-count").textContent = String(S.logs.length);
+  if (!S.logPaused && host.scrollHeight - host.scrollTop - host.clientHeight < 120) {
+    host.scrollTop = host.scrollHeight;
+  }
+}
+
+function buildLine(item) {
+  const ln = el("div", "ln " + (item.level || "info"));
+  ln.dataset.level = item.level || "info";
+  let text = esc(item.text || "");
+  text = text.replace(/(\d{1,2}\s*分)/g, '<span class="hl">$1</span>');
+  text = text.replace(/(#[^\s#|]+)/g, '<span class="tagk">$1</span>');
+  ln.innerHTML = `<span class="t">${esc(item.ts || "")}</span><span class="m">${text}</span>`;
+  ln.dataset.raw = (item.text || "").toLowerCase();
+  if (!lineVisible(ln, item)) ln.classList.add("hide");
+  return ln;
+}
+
+function lineVisible(node, item) {
+  if (S.level !== "all" && (item.level || "info") !== S.level) return false;
+  if (S.q && !(item.text || "").toLowerCase().includes(S.q)) return false;
+  return true;
+}
+
+function applyLogFilter() {
+  document.querySelectorAll("#log .ln").forEach((ln, i) => {
+    const item = S.logs[i];
+    if (!item) return;
+    ln.classList.toggle("hide", !lineVisible(ln, item));
+  });
+}
+
+async function stopCurator() {
+  const ok = window.confirm(
+    "确定停止搬史？\n\n" +
+    "· 不再接收新消息，也不再投放\n" +
+    "· 正在发的那一条会发完，状态落库\n" +
+    "· 程序会退出，面板随即关闭\n" +
+    "· 参数和记录都保留，下次启动照常读取\n\n" +
+    "重新开始：双击「启动搬屎.bat」"
+  );
+  if (!ok) return;
+  const btn = $("btn-stop");
+  btn.disabled = true;
+  btn.textContent = "正在停止…";
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "stop" }) });
+    toast(r.title || "正在停止", "ok", r.message || "", 8000);
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = "停止搬史";
+    toast("停止失败", "err", String((e && e.message) || e), 8000);
+  }
+}
+
+function showStoppedMask(reason) {
+  const el0 = $("stopped-mask");
+  if (!el0) return;
+  $("stopped-reason").textContent = reason
+    ? `程序已优雅退出（${reason}）：不再接收新消息，也不会再投放。`
+    : "程序已优雅退出：不再接收新消息，也不会再投放。";
+  el0.hidden = false;
+}
+
+/* 别的入口（QQ 控制台 / 手改 config.yaml / 另一标签页）改了参数 → 后端推 config 事件，带完整配置。
+   2026-12-19 第 9 条：不再让用户「手动刷新 / 重新读取」——
+     · 自己保存触发的回推（保存进行中/刚保存完）直接忽略，不弹「配置在别处被改了」；
+     · 页面没有未保存草稿 → 整页按新配置自动重画（含 token 页、提示词编辑页）；
+     · 页面有未保存草稿 → 只同步「没在草稿里的项」，草稿原样保留，不弹警告也不丢用户的输入。 */
+let _cfgSaving = false;
+let _cfgPendingEvt = null;
+
+function syncConfigFromServer(d) {
+  if (!d || !d.config) return;
+  if (_cfgSaving) { _cfgPendingEvt = d; return; }
+  let same = false;
+  try { same = JSON.stringify(d.config) === JSON.stringify(S.cfg || {}); } catch (e) { same = false; }
+  const dirtyN = Object.keys(S.dirty || {}).length + Object.keys(S.catDirty || {}).length;
+  if (same && !dirtyN) return;
+  const n = (d.changed || []).length;
+  if (dirtyN) {
+    // 合并而不是覆盖：外部改的项生效，草稿里的项保留用户正在改的值。
+    const incoming = Object.assign({}, d.config || {});
+    const merged = Object.assign({}, incoming);
+    Object.keys(S.dirty || {}).forEach((p) => { merged[p] = S.cfg[p]; });
+    S.savedCfg = JSON.parse(JSON.stringify(incoming));
+    S.cfg = merged;
+    if (d.categories) {
+      const cats = Object.assign({}, d.categories);
+      Object.keys(S.catDirty || {}).forEach((name) => { cats[name] = S.cats[name]; });
+      S.savedCats = JSON.parse(JSON.stringify(d.categories));
+      S.cats = cats;
+    }
+    try { renderSections(); renderCats(); syncSaveBar(); } catch (e) { /* 面板还没画先跳过 */ }
+    if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
+    toast("配置已自动同步", "ok",
+      `已应用外部修改的 ${n || "若干"} 项，你未保存的 ${dirtyN} 项原样保留（不用手动刷新）`, 4500);
+    return;
+  }
+  S.cfg = d.config || {};
+  if (d.categories) S.cats = d.categories;
+  S.savedCfg = JSON.parse(JSON.stringify(S.cfg));
+  S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
+  try { renderSections(); renderCats(); syncSaveBar(); } catch (e) { /* 面板还没画先跳过 */ }
+  if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
+  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
+  if (typeof renderLex === "function") { try { renderLex(); } catch (e) {} }
+  if (n) toast(`配置已同步（${n} 项）`, "ok", "来自 QQ 控制台 / 配置文件，页面已自动刷新", 3500);
+}
+
+function handleEvent(ev) {
+  const d = ev.data || {};
+  if (ev.kind === "score") {
+    renderGauge({
+      share: d.share, score: d.score, category: d.category, engine: d.engine,
+      keywords: d.keywords, reason: d.reason, why: d.why, ts: ev.ts,
+    });
+    upsertCand(d);
+  } else if (ev.kind === "publish") {
+    const kp = $("k-pub");
+    if (kp) kp.innerHTML = `${fmtInt(Number((S.stats.today?.published || 0)) + 1)}<small>条</small>`;
+    refreshStats();
+  } else if (ev.kind === "config") {
+    syncConfigFromServer(d);
+    refreshStats();
+  } else if (ev.kind === "local_server") {
+    toast(d.message || "本地模型状态更新", d.ok ? "ok" : "warn", "", 6000);
+    openModelsTab(false);
+    refreshStats();
+  } else if (ev.kind === "stopping") {
+    // 后端已开始收尾，面板马上会关。先把遮罩画出来，别让用户看到"无法连接"
+    showStoppedMask(d.reason);
+  }
+}
+
+/* ------------------------------------------------------------------ 候选 */
+function upsertCand(d) {
+  if (!d || !d.category) return;
+  const key = d.id || d.hash || `${d.ts}-${d.category}-${d.score}`;
+  const item = Object.assign({ key }, d);
+  const idx = S.cands.findIndex((c) => (c.key || c.id) === key || c.id === d.id);
+  if (idx >= 0) S.cands[idx] = item; else S.cands.unshift(item);
+  S.cands = S.cands.slice(0, 40);
+  renderCands();
+}
+
+/* 候选队列的勾选状态存在这里，不靠 DOM。
+   refreshStats 每 5 秒、SSE 每条打分都会重画候选列表，
+   以前勾选是画在 DOM 上的，重画一次就没了——想删两条得拼手速。
+   现在勾选跟着 id 走，重画时再贴回去，刷新多少遍都不丢。 */
+S.candSel = new Set();
+let _candSig = "";
+
+function renderCands(force = false) {
+  const host = $("cands");
+  if (!host) return;
+  const rt = (S.stats && S.stats.retention) || {};
+  const desc = $("cbar-desc");
+  if (desc) {
+    desc.textContent = `最近 ${S.cands.length} 条 · 未投放的超过 ${rt.candidate_days || 7} 天自动删（连图）`
+      + ` · 每天 ${rt.cleanup_at || "04:00"} 清一次`;
+  }
+  if (!S.cands.length) {
+    host.innerHTML = `<div class="empty-c">候选池还是空的。等源群有新消息，这里会一条条冒出来。</div>`;
+    S.candSel.clear();
+    $("cand-count").textContent = "0";
+    _candSig = "";
+    updateCandSel();
+    return;
+  }
+  // 内容没变就不重画：省得图片缩略图闪一下、滚动位置跳回去
+  const sig = S.cands.map((c) => `${c.id}:${c.status}:${c.score}:${c.disposition || ""}`).join("|");
+  if (!force && sig === _candSig && host.querySelector(".cand")) {
+    updateCandSel();
+    return;
+  }
+  _candSig = sig;
+  // 勾选里的 id 如果真的被删了（不是被重画），顺手清掉，别留着幽灵计数
+  const alive = new Set(S.cands.map((c) => String(c.id)));
+  Array.from(S.candSel).forEach((id) => { if (!alive.has(id)) S.candSel.delete(id); });
+
+  const keepTop = host.scrollTop;
+  host.innerHTML = "";
+  S.cands.forEach((c) => host.appendChild(candCard(c)));
+  host.querySelectorAll("input[data-cid]").forEach((inp) => {
+    if (S.candSel.has(String(inp.dataset.cid))) inp.checked = true;
+  });
+  host.scrollTop = keepTop;
+  $("cand-count").textContent = String(S.cands.length);
+  updateCandSel();
+}
+
+function selectedCids() {
+  return S.cands.filter((c) => S.candSel.has(String(c.id)))
+    .map((c) => Number(c.id)).filter(Boolean);
+}
+
+function updateCandSel() {
+  const n = selectedCids().length;
+  const el = $("csel-count");
+  if (el) el.textContent = n ? `已选 ${n}` : "未选";
+  const all = $("c-selectall");
+  if (all) all.textContent = (n && n >= S.cands.length) ? "取消全选" : "全选";
+}
+
+function candCard(c) {
+  const card = el("div", "cand");
+  const score = Number(c.score ?? 0);
+  // 这一条要过的线：取「共享及格线」和「分类门槛」里更严的那个，跟后端同一套。
+  // 单尺之后 share 与 score 是同一个数，不再并排显示两遍。
+  const floor = effFloor(c.category);
+  // 状态兜底表：只在后端没给 disposition 时用（例如老接口缓存）
+  const statusMap = {
+    pending: "待投", deferred: "挂起", published: "已投", dup_target: "重复跳过",
+    no_image: "图丢了", staged: "仅中转", quarantined: "已隔离", blocked: "已拦截",
+    rejected_low: "低分", rejected_dead: "丢弃", expired: "过期未发",
+    held_story: "整组不发",
+  };
+  // 后端算好的人话优先，这样「差 1.2 分」「分类已关」「仅中转待你确认」都能显示
+  const disp = c.disposition || statusMap[c.status] || c.status || "";
+  // 本地裁判这一票：上云之后 engine 列写的是 cloud，本地到底判了几分/是不是粗估，
+  // 只存在 extra.local 里。放在最前面，后面标签和粗估徽标都要用它。
+  const localInfo = c.local || {};
+  // route 与 engine 说的是同一件事，合并成一个标签；明细放 title 里，不再并排重复
+  const routeMap = { cloud: "云端定稿", api: "云端定稿", local: "本地定稿", defer: "待谷时" };
+  const routeLabel = routeMap[c.route]
+    || (c.status === "rejected_low" || c.status === "rejected_dead" ? "未精修" : "");
+  // 上云之后卡片上只剩「云端定稿」四个字，本地明明在跑却解释不了为什么还花钱。
+  // 把本地那一票直接写在标签后面：本地 5.0 → 云端 7，一眼看出是「踩线」还是「本地没答上来」。
+  const localShare = Number(c.share ?? 0);
+  const routeDelta = (c.route === "cloud" && localShare > 0 && Number.isFinite(localShare))
+    ? ` · 初筛${localShare.toFixed(1)}→${score}` : "";
+  const routeTip = c.route_why
+    || `route=${c.route || ""} · engine=${c.engine || ""}`
+       + (localInfo.engine ? ` · 本地裁判=${localInfo.engine}` : "");
+  const kws = (c.keywords || []).slice(0, 5);
+  // 本地安全预筛命中过 → 单独一个红标，别让它混在正文里
+  const sfBadge = c.safety
+    ? `<span class="badge-sm bad" title="本地安全预筛：${esc((c.safety_hits || []).join("、"))}">预筛·${c.safety === "high" ? "高" : "中"}</span>`
+    : "";
+  // 连发合成：让用户知道这几分是「几条凑成一条」判出来的，不是单条
+  const agg = c.agg || {};
+  const aggBadge = Number(agg.parts || 0) > 1
+    ? `<span class="badge-sm agg" title="${esc(`同一人连发 ${agg.parts} 条（${agg.images || 0} 图 ${agg.texts || 0} 文，跨度 ${agg.span || 0}s）→ 作为一条判断`)}">连发 ${agg.parts}</span>`
+    : "";
+  // 拆包：一包里图太多（九宫格）时按每组几张拆开判，标出这是第几组
+  const split = agg.split || {};
+  const splitBadge = Number(split.total || 0) > 1
+    ? `<span class="badge-sm agg" title="${esc(`这条里图片太多，已按每组 ${agg.images || 0} 张拆开判：第 ${split.of}/${split.total} 组。九张挤成一条时模型只会给「内容杂乱、OCR 文字零散」`)}">拆 ${split.of}/${split.total}</span>`
+    : "";
+  // 影视截图：放行的说明台词有分享性，压分的说明是过场对白
+  const ss = c.screenshot || {};
+  const ssBadge = ss.hit
+    ? `<span class="badge-sm ss" title="${esc(`影视截图 ${ss.score}/4：${(ss.hits || []).join("；")}\n${ss.why || ""}`)}">影视${ss.action === "low" ? "·无梗" : ""}</span>`
+    : "";
+  // 笑点：模型说它「笑在哪」的那句原话，外加原文核对结果。
+  // 核对不上（ok=false）不是错判，是模型编了句子——那种标出来，别当成证据用。
+  const pu = c.punch || {};
+  const puBadge = pu.quote
+    ? `<span class="badge-sm punch${pu.ok ? "" : " bad"}" title="${esc(
+        `模型抄出的笑点：${pu.quote}\n`
+        + `梗型：${pu.type || "未分类"}${pu.why ? "｜落差：" + pu.why : ""}\n`
+        + (pu.ok ? `原文核对通过（来自${pu.source || "原文"}）` : "原文里找不到这句：可能是编的，别当证据"))}">笑点·${esc(pu.type || "未归类")}${pu.ok ? "" : "?"}</span>`
+    : "";
+  // 本该交云端复核、但因为没配 key 成了本地终审：单独标出来。
+  // 不标的话，面板上那个 1.9 分会被当成「本地判它不好笑」，
+  // 其实根因是「没有人复核过它」。只提醒，不改分、不改路由。
+  const nrBadge = c.vt_no_review
+    ? `<span class="badge-sm warn" title="${esc(c.vt_no_review)}">无复核</span>`
+    : "";
+  // 预览图：候选卡和隔离区一样要看得到画面，不然「这条值不值得发」只能靠 reason 猜
+  const imgs = c.images || [];
+  const thumbs = imgs.length
+    ? `<div class="cthumbs">${imgs.slice(0, 3).map((m) =>
+        `<img class="cthumb" src="/api/img?rid=${m.rid}&i=${m.i}&w=320" data-full="/api/img?rid=${m.rid}&i=${m.i}" loading="lazy" alt="图 ${m.i + 1}">`).join("")}${
+        imgs.length > 3 ? `<span class="qmore">+${imgs.length - 3}</span>` : ""}</div>`
+    : "";
+  // 本地模型离线时，这条的分类和分数都是规则粗估：模型根本没看过图，
+  // 分类只是 guess_category 的兜底值。不标出来，用户会以为是模型判错。
+  // 注意要看 extra.local.engine：上云之后 engine 列写的是 cloud，
+  // 只看它的话「本地没答上来才被送去云端」这类条目永远不会挂这个标。
+  const localGuess = String(c.engine || "").startsWith("heuristic")
+    || String(localInfo.engine || "").startsWith("heuristic");
+  const catUnknown = localGuess && String(c.reason || "").includes("分类未判");
+  // 「本地粗估」这个名字会让人以为本地模型跑过。实际上它说的是：
+  // 这一票不是模型给的，是纯规则估的（本地没开 / 没答上来都算）。
+  // 改叫「规则初筛」，并且把真实原因写进悬停：没开、超时、只输出了思考过程，修法完全不同。
+  const guessWhy = String(localInfo.fail || "").trim();
+  const guessBadge = localGuess
+    ? `<span class="badge-sm guess" title="${esc(
+        "这一票是规则估的，不是模型判的。"
+        + `本地视觉语言模型（VLM，Ollama/LM Studio）：${c.engine || localInfo.engine || ""}`
+        + (guessWhy ? "｜" + guessWhy : "")
+        + "。注意：本地图片分类（图片分类模型 23 类 / 风格 / NSFW）是另一套模型，它可能已经判过图，"
+        + "看 reason 里的「本地鉴图」和「图片分类」徽标。")}">规则初筛</span>`
+    : "";
+  card.innerHTML = `
+    <label class="cand-check" title="勾选后可批量删除"><input type="checkbox" data-cid="${esc(c.id)}"></label>
+    <div class="sc"><b>${score}</b><small>/10</small></div>
+    <div class="body">
+      <div class="row1">
+        <span class="cat ${catUnknown ? "" : esc(c.category || "")}" title="${catUnknown ? "本地模型没给出分类；下面那个名字只是占位，别当成结论" : ""}">${esc(catUnknown ? "未判" : (c.category || "—"))}</span>
+        ${(c.tags || []).length ? `<span class="badge-sm tagmore" title="这条内容同时也像：${esc((c.tags || []).join("、"))}；主分类够不着门槛时会以它们之一的名义发">+${esc((c.tags || []).join(" +"))}</span>` : ""}
+        <span class="share-mini" title="这一条要过的门槛 ${Number(floor).toFixed(1)} 分；${score >= floor ? "已超线" : "还差"} ${Math.abs(score - floor).toFixed(1)} 分">门槛 ${Number(floor).toFixed(1)}｜${score >= floor ? "+" : "−"}${Math.abs(score - floor).toFixed(1)}</span>
+        <span class="badge-sm" title="${esc(c.status || "")}">${esc(disp)}</span>
+        ${sfBadge}${nrBadge}${aggBadge}${splitBadge}${ssBadge}${puBadge}${guessBadge}
+      </div>
+      <div class="rr">${esc(c.reason || c.roast || "（无理由）")}</div>
+      ${kws.length ? `<div class="kws">${kws.map((k) => `<span class="kw">${esc(k)}</span>`).join("")}</div>` : ""}
+      ${thumbs}
+      <div class="meta">
+        <span>${esc(c.group_name || c.source_group || "")}</span>
+        ${(c.sender_name || c.sender_uin)
+          ? `<span>${esc(c.sender_name || "")}${c.sender_uin ? `（${esc(c.sender_uin)}）` : ""}</span>` : ""}
+        ${c.msg_id ? `<span title="消息 ID">#${esc(String(c.msg_id))}</span>` : ""}
+        <span>${esc(c.created_at || c.ts || "")}</span>
+        ${routeLabel ? `<span title="${esc(routeTip)}">${esc(routeLabel)}${esc(routeDelta)}</span>` : ""}
+        ${["staged", "pending", "quarantined"].includes(c.status)
+          ? `<button class="btn xs ghost rel" data-cid="${esc(c.id)}" title="跳过中转确认，直接发到目标群（多图/多条会合成一张合并转发卡）">发到目标群</button>` : ""}
+      </div>
+    </div>`;
+  card.querySelectorAll(".cthumb").forEach((im) => {
+    im.onclick = (e) => {
+      e.stopPropagation();
+      qLightbox(im.dataset.full, im.alt);
+    };
+  });
+  const rel = card.querySelector(".rel");
+  if (rel) {
+    rel.onclick = (e) => {
+      e.stopPropagation();
+      releaseOne(Number(rel.dataset.cid));
+    };
+  }
+  return card;
+}
+
+/* 候选队列：批量删。条目一多，等七天保留期太慢，先让人能自己清 */
+async function destroyCands() {
+  const ids = selectedCids();
+  if (!ids.length) return toast("先勾选条目", "warn", "", 3000);
+  if (!window.confirm(`删除这 ${ids.length} 条候选？\n\n· 候选记录直接删掉，队列里不再出现\n· 本地图片一起删，无法恢复\n· 今天已投放的会保留（日报要用）`)) return;
+  try {
+    const r = await api("/api/action", {
+      method: "POST",
+      body: JSON.stringify({ action: "candidate_destroy", payload: { ids } }),
+    });
+    if (r.ok === false) return toast("没删成", "err", r.error || "", 7000);
+    ids.forEach((i) => S.candSel.delete(String(i)));
+    _candSig = "";                       // 强制重画：删掉的那几条得立刻从列表消失
+    toast(r.title || "已删除", "ok", r.message || "", 5000);
+    // 候选和隔离区是同一张表：这边删了，隔离区那份也得跟着少，
+    // 只刷 KPI 不刷列表，就会看到「总数变了、列表还在」。
+    await refreshStats();
+    if (typeof loadQuarantine === "function") loadQuarantine();
+  } catch (e) {
+    toast("删除失败", "err", String((e && e.message) || e), 7000);
+  }
+}
+
+/* 立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片 */
+async function cleanNow() {
+  const rt = (S.stats && S.stats.retention) || {};
+  if (!window.confirm(`立刻清理过期内容？\n\n· 候选：超过 ${rt.candidate_days || 7} 天未投放的删掉\n· 原始消息：超过 ${rt.raw_days || 30} 天的删掉\n· 图片：没人引用的删掉\n\n每天 ${rt.cleanup_at || "04:00"} 也会自动跑一次`)) return;
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "cleanup_now" }) });
+    if (r.ok === false) return toast("没清成", "err", r.error || "", 7000);
+    toast(r.title || "正在清理", "", r.message || "", 6000);
+  } catch (e) {
+    toast("清理失败", "err", String((e && e.message) || e), 7000);
+  }
+}
+
+async function regateNow() {
+  const floor = Number(S.cfg["score_threshold"] ?? 5) || 0;
+  if (!window.confirm(`按现在的门槛重判一遍？\n\n· 及格线 ${floor}，各分类再按自己的门槛收紧\n· 分数够线、但当初被判「低分」的条目会捞回待投\n· 已经发到中转群/目标群的不动`)) return;
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "regate_pool" }) });
+    if (r.ok === false) return toast("没重判", "err", r.error || "", 7000);
+    toast(r.title || "已重判", "", r.message || "", 6000);
+    refreshStats();
+  } catch (e) {
+    toast("重判失败", "err", String((e && e.message) || e), 7000);
+  }
+}
+
+/* 补采：把「程序没在线那段时间」群里发的内容翻回来。
+   典型场景是白天关机、晚上开机——那段时间的消息不是被判低分扔掉，而是压根没收到。 */
+async function backfillNow() {
+  const hours = Number((S.cfg && S.cfg["backfill.hours"]) ?? 12) || 12;
+  if (!window.confirm(`回头翻源群最近 ${hours} 小时的历史？\n\n· 只补程序没在线时漏掉的（关机、断网、重启那段）\n· 已经处理过的会跳过，不会重复进候选\n· 补进来的内容照常先发中转群，等你放行`)) return;
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "backfill_now" }) });
+    if (r.ok === false) return toast("没补成", "err", r.error || "", 7000);
+    toast(r.title || "开始补采", "", r.message || "", 7000);
+  } catch (e) {
+    toast("补采失败", "err", String((e && e.message) || e), 7000);
+  }
+}
+
+async function releaseOne(cid) {
+  if (!cid) return;
+  if (!window.confirm(`把 #${cid} 直接发到目标群？\n\n· 跳过中转确认\n· 多图/多条会合成一张合并转发卡（群里是一页，不会刷九张）\n· 已有同款的目标会自动跳过`)) return;
+  try {
+    toast("正在发送…", "", "", 3000);
+    const r = await api("/api/action", {
+      method: "POST",
+      body: JSON.stringify({ action: "release_candidate", payload: { ids: [cid] } }),
+    });
+    if (r.ok === false) return toast("发送失败", "err", r.error || "", 8000);
+    toast(r.title || "已放行", "ok", r.message || "", 5000);
+    refreshStats();
+  } catch (e) {
+    toast("发送失败", "err", String((e && e.message) || e), 8000);
+  }
+}
+
+/* ------------------------------------------------------------------ 词库与云端AI提示词 */
+/* 这一页回答三个问题，顺序也按用户真正会问的顺序排：
+   ① 云端提示词是什么、为什么它比词库重要；
+   ② 我能不能改、改坏了怎么回去；
+   ③ 每张词表里到底有哪些词、我想加一个 / 删一个怎么弄。
+   提示词是判据（决定分类和分数），词库是免费的前置筛子（命中就不花 token）——
+   这句话必须写在最上面，否则人只会去调词表，永远想不到错判的根在提示词。 */
+const LEX = {
+  status: {},
+  kinds: [],
+  editable: [],
+  prompt: "",
+  draft: null,        // 提示词输入框里未保存的草稿：重画页面时不能把它弄丢
+  open: new Set(),    // 展开了哪几张词表：保存后重画要保持原样
+  builtin: "",        // 内置提示词模板（含占位符；空 = 用默认）
+  builtinDefault: "", // 程序自带的默认模板，用来「恢复内置默认」
+  // 编辑稿：一整份模板，三段自动段落的正文已经摊在原文里（[[beauty_block]]…）。
+  // 面板只渲染这一个框——以前正文藏在另外两个框里，用户的原话是「不要拆开」。
+  builtinEdit: "",
+  builtinEditDefault: "",
+  builtinDraft: null,
+  build: "",          // 后端 .py 的构建时间戳：引擎到底换没换，看这一行
+  builtinMsg: "",
+  fixed: "",          // 固定格式参考（JSON 契约），只读展示
+  advOpen: false,     // 内置模板编辑器是否展开
+  dropOpen: new Set(),// 哪张词表的「已停用」是全展开的
+  // 两个「自动段落」：模板里只写 {beauty_block} / {screenshot_block}，
+  // 正文由后端按分类开关拼出来。以前面板上只有花括号，看不见也改不了。
+  blocks: null,
+  blockDraft: {},     // 未保存的段落草稿，重画页面时不能丢
+  blockMsg: {},
+  hard: null,         // 必拦规则：7 条「看到这种行为就直接拦」
+  hardOpen: new Set(),// 展开了哪几条规则
+  reveal: false,      // 是否已经在本机点开过敏感词表
+  sensitiveWords: [], // 敏感词表（只有点「查看」后才由后端下发）
+  sensitiveGroups: [],// 敏感词两层分组（红线专名 / 品类词）
+  sensitiveDeal: [],  // 什么算「交易动作」
+};
+
+async function loadLex(render = true) {
+  const host = $("lex");
+  if (!host) return;
+  try {
+    // ?reveal=1：直链打开时就把敏感词表展开（本机看/截图对版用），
+    // 和点「在本机查看」是同一条路径，仍然只走本机接口。
+    const _rv = new URLSearchParams(location.search).get("reveal") === "1";
+    const r = await api(_rv ? "/api/lex?reveal=1" : "/api/lex");
+    LEX.status = r.status || {};
+    LEX.kinds = r.kinds || [];
+    LEX.editable = r.editable || LEX.kinds.map((k) => k.id).filter((k) => k !== "sensitive");
+    LEX.prompt = r.prompt || "";
+    LEX.builtin = r.prompt_builtin || "";
+    LEX.builtinDefault = r.prompt_builtin_default || "";
+    LEX.builtinEdit = r.prompt_edit || "";
+    LEX.builtinEditDefault = r.prompt_edit_default || "";
+    LEX.fixed = r.prompt_fixed || "";
+    LEX.build = r.build || "";
+    LEX.blocks = r.prompt_blocks || null;
+    LEX.hard = r.hard || null;
+    LEX.reveal = !!r.reveal;
+    LEX.sensitiveWords = r.sensitive_words || [];
+    LEX.sensitiveGroups = r.sensitive_groups || [];
+    LEX.sensitiveDeal = r.sensitive_deal || [];
+    if (render) renderLex();
+  } catch (e) {
+    host.innerHTML = `<div class="callout">读取词库失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderLex() {
+  const host = $("lex");
+  if (!host) return;
+  host.innerHTML = "";
+  // 顺序就是判定的顺序：先「必拦规则」（看到这种行为 / 这个词就直接处理），
+  // 再「词库」（看到这个词加分），最后才是交给模型的提示词。
+  host.appendChild(lexIntro());
+  host.appendChild(hardCard());
+  host.appendChild(promptCard());
+  host.appendChild(lexTestCard());
+  LEX.kinds.forEach((k) => host.appendChild(lexCard(k.id)));
+}
+
+/* 词库页最上面那段「这些词是干嘛的」。
+   用户第一次进来看到八张表 + 一堆 chip，只会问：这玩意儿影响什么？
+   答案必须写成一句话级别的因果，别讲机制。 */
+function lexIntro() {
+  const card = el("div", "lexcard");
+  card.innerHTML = `
+    <div class="lexhead"><b>词库是干嘛的</b><span class="chip">不花钱，本地跑</span></div>
+    <div class="lexhint prompt-why">
+      下面这些词表是<b>判定前的免费筛子</b>：文字和图里的字先在这里过一遍，
+      命中就按表里写的规则处理——<b>丢掉</b>、<b>加分</b>、或者<b>直接封顶</b>。
+      全程本地正则，不调模型、不花一分钱，也决定了哪些内容根本轮不到云端。
+    </div>
+    <div class="lexdoc">
+      <div class="lexdoc-row"><span class="lexdoc-k">先处理</span><span class="lexdoc-v">
+        「命中就直接拦/丢」的都在上一张卡：七条行为规则 + 广告词 + 敏感词（两层，按条件判）。</span></div>
+      <div class="lexdoc-row"><span class="lexdoc-k">按词丢</span><span class="lexdoc-v">
+        美图词：图里没字、也没有笑点词时才丢。带剧情、带梗的擦边图照常放行。</span></div>
+      <div class="lexdoc-row"><span class="lexdoc-k">按词加分</span><span class="lexdoc-v">
+        笑点词、叙事词、抽象词 → 加「好不好笑」；新鲜度词 → 加「新不新」；
+        信息量词 → 加「有没有用」。</span></div>
+      <div class="lexdoc-row"><span class="lexdoc-k">按词封顶</span><span class="lexdoc-v">
+        性别对立强信号命中一个，总分直接压到 3 分——再好笑也不搬。</span></div>
+      <div class="lexdoc-row"><span class="lexdoc-k">改完生效</span><span class="lexdoc-v">
+        保存后下一轮就按新词表判，不用重启。想加就加你们群的黑话，误伤就删掉那个词。</span></div>
+    </div>`;
+  return card;
+}
+
+/* ------------------------------------------------ 必拦规则 */
+/* 这一层和词库不是一回事：
+     词库 = 「看到这个词」→ 加分 / 丢弃 / 拦
+     必拦规则 = 「有人做了这件事」→ 直接拦，连图都不下、不花 token、不发任何群
+   以前它只以 `channel / minor / explicit` 这种代号出现在配置页的一个文本框里，
+   普通用户既不知道它是什么，也没法看里面到底有哪些词。 */
+function hardCard() {
+  const card = el("div", "lexcard hardcard");
+  const data = LEX.hard || { rules: [] };
+  const rules = data.rules || [];
+  const onN = rules.filter((r) => r.on).length;
+  card.innerHTML = `
+    <div class="lexhead">
+      <b>必拦规则</b>
+      <span class="chip manual">命中就直接拦</span>
+      <span class="chip">${onN}/${rules.length} 条开着</span>
+    </div>
+    <div class="lexhint prompt-why">
+      这几条不看「是不是擦边项」、不问模型、不花一分钱：
+      只要文字或图里的话<b>踩中「做了这件事」</b>，就直接拦下——原图删除、不进候选、不发任何群。
+      和下面的词库的区别是：词库管「<b>看到某个词</b>」，这里管「<b>出现了某种行为</b>」，
+      所以误伤更少、也更难被「只是顺手提了一句」糊弄过去。<br>
+      最下面还有三张<b>词表规则</b>（广告词、敏感词、政治类）：判定也看条件，但和上面不同<br>
+      ——广告要「拉人 + 给好处」凑齐，敏感词看「这词是不是结论」，政治类看「点名 + 动作」。
+    </div>
+    <div class="lexhint">
+      每条都能展开看它认哪些词、能单独关掉某个词。关掉整条 = 允许那种行为以「擦边项」身份流出去，
+      一般不建议。改动即时生效，下一轮就按新的来。
+    </div>
+    <div class="lexhint">
+      <b>它和下面的「敏感词」不是二选一，是两种粒度的筛子：</b>
+      这里认「<b>行为</b>」——留联系方式、教人制作、拉人入教，几个词凑一起才成立，
+      所以灵活、误伤少；敏感词认「<b>结论</b>」——平台名、毒品名、政治红线词。
+      两边都靠组合条件减少误伤，区别只在「凑的是什么」：
+      行为规则凑<b>动作</b>，敏感词凑<b>交易动作</b>。
+    </div>`;
+  // 政治类不是「行为规则」，是词表规则（点名 + 动作），所以它不跟着上面七条排，
+  // 而是挪到下面和广告词、敏感词并排——用户的原话：「移到敏感词这里」。
+  const list = el("div", "hardlist");
+  rules.filter((r) => r.code !== "political_negative").forEach((r) => list.appendChild(hardRow(r)));
+  card.appendChild(list);
+
+  // 广告词 / 敏感词原来是两张独立的卡，位置还一个在词库中间、一个在页尾。
+  // 它们和上面 7 条做的是同一件事——「命中就处理」，但条件不一样：
+  // 广告要「拉人 + 给好处」凑齐；敏感词分两层，红线专名配「危险动作」、
+  // 品类词配「交易动作」才删图，光有词只隔离。都放在这张卡里，各自写清条件。
+  card.appendChild(el("div", "hardsub",
+    `<b>词表规则</b><span class="lexhint">按词判定，但各有自己的条件，不是见到就砍。</span>`));
+  const list2 = el("div", "hardlist");
+  list2.appendChild(adRow());
+  list2.appendChild(senRow());
+  const polRule = rules.find((r) => r.code === "political_negative");
+  if (polRule) list2.appendChild(hardRow(polRule));
+  card.appendChild(list2);
+  return card;
+}
+
+/* 广告词：命中就整条丢，0 token。
+   它原来是一张独立的词库卡，现在挪进必拦规则 —— 因为它的动作和下面几条一样，
+   都是「不用看内容，直接处理」。词表编辑仍然走 lex_save。 */
+function adRow() {
+  const st = LEX.status.ad || {};
+  const parts = st.parts || {};
+  const builtinAll = new Set([...(parts.builtin || []), ...(parts.dropped || [])]);
+  let words = [...(parts.builtin || []), ...(parts.custom || [])];
+  let dirty = false;
+
+  const wrap = el("div", "hardrow");
+  const head = el("div", "lexhead lexhead-click hardrow-head");
+  const body = el("div", "lexbody" + (LEX.hardOpen.has("ad") ? "" : " hide"));
+
+  const paintHead = () => {
+    head.innerHTML = `
+      <span class="harddot on"></span>
+      <b>广告词</b>
+      <span class="chip">拉人 + 给好处 才算</span>
+      <span class="chip">命中即丢</span>
+      <span class="chip">0 token</span>
+      <span class="chip">${words.length} 个词</span>
+      ${dirty ? `<span class="badge-sm warn">未保存</span>` : ""}
+      <span class="spacer"></span>
+      <button class="btn xs ghost hard-toggle">${LEX.hardOpen.has("ad") ? "收起" : "查看 / 改词"}</button>`;
+    head.querySelector(".hard-toggle").onclick = (e) => { e.stopPropagation(); toggle(); };
+  };
+  const toggle = () => {
+    const open = body.classList.toggle("hide") === false;
+    if (open) LEX.hardOpen.add("ad"); else LEX.hardOpen.delete("ad");
+    paintBody(); paintHead();
+  };
+  head.onclick = toggle;
+
+  const paintBody = () => {
+    if (body.classList.contains("hide")) return;
+    body.innerHTML = "";
+    body.appendChild(el("div", "lexhint",
+      "<b>什么时候丢：</b>三种情况任意一种成立 —— ① 命中广告黑话（「刷单返利」这种，本身就是结论）；"
+      + "② <b>拉人动作</b>（加我 / 扫码 / 进群 / 私聊）和 <b>利益承诺</b>（日结 / 返利 / 免费领 / 一手货源）"
+      + "同时出现；③ 招聘词出现两个以上（招聘 + 内推 + 薪资）。"));
+    body.appendChild(el("div", "lexhint",
+      "<b>不会误伤：</b>「优惠券」「下单」「包邮」「兼职」单独出现<b>不丢</b>——必须有拉人动作配着才算广告。"
+      + "你新加的词默认算「利益承诺」，同样要配拉人动作，不会加一个字就把群聊全丢掉。"));
+
+    const wordsBox = el("div", "lexwords lexwords-edit");
+    if (!words.length) wordsBox.appendChild(el("span", "lexhint", "这张表现在是空的：广告不会再被自动丢弃。"));
+
+    // 按组画：拉人动作 / 给好处 / 招聘话术 / 黑话。
+    // 一列排开看不出「哪些要配对」，分组之后逻辑一眼就懂。
+    const G = (LEX.status.ad || {}).groups || {};
+    const bins = [
+      ["拉人动作", G.action || [], "单独出现不算广告"],
+      ["给好处", G.pitch || [], "要和拉人动作配着才算"],
+      ["招聘话术", G.recruit || [], "出现两个以上才算"],
+      ["黑话", G.hard || [], "本身就是结论"],
+    ];
+    const drawn = new Set();
+    bins.forEach(([name, list, note]) => {
+      const mine = words.filter((w) => list.includes(w));
+      mine.forEach((w) => drawn.add(w));
+      if (!mine.length) return;
+      const row = el("div", "adgroup");
+      row.innerHTML = `<span class="adgroup-k">${esc(name)}</span>`
+        + `<span class="adgroup-n">${esc(note)}</span>`;
+      const box = el("div", "lexwords");
+      mine.forEach((w) => box.appendChild(mkWordChip(w)));
+      row.appendChild(box);
+      wordsBox.appendChild(row);
+    });
+    const rest = words.filter((w) => !drawn.has(w));
+    if (rest.length) {
+      const row = el("div", "adgroup");
+      row.innerHTML = `<span class="adgroup-k">你加的</span>`
+        + `<span class="adgroup-n">按「给好处」算，要配拉人动作</span>`;
+      const box = el("div", "lexwords");
+      rest.forEach((w) => box.appendChild(mkWordChip(w)));
+      row.appendChild(box);
+      wordsBox.appendChild(row);
+    }
+    body.appendChild(wordsBox);
+
+    // 停用的词要能看见、能点回来：只画「生效的」会出现「我明明删过它，怎么找不到」。
+    const dropped = (parts.dropped || []).filter((w) => !words.includes(w));
+    if (dropped.length) {
+      const row = el("div", "lexre lexdrop");
+      row.innerHTML = `<span>已停用 ${dropped.length} 个</span>`
+        + dropped.map((w) => `<span class="kw lw-off" data-w="${esc(w)}" title="点一下恢复">${esc(w)}</span>`).join("")
+        + `<button class="btn xs ghost" id="ad-restore">全部恢复</button>`;
+      row.querySelectorAll(".lw-off").forEach((n) => {
+        n.onclick = () => {
+          words.push(n.dataset.w);
+          dirty = true;
+          paintBody(); paintHead();
+        };
+      });
+      const all = row.querySelector("#ad-restore");
+      if (all) {
+        all.onclick = (e) => {
+          e.stopPropagation();
+          dropped.forEach((w) => { if (!words.includes(w)) words.push(w); });
+          dirty = true;
+          paintBody(); paintHead();
+        };
+      }
+      body.appendChild(row);
+      // 停用的如果正好是「拉人动作 / 招聘话术」，广告会整片漏掉。
+      // 老逻辑下这些词确实容易误伤（见到就丢），现在改成组合判定，可以放心恢复。
+      const need = dropped.filter((w) => (G.action || []).includes(w)
+        || (G.recruit || []).includes(w));
+      if (need.length) {
+        body.appendChild(el("div", "lexhint",
+          `其中 <b>${need.length} 个</b>是「拉人动作 / 招聘话术」。停着它们，广告判定会漏掉一大片——`
+          + "因为新规则要靠它们和「给好处」配对。判定已经改成组合条件，不会再因为单独一句「优惠券」就误伤，建议点「全部恢复」。"));
+      }
+    }
+
+    function mkWordChip(w) {
+      const isB = builtinAll.has(w);
+      const chip = el("span", "kw lw" + (isB ? " lw-b" : " lw-c"));
+      chip.innerHTML = `${esc(w)}<i class="lw-x" title="${isB ? "停用这个内置词（可恢复）" : "删掉这个词"}">×</i>`;
+      chip.title = isB ? "内置词 · 点 × 停用" : "你加的 · 点 × 删掉";
+      chip.querySelector(".lw-x").onclick = async (e) => {
+        e.stopPropagation();
+        const res = await _askRiskOne("hard:ad:wordoff", "广告词",
+          (isB ? "停用词：" : "删掉词：") + w,
+          _lexWordRiskText("广告词", "ad", w, isB),
+          "以后在「广告词」表里停用/删词时不再提示（换别的词库仍会提醒）");
+        if (!res.ok) return;
+        words = words.filter((v) => v !== w);
+        dirty = true;
+        paintBody(); paintHead();
+      };
+      return chip;
+    }
+
+    const addRow = el("div", "lexadd");
+    const inp = el("input", "lex-inp");
+    inp.placeholder = "加一个词，回车确认（支持一次粘多个）";
+    const add = () => {
+      const vals = String(inp.value || "").split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+      if (!vals.length) return;
+      vals.forEach((v) => { if (!words.includes(v)) words.push(v); });
+      inp.value = "";
+      dirty = true;
+      paintBody(); paintHead();
+    };
+    inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } };
+    addRow.appendChild(inp);
+    addRow.appendChild(mkBtn("添加", "", add));
+    body.appendChild(addRow);
+
+    const bar = el("div", "prompt-bar");
+    bar.appendChild(el("span", "cnt", dirty ? "有未保存的改动" : "已与配置同步"));
+    bar.appendChild(el("span", "spacer"));
+    bar.appendChild(mkBtn("恢复默认", "ghost", async () => {
+      if (!window.confirm("把「广告词」恢复成程序自带的词表？\n\n· 你加的、停用的词都会清空")) return;
+      await postAction({ action: "lex_reset", payload: { kind: "ad" } }, "广告词已恢复默认");
+    }));
+    bar.appendChild(mkBtn("保存", "primary", async () => {
+      dirty = false;
+      await postAction({ action: "lex_save", payload: { kind: "ad", words } }, "广告词已保存");
+    }));
+    body.appendChild(bar);
+  };
+
+  async function postAction(bodyObj, okMsg) {
+    try {
+      const r = await api("/api/action", { method: "POST", body: JSON.stringify(bodyObj) });
+      if (r.ok === false) return toast("没保存", "err", r.error || "", 7000);
+      if (r.config) Object.assign(S.cfg, r.config);
+      toast(okMsg, "ok", r.message || "", 4000);
+      const fresh = await api("/api/lex");
+      LEX.status = fresh.status || LEX.status;
+      const p = (LEX.status.ad || {}).parts || {};
+      words = [...(p.builtin || []), ...(p.custom || [])];
+      dirty = false;
+      paintHead(); paintBody();
+    } catch (e) {
+      toast("保存失败", "err", String((e && e.message) || e), 7000);
+    }
+  }
+
+  paintHead();
+  if (LEX.hardOpen.has("ad")) paintBody();
+  wrap.appendChild(head);
+  wrap.appendChild(body);
+  return wrap;
+}
+
+/* 敏感词：和上面几条放在一起，但保持「不展示、不编辑」。
+   用户要的是知道它在、知道拦什么，不是拿着一整屏政治词去改。 */
+function senRow() {
+  const sp = LEX.status.sensitive || {};
+  const wrap = el("div", "hardrow");
+  const head = el("div", "lexhead lexhead-click hardrow-head");
+  const body = el("div", "lexbody hide");
+  const paintHead = () => {
+    head.innerHTML = `
+      <span class="harddot on"></span>
+      <b>敏感词</b>
+      <span class="chip manual">四层组合判定</span>
+      <span class="chip">领导人/正面人物单命中就隔离</span>
+      <span class="chip">${sp.builtin || 0} 个可展示词</span>
+      <span class="chip">人名不在页面显示</span>
+      <span class="spacer"></span>
+      <button class="btn xs ghost sen-toggle">${LEX.reveal ? "收起" : "在本机查看"}</button>`;
+    head.querySelector(".sen-toggle").onclick = (e) => { e.stopPropagation(); toggle(); };
+  };
+  const toggle = async () => {
+    if (LEX.reveal) {
+      LEX.reveal = false;
+      LEX.sensitiveWords = [];
+      LEX.sensitiveGroups = [];
+      LEX.sensitiveDeal = [];
+      body.classList.add("hide");
+      paintHead();
+      return;
+    }
+    try {
+      const r = await api("/api/lex?reveal=1");
+      LEX.reveal = true;
+      LEX.sensitiveWords = r.sensitive_words || [];
+      LEX.sensitiveGroups = r.sensitive_groups || [];
+      LEX.sensitiveDeal = r.sensitive_deal || [];
+      body.classList.remove("hide");
+      paintBody();
+      paintHead();
+    } catch (e) {
+      toast("读取失败", "err", String((e && e.message) || e), 6000);
+    }
+  };
+  head.onclick = toggle;
+
+  const paintBody = () => {
+    body.innerHTML = "";
+    body.appendChild(el("div", "lexhint",
+      "命中就<b>不下图、不进候选、不花 token、不发任何群</b>，只在本机留一条脱敏记录并推审核群。"
+      + "正文和图内文字都扫。"));
+    body.appendChild(el("div", "lexhint",
+      "<b>四层都是组合判定：看它是不是结论，而不是见到词就处理。</b><br>"
+      + "<b>红线专名</b>——「共产党员」「纪录片讲六四」这类正常内容里也会出现，所以："
+      + "只命中专名 → <b>隔离</b>；配上<b>攻击侮辱 / 煽动号召 / 宣扬招募 / 传播扩散</b>"
+      + "这类动作 → <b>拦</b>。这一层永远不直接放行，隔离是下限。<br>"
+      + "<b>国家领导人 / 官方正面人物</b>——名字天天出现在新闻和作文素材里，"
+      + "所以单命中只<b>隔离</b>（悼念、纪念、学习心得都走这里）；"
+      + "配上攻击、侮辱、调侃、传播动作才<b>拦</b>。<br>"
+      + "<b>国家象征与机构</b>——国旗、国徽、天安门、国务院这类：单命中<b>不处理</b>"
+      + "（国庆期间「国旗」满屏，单命中就隔离会把群刷爆），配攻击动作才拦。<br>"
+      + "<b>品类词</b>——平台名、玩法名、毒品名、黑产说法，本质都是「一个名词」："
+      + "「冰毒」「麻豆传媒」「刷单返利」单独出现可能是影评、科普、禁毒宣传。"
+      + "配上<b>交易动作</b>（加我 / 多少钱 / 货源 / 二维码）才拦，只有词 → 隔离。"));
+    const warn = el("div", "callout");
+    warn.innerHTML = "<b>可展示的词只在本机显示，不写进 config.yaml；人名和象征词整张表都不下发。"
+      + "截图 / 录屏请避开这一块。</b>";
+    body.appendChild(warn);
+
+    const groups = (LEX.sensitiveGroups || []).length
+      ? LEX.sensitiveGroups
+      : [{ label: "全部", tag: "", note: "", words: LEX.sensitiveWords || [] }];
+    groups.forEach((g) => {
+      const sec = el("div", "sens-grp");
+      const n = g.masked ? (g.count || 0) : (g.words || []).length;
+      sec.appendChild(el("div", "sens-grp-head",
+        `<b>${esc(g.label)}</b>`
+        + (g.tag ? `<span class="chip">${esc(g.tag)}</span>` : "")
+        + `<span class="chip">${n} 条</span>`));
+      if (g.note) sec.appendChild(el("div", "lexhint", esc(g.note)));
+      if (g.masked) {
+        // 人名/象征词只在判定里用，页面不列 —— 一张截图就是一份名单。
+        sec.appendChild(el("div", "lexhint masked-tip",
+          "<b>具体词条不在页面显示。</b>名单在 <code>sc_lex.py</code> 的 "
+          + "SENSITIVE_LEADER / SENSITIVE_FIGURE / SENSITIVE_SYMBOL 里，"
+          + "要增删直接改文件（或告诉我加谁）。这里只告诉你「收录了多少条、怎么判」。"));
+      } else {
+        const box = el("div", "lexwords");
+        (g.words || []).forEach((w) => {
+          const chip = el("span", "kw lw lw-b");
+          chip.textContent = w;
+          box.appendChild(chip);
+        });
+        sec.appendChild(box);
+      }
+      if ((g.actions || []).length) {
+        const aWrap = el("div", "sens-acts");
+        aWrap.appendChild(el("div", "lexhint",
+          "<b>什么算危险动作（和上面的专名同框就删图）：</b>"
+          + "单独出现全是普通词——「下载」「真相」「抗议」满群都是，配上专名才算数。"));
+        g.actions.forEach((a) => {
+          const row = el("div", "sens-act-row");
+          row.appendChild(el("div", "sens-act-k", esc(a.label)));
+          const ab = el("div", "lexwords");
+          (a.words || []).forEach((w) => {
+            const chip = el("span", "kw lw lw-b");
+            chip.textContent = w;
+            ab.appendChild(chip);
+          });
+          row.appendChild(ab);
+          aWrap.appendChild(row);
+        });
+        sec.appendChild(aWrap);
+      }
+      body.appendChild(sec);
+    });
+
+    if ((LEX.sensitiveDeal || []).length) {
+      const sec = el("div", "sens-grp");
+      sec.appendChild(el("div", "sens-grp-head",
+        `<b>什么算交易动作</b><span class="chip">配品类词才生效</span>`
+        + `<span class="chip">${LEX.sensitiveDeal.length} 个</span>`));
+      sec.appendChild(el("div", "lexhint",
+        "这些词单独出现<b>什么也不算</b>（「服务」「价格」「群」闲聊里到处都是），"
+        + "只有和上面的品类词同时出现，才说明是在卖东西 / 拉人。"));
+      const box = el("div", "lexwords");
+      LEX.sensitiveDeal.forEach((w) => {
+        const chip = el("span", "kw lw lw-b");
+        chip.textContent = w;
+        box.appendChild(chip);
+      });
+      sec.appendChild(box);
+      body.appendChild(sec);
+    }
+
+    body.appendChild(el("div", "lexhint",
+      "这张表不开放编辑：关掉内置等于把安全闸门拆了。要调整「拦下来之后怎么处理」，"
+      + "去左边「敏感内容与隐私」。"));
+  };
+
+  paintHead();
+  wrap.appendChild(head);
+  wrap.appendChild(body);
+  if (LEX.reveal) { body.classList.remove("hide"); paintBody(); }
+  return wrap;
+}
+
+/* 政治类三个开关（折字总开关 / 点名对象 / 一律进隔离区）。
+   它们在 schema 里挂在 hidden 的 lex 段上，只由下面「必拦规则 → 政治负面」这一行渲染，
+   左栏不再单独出一段——同一个「政治负面」以前有两套入口，改哪边都像没生效。 */
+function politicalFields() {
+  const lex = ((S.schema || {}).sections || []).find((s) => s.id === "lex");
+  return (((lex || {}).fields) || []).filter((f) =>
+    f.path === "sensitive.variant_match" || String(f.path).indexOf("sensitive.political_") === 0);
+}
+
+function hardRow(r) {
+  const wrap = el("div", "hardrow" + (r.on ? "" : " off"));
+  const head = el("div", "lexhead lexhead-click hardrow-head");
+  const body = el("div", "lexbody" + (LEX.hardOpen.has(r.code) ? "" : " hide"));
+  let words = [...(r.any || []), ...((r.all || []).flat())];
+  // 去重保序：组合规则里两组可能有同一个词
+  words = words.filter((w, i) => words.indexOf(w) === i);
+  let on = !!r.on;
+  let dirty = false;
+
+  const paintHead = () => {
+    // 政治类这一行显示的是「政治类」而不是「政治负面」：它下面挂的三个开关
+    // （折字总开关 / 点名对象 / 一律进隔离区）管的是整块政治判据，不只是负面那条。
+    const isPol = r.code === "political_negative";
+    const polN = (S.cfg["sensitive.political_terms"] || []).length;
+    const polFold = !!S.cfg["sensitive.variant_match"];
+    const chips = isPol
+      ? `<span class="chip manual">认词 + 认折字</span>
+         <span class="chip">折字${polFold ? "开" : "关"}</span>
+         <span class="chip">点名对象 ${polN} 个</span>`
+      : `${(r.kinds || []).map((k) => `<span class="chip">${esc(k)}</span>`).join("")}
+         <span class="chip">${r.mode === "all" ? "两类词同时出现才拦" : "命中任一词就拦"}</span>
+         <span class="chip">${words.length} 个词</span>`;
+    head.innerHTML = `
+      <span class="harddot ${on ? "on" : "off"}"></span>
+      <b>${esc(isPol ? "政治类" : r.name)}</b>
+      ${chips}
+      ${on ? "" : `<span class="badge-sm warn">已关</span>`}
+      ${dirty ? `<span class="badge-sm warn">未保存</span>` : ""}
+      <span class="spacer"></span>
+      <button class="btn xs ghost hard-toggle">${LEX.hardOpen.has(r.code) ? "收起" : "查看 / 改词"}</button>`;
+    head.querySelector(".hard-toggle").onclick = (e) => { e.stopPropagation(); toggle(); };
+  };
+
+  const toggle = () => {
+    const open = body.classList.toggle("hide") === false;
+    if (open) LEX.hardOpen.add(r.code); else LEX.hardOpen.delete(r.code);
+    paintBody();
+    paintHead();
+  };
+  head.onclick = toggle;
+
+  const paintBody = () => {
+    if (body.classList.contains("hide")) return;
+    body.innerHTML = "";
+    body.appendChild(el("div", "lexhint", `<b>拦什么：</b>${esc(r.what || r.desc || "")}`));
+    if (r.safe) body.appendChild(el("div", "lexhint", `<b>不会误伤：</b>${esc(r.safe)}`));
+
+    // 整条开关
+    const swRow = el("div", "hard-sw");
+    swRow.innerHTML = `<b>这条规则</b><span class="lexhint">${on ? "开着：命中就拦" : "关着：这条不生效"}</span>`;
+    const sw = el("label", "switch");
+    const inp = el("input");
+    inp.type = "checkbox";
+    inp.checked = on;
+    inp.onchange = async () => {
+      const next = inp.checked;
+      if (!next) {
+        const res = await _askRiskOne("hard:" + r.code + ":off",
+          "必拦规则 · " + (r.name || r.code), "开 → 关",
+          _hardRiskText(r, "off"),
+          `以后关闭「${r.name || r.code}」规则时不再提示`);
+        if (!res.ok) { inp.checked = on; return; }
+      }
+      on = next;
+      await saveHard(r.code, words, on);
+    };
+    sw.appendChild(inp);
+    sw.appendChild(el("span", "track"));
+    sw.appendChild(el("span", "state", on ? "开" : "关"));
+    swRow.appendChild(sw);
+    body.appendChild(swRow);
+
+    // 政治负面：这条规则的「词」就是下面的点名对象，不另开一个词表框。
+    // 以前这里有一个空词表 + 左栏另有一份「点名对象」，两边都写着政治负面，
+    // 用户在哪个框里加词都只对一半生效。
+    if (r.code === "political_negative") {
+      body.appendChild(el("div", "lexhint",
+        "<b>这条的词写在这里：</b>下面的「点名对象」就是它的词表，"
+        + "再配上内置的动作词（倒台/被查/叛逃/镇压/独裁/政变/暗杀…）才成立。"
+        + "光有名字不拦，所以不用把新闻里常见的人一股脑塞进来。"));
+      politicalFields().forEach((f) => body.appendChild(renderField(f)));
+      // 值改了要让上面的「点名对象 N 个 / 折字开」跟着变；只绑一次，别每展开一次叠一层。
+      if (!body.dataset.polBound) {
+        body.dataset.polBound = "1";
+        body.addEventListener("change", paintHead);
+      }
+      return;
+    }
+    const wordsBox = el("div", "lexwords lexwords-edit");
+    if (!words.length) wordsBox.appendChild(el("span", "lexhint", "这张表现在是空的：这条规则命中不了任何东西。"));
+    words.forEach((w) => {
+      const isB = (r.builtin || []).includes(w);
+      const chip = el("span", "kw lw" + (isB ? " lw-b" : " lw-c"));
+      chip.innerHTML = `${esc(w)}<i class="lw-x" title="停用这个词（可恢复）">×</i>`;
+      chip.title = isB ? "内置词 · 点 × 停用" : "你加的 · 点 × 删掉";
+      chip.querySelector(".lw-x").onclick = async (e) => {
+        e.stopPropagation();
+        const res = await _askRiskOne("hard:" + r.code + ":wordoff",
+          "必拦规则 · " + (r.name || r.code),
+          (isB ? "停用词：" : "删掉词：") + w,
+          _hardRiskText(r, "word", w, isB),
+          `以后在「${r.name || r.code}」规则里停用/删词时不再提示（换别的词库仍会提醒）`);
+        if (!res.ok) return;
+        words = words.filter((v) => v !== w);
+        dirty = true;
+        paintBody(); paintHead();
+      };
+      wordsBox.appendChild(chip);
+    });
+    body.appendChild(wordsBox);
+
+    const addRow = el("div", "lexadd");
+    const addInp = el("input", "lex-inp");
+    addInp.placeholder = "加一个词，回车确认（比如这一条漏掉的某个说法）";
+    const add = () => {
+      const vals = String(addInp.value || "").split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+      if (!vals.length) return;
+      vals.forEach((v) => { if (!words.includes(v)) words.push(v); });
+      addInp.value = "";
+      dirty = true;
+      paintBody(); paintHead();
+    };
+    addInp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } };
+    addRow.appendChild(addInp);
+    addRow.appendChild(mkBtn("添加", "", add));
+    body.appendChild(addRow);
+
+    const bar = el("div", "prompt-bar");
+    bar.appendChild(el("span", "cnt", dirty ? "有未保存的改动" : "已与配置同步"));
+    bar.appendChild(el("span", "spacer"));
+    bar.appendChild(mkBtn("恢复默认", "ghost", async () => {
+      if (!window.confirm(`把「${r.name}」恢复成程序自带的词表？\n\n· 你加的、停用的词都会清空\n· 7 条规则里其他规则不受影响`)) return;
+      await resetHard(r.code);
+    }));
+    bar.appendChild(mkBtn("保存", "primary", async () => {
+      dirty = false;
+      await saveHard(r.code, words, on);
+    }));
+    body.appendChild(bar);
+  };
+
+  async function saveHard(code, ws, isOn) {
+    try {
+      const res = await api("/api/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "hard_save", payload: { code, words: ws, on: isOn } }),
+      });
+      if (res.ok === false) return toast("没保存", "err", res.error || "", 7000);
+      if (res.config) Object.assign(S.cfg, res.config);
+      toast(res.title || "已保存", "ok", res.message || "", 4000);
+      const fresh = await api("/api/lex");
+      LEX.hard = fresh.hard || LEX.hard;
+      LEX.status = fresh.status || LEX.status;
+      const nr = (LEX.hard?.rules || []).find((x) => x.code === code);
+      if (nr) {
+        words = [...(nr.any || []), ...((nr.all || []).flat())]
+          .filter((w, i, a) => a.indexOf(w) === i);
+        on = !!nr.on;
+        Object.assign(r, nr);
+      }
+      dirty = false;
+      paintHead(); paintBody();
+    } catch (e) {
+      toast("保存失败", "err", String((e && e.message) || e), 7000);
+    }
+  }
+
+  async function resetHard(code) {
+    try {
+      const res = await api("/api/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "hard_reset", payload: {} }),
+      });
+      if (res.ok === false) return toast("没恢复", "err", res.error || "", 7000);
+      toast("已恢复默认", "ok", res.message || "", 4000);
+      const fresh = await api("/api/lex");
+      LEX.hard = fresh.hard || LEX.hard;
+      const nr = (LEX.hard?.rules || []).find((x) => x.code === code);
+      if (nr) {
+        words = [...(nr.any || []), ...((nr.all || []).flat())]
+          .filter((w, i, a) => a.indexOf(w) === i);
+        on = !!nr.on;
+        Object.assign(r, nr);
+      }
+      dirty = false;
+      paintHead(); paintBody();
+    } catch (e) {
+      toast("恢复失败", "err", String((e && e.message) || e), 7000);
+    }
+  }
+
+  paintHead();
+  if (LEX.hardOpen.has(r.code)) paintBody();
+  wrap.appendChild(head);
+  wrap.appendChild(body);
+  return wrap;
+}
+
+/* ------------------------------------------------ 云端提示词 */
+function promptCard() {
+  const card = el("div", "lexcard prompt-card");
+  const cur = LEX.draft === null ? (LEX.prompt || "") : LEX.draft;
+  const bCur = LEX.builtinDraft !== null
+    ? LEX.builtinDraft
+    : (LEX.builtinEdit || LEX.builtin || LEX.builtinDefault || "");
+  const bChanged = !!LEX.builtin && !!LEX.builtinDefault && LEX.builtin !== LEX.builtinDefault;
+  card.innerHTML = `
+    <div class="lexhead">
+      <b>云端 AI 提示词</b>
+      <span class="chip manual">分类与分数的判据</span>
+      <span class="chip">过线后才会用到</span>
+    </div>
+    <div class="lexhint prompt-why">
+      内容先过本地几道免费筛子（广告词 → OCR → 关键词 → 本地模型），
+      <b>只有本地报「拿不准」的那几条才会带着这段提示词发给云端</b>。模型读它来决定：
+      这条该归到哪个分类、给几分、理由怎么写。所以它<b>不是装饰，是尺子</b>——
+      你觉得「明明是日常却被判成二次元图」，那种错判改这里最有效，改词库没用。
+    </div>
+
+    <div class="prompt-edit">
+      <div class="lexhint"><b>你的补充规则</b>（推荐先改这里）：插在内置口径之后、收尾指令之前，
+        与内置冲突时以你的为准。改完点「看拼装结果」确认没有把格式冲掉。</div>
+      <textarea class="lex-ta prompt-ta" rows="5"
+        placeholder="一条一行，写人话。例如：&#10;食物、餐桌、打卡照一律归日常，不给美图分类&#10;明星八卦给 3 分以下&#10;明确含有挑起性别对立的内容不进行搬运">${esc(cur)}</textarea>
+      <div class="prompt-bar">
+        <span class="cnt" id="prompt-cnt">${cur.length} 字</span>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="prompt-reset" title="清空你的补充规则，回到内置默认（内置提示词本身不动）">恢复默认</button>
+        <button class="btn sm ghost" id="prompt-view" title="看现在真正发出去的那份全文，你写的那段会单独标出来">看拼装结果</button>
+        <button class="btn sm primary" id="prompt-save">保存提示词</button>
+      </div>
+      <div class="prompt-prev hide" id="prompt-prev"></div>
+
+      <div class="prompt-adv">
+        <div class="prompt-adv-head" id="adv-head">
+          <span class="caret">▾</span><b>内置提示词（高级）</b>
+          <span class="chip ${bChanged ? "manual" : ""}" id="adv-state">${bChanged ? "已改过" : "默认"}</span>
+          <span class="spacer"></span>
+          <span class="lexhint">想连内置口径一起改，再展开</span>
+        </div>
+        <div class="prompt-adv-body${LEX.advOpen ? "" : " hide"}" id="adv-body">
+          <!-- 点开就是一整块：模板原文，三段自动段落的正文已经摊开在里面，直接改。
+               以前这里是「说明 + 两个段落框 + 模板框」三层，用户的原话是「不要拆开」。 -->
+          <div class="lexhint">
+            <b>这里就是「内置模板」那一段的全文，已经展开，直接改。</b>
+            分类清单、分类含义、JSON 固定格式都按你当前的分类和开关填好了，
+            不再是几个光秃秃的花括号，也不会出现「没显示全」的错觉。
+            上面「正在真正发出的全文」比这里只多两样：
+            「云端补充提示词」里你写的那段，和末尾一句收尾指令。
+            其中 <b>[[beauty_block]]…[[/beauty_block]]</b> 这种成对标记里是那三段自动正文，
+            改标记里面就行，保存时写回各自那一栏；还留着的花括号（如 <code>{fact_block}</code>）
+            表示那段现在没启用，去对应开关打开后它才会带正文出现。
+            <b>[[legend]]…[[/legend]]</b>（分类含义）和 <b>[[rules_block]]…[[/rules_block]]</b>
+            （判定口径）也能直接改：按 <code>分类名=…</code> / <code>分类名：…</code> 的格式写，
+            保存时按分类名拆开、写回左栏「分类规则」每行那个 ✎ 里，两边永远是同一份；
+            想给某个分类恢复内置说法，把这一段删掉重存即可。
+            这两样<b>别动</b>：分类清单（增删分类去左栏）、
+            固定格式（程序认结果的唯一依据）、敏感属性取值（内置枚举）。
+          </div>
+          <textarea class="lex-ta" id="adv-ta" rows="20" spellcheck="false"
+            placeholder="这里就是当前生效的整份内置提示词；改完点「保存内置」">${esc(bCur)}</textarea>
+          <div class="prompt-bar">
+            <span class="cnt" id="adv-cnt">${bCur.length} 字</span>
+            <span class="buildstamp" title="后端 .py 文件的构建时间。重启后这里应该是最新时间；如果还是旧的，说明引擎进程没换，面板上看到的一切都是旧代码发的。">${LEX.build ? "引擎 " + esc(LEX.build) : ""}</span>
+            <span class="spacer"></span>
+            <button class="btn sm ghost" id="adv-full" title="内容很长时可以先收起来，需要时再撑开">收起</button>
+            <button class="btn sm ghost" id="adv-default" title="把内置提示词还原成程序自带的默认模板">恢复内置默认</button>
+            <button class="btn sm ghost" id="adv-check" title="只检查，不保存">校验</button>
+            <button class="btn sm primary" id="adv-save">保存内置</button>
+          </div>
+          <details class="prompt-fixed-wrap">
+            <summary>规则参考：返回格式 + 变量对照（只读）</summary>
+            <div class="prompt-fixed" id="adv-fixed"></div>
+            <div class="lexhint" id="adv-size"></div>
+          </details>
+          <div class="prompt-msg" id="adv-msg">${LEX.builtinMsg ? esc(LEX.builtinMsg) : ""}</div>
+        </div>
+      </div>
+    </div>`;
+
+  const ta = card.querySelector(".prompt-ta");
+  const cnt = card.querySelector("#prompt-cnt");
+  ta.oninput = () => {
+    LEX.draft = ta.value;
+    cnt.textContent = `${ta.value.length} 字`;
+    cnt.className = ta.value.length > 4000 ? "cnt bad" : "cnt";
+    autoGrow(ta);
+  };
+  requestAnimationFrame(() => autoGrow(ta));
+  cnt.className = cur.length > 4000 ? "cnt bad" : "cnt";
+
+  card.querySelector("#prompt-save").onclick = async () => {
+    try {
+      const r = await api("/api/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "prompt_save", payload: { text: ta.value } }),
+      });
+      if (r.ok === false) return toast("没保存", "err", r.error || "", 7000);
+      if (r.config) Object.assign(S.cfg, r.config);
+      LEX.prompt = ta.value;
+      LEX.draft = null;
+      toast(r.title || "已保存", "ok", r.message || "", 5000);
+    } catch (e) {
+      toast("保存失败", "err", String((e && e.message) || e), 7000);
+    }
+  };
+
+  card.querySelector("#prompt-reset").onclick = async () => {
+    if (!window.confirm("清空你的补充规则，回到内置默认？\n\n· 只清掉你写的那段\n· 内置提示词不会动\n· 想找回刚才写的，可以去 config.yaml 的历史备份里翻")) return;
+    try {
+      const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "prompt_reset" }) });
+      if (r.ok === false) return toast("没重置", "err", r.error || "", 7000);
+      if (r.config) Object.assign(S.cfg, r.config);
+      ta.value = "";
+      LEX.prompt = "";
+      LEX.draft = null;
+      cnt.textContent = "0 字";
+      toast("已恢复默认", "ok", "内置提示词原样保留，你加的那段已清空", 5000);
+    } catch (e) {
+      toast("重置失败", "err", String((e && e.message) || e), 7000);
+    }
+  };
+
+  card.querySelector("#prompt-view").onclick = () => showPromptPreview(card.querySelector("#prompt-prev"));
+
+  /* ---------- 内置模板：默认收起，展开才编辑 ---------- */
+  const advBody = card.querySelector("#adv-body");
+  const advTa = card.querySelector("#adv-ta");
+  const advCnt = card.querySelector("#adv-cnt");
+  const advMsg = card.querySelector("#adv-msg");
+  const advSize = card.querySelector("#adv-size");
+  const fixed = card.querySelector("#adv-fixed");
+  fixed.textContent = LEX.fixed || "（正在读取固定格式…）";
+
+  // 文本框本身是可滚动的，看起来「只显示了一半」其实是被裁在可视区里。
+  // 这里把行数/字数写在上面，再给一个「看全文」把高度撑到内容那么高。
+  const sizeHint = () => {
+    const v = String(advTa.value || "");
+    const lines = v.split("\n").length;
+    const tail = v.trim().slice(-26).replace(/\s+/g, " ");
+    if (advCnt) advCnt.textContent = `${v.length} 字 · ${lines} 行`;
+    advSize.innerHTML = `模板共 <b>${lines}</b> 行 / <b>${v.length}</b> 字，` +
+      `最后一行是「…${esc(tail)}」—— 对得上就说明整份都在这儿，没被裁。` +
+      `<span style="color:var(--muted)"> 与上面「正在真正发出的全文」只差两处：` +
+      `[[…]] 段落标记、未启用段落留下的花括号（如 {fact_block}）；` +
+      `那段全文还多「云端补充提示词」和末尾收尾指令。</span>`;
+  };
+  // 默认就是「全文」：用户要的是「看完整原文」，不是先看 20 行再点一次按钮。
+  let advFull = true;
+  let advW = 0;
+  const fitAdv = () => {
+    if (!advFull) {
+      advTa.style.height = "";
+      advTa.style.overflowY = "";
+      advW = 0;
+    } else {
+      // 先归零再量：量到的才是「按当前宽度折行后」的真实内容高度。
+      advTa.style.height = "auto";
+      const full = Math.ceil(advTa.scrollHeight) + 2;
+      advTa.style.height = full + "px";
+      // 以前这里写死 overflowY="hidden"：展开高级区时下面的「拼装全文」一渲染，
+      // 页面变长、出现滚动条、可编辑区宽度少 17px → 折行变多 → 尾巴超出被静默裁掉，
+      // 连滚动条都没有。现在留 auto：不溢出时不显示滚动条，真溢出也能看见、能滚。
+      advTa.style.overflowY = "auto";
+      advW = advBody.clientWidth;
+    }
+    const btn = card.querySelector("#adv-full");
+    if (btn) btn.textContent = advFull ? "收起" : "看全文";
+  };
+  // 宽度一变（页面滚动条出现/消失、窗口拉伸、侧栏折叠）行数就变，旧高度立刻不够。
+  // 观察 advBody 而不是 textarea 本身：textarea 改高度不会改自己的宽度，不会自激。
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => {
+      if (!advFull) return;
+      const w = advBody.clientWidth;
+      if (!w || Math.abs(w - advW) < 2) return;
+      fitAdv();
+    }).observe(advBody);
+  }
+  window.addEventListener("resize", () => { if (advFull) fitAdv(); });
+  sizeHint();
+  card.querySelector("#adv-full").onclick = () => {
+    advFull = !advFull;
+    fitAdv();
+  };
+  card.querySelector("#adv-head").onclick = (e) => {
+    e.preventDefault();
+    LEX.advOpen = !LEX.advOpen;
+    advBody.classList.toggle("hide", !LEX.advOpen);
+    if (LEX.advOpen) {
+      // 三次重算，谁都可能踩空：同步这次保证展开就有高度，
+      // rAF 这次等布局，260ms 这次等页面宽度稳定后的新折行。
+      fitAdv();
+      requestAnimationFrame(fitAdv);
+      setTimeout(fitAdv, 260);
+      // 这里不再顺手摊开「看拼装结果」：点开高级区只是想改提示词，
+      // 一下子把下面那份全文也拉出来，页面瞬间长两屏，还要多滚一屏才回到框里。
+      // 要看全文就点「看拼装结果」那个按钮。
+    }
+  };
+  advTa.oninput = () => {
+    LEX.builtinDraft = advTa.value;
+    advCnt.textContent = `${advTa.value.length} 字`;
+    sizeHint();
+    if (advFull) fitAdv();
+  };
+  if (LEX.advOpen) {
+    requestAnimationFrame(fitAdv);
+  }
+
+  const say = (kind, text) => {
+    LEX.builtinMsg = text;
+    advMsg.className = "prompt-msg " + kind;
+    advMsg.textContent = text;
+  };
+
+  const check = async (quiet) => {
+    try {
+      const r = await api("/api/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "prompt_check", payload: { text: advTa.value } }),
+      });
+      const errs = (r.detail && r.detail.errors) || [];
+      const warns = (r.detail && r.detail.warnings) || [];
+      if (errs.length) return say("err", "不能保存：\n· " + errs.join("\n· "));
+      if (warns.length) return say("warn", "可以保存，但留意：\n· " + warns.join("\n· "));
+      say("ok", r.message || "格式检查通过。");
+      if (!quiet) toast("检查通过", "ok", "返回格式和变量都没漏", 4000);
+    } catch (e) {
+      say("err", "检查失败：" + String((e && e.message) || e));
+    }
+  };
+
+  card.querySelector("#adv-check").onclick = () => check(false);
+  card.querySelector("#adv-default").onclick = async () => {
+    if (!window.confirm("把内置提示词还原成程序自带的默认模板？\n\n· 你在「内置」里改的那份会被清掉\n· 补充规则不受影响")) return;
+    advTa.value = LEX.builtinEditDefault || LEX.builtinDefault || "";
+    LEX.builtinDraft = advTa.value;
+    advCnt.textContent = `${advTa.value.length} 字`;
+    sizeHint();
+    if (advFull) fitAdv();
+    say("ok", "已填回默认模板，点「保存内置」才生效。");
+  };
+  card.querySelector("#adv-save").onclick = async () => {
+    try {
+      // 与默认编辑稿一字不差 = 还是默认，存空串。这样 config.yaml 里不会多出一份
+      // 跟代码同步不上的巨型文本，将来升级默认模板也不会被旧文本顶住。
+      const same = advTa.value.trim() === String(LEX.builtinEditDefault || "").trim();
+      const payloadText = same ? "" : advTa.value;
+      const r = await api("/api/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "prompt_save_builtin", payload: { text: payloadText } }),
+      });
+      if (r.ok === false) return say("err", r.error || "没保存");
+      if (r.config) Object.assign(S.cfg, r.config);
+      LEX.builtin = (r.detail && r.detail.template !== undefined)
+        ? r.detail.template : payloadText;
+      LEX.builtinEdit = advTa.value;
+      LEX.builtinDraft = null;
+      LEX.builtinDefault = (r.detail && r.detail.default) || LEX.builtinDefault;
+      if (r.detail && r.detail.default) LEX.builtinEditDefault = r.detail.default;
+      // 含义 / 口径是在这个框里改的，后端已经写进各分类的 desc / rule：
+      // 把左栏那份一起换掉，再拿「按新配置展开的那一版」回填框里——
+      // 否则左边还显示旧说法，用户会以为只改了一边。
+      if (r.detail && r.detail.categories) {
+        S.cats = r.detail.categories;
+        if (typeof renderCats === "function") renderCats();
+      }
+      if (r.detail && r.detail.editor) {
+        advTa.value = r.detail.editor;
+        LEX.builtinEdit = advTa.value;
+        if (typeof sizeHint === "function") sizeHint();
+        if (advFull) fitAdv();
+      }
+      LEX.builtinMsg = r.message || "已保存";
+      const st = card.querySelector("#adv-state");
+      if (st) st.textContent = payloadText.trim() ? "已改过" : "默认";
+      toast(r.title || "已保存", "ok", r.message || "", 5000);
+    } catch (e) {
+      say("err", "保存失败：" + String((e && e.message) || e));
+    }
+  };
+
+
+  return card;
+}
+
+async function showPromptPreview(box, opts) {
+  if (!box) return;
+  const quiet = !!(opts && opts.noScroll);
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "prompt_preview" }) });
+    const d = r.detail || {};
+    const segs = d.segments || [];
+    const text = d.text || "";
+    let inner;
+    if (segs.length) {
+      // 按后端给的分段渲染：内置 / 你的补充 / 收尾三块各自成段。
+      // 以前是「从『你追加的规则』四个字开始一直高亮到结尾」，
+      // 连后面的收尾指令都一起圈了进去，看着就像高亮错位。
+      inner = segs.map((s) => `
+        <div class="seg ${s.kind === "extra" ? "seg-extra" : ""}">
+          <div class="seg-label">${esc(s.label || "")}${s.chars ? ` · ${s.chars} 字` : ""}</div>
+          <pre class="seg-body">${esc(s.text || "")}</pre>
+        </div>`).join("");
+    } else {
+      inner = `<div class="seg"><pre class="seg-body">${esc(text)}</pre></div>`;
+    }
+    box.classList.remove("hide");
+    box.innerHTML = `<div class="prev-head"><span>现在真正发出去的全文 · ${text.length} 字
+        ${d.has_custom ? "（黄色那块是你写的）" : "（还没有你的补充规则）"}
+        ${d.broken ? " · ⚠ 当前内置模板有问题，见下方提示" : ""}</span>
+        <span class="spacer"></span>
+        <button class="btn xs ghost" id="prev-close" title="把这份拼装预览收起来">收起</button></div>${inner}`;
+    const _pc = box.querySelector("#prev-close");
+    if (_pc) _pc.onclick = () => box.classList.add("hide");
+    if (!quiet) box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  } catch (e) {
+    toast("预览失败", "err", String((e && e.message) || e), 7000);
+  }
+}
+
+/* ------------------------------------------------ 测试台 */
+function lexTestCard() {
+  const card = el("div", "lexcard");
+  const sel = el("select", "lex-sel");
+  // 广告词已经挪进「必拦规则」卡片，但测试框还得能测它 ——
+  // 下拉里补一条，顺序放最前（最常拿它试）。
+  const testKinds = [{ id: "ad", label: "广告词" }]
+    .concat(LEX.kinds.filter((k) => k.id !== "ad"));
+  testKinds.forEach((k) => {
+    const o = el("option", "", esc(k.label));
+    o.value = k.id;
+    sel.appendChild(o);
+  });
+  sel.value = "ad";
+  const ta = el("textarea", "lex-ta");
+  ta.placeholder = "粘一段样例文本，比如：加我vx：abc123，扫码进群领福利";
+  ta.rows = 2;
+  const out = el("div", "lex-out");
+  const bar = el("div", "prompt-bar");
+  bar.appendChild(el("span", "cnt", "改了词先在这儿试一下"));
+  bar.appendChild(el("span", "spacer"));
+  bar.appendChild(mkBtn("测一下", "primary", async () => {
+    try {
+      const t = await api("/api/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "lex_test", payload: { kind: sel.value, text: ta.value } }),
+      });
+      const d = t.detail || {};
+      const hits = d.hits || [];
+      out.innerHTML = hits.length
+        ? `命中 <b>${hits.length}</b> 处：${hits.map((h) => `<span class="kw">${esc(h)}</span>`).join("")}
+           <br><span style="color:var(--muted)">正则长度 ${(d.pattern || "").length} · 参与匹配的词 ${d.words} 个</span>`
+        : `<span style="color:var(--muted)">没命中。${esc(d.error || "要不要把想抓的写法加到「附加正则」里？")}</span>`;
+    } catch (e) {
+      out.innerHTML = `<span style="color:var(--red)">${esc(e.message)}</span>`;
+    }
+  }));
+  card.appendChild(el("div", "lexhead", `<b>试一下</b><span class="chip">不花钱，本地正则</span>`));
+  card.appendChild(bar);
+  card.appendChild(sel);
+  card.appendChild(ta);
+  card.appendChild(out);
+  return card;
+}
+
+/* ------------------------------------------------ 单张词表 */
+/* 面板只让用户面对「一张表」：看见的就是生效的。
+   保存时后端 sc_lex.plan() 反推成「追加 / 停用」两份清单，
+   所以删内置词、改内置词都能撤销（恢复默认就回来了）。 */
+function lexCard(kind) {
+  const st = LEX.status[kind] || {};
+  const meta = LEX.kinds.find((k) => k.id === kind) || { label: kind };
+  const parts = st.parts || {};
+  const builtinActive = parts.builtin || [];
+  const dropped = parts.dropped || [];
+  const builtinAll = new Set([...builtinActive, ...dropped]);
+  let words = [...builtinActive, ...(parts.custom || [])];
+  let extra = st.extra_regex || "";
+  let dirty = false;
+
+  const card = el("div", "lexcard" + (st.ok === false ? " bad" : ""));
+  card.dataset.kind = kind;
+
+  const head = el("div", "lexhead lexhead-click");
+  const body = el("div", "lexbody" + (LEX.open.has(kind) ? "" : " hide"));
+  const counts = () => {
+    const nb = words.filter((w) => builtinAll.has(w)).length;
+    const nc = words.length - nb;
+    const nd = [...builtinAll].filter((w) => !words.includes(w)).length;
+    return { nb, nc, nd };
+  };
+
+  function paintHead() {
+    const c = counts();
+    head.innerHTML = `
+      <b>${esc(st.label || meta.label)}</b>
+      <span class="chip">内置 ${c.nb}</span>
+      <span class="chip">你加的 ${c.nc}</span>
+      <span class="chip">生效 ${c.nb + c.nc}</span>
+      ${c.nd ? `<span class="chip manual">已停用 ${c.nd}</span>` : ""}
+      <span class="badge-sm ${st.ok ? "ok" : "bad"}">${st.ok ? "正则正常" : "正则有错"}</span>
+      ${dirty ? `<span class="badge-sm warn">未保存</span>` : ""}
+      <span class="spacer"></span>
+      <button class="btn xs ghost lex-toggle">${LEX.open.has(kind) ? "收起" : `查看全部 ${c.nb + c.nc} 个词`}</button>`;
+    head.querySelector(".lex-toggle").onclick = (e) => {
+      e.stopPropagation();
+      toggle();
+    };
+    head.title = LEX.open.has(kind) ? "单击收起" : "单击展开：看全部词、增删改";
+  }
+
+  function toggle() {
+    const open = body.classList.toggle("hide") === false;
+    if (open) LEX.open.add(kind); else LEX.open.delete(kind);
+    // 展开时必须真的把词画出来：以前只切 class，body 一直是空的，
+    // 点「查看全部 42 个词」看到的是一片空白，像是按钮坏了。
+    paintAll();
+  }
+  head.onclick = toggle;
+
+  function paintBody() {
+    body.innerHTML = "";
+    const c = counts();
+    const st2 = LEX.status[kind] || {};
+
+    const wordsBox = el("div", "lexwords lexwords-edit");
+    if (!words.length) {
+      wordsBox.appendChild(el("span", "lexhint", "这张表现在是空的：命中不了任何东西。"));
+    }
+    words.forEach((w) => {
+      const isB = builtinAll.has(w);
+      const chip = el("span", "kw lw" + (isB ? " lw-b" : " lw-c"));
+      chip.innerHTML = `${esc(w)}<i class="lw-x" title="${isB ? "停用这个内置词（可恢复）" : "删掉这个词"}">×</i>`;
+      chip.title = (isB ? "内置词 · 双击改名" : "自己加的 · 双击改名");
+      chip.querySelector(".lw-x").onclick = async (e) => {
+        e.stopPropagation();
+        const label = st.label || meta.label;
+        const res = await _askRiskOne("lex:" + kind + ":wordoff", "词库 · " + label,
+          (isB ? "停用词：" : "删掉词：") + w,
+          _lexWordRiskText(label, kind, w, isB),
+          `以后在「${label}」词库里停用/删词时不再提示（换别的词库仍会提醒）`);
+        if (!res.ok) return;
+        words = words.filter((v) => v !== w);
+        dirty = true;
+        paintAll();
+      };
+      chip.ondblclick = () => startEdit(chip, w);
+      wordsBox.appendChild(chip);
+    });
+    body.appendChild(wordsBox);
+
+    // 改一个词 = 原地换掉：内置词改完会变成「停用旧的 + 追加新的」，效果一样且能撤销
+    function startEdit(chip, old) {
+      const inp = el("input", "lw-edit");
+      inp.value = old;
+      wordsBox.replaceChild(inp, chip);
+      inp.focus();
+      inp.select();
+      const finish = (commit) => {
+        const v = inp.value.trim();
+        if (commit && v && v !== old) {
+          words = words.map((x) => (x === old ? v : x));
+          // 改名后可能出现重复，去重（保留第一次出现的位置）
+          words = words.filter((x, i) => words.indexOf(x) === i);
+          dirty = true;
+        }
+        paintAll();
+      };
+      inp.onblur = () => finish(true);
+      inp.onkeydown = (e) => {
+        if (e.key === "Enter") { e.preventDefault(); inp.onblur = null; finish(true); }
+        else if (e.key === "Escape") { inp.onblur = null; finish(false); }
+      };
+    }
+
+    if (c.nd) {
+      const row = el("div", "lexre lexdrop");
+      const names = [...builtinAll].filter((w) => !words.includes(w));
+      // 停用词一多就是一堵墙：默认先给 40 个，剩下的折叠起来点开看。
+      // 以前这一行不换行，后面的词直接被裁掉，看起来像「只显示了前面几个」。
+      const CAP = 40;
+      const shown = LEX.dropOpen.has(kind) ? names : names.slice(0, CAP);
+      row.innerHTML = `<span>已停用 ${names.length} 个</span>` + shown.map((w) =>
+        `<span class="kw lw-off" data-w="${esc(w)}" title="点一下恢复">${esc(w)}</span>`).join("")
+        + (names.length > CAP
+          ? `<span class="lw-more" data-more="1">${LEX.dropOpen.has(kind) ? "收起" : `还有 ${names.length - CAP} 个 · 展开`}</span>`
+          : "");
+      row.querySelectorAll(".lw-off").forEach((n) => {
+        n.onclick = () => {
+          words.push(n.dataset.w);
+          dirty = true;
+          paintAll();
+        };
+      });
+      const more = row.querySelector(".lw-more");
+      if (more) {
+        more.onclick = () => {
+          if (LEX.dropOpen.has(kind)) LEX.dropOpen.delete(kind); else LEX.dropOpen.add(kind);
+          paintAll();
+        };
+      }
+      body.appendChild(row);
+    }
+
+    const addRow = el("div", "lexadd");
+    const inp = el("input", "lex-inp");
+    inp.placeholder = "加一个词，回车确认（支持一次粘多个：加微信、扫码、进群）";
+    const add = () => {
+      const vals = String(inp.value || "").split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+      if (!vals.length) return;
+      vals.forEach((v) => { if (!words.includes(v)) words.push(v); });
+      inp.value = "";
+      dirty = true;
+      paintAll();
+    };
+    inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } };
+    addRow.appendChild(inp);
+    addRow.appendChild(mkBtn("添加", "", add));
+    body.appendChild(addRow);
+
+    const reRow = el("div", "lexadd");
+    const reInp = el("input", "lex-inp mono");
+    reInp.placeholder = "附加正则（可选），例如 加\\s*微\\s*信|vx[:：]";
+    reInp.value = extra;
+    reInp.oninput = () => { extra = reInp.value; dirty = true; paintHead(); };
+    reRow.appendChild(reInp);
+    body.appendChild(reRow);
+    if (st2.error) body.appendChild(el("div", "lexre", `<span style="color:var(--red)">${esc(st2.error)}</span>`));
+
+    if (st2.hint) body.appendChild(el("div", "lexhint", esc(st2.hint)));
+
+    const bar = el("div", "prompt-bar");
+    bar.appendChild(el("span", "cnt", dirty ? "有未保存的改动" : "已与配置同步"));
+    bar.appendChild(el("span", "spacer"));
+    bar.appendChild(mkBtn("恢复默认", "ghost", async () => {
+      if (!window.confirm(`把「${st.label || meta.label}」恢复成内置默认？\n\n· 你加的、停用的、附加正则都会清空\n· 内置表本身不受影响`)) return;
+      await lexAction({ action: "lex_reset", payload: { kind } }, `「${st.label || meta.label}」已恢复默认`);
+      words = [...(LEX.status[kind]?.parts?.builtin || [])];
+      extra = "";
+      dirty = false;
+      paintAll();
+    }));
+    bar.appendChild(mkBtn("保存", "primary", async () => {
+      await lexAction({ action: "lex_save", payload: { kind, words, extra } }, "已保存");
+      dirty = false;
+      paintAll();
+    }));
+    body.appendChild(bar);
+  }
+
+  // 「这张表管什么」常显，不藏在展开里：用户问的第一个问题就是
+  // 「这些词是干嘛的、用处在哪」，答案不该等他点开才能看到。
+  const docBox = el("div", "lexdoc");
+  function paintDoc() {
+    const d = (LEX.status[kind] || {}).doc || {};
+    if (!d.happen) { docBox.classList.add("hide"); return; }
+    docBox.classList.remove("hide");
+    docBox.innerHTML = `
+      <div class="lexdoc-row"><span class="lexdoc-k">命中后</span><span class="lexdoc-v">${esc(d.happen)}</span></div>
+      <div class="lexdoc-row"><span class="lexdoc-k">为什么有它</span><span class="lexdoc-v">${esc(d.why || "")}</span></div>
+      <div class="lexdoc-row"><span class="lexdoc-k">长什么样</span><span class="lexdoc-v">${esc(d.example || "")}</span></div>
+      <div class="lexdoc-row"><span class="lexdoc-k">什么时候改</span><span class="lexdoc-v">${esc(d.tune || "")}</span></div>`;
+  }
+
+  function paintAll() {
+    paintHead();
+    paintDoc();
+    if (!body.classList.contains("hide")) paintBody();
+  }
+
+  async function lexAction(bodyObj, okMsg) {
+    try {
+      const r = await api("/api/action", { method: "POST", body: JSON.stringify(bodyObj) });
+      if (r.ok === false) return toast("没保存", "err", r.error || "", 7000);
+      if (r.config) Object.assign(S.cfg, r.config);
+      toast(okMsg, "ok", r.message || "", 4500);
+      // 只刷新这张表的状态，不整页重画（否则提示词的草稿和别的卡的展开状态都会被打断）
+      const fresh = await api("/api/lex");
+      LEX.status = fresh.status || LEX.status;
+      LEX.prompt = fresh.prompt ?? LEX.prompt;
+      paintAll();
+    } catch (e) {
+      toast("保存失败", "err", String((e && e.message) || e), 7000);
+    }
+  }
+
+  paintHead();
+  paintDoc();
+  if (LEX.open.has(kind)) paintBody();
+  card.appendChild(head);
+  card.appendChild(docBox);
+  card.appendChild(body);
+  return card;
+}
+
+/* ------------------------------------------------------------------ 本地模型页 */
+/* 面板不发号施令，只把三件事说清楚：
+   ① 这台机器现在是什么水平（显卡/显存/服务端口）
+   ② 模型库里有哪些东西、能不能全量 offload
+   ③ 没有模型也照常跑 —— 这条必须写在页面上，不然用户以为缺依赖 */
+const MODELS_CACHE = { models: [], status: {}, server: {}, env: {}, scan_by: "", scan_root: "",
+  estimate: {} };
+let _modelsProbed = false;
+
+async function openModelsTab(switchTab = true, forceEnv = false) {
+  if (switchTab) switchTabTo("models");
+  const host = $("models");
+  if (!host) return;
+  if (!MODELS_CACHE.models.length) {
+    host.innerHTML = `<div class="callout">正在读模型库、显卡和服务端口…（第一次要 1~2 秒）</div>`;
+  } else if (forceEnv) {
+    toast("正在体检本机…", "", "敲一下显卡和各路模型端口", 2200);
+  }
+  // 第一次打开才真去连服务（要等超时）；之后读缓存，想刷新点「重新体检」
+  const probe = forceEnv || (!_modelsProbed && !(MODELS_CACHE.status || {}).checked_at);
+  try {
+    const r = await api("/api/models" + (probe ? "?env=1" : ""));
+    if (probe) _modelsProbed = true;
+    MODELS_CACHE.models = r.models || [];
+    MODELS_CACHE.status = r.status || {};
+    MODELS_CACHE.server = r.server || {};
+    MODELS_CACHE.env = r.env || {};
+    MODELS_CACHE.scan_by = r.scan_by || "";
+    MODELS_CACHE.scan_root = r.scan_root || "";
+    MODELS_CACHE.estimate = r.estimate || {};
+    MODELS_CACHE.vision = r.vision || {};
+    renderModels(host);
+  } catch (e) {
+    host.innerHTML = `<div class="callout">探测失败：${esc(e.message)}</div>`;
+  }
+}
+
+function svcText(svc) {
+  const on = ["ollama", "lmstudio", "llamacpp"].filter((k) => svc && svc[k]);
+  if (!on.length) return "都没在跑";
+  return on.map((k) => ({ ollama: "Ollama :11434", lmstudio: "LM Studio :1234", llamacpp: "llama.cpp :8080" }[k])).join("、");
+}
+
+function fmtCtx(n) {
+  const v = Number(n || 0);
+  return v >= 1024 ? `${Math.round(v / 1024)}k` : String(v);
+}
+
+function renderModels(host) {
+  const st = MODELS_CACHE.status || {};
+  const srv = MODELS_CACHE.server || {};
+  const env = MODELS_CACHE.env || {};
+  const models = MODELS_CACHE.models || [];
+  const g = env.gpu || {};
+  const svc = env.services || {};
+  const roles = st.roles || {};
+  host.innerHTML = "";
+
+  // ① 本机体检
+  const card = el("div", "envcard");
+  card.innerHTML = `
+    <div class="envkv">显卡<b>${esc(g.name || "未检测到独显")}</b></div>
+    <div class="envkv">显存<b>${g.free_gb ?? "—"}G 空闲 / ${g.total_mb ? Math.round(g.total_mb / 1024) + "G" : "—"}</b></div>
+    <div class="envkv">处理器<b>${env.cpu_cores || "—"} 核 · 内存 ${env.mem_gb || "—"}G</b></div>
+    <div class="envkv">本地服务<b>${esc(svcText(svc))}</b></div>`;
+  host.appendChild(card);
+
+  const advice = env.advice || [];
+  if (advice.length) {
+    const ad = el("div", "callout");
+    ad.innerHTML = advice.map((a) => "· " + esc(a)).join("<br>");
+    host.appendChild(ad);
+  }
+
+  // 本地推理服务的连接状态（芯片上的「本地模型离线」说的就是这件事）
+  const live = el("div", "callout");
+  live.innerHTML = st.ok
+    ? `<b>本地服务在线</b> <code>${esc(st.base || "")}</code>　后端 <code>${esc(st.backend || "")}</code>　
+       文本 <code>${esc(shortModel(st.text_model || st.model) || "无")}</code>　
+       视觉 <code>${esc(shortModel(st.vision_model) || "无")}</code>　
+       首字 <b>${st.latency_ms || 0}ms</b>${
+         (st.loaded || []).length ? `<br>显存里已加载：${(st.loaded || []).map((x) => `<code>${esc(shortModel(x))}</code>`).join("、")}` : ""}${
+         st.warm && st.warm !== (st.text_model || st.model) ? `<br>打分实际会先试 <code>${esc(shortModel(st.warm))}</code>` : ""}`
+    : `<b>本地模型没在运行</b>：${esc(st.error || "还没探测过，点「重新体检」试试")}<br>
+       ${esc(st.hint || "不开也能跑 —— 分数会降级为规则初筛，仍然 0 token，只是看不见画面。")}`;
+  host.appendChild(live);
+
+  // 工具条
+  const btns = el("div", "modtools");
+  btns.appendChild(mkBtn("重新体检", "", () => openModelsTab(false, true)));
+  btns.appendChild(mkBtn("测试打分", "primary", () => runAction("test_local")));
+  btns.appendChild(mkBtn("测试 OCR", "", () => runAction("test_ocr")));
+  btns.appendChild(mkBtn("测试云端", "", () => runAction("test_llm")));
+  btns.appendChild(mkBtn("测试协议端", "", () => runAction("test_ws")));
+  btns.appendChild(mkBtn("测安全预筛", "", () => runAction("test_safety")));
+  btns.appendChild(mkBtn("查 token 来源", "", () => probeWs()));
+  if (!st.ok) btns.appendChild(mkBtn("拉起 LM Studio", "", () => runAction("start_local")));
+  // 释放显存：只让搬史不再占用它，不碰硬盘上的模型文件，也不关 LM Studio 自己的服务。
+  // 单独放一个总按钮，是因为「接管外部服务」时模型列表里可能根本没有对应行，
+  // 用户找不到地方卸。
+  if (srv.running || st.ok) {
+    const rel = mkBtn("释放显存", "", () => doModel("model_unload", {}));
+    rel.title = "让搬史断开与本地模型的连接并释放显存；不会删除硬盘上的模型文件，"
+      + "也不会关掉 LM Studio 自己的服务。下次要用再点「载入」或重新接管即可。";
+    btns.appendChild(rel);
+  }
+  host.appendChild(btns);
+
+  // ② 模型库
+  const root = S.cfg["local_model.models_root"] || "";
+  const hitRoot = MODELS_CACHE.scan_root || root;
+  const head = el("div", "mhead");
+  head.innerHTML = `<b>本机模型</b><small>扫描到 ${models.length} 个 · ${esc(hitRoot || "模型目录未设置")}${
+    models.length && hitRoot && hitRoot !== root ? "（自动探测到的目录）" : ""}${
+    srv.running ? `　·　${srv.external ? "已接管外部的服务 :" + esc(srv.port) : "面板起的服务 :" + esc(srv.port)}` : ""}</small>`;
+  host.appendChild(head);
+
+  if (!models.length) {
+    const tip = el("div", "callout");
+    tip.innerHTML = root
+      ? `在 <code>${esc(root)}</code> 里没找到 <code>.gguf</code>。已顺带看过 LM Studio / Ollama 的默认模型库，也是空的。<br>
+         把模型文件夹整个丢进去就行，子目录会自动扫（最多 3 层），
+         同目录的 <code>mmproj</code> 会自动配成视觉模型 —— 不用填任何参数，刷新即见。`
+      : `还没设模型目录，也没在 LM Studio / Ollama 的默认位置找到 gguf。参数页找到「本地模型 → 模型目录」，
+         填上放 GGUF 的文件夹，剩下的程序自己干：读 GGUF 头拿量化/层数/训练上下文，按空闲显存倒推 ctx 和 offload 层数。`;
+    host.appendChild(tip);
+  }
+
+  // 资源预估沙盘：阈值设得不合理时先在这里说清楚，
+  // 别等用户点了载入、看到一句「显存不足」再猜是不是程序坏了。
+  const est = MODELS_CACHE.estimate || {};
+  if ((est.warn || []).length || est.free_gb) {
+    const box = el("div", "callout estbox");
+    const warn = (est.warn || []).map((w) => `<div class="estwarn">⚠ ${esc(w)}</div>`).join("");
+    const run = est.running || {};
+    const runTip = run.base
+      ? `<div class="estrun">✓ 已经在 <code>${esc(run.base)}</code> 上发现服务（${esc(run.model || "未知模型")}）。
+           点下面任意模型会直接<b>接管</b>它，不用再起一个 —— 也就不用管这里的显存够不够。</div>`
+      : "";
+    box.innerHTML = `<b>显存预算</b>　空闲 <code>${Number(est.free_gb || 0).toFixed(1)}G</code>
+      ／ 总 <code>${Number(est.total_gb || 0).toFixed(1)}G</code>　
+      保留线 <code>${Number(est.floor_gb || 0).toFixed(1)}G</code>　
+      → 可给模型用 <code>${Number(est.budget_gb || 0).toFixed(1)}G</code>
+      <span style="color:var(--muted)">（预估含 KV cache 与运行时开销，不是文件大小）</span>
+      ${runTip}${warn}`;
+    host.appendChild(box);
+  }
+
+  // 本地鉴图漏斗：和对话模型是两套完全不同的东西（风格/图片分类模型/NSFW），
+  // 但用户只会来这一页找「本地到底能干什么」，所以状态也放这里。
+  const vt = MODELS_CACHE.vision || {};
+  if (vt.enabled !== false) {
+    const vb = el("div", "callout");
+    const tick = (ok, label, tip) => `<span title="${esc(tip)}" style="margin-right:12px">${ok ? "✓" : "✗"} ${esc(label)}</span>`;
+    vb.innerHTML = `<b>本地判图漏斗（0 token）</b>　
+      <div style="color:var(--yellow);margin:6px 0 8px;line-height:1.6">⚠ 鉴黄不是保险箱：本地模型会漏（远景、半身、被手挡住），云端也会漏（模糊、画风、审核口径）。<b>要绝对稳妥，就把投放只留在中转群和审核群</b>，别直接发目标群——器官检测判干净不等于真的干净。</div>
+      ${tick(!!S.cfg["shop.enabled"], "⓪ 界面闸门", "商品页 / 配置单 / 硬件清单 / 行情 / 票务 / 小说阅读页，先按 OCR 文字拦掉，模型一个都不用起。判据在参数页「界面截图拦截」")}
+      ${tick(vt.style, "① 风格 anime/rendered/real", "EfficientNetV2-S，约 60ms；只决定后面采信哪些图片分类模型标签，不判内容")}
+      ${tick(vt.gallery, "② 图片分类模型 SigLIP 23 类", "你自己训练的模型（22 个栏目 + 不符合审美）：不符合审美/语录刷屏直接丢；内容派·壁纸、其余二次元栏目按 7.0 抬分；<b>趣图 / 短篇_单图 / 思维视野</b> 这三类实测判不准，不抬分、直接交云端。真人照片也过这一层，但只采信跨风格结论，阈值高 5 个点")}
+      ${(() => {
+        const og = vt.organ || {};
+        if (!og.enabled) {
+          return `<span title="关着：真人/二次元裸露检测整段不跑，日志会写明「未启用」">○ ③ 双轨器官检测（关）</span>`;
+        }
+        const ms = og.models || {};
+        const rn = S.cfg["vision_triage.organ_real_model"] || "nudenet320";
+        const an = S.cfg["vision_triage.organ_anime_model"] || "anime_censor_n";
+        const r = ms[rn] || {}, a = ms[an] || {};
+        const miss = [r.exists === false ? rn : "", a.exists === false ? an : ""].filter(Boolean);
+        return `<span title="真人实拍走 NudeNet / hotscreen 真人版；插画、3D 走 anime_censor / hotscreen 二次元版。它输出部位框（胸/生殖器/臀），不判「整图像不像色情」；「没露点的性行为」交给本地 VLM 的安全预筛">`
+          + `${miss.length ? "✗" : "✓"} ③ 器官检测 · 真人 ${esc(rn)} ${r.exists ? "✓" : "✗"} · 二次元 ${esc(an)} ${a.exists ? "✓" : "✗"}`
+          + (miss.length
+            ? `<br><span style="color:var(--red)">缺模型：${esc(miss.join("、"))}　下载：<code>python tools/fetch_organ_models.py --only ${esc(miss.join(","))}</code></span>`
+            : "")
+          + `</span>`;
+      })()}
+      ${(() => {
+        const loaded = vt.loaded || [];
+        const w = vt.worker || {};
+        if (loaded.length || w.pid) {
+          return `<span style="color:var(--muted)">视觉进程 #${esc(String(w.pid || "-"))}　占 ${Number(w.rss_mb || 0).toFixed(0)} MB
+            （${loaded.length ? "在跑：" + esc(loaded.join("、")) : "已起进程，模型还没载入"}；空闲会自动退出）</span>`;
+        }
+        const at = Number(vt.last_used || 0);
+        const when = at ? new Date(at * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+        return `<span style="color:var(--muted)">视觉进程未启动${at ? `（上次用到 ${esc(when)}，空闲已退出，属于正常）` : "（第一次遇到图会起进程并载入，约 20 秒）"}</span>`;
+      })()}
+      <br><span style="color:var(--muted)">视觉兜底 / 安全预筛用的多模态模型不自动拉起：先在这里点「载入」（LM Studio 就先 Load），否则这一步直接跳过。</span>`;
+    const rel = mkBtn("释放鉴图内存", "", async () => {
+      await api("/api/action", { method: "POST", body: JSON.stringify({ action: "vision_release" }) });
+      openModelsTab(false, true);
+    });
+    rel.title = "直接退出视觉子进程，SigLIP 占的 2G 多内存整块还给系统；下次遇到图会重新起进程";
+    vb.appendChild(rel);
+    // 自检：子进程秒退、日志只写「进程提前退出」时，点这里一次问清是环境还是 worker 自己的问题
+    const st = mkBtn("鉴图自检", "", () => runAction("vision_selftest"));
+    st.title = "起一个最小子进程 + 真 worker，看谁先死、退出码多少；查「视觉进程无响应」用";
+    vb.appendChild(st);
+    host.appendChild(vb);
+  }
+
+  // 视觉语言 API 池：本地 VLM 的替补。只显示缓存结果，点「探活」才强制重打，
+  // 否则每切一次页就把所有 key 打一遍，免费额度经不起这么刷。
+  const va = MODELS_CACHE.vlmapi || {};
+  if (va.enabled || Number(va.configured || 0) > 0) {
+    const box2 = el("div", "callout");
+    const rows = va.rows || [];
+    const good = rows.filter((r) => r.ok).length;
+    const head = !va.enabled ? "开关没开（条目已填但不会调用）"
+      : (rows.length ? `${good}/${rows.length} 可用` : "还没探活");
+    box2.innerHTML = `<b>视觉语言 API 池</b>　<span style="color:var(--muted)">${esc(head)}`
+      + `${va.cached ? "（结果缓存 60 秒）" : ""}</span>`
+      + (rows.length
+        ? `<div style="margin-top:6px">` + rows.map((r) =>
+            `<div>${r.ok ? "✓" : "✗"} ${esc(r.name)} <code>${esc(r.model)}</code>`
+            + `<span style="color:${r.ok ? "var(--muted)" : "var(--red)"}">　${esc(r.ok ? `${r.ms}ms` : r.error)}</span>`
+            + `${r.hint ? `<span style="color:var(--yellow)">　${esc(r.hint)}</span>` : ""}</div>`
+          ).join("") + `</div>`
+        : "")
+      + (va.why ? `<div style="color:var(--muted)">${esc(va.why)}</div>` : "");
+    const pb = mkBtn("探活（3 秒/个）", "", async () => {
+      await api("/api/action", { method: "POST", body: JSON.stringify({ action: "vlm_probe" }) });
+      openModelsTab(false, true);
+    });
+    pb.title = "并发打一遍每个地址的 /models；返回 404 的再补一个最小对话请求，约花几个 token";
+    box2.appendChild(pb);
+    host.appendChild(box2);
+  }
+
+  // 资源看门狗：只显示最近一次采样和最近几次卸载记录。
+  const gd = MODELS_CACHE.guard || {};
+  if (gd.enabled || gd.started) {
+    const box3 = el("div", "callout");
+    const s = gd.last || {};
+    const evs = (gd.events || []).slice(-3).reverse();
+    const tm = (t) => t ? new Date(t * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+    box3.innerHTML = `<b>资源看门狗</b>　<span style="color:var(--muted)">${gd.started ? "在跑" : "未启动"}`
+      + `，每 ${Number(gd.interval_s || 5)} 秒采样</span>`
+      + (s.at ? `<div style="margin-top:6px">可用内存 <b>${fmtInt(s.mem_free_mb)}MB</b> / ${fmtInt(s.mem_total_mb)}MB`
+          + `（保留线 ${fmtInt(s.mem_floor_mb)}MB）　空闲显存 <b>${fmtInt(s.vram_free_mb)}MB</b>`
+          + `（保留线 ${fmtInt(s.vram_floor_mb)}MB）　本进程 ${fmtInt(s.rss_mb)}MB`
+          + `${s.low_mem || s.low_vram ? ` <span style="color:var(--red)">已低于保留线</span>` : ""}</div>` : "")
+      + (evs.length
+        ? `<div style="margin-top:6px;color:var(--muted)">${evs.map((e) =>
+            `${tm(e.at)} ${esc(e.reason)} → ${esc((e.done || []).join("、") || "无")}`).join("<br>")}</div>`
+        : "")
+      + (gd.error ? `<div style="color:var(--red)">${esc(gd.error)}</div>` : "");
+    const gb = mkBtn("立即检查", "", async () => {
+      await api("/api/action", { method: "POST", body: JSON.stringify({ action: "guard_check" }) });
+      openModelsTab(false, true);
+    });
+    gb.title = "不等超线，直接采一次样并显示离保留线还有多远；真超了会按顺序卸模型";
+    box3.appendChild(gb);
+    host.appendChild(box3);
+  }
+
+  models.forEach((m) => {
+    const sizeGb = m.size_gb != null ? Number(m.size_gb)
+      : (m.size_mb != null ? Number(m.size_mb) / 1024 : null);
+    const isActive = !!srv.running && (srv.model || "") === (m.name || "");
+    // 角色：优先用服务端解析结果（auto 也能知道最终落到谁头上），否则回落到配置
+    const rj = roles.judge || S.cfg["local_model.model"] || "";
+    const rs = roles.safety || "";
+    const ro = roles.ocr_fallback || S.cfg["local_model.vision_model"] || "";
+    const row = el("div", "model-row" + (isActive ? " active" : ""));
+
+    const chips = [];
+    if (m.quant) chips.push(`<span class="chip">${esc(m.quant)}</span>`);
+    if (sizeGb != null) chips.push(`<span class="chip">${sizeGb.toFixed(1)}G</span>`);
+    if (m.ctx_train) chips.push(`<span class="chip">ctx ${fmtCtx(m.ctx_train)}</span>`);
+    if (m.n_layer) chips.push(`<span class="chip">${m.n_layer} 层</span>`);
+    if (m.vision) chips.push(`<span class="chip v">🖼 多模态</span>`);
+    if (m.loaded) chips.push(`<span class="chip live" title="已经在显存里，点它就能直接用">已加载</span>`);
+    if (m.manual) chips.push(`<span class="chip manual">手动参数</span>`);
+    if (m.meta_ok === false) chips.push(`<span class="chip">头未解析</span>`);
+    // 预估占用：红=现在点载入会被保留线拒掉；黄=塞得进但会吃掉保留线；绿=放得下
+    if (m.est_vram != null) {
+      const lv = m.est_level || "";
+      const t = lv === "ok" ? "全量放得下，保留线还留着"
+        : lv === "tight" ? "全量塞得进显存，但会吃掉你设的保留显存（系统可能开始换页、游戏掉帧）"
+          : lv === "slow" ? "只能放一部分层，其余在内存里跑：能用，但一条要等十几秒"
+            : "只能放个零头，基本等于 CPU 推理，别指望它干活";
+      chips.push(`<span class="chip est ${lv}" title="${t}">约 ${Number(m.est_vram).toFixed(1)}G</span>`);
+    }
+    if (rj === m.name) chips.push(`<span class="chip role" title="打分裁判">裁判</span>`);
+    if (rs === m.name) chips.push(`<span class="chip role" title="安全预筛">安全预筛</span>`);
+    if (ro === m.name) chips.push(`<span class="chip role" title="OCR 读不出字时看图">图文兜底</span>`);
+
+    row.innerHTML = `<div class="mi">${m.vision ? "👁" : "🧠"}</div>
+      <div class="mn"><b title="${esc(m.path || m.file || "")}">${esc(m.name || m.file || "")}</b>
+        <div class="mq">${chips.join("")}</div>
+        <small>${esc(m.file || "")}</small></div>`;
+
+    const act = el("div", "ma");
+    if (isActive) {
+      act.innerHTML = `<span class="badge-sm ok">:${esc(srv.port || "")}</span>`;
+      const un = mkBtn("释放显存", "", () => doModel("model_unload", {}));
+      un.title = "只让搬史断开它、把显存还给你；不会删除模型文件，也不会关掉 LM Studio 自己的服务";
+      act.appendChild(un);
+      act.appendChild(mkBtn("日志", "", () => showModelLog()));
+    } else {
+      act.appendChild(mkBtn("载入", "primary", () => doModel("model_load", { path: m.path })));
+    }
+    // 三个角色。裁判纯文本就能干，视觉两个必须多模态，所以按能力放按钮
+    const roleBtns = [
+      { key: "judge", text: "裁判", on: rj === m.name },
+      { key: "safety", text: "预筛", on: rs === m.name },
+      { key: "ocr_fallback", text: "兜底", on: ro === m.name },
+    ];
+    roleBtns.forEach((b) => {
+      if (b.key !== "judge" && !m.vision) return;
+      act.appendChild(mkBtn(b.on ? "✓ " + b.text : b.text, b.on ? "" : "ghost",
+        () => setRole(b.key, m)));
+    });
+    row.appendChild(act);
+    host.appendChild(row);
+  });
+
+  // ③ 底线说明：判断链是 本地/规则 → 云端 → 人眼，本地模型只是省钱的中间层
+  const hasCloud = !!((S.status || {}).engine || {}).api_key;
+  const note = el("div", "callout warn-note");
+  note.innerHTML = `<b>本地模型不是必需，但云端是另一回事。</b><br>
+    判断顺序是：<b>本地/规则估分</b> → <b>够格的送云端定稿</b> → <b>你只看隔离区</b>。<br>
+    本地模型只是<b>省钱的中间层</b>：它把明显不值的内容挡在云端之前，所以错判的代价是多花几个 token，不是要你人眼过一遍。
+    ${hasCloud
+      ? `你现在配了云端 Key，<b>云端仍然是最终判分者</b>；没本地模型时分数退化成纯规则，可能多花钱、也可能漏掉好内容。`
+      : `<span style="color:var(--red)">你现在<b>没配云端 Key</b>：这时候没有本地模型就没有"AI 脑子"了，判断全靠规则，这类内容才真的需要你自己看。</span>`}
+    ${srv.running ? `<br>当前已载入 <code>${esc(srv.model || "")}</code>（pid ${esc(srv.pid || "")}）` : ""}
+    ${MODELS_CACHE.scan_by === "sc_local" ? `<br><span style="color:var(--muted)">（GGUF 头没解析出来，当前用的是文件名级信息）</span>` : ""}`;
+  host.appendChild(note);
+}
+
+/* 「查 token 来源」：把它搜过的目录、读到的配置、匹配结果全摊开。
+   以前只有一句「会自动去找 SnowLuma」，换个安装位置就静默失效，用户还以为是自己的问题。 */
+async function probeWs() {
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "ws_probe" }) });
+    const d = r.detail || {};
+    const dirs = d.searched || [];
+    const profs = d.profiles || [];
+    const box = el("div", "callout " + (r.ok ? "warn-note" : ""));
+    const profHtml = profs.length
+      ? profs.map((p) => `<div style="margin:4px 0 0 10px;font-size:10.5px">
+          <code>${esc(p.path)}</code><br>
+          端口 ${p.servers.map((s) => `${s.port}${s.has_token ? "（有 token）" : "（无 token）"}`).join("、") || "—"}
+        </div>`).join("")
+      : `<div style="margin:4px 0 0 10px;color:var(--muted)">一份 onebot*.json 都没读到</div>`;
+    box.innerHTML = `<b>协议端 token 从哪来</b> —— ${esc(r.message || "")}<br>
+      <span style="color:var(--muted)">要连的地址</span> <code>${esc(d.ws_url || "")}</code>
+      （端口 ${esc(d.want_port || 0)}）<br>
+      <span style="color:var(--muted)">搜过 ${dirs.length} 个目录</span>
+      ${dirs.length ? `<div style="margin:2px 0 0 10px;font-size:10.5px;color:var(--muted)">${dirs.map(esc).join("<br>")}</div>`
+        : `<div style="margin:2px 0 0 10px;color:var(--muted)">（没有候选目录存在）</div>`}
+      <span style="color:var(--muted)">读到的配置</span>${profHtml}
+      ${d.matched ? `<span style="color:var(--muted)">采用</span> <code>${esc(d.matched)}</code>
+        （token ${esc(d.token_len)} 位，端口${d.port_ok ? "对得上" : "对不上，建议手填"}）` : ""}
+      ${d.reason ? `<br><span style="color:var(--red)">${esc(d.reason)}</span>` : ""}`;
+    const host = $("models");
+    host.insertBefore(box, host.firstChild);
+    toast(r.ok ? "找到 token 了" : "没找到 token", r.ok ? "ok" : "warn", r.message || "", 7000);
+  } catch (e) {
+    toast("探测失败", "err", e.message, 7000);
+  }
+}
+
+async function doModel(action, payload) {
+  toast(action === "model_load" ? "正在载入模型…" : "正在释放显存…", "",
+    action === "model_load" ? "首次载入要几十秒，别关面板"
+      : "只是让搬史断开它，不会删模型文件", 4000);
+  try {
+    const r = await api("/api/action", {
+      method: "POST",
+      body: JSON.stringify({ action, payload: payload || {} }),
+    });
+    if (r.ok === false) {
+      const det = r.detail || {};
+      toast(r.error || "载入失败", "err", det.hint || "", 12000);
+      if (det.cmd) showCmd(det.cmd);
+      return;
+    }
+    toast(r.title || "完成", "ok", r.message || "", 6000);
+    openModelsTab(false);
+    // 顶栏那盏灯也要跟着走。载入/卸载改的是「本地到底能不能用」，
+    // 只重画模型页的话，用户看到的仍是 12 秒前的旧状态。
+    refreshStats();
+  } catch (e) {
+    toast("执行失败", "err", e.message, 8000);
+  }
+}
+
+/* 角色分配：三个槽各自独立，auto 时由服务端按「多模态优先 / 中文词表 / 体量」挑。
+   写死但服务端没在跑它 → 服务端会退回 auto，这里给一次 warn，别让人以为改完就生效了。 */
+const ROLE_LABEL = { judge: "裁判", safety: "安全预筛", ocr_fallback: "图文兜底" };
+async function setRole(kind, m) {
+  const key = "local_model.roles." + kind;
+  try {
+    const r = await api("/api/config", {
+      method: "POST",
+      body: JSON.stringify({ patch: { [key]: m.name } }),
+    });
+    if (r.config) S.cfg = r.config;
+    const live = (MODELS_CACHE.status || {}).models || [];
+    const miss = live.length && !live.some((n) => String(n).toLowerCase().includes(String(m.name).toLowerCase()));
+    if (miss) {
+      toast(`已记为${ROLE_LABEL[kind]}`, "warn",
+        `但本地服务当前提供的是 ${live.slice(0, 3).join("、")}，先「载入」它才会真正生效`, 9000);
+    } else {
+      toast(`已设为${ROLE_LABEL[kind]}`, "ok", m.name, 4000);
+    }
+    openModelsTab(false);   // 角色变了要重画，服务端会按新配置重算落点
+  } catch (e) {
+    toast("设置失败", "err", e.message, 7000);
+  }
+}
+
+async function showModelLog() {
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "model_log" }) });
+    if (r.ok === false) return toast("没有日志", "warn", r.error || "", 5000);
+    const lines = (r.detail || {}).lines || [];
+    const host = $("models");
+    const box = el("div", "callout cmdb");
+    box.innerHTML = `<b>模型日志（末 ${lines.length} 行 · ${esc(r.message || "")}）</b>
+      <pre>${esc(lines.join("\n") || "（空）")}</pre>`;
+    host.insertBefore(box, host.firstChild);
+    toast("日志已贴到顶部", "ok", "", 2500);
+  } catch (e) {
+    toast("读取失败", "err", e.message, 6000);
+  }
+}
+
+/* 拿不到 llama-server 时，给一条能直接粘进终端的命令 */
+function showCmd(cmd) {
+  const host = $("models");
+  if (!host) return;
+  const box = el("div", "callout cmdb");
+  box.innerHTML = `<b>手动起服务：把这条粘进终端（改成你的 llama-server 路径）</b>
+    <pre>${esc(cmd)}</pre>`;
+  const bar = el("div", "modtools");
+  bar.appendChild(mkBtn("复制命令", "", () => {
+    navigator.clipboard?.writeText(cmd);
+    toast("已复制", "ok", "", 1600);
+  }));
+  box.appendChild(bar);
+  host.insertBefore(box, host.firstChild);
+}
+
+
+function mkBtn(text, cls, fn) {
+  const b = el("button", "btn sm " + cls, esc(text));
+  b.onclick = fn;
+  return b;
+}
+
+async function runAction(action) {
+  toast("正在执行…", "", action, 1500);
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action }) });
+    if (r.ok === false) return toast("执行失败", "err", r.error || r.message || "", 7000);
+    const detail = r.message || r.summary || "";
+    toast(r.title || "完成", "ok", detail, 6000);
+    if (r.detail) console.log(action, r);
+    if (["test_ocr", "test_local", "test_llm", "test_ws", "vision_selftest"].includes(action)) showResult(r);
+    refreshStats();
+  } catch (e) {
+    toast("执行失败", "err", e.message, 7000);
+  }
+}
+
+function showResult(r) {
+  const text = r.summary || r.message || JSON.stringify(r).slice(0, 300);
+  toast(r.title || "测试结果", "", text, 9000);
+}
+
+/* ------------------------------------------------------------------ Token 消耗 */
+/* 这一页不产生新参数：只是把散在二十多个分节里、真正决定花不花钱的那几个挑出来。
+   字段仍然走 renderField / setValue，所以保存、热更新、重置默认全都和左栏一致。 */
+
+function tokenToday() {
+  const t = (S.stats || {}).today || {};
+  return {
+    tokens: Number(t.tokens || 0),
+    saved: Number(t.tokens_saved || 0),
+    calls: Number(t.api_calls || 0),
+    off: Number(t.off_calls || 0),
+  };
+}
+
+function tokenKpisHtml() {
+  const t = tokenToday();
+  const avg = t.calls ? Math.round(t.tokens / t.calls) : 0;
+  const mode = (S.status || {}).mode || {};
+  const modeText = {
+    cloud_only: "只有云端能干活 —— 每条都在花钱",
+    cloud_heavy: "本地 VLM 没连上，图片靠图片分类、文字靠规则 + 云端",
+    local_first: "本地先判，云端只定稿",
+    local_only: "纯本地，云端没配",
+  }[mode.key] || "";
+  return `
+    <div class="tki"><b>${fmtInt(t.tokens)}</b><span>今日 token</span></div>
+    <div class="tki"><b>${fmtInt(t.calls)}</b><span>云端调用次数</span></div>
+    <div class="tki"><b>${fmtInt(avg)}</b><span>平均每次 token</span></div>
+    <div class="tki"><b>${fmtInt(t.saved)}</b><span>本地省下的 token</span></div>
+    <div class="tki note"><b>${esc(modeText)}</b><span>当前模式</span></div>`;
+}
+
+function updateTokenKpis() {
+  const host = $("tk-kpis");
+  if (host) host.innerHTML = tokenKpisHtml();
+}
+
+function renderTokenPage() {
+  const host = $("token-page");
+  if (!host) return;
+  host.innerHTML = "";
+
+  const intro = el("div", "lexcard tk-intro");
+  intro.innerHTML = `
+    <div class="lexhead"><h3>Token 消耗</h3>
+      <span class="badge-sm">${(S.tokenGroups || []).reduce((n, g) => n + g.fields.length, 0)} 项</span></div>
+    <p class="lexhint">
+      这里只放<b>真正决定花不花钱</b>的参数，按花钱链路排：先决定要不要调 → 什么时候调 →
+      一次带几张图 → 本地挡掉多少 → 输出多贵 → 每天上限。
+      想看全部参数回左栏；改哪边都一样，保存共用底部那条。
+    </p>
+    <div class="tkpis" id="tk-kpis">${tokenKpisHtml()}</div>
+    <p class="lexhint">这些数字来自本地调用日志，<b>仅作参考</b>；
+      准确用量和扣费请到你所用模型服务的控制台查看。</p>`;
+  host.appendChild(intro);
+
+  (S.tokenGroups || []).forEach((g) => {
+    const wrap = el("div", "section tk-sec");
+    const head = el("div", "section-head");
+    head.innerHTML = `<h3>${esc(g.title)}</h3><span class="badge">${g.fields.length}</span>`;
+    wrap.appendChild(head);
+    if (g.desc) wrap.appendChild(el("div", "section-desc", esc(g.desc).replace(/\n/g, "<br>")));
+    const fields = el("div", "fields");
+    g.fields.forEach((f) => fields.appendChild(renderField(f)));
+    wrap.appendChild(fields);
+    host.appendChild(wrap);
+  });
+
+  const foot = el("div", "callout");
+  foot.innerHTML = "⚠️ 出厂口径是「本地能定的本地定，拿不准的才上云，且只在谷时上云」——"
+    + "所以先看「什么时候送云端」是不是<b>只在谷时</b>，再看本地模型有没有起来。";
+  host.appendChild(foot);
+}
+
+/* 启动提醒：只有云端能干活时弹一次，把账算清楚再放人走。
+   用 sessionStorage 记：刷新页面不重复弹，重开面板（新会话）会再提醒一次。 */
+function maybeWarnCloudOnly() {
+  const mode = (S.status || {}).mode || {};
+  // cloud_heavy 也提醒：本地图片分类在跑，但文字没有本地 VLM 兜底，
+  // 结果是「图片免费、文字条条上云」——花费比 cloud_only 少，方向一样。
+  if (mode.key !== "cloud_only" && mode.key !== "cloud_heavy") return;
+  if (sessionStorage.getItem("tk_warned") === "1") return;
+  // 截图 / 分享某个页签时用 ?nowarn=1 关掉这个弹窗，否则它总挡在正中间。
+  if (new URLSearchParams(location.search).get("nowarn") === "1") return;
+  // 已经用直链停在「Token 消耗」页了，再弹窗引导去那一页没有意义。
+  if (new URLSearchParams(location.search).get("tab") === "token") return;
+  const box = $("tk-modal");
+  const body = $("tk-modal-body");
+  if (!box || !body) return;
+  sessionStorage.setItem("tk_warned", "1");
+  if ($("tk-modal-title")) {
+    $("tk-modal-title").textContent = mode.key === "cloud_only"
+      ? "现在只有云端在干活" : "本地 VLM 没连上，token 会偏多";
+  }
+
+  const t = tokenToday();
+  const cfg = S.cfg || {};
+  const img = Number(cfg["vision.max_images"] ?? 1);
+  body.innerHTML = `
+    <div class="callout warn">
+      ${mode.key === "cloud_only"
+        ? "<b>本地视觉语言模型（VLM）</b>没连上，<b>本地图片分类</b>也没配好。现在每条够线的内容都要送云端，按 token 计费。"
+        : "<b>本地图片分类</b>在跑（判图 0 token），但<b>本地视觉语言模型（VLM）</b>没连上：文字初分只能靠规则，够线的仍要送云端。"}
+    </div>
+    <p>${esc(mode.why || "")}</p>
+    <table class="tktab">
+      <tr><td>搬史今天用量</td><td>${fmtInt(t.calls)} 次调用 / ${fmtInt(t.tokens)} token</td></tr>
+      <tr><td>当前上云带图</td><td>${img} 张/次（一张按 ${fmtInt(cfg["vision.token_estimate"] || 600)} token 估）</td></tr>
+      <tr><td>什么时候送云端</td><td>${cfg["offpeak.cloud_policy"] === "anytime"
+        ? "随时（峰时也花钱）" : "只在谷时（峰时先存着）"}</td></tr>
+      <tr><td>谁来定稿</td><td>${cfg["local_model.decide"] === "auto" ? "按分数门槛" : "本地模型（拿不准才上云）"}</td></tr>
+    </table>
+    <p class="lexhint">三个立刻见效的动作：①把本地模型起来（面板「本地模型 → 载入」）；
+      ②「什么时候送云端」保持「只在谷时」；③「传给云端的最多图数」降到 0–1。</p>`;
+  box.classList.add("show");
+}
+
+function closeTkModal() {
+  const box = $("tk-modal");
+  if (box) box.classList.remove("show");
+}
+
+/* ------------------------------------------------------------------ Tab */
+function switchTabTo(name) {
+  S.tab = name;
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+  document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + name));
+  if (name === "models") openModelsTab(false);
+  if (name === "quarantine") loadQuarantine();
+  if (name === "lex") loadLex();
+  if (name === "token") renderTokenPage();
+  if (name === "strategy") renderStrategyPage();
+}
+
+/* ------------------------------------------------------------------ 隔离区 */
+async function loadQuarantine() {
+  const host = $("q-list");
+  if (!host) return;
+  host.innerHTML = `<div class="empty-c">正在读取…</div>`;
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "quarantine_list" }) });
+    const items = r.items || [];
+    $("q-count").textContent = String(items.length);
+    const enf = r.enforcement || "quarantine";
+    const rt = (S.stats && S.stats.retention) || {};
+    const keepDays = rt.candidate_days || 7;
+    const blockedN = Number((r.counts && r.counts.blocked) || 0);
+    $("q-desc").textContent = (enf === "quarantine"
+      ? "当前档位 quarantine：不往任何目标群 / 中转群发；配了审核群的话只推一份到审核群给人看，"
+        + "没配就只在本机留一条脱敏记录。"
+      : `当前档位 ${enf}：命中的内容会按档位处理。能停在这里的多半是 never_release_kinds 命中或被降级的条目。`)
+      + (blockedN ? `　其中 ${blockedN} 条是「已拦截」：只留了脱敏记录，没有原文和图。` : "")
+      + `　保留 ${keepDays} 天，过期连图一起删。`;
+    if (!items.length) {
+      host.innerHTML = `<div class="empty-c">隔离区是空的。这是好事。</div>`;
+      return;
+    }
+    host.innerHTML = "";
+    items.forEach((it) => host.appendChild(qCard(it)));
+  } catch (e) {
+    host.innerHTML = `<div class="empty-c">读取失败：${esc(String((e && e.message) || e))}</div>`;
+  }
+}
+
+function qCard(it) {
+  const row = el("div", "qrow");
+  row.dataset.id = it.id;
+  const badge = it.badge
+    ? `<span class="qbadge${it.block_reason ? " has-code" : ""}" title="${esc(it.block_label ? "因【" + it.block_label + "】被拦" : "二维判定：" + (it.safety_role || ""))}">${esc(it.badge)}</span>`
+    : "";
+
+  // 图片：最多挂 3 张缩略图，多的用 +N 收起来。点开是大图，不用再回源群翻。
+  const imgs = it.images || [];
+  const shown = imgs.slice(0, 3);
+  const thumbs = shown.length
+    ? `<div class="qthumbs">${shown.map((m) =>
+        `<img class="qthumb" src="/api/img?rid=${m.rid}&i=${m.i}&w=360" data-full="/api/img?rid=${m.rid}&i=${m.i}" loading="lazy" alt="图 ${m.i + 1}">`).join("")}${
+        imgs.length > shown.length ? `<span class="qmore" title="还有 ${imgs.length - shown.length} 张">+${imgs.length - shown.length}</span>` : ""}</div>`
+    : "";
+
+  // 定位消息源：群（群号）· 昵称（QQ）· 消息 ID · 完整时间。
+  // 少任何一样，用户在源群里就只能靠肉眼从头翻。
+  const gname = it.group_name && String(it.group_name) !== String(it.group_id) ? it.group_name : "";
+  const src = [];
+  src.push(`<span class="qgrp">${esc(gname || "群")} <span class="qid">${esc(String(it.group_id || "—"))}</span></span>`);
+  if (it.sender_name || it.sender_uin) {
+    src.push(`<span>${esc(it.sender_name || "（未知发送者）")}${
+      it.sender_uin ? ` <span class="qid">${esc(it.sender_uin)}</span>` : ""}</span>`);
+  }
+  if (it.msg_id) src.push(`<span class="qid" title="消息 ID，可在协议端按 id 取原文">#${esc(String(it.msg_id))}</span>`);
+  const time = it.created_at || "";
+  const full = String(it.text || "");
+  const isBlocked = !!it.blocked || it.status === "blocked";
+  // 已拦截的条目：原文和图在拦截那一刻就没落地（下载图片之前就返回了），
+  // 所以这里只能给记录本身——但至少让人看得见「确实拦了、为什么拦」
+  const shownText = full || (isBlocked ? "（原文未保存 · 命中敏感词）" : "（无文字）");
+  const rs = String(it.reason || "");
+  const tail = rs.includes("｜") ? rs.split("｜").slice(1).join("｜").trim() : "";
+  const why = it.block_label ? `因【${it.block_label}】被拦` : (rs || "命中敏感规则");
+  const note = isBlocked
+    ? `<div class="qnote">已拦截：${esc(why)}${tail ? "　" + esc(tail) : ""}　原文与图片没有落地，只能看记录、不能放行；要清理用「销毁」。</div>`
+    : "";
+
+  row.innerHTML = `
+    <label class="qcheck"><input type="checkbox" data-qid="${it.id}"></label>
+    <div class="qmain">
+      <div class="qhead">
+        <span class="cat">${esc(it.category || "—")}</span>
+        ${badge}
+        <span class="qscore">${Number(it.score || 0)}<small>/10</small></span>
+        <span class="qsrc">${src.join('<i class="qdot">·</i>')}</span>
+        <span class="qmeta">${esc(time)}</span>
+      </div>
+      <div class="qtext" title="点一下展开 / 收起全文">${esc(shownText)}</div>
+      ${note}
+      ${it.ocr ? `<div class="qocr" title="图内文字">OCR：${esc(it.ocr)}</div>` : ""}
+      ${thumbs}
+    </div>
+    <button class="btn xs ghost qcopy" title="复制定位信息：群 / 发送者 / 消息 ID / 时间">复制源</button>`;
+
+  const textEl = row.querySelector(".qtext");
+  if (full.length > 26) textEl.classList.add("clamp");
+  textEl.onclick = () => textEl.classList.toggle("clamp");
+
+  row.querySelectorAll(".qthumb").forEach((im) => {
+    im.onclick = (e) => {
+      e.stopPropagation();
+      qLightbox(im.dataset.full, im.alt);
+    };
+  });
+
+  row.querySelector(".qcopy").onclick = (e) => {
+    e.stopPropagation();
+    const line = [
+      gname ? `${gname}（${it.group_id}）` : `群 ${it.group_id}`,
+      `${it.sender_name || "未知"}${it.sender_uin ? `（${it.sender_uin}）` : ""}`,
+      it.msg_id ? `消息 #${it.msg_id}` : "无消息 ID",
+      time,
+      `条目 #${it.id} ${it.category || ""} ${it.score}/10`,
+    ].join(" · ");
+    navigator.clipboard?.writeText(line);
+    toast("已复制定位信息", "ok", line, 3200);
+  };
+
+  row.onclick = (e) => {
+    // label 自己会勾选，别在这里再勾一次（来回勾等于没反应）
+    if (e.target.closest("input,label,button,img,.qtext,.qthumbs")) return;
+    const cb = row.querySelector("input");
+    cb.checked = !cb.checked;
+  };
+  return row;
+}
+
+/* 大图：面板内看，不跳新标签页——跳走了就丢了刚才勾的条目 */
+function qLightbox(url, alt) {
+  let box = $("q-lightbox");
+  if (!box) {
+    box = el("div", "q-lightbox");
+    box.id = "q-lightbox";
+    box.innerHTML = `<img alt=""><span class="qhint">点任意处关闭</span>`;
+    document.body.appendChild(box);
+    box.onclick = () => box.classList.remove("show");
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") box.classList.remove("show");
+    });
+  }
+  const img = box.querySelector("img");
+  img.src = url;
+  img.alt = alt || "预览";
+  box.classList.add("show");
+}
+
+function selectedQids() {
+  return Array.from(document.querySelectorAll('#q-list input[data-qid]:checked'))
+    .map((x) => Number(x.dataset.qid)).filter(Boolean);
+}
+
+async function quarantineBulk(action, confirmText) {
+  const ids = selectedQids();
+  if (!ids.length) return toast("先勾选条目", "warn", "", 3000);
+  if (confirmText && !window.confirm(`${confirmText}\n\n共 ${ids.length} 条`)) return;
+  try {
+    const payload = { ids };
+    if (action === "quarantine_release" && $("q-remember")?.checked) payload.remember = true;
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action, payload }) });
+    if (r.ok === false) return toast("操作失败", "err", r.error || "", 7000);
+    toast(r.title || "完成", "ok", r.message || "", 5000);
+    loadQuarantine();
+    refreshStats();
+  } catch (e) {
+    toast("操作失败", "err", String((e && e.message) || e), 7000);
+  }
+}
+
+async function releaseBulk() {
+  const ids = selectedQids();
+  if (!ids.length) return toast("先勾选条目", "warn", "", 3000);
+  if (!window.confirm(`把这 ${ids.length} 条发到目标群？\n\n· 「仅中转」的会拿中转群那几条**原样合并成一张卡**转出去，不会重发一遍\n· 同一批（一次攒批）的多条会合成同一张卡\n· 还隔离着的用本地内容现发，不经过中转群\n· 已经发过同款的目标会自动跳过`)) return;
+  try {
+    // 一条命令按状态分流：staged 走合并转发，quarantined 走本地现发。
+    // 以前先调 staged_forward、失败再 release_candidate，只要选中里有一条
+    // 是 staged，前者就返回成功，隔离的那几条被静默漏掉。
+    const r = await api("/api/action", {
+      method: "POST",
+      body: JSON.stringify({ action: "quarantine_send", payload: { ids } }),
+    });
+    if (r.ok === false) return toast("发送失败", "err", r.error || "", 8000);
+    toast(r.title || "已发到目标群", "ok", r.message || "", 5000);
+    loadQuarantine();
+    refreshStats();
+  } catch (e) {
+    toast("发送失败", "err", String((e && e.message) || e), 8000);
+  }
+}
+
+/* 中转群还有 N 条待确认：一键把它们按批次合并成卡片发出去。
+   用户从「只发中转」切到「直发目标群」时，这批内容不该被忘在池子里。 */
+async function forwardAllStaged() {
+  try {
+    const l = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "staged_list_ids" }) });
+    const ids = l.ids || [];
+    if (!ids.length) return toast("没有待确认的中转内容", "warn", "", 3000);
+    if (!window.confirm(`把中转群里这 ${ids.length} 条全部按批次合并成卡片发到目标群？\n\n`
+      + `· 用的是中转群已有的那几条消息，不会在中转群重复发送\n`
+      + `· 同一批的多条会合成同一张卡`)) return;
+    const r = await api("/api/action", {
+      method: "POST", body: JSON.stringify({ action: "staged_forward", payload: { ids } }),
+    });
+    if (r.ok === false) return toast("发送失败", "err", r.error || "", 8000);
+    toast(r.title || "已发到目标群", "ok", r.message || "", 5000);
+    loadQuarantine();
+    refreshStats();
+  } catch (e) {
+    toast("发送失败", "err", String((e && e.message) || e), 8000);
+  }
+}
+
+/* ------------------------------------------------------------------ Banner */
+function renderBanner() {
+  const b = $("banner");
+  const cfg = S.cfg;
+  const problems = [];
+  if (!(cfg.source_groups || []).length) problems.push("还没填<b>源群</b>");
+  if (!(cfg.targets || []).length) problems.push("还没填<b>投放目标</b>");
+  if (!cfg.staging_group) problems.push("还没填<b>中转群</b>");
+  if (cfg.review_group && cfg.review_group === cfg.staging_group) {
+    problems.push("<b>审核群</b>和中转群填了同一个号：程序先认中转群，你在里面发的 /发 指令会被忽略");
+  }
+  // 云端能不能用，只看「视觉语言 API 池」：文本终审和看图兜底都走池子第一家。
+  // 以前这里查的是已经删掉的 deepseek_api_key，池子明明配好了也一直报「Key 为空」。
+  // S.cfg 是 flatten_values() 出来的扁平表：键就是 "vlm_api.enabled" 这种点号串，
+  // 不是嵌套对象。以前这里写 cfg["vlm_api"].enabled，永远拿到 undefined，
+  // 于是池子明明开着、面板开关也亮着「开」，横幅还天天喊「总开关是关的」。
+  const _poolOn = cfg["vlm_api.enabled"];
+  const _rows = (cfg["vlm_api.items"] || []).filter((x) => String(x || "").trim());
+  if (!_poolOn) {
+    problems.push("<b>「视觉语言 API 池」总开关是关的</b>，只走本地判断（省钱但文案朴素）");
+  } else if (!_rows.length) {
+    problems.push("<b>「视觉语言 API 池」一行都没填</b>，只走本地判断（省钱但文案朴素）");
+  }
+  if (!problems.length) { b.classList.add("hide"); return; }
+  b.classList.remove("hide");
+  b.innerHTML = `⚠️ ${problems.join(" · ")}　→ 左侧配置面板改完点「保存并热更新」即可，不用重启。`;
+}
+
+/* ------------------------------------------------------------------ 首次使用清单
+   新装面板一打开就是二十多段参数，真正「不填就跑不动」的只有三样。
+   用户 2026-12-13 17:58 要的就是这个：第一次先告诉他必须配什么，别让他自己翻。 */
+const ONBOARD_KEY = "sc_onboard_v1";
+
+function onboardMissing() {
+  const c = S.cfg || {};
+  const miss = [];
+  const need = (sec, k, why) => miss.push({ sec, k, why, must: true });
+  const tip = (sec, k, why) => miss.push({ sec, k, why, must: false });
+  if (!(c["source_groups"] || []).length) need("conn", "源群（采集）", "不填就一条也不采");
+  if (!(c["targets"] || []).length) need("conn", "投放目标", "不填就发不出去");
+  if (!Number(c["staging_group"] || 0)) need("conn", "中转群号", "必填：内容先落这里当预览窗");
+  if (!Number(c["review_group"] || 0))
+    tip("conn", "审核群号", "不填也能跑，但拦截/隔离的内容没人复核");
+  const pool = (c["vlm_api.items"] || []).filter((x) => String(x || "").trim()).length;
+  if (!c["vlm_api.enabled"] || !pool)
+    tip("model", "云端 API（视觉池 / DeepSeek key）", "不填走纯本地：能跑，但没有第二意见、看图也没有兜底");
+  return miss;
+}
+
+function gotoSection(id) {
+  const sec = document.querySelector(`.section[data-sec="${id}"]`);
+  if (!sec) return;
+  sec.classList.remove("closed");
+  try { persistClosed(id, false); } catch (e) { /* 忽略 */ }
+  sec.scrollIntoView({ behavior: "smooth", block: "start" });
+  const f = sec.querySelector(".field:not(.hide) input, .field:not(.hide) textarea");
+  if (f) setTimeout(() => f.focus(), 400);
+}
+
+function closeOnboard(remember) {
+  const m = $("onboard-modal");
+  if (m) m.classList.remove("show");
+  if (remember) { try { localStorage.setItem(ONBOARD_KEY, "1"); } catch (e) { /* 忽略 */ } }
+}
+
+function showOnboard(miss) {
+  let m = $("onboard-modal");
+  if (!m) {
+    m = el("div", "modal");
+    m.id = "onboard-modal";
+    m.innerHTML = `<div class="modal-box">
+      <div class="modal-head"><h3 id="onboard-title">第一次用，先填这几样</h3>
+        <span class="x" id="onboard-x">✕</span></div>
+      <div class="modal-body" id="onboard-body"></div>
+      <div class="modal-foot">
+        <span class="scrollhint" style="flex:1">填完点右下「保存并热更新」，不用重启</span>
+        <button class="btn ghost" id="onboard-ok">知道了</button>
+        <button class="btn primary" id="onboard-go">带我去填</button>
+      </div></div>`;
+    document.body.appendChild(m);
+    $("onboard-x").onclick = () => closeOnboard(true);
+    $("onboard-ok").onclick = () => closeOnboard(true);
+  }
+  const must = miss.filter((x) => x.must);
+  const tips = miss.filter((x) => !x.must);
+  $("onboard-body").innerHTML =
+    (must.length
+      ? `<p><b>必须填</b>（不填程序能启动，但采集/投放会空转）：</p><ul>`
+        + must.map((x) => `<li><b>${esc(x.k)}</b> — ${esc(x.why)}</li>`).join("") + `</ul>`
+      : `<p>必填项都齐了。</p>`)
+    + (tips.length
+      ? `<p><b>建议填</b>：</p><ul>` + tips.map((x) => `<li><b>${esc(x.k)}</b> — ${esc(x.why)}</li>`).join("") + `</ul>`
+      : "")
+    + `<p style="color:var(--muted)">顺序建议：协议端地址（连不上时日志会一直写「重连中」）→ 源群/投放目标/中转群 →`
+    + ` 云端 key。云端这一段在左栏第二块，填完点「探活」看哪行通。</p>`
+    + `<p style="color:var(--muted)">这份清单只弹一次；以后想再看，按「使用说明（项目百科）」或直接看左栏前两段。</p>`;
+  const first = (must[0] || tips[0] || {}).sec;
+  $("onboard-go").onclick = () => {
+    closeOnboard(true);
+    if (first) setTimeout(() => gotoSection(first), 200);
+  };
+  m.classList.add("show");
+}
+
+function maybeOnboard(force = false) {
+  if (!S.cfg || !Object.keys(S.cfg).length) return;
+  let seen = "";
+  try { seen = localStorage.getItem(ONBOARD_KEY) || ""; } catch (e) { seen = ""; }
+  if (seen === "1" && !force) return;
+  const miss = onboardMissing();
+  if (!miss.length) {
+    try { localStorage.setItem(ONBOARD_KEY, "1"); } catch (e) { /* 忽略 */ }
+    // ?onboard=1 是预览用：已经填齐了也弹一次，方便截图/检查文案
+    if (force) showOnboard([{ sec: "conn", k: "（必填项都已填好）", why: "下面只是这条提醒的样子", must: true }]);
+    return;
+  }
+  showOnboard(miss);
+}
+
+/* ------------------------------------------------------------------ 新用户配置引导（第 5 条）
+   顺序：免责声明（上面的弹窗）→ 本向导 4 步：① 基本连接 ② 群号 ③ 云端 API ④ 完成启用。
+   三个出口：跳过引导（全用默认值，下次不再弹）/ 用默认配置 / 快速启用（写入已填项 + 连通检查）。
+   向导中途点 ✕ 关掉不落任何状态 → 下次打开面板还会再来。 */
+const GUIDE_STEPS = ["基本连接", "群号", "云端 API", "完成启用"];
+let GUIDE_STATE = null;
+
+function _guideVals() {
+  const c = S.cfg || {};
+  const items = c["vlm_api.items"] || [];
+  let api_url = "", api_model = "", api_key = "";
+  const raw = String(items[0] || "");
+  if (raw) {
+    const ps = raw.split(/[|｜]/).map((x) => x.trim());
+    const ui = ps.findIndex((x) => /^https?:\/\//.test(x));
+    if (ui >= 0) {
+      api_url = ps[ui];
+      const rest = ps.slice(ui + 1).filter(Boolean);
+      if (rest.length === 1) {
+        if (rest[0].length > 40 || /^(sk-|key-)/i.test(rest[0])) api_key = rest[0];
+        else api_model = rest[0];
+      } else if (rest.length >= 2) {
+        api_model = rest[0]; api_key = rest[1];
+      }
+    }
+  }
+  const list = (x) => (x || []).map(String).join(", ");
+  const tgts = (c.targets || []).map((t) => (t && t.id ? String(t.id) : String(t))).join(", ");
+  return {
+    admin_qq: c.admin_qq ? String(c.admin_qq) : "",
+    snowluma_ws: c.snowluma_ws || "ws://127.0.0.1:3001",
+    source_groups: list(c.source_groups),
+    targets: tgts,
+    staging_group: c.staging_group ? String(c.staging_group) : "",
+    review_group: c.review_group ? String(c.review_group) : "",
+    api_url, api_model, api_key,
+  };
+}
+
+async function loadOnboard() {
+  try { S.onboard = await api("/api/onboard"); }
+  catch (e) { S.onboard = { done: true, failed: true }; }
+  return S.onboard;
+}
+
+async function refreshCfgQuiet() {
+  try {
+    const r = await api("/api/config");
+    S.cfg = r.config || {}; S.cats = r.categories || {};
+    S.savedCfg = JSON.parse(JSON.stringify(S.cfg));
+    S.savedCats = JSON.parse(JSON.stringify(S.cats));
+    S.dirty = {}; S.catDirty = {};
+    renderSections(); renderCats(); syncSaveBar();
+    if (r.status) { S.status = r.status; renderPills(); }
+  } catch (e) { /* 忽略：SSE 的 config 事件还会再同步一次 */ }
+}
+
+function closeGuide() {
+  const m = $("guide-modal");
+  if (m) m.classList.remove("show");
+}
+
+function showGuide() {
+  let m = $("guide-modal");
+  if (!m) {
+    m = el("div", "modal");
+    m.id = "guide-modal";
+    m.innerHTML = `<div class="modal-box">
+      <div class="modal-head"><h3 id="guide-title">新用户配置引导</h3><span class="x" id="guide-x">✕</span></div>
+      <div class="modal-body" id="guide-body"></div>
+      <div class="modal-foot" id="guide-foot"></div></div>`;
+    document.body.appendChild(m);
+    $("guide-x").onclick = () => closeGuide();
+  }
+  GUIDE_STATE = { step: 0, vals: _guideVals(), check: null };
+  renderGuide();
+  m.classList.add("show");
+}
+
+function renderGuide() {
+  const st = GUIDE_STATE;
+  if (!st) return;
+  const N = GUIDE_STEPS.length, i = st.step, v = st.vals;
+  const body = $("guide-body"), foot = $("guide-foot");
+  if (!body || !foot) return;
+  $("guide-title").textContent = `新用户配置引导（${i + 1}/${N} · ${GUIDE_STEPS[i]}）`;
+  const inp = (k, ph, type = "text") =>
+    `<input type="${type}" data-gk="${k}" value="${esc(v[k] || "")}" placeholder="${esc(ph || "")}" autocomplete="off">`;
+  if (i === 0) {
+    body.innerHTML = `<p>跟着填 <b>4 步</b>，每一步都能跳过；拿不准的留空，用默认值。</p>
+      <div class="callout">顺序：<b>免责声明</b>（已确认）→ <b>必要配置</b> → <b>云端 API</b> → <b>完成并启用</b>。</div>
+      <div class="guide-f"><label>管理员 QQ（只有这个号能在 QQ 里用 /状态、/急停 等指令）</label>${inp("admin_qq", "例如 123456789（可留空，之后在面板填）")}</div>
+      <div class="guide-f"><label>协议端 WS 地址（SnowLuma 的 OneBot v11 正向 WS）</label>${inp("snowluma_ws", "ws://127.0.0.1:3001")}
+        <div class="guide-note">端口要和 SnowLuma 的 OneBot 配置里 wsServers[0].port 一致；改这一项需要重启。</div></div>
+      <div class="guide-f"><button class="btn ghost sm" id="guide-testws">测试协议端连接</button>
+        <span class="guide-note" id="guide-testws-out">测的是当前连接状态；改地址要保存重启后才生效</span></div>`;
+  } else if (i === 1) {
+    body.innerHTML = `<p>群号用逗号 / 空格 / 换行分隔都行。不确定的留空，之后在「连接与群号」页还能改。</p>
+      <div class="guide-f"><label>源群（从这里采集，可多个）</label>${inp("source_groups", "例如 123456, 234567")}</div>
+      <div class="guide-f"><label>投放目标群（发到这里，可多个）</label>${inp("targets", "例如 345678")}</div>
+      <div class="guide-f"><label>中转群号（必填项：内容先落这里当预览窗）</label>${inp("staging_group", "例如 456789")}</div>
+      <div class="guide-f"><label>审核群号（拦截 / 隔离推这里；可留空，建议填）</label>${inp("review_group", "例如 567890")}</div>`;
+  } else if (i === 2) {
+    body.innerHTML = `<p>云端 API 是<b>必要配置</b>之一：不填也能跑，但只能靠本地模型 / 规则，没有第二意见和云端看图兜底。</p>
+      <div class="guide-f"><label>接口地址（填到 /v1 或 /v4 为止，不要带 /chat/completions）</label>${inp("api_url", "https://api.deepseek.com 或 https://open.bigmodel.cn/api/paas/v4")}</div>
+      <div class="guide-f"><label>模型名（可留空，探活时会自动挑）</label>${inp("api_model", "例如 deepseek-chat / glm-4v-plus")}</div>
+      <div class="guide-f"><label>API Key</label>${inp("api_key", "sk-...", "password")}</div>
+      <div class="guide-f"><button class="btn ghost sm" id="guide-testapi">测试云端连接</button>
+        <span class="guide-note" id="guide-testapi-out">点了会先保存这一条 API 再探活；也可留空，之后在面板里填</span></div>`;
+  } else if (st.check) {
+    const ck = st.check;
+    const line = (o) => {
+      if (!o) return "（未检查）";
+      if (o.ok) return `✓ ${esc(o.title || "正常")}${o.message ? "：" + esc(String(o.message).split("\n")[0]) : ""}`;
+      return `✗ ${esc(o.error || o.title || "失败")}`;
+    };
+    const wsOk = ck.ws && ck.ws.ok;
+    body.innerHTML = `<p><b>已写入并热更新</b>。连通检查：</p>
+      <div class="guide-chk">协议端：${line(ck.ws)}</div>
+      <div class="guide-chk">云端 API：${line(ck.api)}</div>
+      <p class="guide-note">${wsOk ? "协议端通了，可以开始干活；没通的项可以关掉窗口后去对应页面改完再测。"
+        : "协议端没通：先确认 SnowLuma 在跑、端口 / 令牌对，再去「连接与群号」页重连。"}</p>`;
+  } else {
+    body.innerHTML = `<p>核对一下要写入的内容（空着的项保持默认值）：</p>
+      <ul class="guide-sum">
+        <li>管理员 QQ：${esc(v.admin_qq || "（未填）")}</li>
+        <li>协议端：${esc(v.snowluma_ws || "（默认）")}</li>
+        <li>源群：${esc(v.source_groups || "（未填）")}</li>
+        <li>投放目标：${esc(v.targets || "（未填）")}</li>
+        <li>中转群：${esc(v.staging_group || "（未填）")} · 审核群：${esc(v.review_group || "（未填）")}</li>
+        <li>云端 API：${v.api_url ? esc(v.api_url) + (v.api_model ? " · " + esc(v.api_model) : "") + (v.api_key ? " · Key 已填" : "") : "（未填）"}</li>
+      </ul>
+      <div class="callout">「<b>快速启用</b>」= 保存以上内容并立即做一次连通检查；「<b>用默认配置</b>」= 什么都不改、按默认参数开始跑；「<b>跳过引导</b>」= 同上，但标记为跳过（之后面板顶部会提示去补全）。</div>`;
+  }
+  body.querySelectorAll("[data-gk]").forEach((elx) => {
+    elx.oninput = () => { st.vals[elx.dataset.gk] = elx.value; };
+  });
+  if (i === 0) {
+    const b = $("guide-testws");
+    if (b) b.onclick = async () => {
+      const out = $("guide-testws-out");
+      out.textContent = "测试中…";
+      try {
+        const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "test_ws", payload: {} }) });
+        out.textContent = r.ok ? `${r.title || "已连接"}${r.message ? "：" + r.message : ""}` : (r.error || "没连上");
+      } catch (e) { out.textContent = "测试失败：" + e.message; }
+    };
+  }
+  if (i === 2) {
+    const b = $("guide-testapi");
+    if (b) b.onclick = async () => {
+      const out = $("guide-testapi-out");
+      out.textContent = "测试中…";
+      try {
+        const r = await api("/api/onboard", { method: "POST", body: JSON.stringify({
+          action: "test_api", api_url: st.vals.api_url, api_model: st.vals.api_model, api_key: st.vals.api_key }) });
+        const ck = (r.check || {}).api || {};
+        out.textContent = ck.ok
+          ? `${ck.title || "探活完成"}${ck.message ? "：" + String(ck.message).split("\n")[0] : ""}`
+          : (ck.error || ck.message || "没通");
+      } catch (e) { out.textContent = "测试失败：" + e.message; }
+    };
+  }
+  if (i < N - 1) {
+    foot.innerHTML = `<button class="btn ghost sm" id="guide-skip">跳过引导</button>
+      <button class="btn ghost sm" id="guide-default">用默认配置</button>
+      <span style="flex:1"></span>
+      ${i > 0 ? `<button class="btn ghost" id="guide-prev">← 上一步</button>` : ""}
+      <button class="btn primary" id="guide-next">下一步 →</button>`;
+  } else if (!st.check) {
+    foot.innerHTML = `<button class="btn ghost sm" id="guide-skip">跳过引导</button>
+      <button class="btn ghost sm" id="guide-default">用默认配置</button>
+      <span style="flex:1"></span>
+      <button class="btn ghost" id="guide-prev">← 上一步</button>
+      <button class="btn primary" id="guide-finish">快速启用</button>`;
+  } else {
+    foot.innerHTML = `<span style="flex:1"></span><button class="btn primary" id="guide-done">完成</button>`;
+  }
+  const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
+  on("guide-next", () => { st.step = Math.min(N - 1, st.step + 1); renderGuide(); });
+  on("guide-prev", () => { st.step = Math.max(0, st.step - 1); renderGuide(); });
+  on("guide-skip", () => guideSubmit("skip"));
+  on("guide-default", () => guideSubmit("defaults"));
+  on("guide-finish", () => guideSubmit("finish"));
+  on("guide-done", () => { closeGuide(); });
+}
+
+async function guideSubmit(action) {
+  const st = GUIDE_STATE;
+  if (!st) return;
+  try {
+    const r = await api("/api/onboard", { method: "POST",
+      body: JSON.stringify(Object.assign({ action }, st.vals)) });
+    if (action === "finish") {
+      st.check = r.check || {};
+      st.step = GUIDE_STEPS.length - 1;
+      renderGuide();
+      await refreshCfgQuiet();
+      if (r.notes && r.notes.length) toast("已按引导写入配置", "ok", r.notes.join(" · "), 5000);
+    } else {
+      closeGuide();
+      await loadOnboard();
+      await refreshCfgQuiet();
+      toast(action === "skip" ? "已跳过引导，按默认配置运行" : "已按默认配置开始", "ok",
+        "之后可随时点顶栏「配置引导」回来补全", 5000);
+    }
+  } catch (e) { toast("提交失败", "err", e.message); }
+}
+
+/* ------------------------------------------------------------------ 免责声明 */
+function showDisclaimer(force) {
+  const box = $("modal-body");
+  if (_usageCleanup) { _usageCleanup(); _usageCleanup = null; }
+  const _dlg = $("modal").querySelector(".modal-box");
+  if (_dlg) _dlg.classList.remove("usage-mode");
+  box.innerHTML = mdRender(S.disclaimer);
+  $("modal").classList.add("show");
+  $("modal-head-title").textContent = "使用须知与免责声明";
+  // 使用说明可能把底部那套「同意」藏起来了，这里复原
+  $("agree-row").style.display = "";
+  $("btn-agree").style.display = "";
+  $("agree").checked = false;
+  $("btn-agree").disabled = true;
+  $("scrollhint").style.display = "";
+  const check = () => {
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+    const ok = atBottom || box.scrollHeight <= box.clientHeight + 4;
+    $("scrollhint").style.display = ok ? "none" : "";
+    $("btn-agree").disabled = !(ok && $("agree").checked);
+  };
+  box.onscroll = check;
+  $("agree").onchange = check;
+  setTimeout(check, 60);
+  $("btn-agree").onclick = async () => {
+    try {
+      const r = await api("/api/disclaimer", { method: "POST", body: JSON.stringify({ accepted: true }) });
+      if (r.status) { S.status = r.status; renderPills(); }
+      $("modal").classList.remove("show");
+      toast("已确认，开始使用", "ok", "记得先填源群、目标群和 API Key");
+      // 免责声明挡在前面时，token 提醒要等它关掉再弹，否则两个弹窗叠一起。
+      maybeWarnCloudOnly();
+      // 第 5 条：声明确认完 → 引导没做过就弹 4 步配置向导，做过才退回缺项小提醒
+      setTimeout(async () => {
+        await loadOnboard();
+        if (S.onboard && !S.onboard.done) showGuide();
+        else maybeOnboard();
+      }, 700);
+    } catch (e) { toast("记录失败", "err", e.message); }
+  };
+  $("modal-x").onclick = () => {
+    if (S.needAgree) toast("需要先确认声明才能继续", "warn", "这是为了保护你自己", 4000);
+    else $("modal").classList.remove("show");
+  };
+}
+
+/* ------------------------------------------------------------------ 使用说明（项目百科）
+   复用免责声明那个弹窗，但去掉「我已同意」的卡口：
+   使用说明是给你查的参考，不是一份要签字的东西。
+   改成「左侧分级目录 + 搜索，右侧正文」，方便当工具书查：点目录跳转、搜标题/正文过滤目录、滚动高亮当前章节。 */
+let _usageCleanup = null;
+async function showUsage() {
+  const box = $("modal-body");
+  const dlg = $("modal").querySelector(".modal-box");
+  if (_usageCleanup) { _usageCleanup(); _usageCleanup = null; }
+  dlg.classList.add("usage-mode");
+  $("modal-head-title").textContent = "使用说明（项目百科）";
+  box.innerHTML = `<div class="callout" style="margin:16px 20px">正在读取使用说明…</div>`;
+  $("modal").classList.add("show");
+  try {
+    const r = await api("/api/docs?name=usage");
+    _renderUsage(box, r.text || "");
+  } catch (e) {
+    box.innerHTML = `<div class="callout" style="margin:16px 20px">读取失败：${esc(e.message)}<br>`
+      + `本目录下应该有个「使用说明.md」文件。</div>`;
+  }
+  // 底部那套「同意才能用」在这个场景下没有意义，藏起来
+  $("agree-row").style.display = "none";
+  $("scrollhint").style.display = "none";
+  $("btn-agree").style.display = "none";
+  $("modal-x").onclick = () => {
+    $("modal").classList.remove("show");
+    if (_usageCleanup) { _usageCleanup(); _usageCleanup = null; }
+    dlg.classList.remove("usage-mode");
+    // 复原成免责声明的样子，下次打开声明还是原来的流程
+    $("agree-row").style.display = "";
+    $("btn-agree").style.display = "";
+    $("modal-head-title").textContent = "使用须知与免责声明";
+  };
+}
+
+/* 使用说明弹窗内部：左目录 + 搜索，右正文 */
+function _renderUsage(box, md) {
+  box.innerHTML = `<div class="usage-wrap">
+    <aside class="usage-nav">
+      <input class="usage-search" id="usage-search" type="search" placeholder="搜索标题或正文…" autocomplete="off">
+      <div class="usage-toc" id="usage-toc"></div>
+    </aside>
+    <div class="usage-doc" id="usage-doc">${mdRender(md)}</div>
+  </div>`;
+  const doc = $("usage-doc"), toc = $("usage-toc"), inp = $("usage-search");
+  const heads = Array.from(doc.querySelectorAll("h1, h2, h3"));
+  heads.forEach((h, i) => { h.id = `usage-h-${i}`; });
+  // 每个标题到下一个标题之间的正文，供搜索用
+  const items = [];
+  for (let i = 0; i < heads.length; i++) {
+    const h = heads[i];
+    if (h.tagName === "H1") continue;               // 文档大标题不进目录
+    let txt = h.textContent || "";
+    let n = h.nextElementSibling;
+    while (n && !/^H[123]$/.test(n.tagName)) { txt += " " + (n.textContent || ""); n = n.nextElementSibling; }
+    items.push({ el: h, lv: h.tagName === "H2" ? 1 : 2, title: h.textContent || "", text: txt.toLowerCase() });
+  }
+  toc.innerHTML = items.map((it, i) =>
+    `<button type="button" class="usage-toc-item lv${it.lv}" data-i="${i}">${esc(it.title)}</button>`
+  ).join("");
+  let btns = Array.from(toc.querySelectorAll(".usage-toc-item"));
+  const collectBtns = () => { btns = Array.from(toc.querySelectorAll(".usage-toc-item")); };
+  const jump = (i) => {
+    const it = items[i]; if (!it) return;
+    doc.scrollTo({ top: Math.max(0, it.el.offsetTop - 8), behavior: "smooth" });
+    btns.forEach((b) => b.classList.toggle("active", Number(b.dataset.i) === i));
+  };
+  toc.onclick = (e) => { const b = e.target.closest(".usage-toc-item"); if (b) jump(Number(b.dataset.i)); };
+  // 搜索：标题或正文包含关键词的章节保留，命中的标题词高亮
+  let firstHit = -1;
+  inp.oninput = () => {
+    const q = inp.value.trim().toLowerCase();
+    firstHit = -1;
+    if (!q) {
+      toc.innerHTML = items.map((it, i) =>
+        `<button type="button" class="usage-toc-item lv${it.lv}" data-i="${i}">${esc(it.title)}</button>`).join("");
+      collectBtns();
+      return;
+    }
+    let html = "";
+    items.forEach((it, i) => {
+      if (it.text.indexOf(q) < 0) return;
+      if (firstHit < 0) firstHit = i;
+      const low = it.title.toLowerCase(), at = low.indexOf(q);
+      let label = esc(it.title);
+      if (at >= 0) label = esc(it.title.slice(0, at)) + "<mark>" + esc(it.title.slice(at, at + q.length)) + "</mark>" + esc(it.title.slice(at + q.length));
+      html += `<button type="button" class="usage-toc-item lv${it.lv}" data-i="${i}">${label}</button>`;
+    });
+    toc.innerHTML = html || `<div class="usage-toc-empty">没搜到「${esc(inp.value.trim())}」<br>换个短一点的词试试</div>`;
+    collectBtns();
+  };
+  inp.onkeydown = (e) => { if (e.key === "Enter" && firstHit >= 0) jump(firstHit); };
+  // 滚动时高亮当前所在章节
+  let raf = 0;
+  const onScroll = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      const top = doc.scrollTop + 40;
+      let cur = 0;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it.el.offsetParent) continue;
+        if (it.el.offsetTop <= top) cur = i; else break;
+      }
+      btns.forEach((b) => b.classList.toggle("active", Number(b.dataset.i) === cur));
+    });
+  };
+  doc.addEventListener("scroll", onScroll, { passive: true });
+  _usageCleanup = () => doc.removeEventListener("scroll", onScroll);
+  setTimeout(() => { if (items.length) btns[0].classList.add("active"); }, 50);
+}
+
+function mdRender(md) {
+  const lines = String(md || "").split(/\r?\n/);
+  let html = "", inList = false, inOl = false;
+  const inline = (s) => esc(s)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  for (const raw of lines) {
+    const l = raw.trimEnd();
+    if (/^#{1,6}\s/.test(l)) { closeLists(); html += `<h${Math.min(3, l.match(/^#+/)[0].length)}>${inline(l.replace(/^#+\s*/, ""))}</h${Math.min(3, l.match(/^#+/)[0].length)}>`; continue; }
+    if (/^---+$/.test(l)) { closeLists(); html += "<hr>"; continue; }
+    if (/^[-*]\s+/.test(l)) {
+      if (inOl) { html += "</ol>"; inOl = false; }
+      if (!inList) { html += "<ul>"; inList = true; }
+      html += `<li>${inline(l.replace(/^[-*]\s+/, ""))}</li>`;
+      continue;
+    }
+    if (/^\d+\.\s+/.test(l)) {
+      if (inList) { html += "</ul>"; inList = false; }
+      if (!inOl) { html += "<ol>"; inOl = true; }
+      html += `<li>${inline(l.replace(/^\d+\.\s+/, ""))}</li>`;
+      continue;
+    }
+    if (!l.trim()) { closeLists(); continue; }
+    closeLists();
+    html += `<p>${inline(l)}</p>`;
+  }
+  closeLists();
+  function closeLists() {
+    if (inList) { html += "</ul>"; inList = false; }
+    if (inOl) { html += "</ol>"; inOl = false; }
+  }
+  return html;
+}
+
+/* ------------------------------------------------------------------ 赛博人格（策略预设）
+   只是一组参数预设包：套用后写进当前草稿（S.cfg / S.cats），仍然走底部「保存」热更新，
+   之后左栏每一项都能照常单独改。主策略单选、副策略多选，冲突项实时拦截并给出解决出口；
+   套用前弹沙盘（资源/Token/审核群/合规 + 逐项旧值→新值，敏感项红字二次确认）；
+   套用后若手动改出与策略冲突的项，在左栏字段旁和本页顶部同时列出，可恢复策略值或确认保留手改。 */
+const STRAT_KEY = "shicurator.strategy.v2";
+
+function stratAll() {
+  return [...((S.strat && S.strat.main) || []), ...((S.strat && S.strat.subs) || [])];
+}
+function stratById(id) {
+  return stratAll().find((x) => x.id === id) || null;
+}
+function stratName(id) {
+  const s = stratById(id);
+  return s ? s.name : id;
+}
+function stratConflictBetween(a, b) {
+  const A = stratById(a), B = stratById(b);
+  if (!A || !B) return "";
+  return (A.conflicts && A.conflicts[b]) || (B.conflicts && B.conflicts[a]) || "";
+}
+
+function stratBoot() {
+  if (!S.strat) return;
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(STRAT_KEY) || "null"); } catch (e) { raw = null; }
+  const okMain = (id) => { const s = stratById(id); return !!s && s.kind === "main"; };
+  const okSub = (id) => { const s = stratById(id); return !!s && s.kind === "sub"; };
+  const st = { pick: null, applied: null, ack: {} };
+  if (raw && typeof raw === "object") {
+    if (raw.pick && okMain(raw.pick.main)) {
+      st.pick = { main: raw.pick.main, subs: (raw.pick.subs || []).filter(okSub) };
+    }
+    if (raw.applied && okMain(raw.applied.main)) {
+      st.applied = {
+        main: raw.applied.main,
+        subs: (raw.applied.subs || []).filter(okSub),
+        values: raw.applied.values || {},
+        cats: raw.applied.cats || {},
+        at: raw.applied.at || 0,
+      };
+    }
+    if (raw.ack && typeof raw.ack === "object") st.ack = raw.ack;
+  }
+  const def = (S.strat && S.strat.default) || {};
+  if (!st.pick) {
+    st.pick = st.applied
+      ? { main: st.applied.main, subs: [...st.applied.subs] }
+      : { main: def.main || "", subs: [...(def.subs || [])] };
+  }
+  S.stratState = st;
+  S.stratPick = { main: st.pick.main, subs: [...(st.pick.subs || [])] };
+}
+
+function stratGetPick() {
+  if (!S.stratPick) S.stratPick = { main: "", subs: [] };
+  if (!Array.isArray(S.stratPick.subs)) S.stratPick.subs = [];
+  return S.stratPick;
+}
+
+function stratSaveState() {
+  const st = S.stratState;
+  if (!st) return;
+  const p = stratGetPick();
+  st.pick = { main: p.main || "", subs: [...(p.subs || [])] };
+  try { localStorage.setItem(STRAT_KEY, JSON.stringify(st)); } catch (e) {}
+}
+
+function stratResolve(pick) {
+  const out = { values: {}, cats: {} };
+  const order = [];
+  const main = stratById(pick.main);
+  if (main && main.kind === "main") order.push(main);
+  ((S.strat && S.strat.subs) || []).forEach((s) => {
+    if ((pick.subs || []).includes(s.id)) order.push(s);
+  });
+  order.forEach((st) => {
+    Object.entries(st.values || {}).forEach(([k, v]) => { out.values[k] = JSON.parse(JSON.stringify(v)); });
+    Object.entries(st.cats || {}).forEach(([cat, rule]) => {
+      out.cats[cat] = Object.assign({}, out.cats[cat] || {}, JSON.parse(JSON.stringify(rule)));
+    });
+  });
+  return out;
+}
+
+function _schemaFieldMap() {
+  const map = {};
+  ((S.schema && S.schema.sections) || []).forEach((sec) => {
+    (sec.fields || []).forEach((f) => { map[f.path] = f; });
+  });
+  return map;
+}
+
+/* 套用后：逐项算出「被手动改过」的项，并区分普通偏离 vs 与策略承诺冲突（风险字段 / 守卫命中且未确认保留） */
+function stratComputeDeviations() {
+  const st = S.stratState || {};
+  const app = st.applied;
+  const res = { items: [], conflicts: [], confMap: {}, applied: app, confActive: 0, confAcked: 0 };
+  if (!app) return res;
+  const fields = _schemaFieldMap();
+  const ack = st.ack || {};
+  const guards = [];
+  [app.main, ...(app.subs || [])].map(stratById).filter(Boolean).forEach((s) => {
+    (s.guards || []).forEach((g) => guards.push(Object.assign({ sid: s.id }, g)));
+  });
+  const classify = (item) => {
+    const curKey = JSON.stringify(item.cur);
+    if (ack[item.key] === curKey) { item.acked = true; return; }
+    const guard = guards.find((g) => g.path === item.path
+      && (g.bad || []).some((b) => JSON.stringify(b) === curKey));
+    if (guard) { item.conflict = true; item.why = guard.why; item.guardSid = guard.sid; }
+    else if (item.risk) { item.conflict = true; item.why = item.why || item.risk; }
+  };
+  Object.entries(app.values || {}).forEach(([path, target]) => {
+    const cur = S.cfg[path];
+    if (JSON.stringify(cur) === JSON.stringify(target)) return;
+    const f = fields[path] || {};
+    const item = {
+      kind: "field", path, key: "cfg:" + path, label: f.label || path,
+      cur, target, risk: f.risk || "", unit: unitOf(path),
+    };
+    classify(item);
+    res.items.push(item);
+  });
+  Object.entries(app.cats || {}).forEach(([cat, rule]) => {
+    Object.entries(rule || {}).forEach(([k, target]) => {
+      const cur = (S.cats[cat] || {})[k];
+      if (JSON.stringify(cur) === JSON.stringify(target)) return;
+      const item = {
+        kind: "cat", cat, field: k, key: "cat:" + cat + ":" + k,
+        label: "分类·" + cat + "·" + (k === "weight" ? "权重" : k === "min_score" ? "门槛" : k),
+        cur, target, risk: "", unit: "",
+      };
+      classify(item);
+      res.items.push(item);
+    });
+  });
+  res.items.sort((a, b) => Number(!!b.conflict) - Number(!!a.conflict));
+  res.conflicts = res.items.filter((x) => x.conflict);
+  res.items.forEach((x) => {
+    if (x.kind === "field" && x.conflict) res.confMap[x.path] = x;
+    if (x.conflict) { if (x.acked) res.confAcked += 1; else res.confActive += 1; }
+  });
+  return res;
+}
+
+function stratPaintFieldConflicts() {
+  const conf = S.stratConf || {};
+  document.querySelectorAll(".field[data-path]").forEach((row) => {
+    const p = row.dataset.path;
+    const c = conf[p];
+    const old = row.querySelector(".strat-tag");
+    if (!c || row.classList.contains("hide")) {
+      row.classList.remove("strat-conflict");
+      if (old) old.remove();
+      return;
+    }
+    row.classList.add("strat-conflict");
+    if (!old) {
+      const tag = el("button", "strat-tag", "⚠ 策略冲突");
+      tag.type = "button";
+      tag.onclick = (e) => { e.preventDefault(); e.stopPropagation(); switchTabTo("strategy"); };
+      const top = row.querySelector(".field-top") || row;
+      top.appendChild(tag);
+    }
+    const tag = row.querySelector(".strat-tag");
+    if (tag) tag.title = c.why || "与已套用的赛博人格策略冲突，点击回策略页处理";
+  });
+}
+
+function refreshStrategyConflicts() {
+  if (!S.schema || !S.strat) return;
+  try {
+    const d = stratComputeDeviations();
+    S.stratDev = d.items;
+    S.stratConf = d.confMap || {};
+    stratPaintFieldConflicts();
+    const box = $("strat-conflict-box");
+    if (box) renderStratStatusPanel(box);
+  } catch (e) { /* 不影响主流程 */ }
+}
+
+function _stratSetCfg(path, val) {
+  S.cfg[path] = val;
+  if (JSON.stringify(val) === JSON.stringify((S.savedCfg || {})[path])) delete S.dirty[path];
+  else S.dirty[path] = val;
+}
+function _stratSetCat(cat, field, val) {
+  S.cats[cat] = Object.assign({}, S.cats[cat] || {});
+  S.cats[cat][field] = val;
+  const sc = (S.savedCats || {})[cat] || {};
+  const now = S.cats[cat] || {};
+  const same = ["enabled", "weight", "min_score", "desc", "rule"].every(
+    (k) => JSON.stringify(now[k]) === JSON.stringify(sc[k]));
+  if (same) delete S.catDirty[cat]; else S.catDirty[cat] = S.cats[cat];
+}
+
+function stratAfterDraftChange() {
+  const body = $("sections");
+  const top = body ? body.scrollTop : 0;
+  try { renderSections(); renderCats(); } finally { if (body) body.scrollTop = top; }
+  syncSaveBar();
+  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
+  refreshStrategyConflicts();
+}
+
+async function stratRestoreItem(it) {
+  const fields = _schemaFieldMap();
+  if (it.kind === "field") {
+    const f = fields[it.path];
+    if (f && f.risk) {
+      const key = "strat:restore:" + it.path + ":" + JSON.stringify(it.target);
+      const res = await _askRiskOne(key, f.label || it.path,
+        _showVal(it.cur) + " → " + _showVal(it.target), f.risk, "以后恢复这类项不再提示");
+      if (!res.ok) return;
+    }
+    _stratSetCfg(it.path, JSON.parse(JSON.stringify(it.target)));
+  } else {
+    _stratSetCat(it.cat, it.field, JSON.parse(JSON.stringify(it.target)));
+  }
+  if (S.stratState && S.stratState.ack) { delete S.stratState.ack[it.key]; stratSaveState(); }
+  stratAfterDraftChange();
+  toast("已恢复策略值", "ok", it.label + " → " + _showVal(it.target), 2800);
+}
+
+async function stratKeepManual(it) {
+  const fields = _schemaFieldMap();
+  const f = it.kind === "field" ? fields[it.path] : null;
+  const risk = (f && f.risk) ? f.risk : (it.why || "这项改动偏离了所选策略的承诺，可能改变原有风险档位。");
+  const res = await showRiskModal([{
+    key: "strat:keep:" + it.key + ":" + JSON.stringify(it.cur),
+    label: it.label,
+    change: _showVal(it.target) + " → " + _showVal(it.cur),
+    risk: risk + "（保留手改意味着这一项以你为准，不再按策略值约束；转发前请再确认一次。）",
+    ackText: "我已了解，保留这次手改",
+  }]);
+  if (!res.ok) return;
+  if (res.ack.length) {
+    const set = _riskAckSet();
+    res.ack.forEach((k) => set.add(k));
+    _riskAckSave(set);
+  }
+  if (!S.stratState) S.stratState = { pick: null, applied: null, ack: {} };
+  if (!S.stratState.ack) S.stratState.ack = {};
+  S.stratState.ack[it.key] = JSON.stringify(it.cur);
+  stratSaveState();
+  refreshStrategyConflicts();
+  toast("已保留手改", "warn", it.label + " 不再按策略值约束", 3400);
+}
+
+async function stratRealignAll() {
+  const app = (S.stratState || {}).applied;
+  if (!app) return;
+  const d = S.stratDev || [];
+  if (!d.length) { toast("已经对齐，没有需要恢复的项", "ok", "", 2400); return; }
+  const fields = _schemaFieldMap();
+  const risky = d.filter((it) => it.kind === "field" && fields[it.path] && fields[it.path].risk);
+  if (risky.length) {
+    const items = risky.map((it) => {
+      const f = fields[it.path];
+      return {
+        key: "strat:realign:" + it.path + ":" + JSON.stringify(it.target),
+        label: f.label || it.path,
+        change: _showVal(it.cur) + " → " + _showVal(it.target),
+        risk: f.risk,
+        ackText: "以后这类对齐不再提示",
+      };
+    });
+    const res = await showRiskModal(items);
+    if (!res.ok) return;
+    if (res.ack.length) {
+      const set = _riskAckSet();
+      res.ack.forEach((k) => set.add(k));
+      _riskAckSave(set);
+    }
+  }
+  d.forEach((it) => {
+    if (it.kind === "field") _stratSetCfg(it.path, JSON.parse(JSON.stringify(it.target)));
+    else _stratSetCat(it.cat, it.field, JSON.parse(JSON.stringify(it.target)));
+  });
+  if (S.stratState.ack) S.stratState.ack = {};
+  stratSaveState();
+  stratAfterDraftChange();
+  toast(`已重新对齐 ${d.length} 项`, "ok", "已恢复成所选策略的值", 3400);
+}
+
+function stratUnbind() {
+  if (!confirm("解除策略绑定？\n\n只是不再跟踪「与策略不一致」的冲突，当前参数保持原样，不会自动改回任何值。")) return;
+  if (S.stratState) { S.stratState.applied = null; S.stratState.ack = {}; stratSaveState(); }
+  S.stratDev = []; S.stratConf = {};
+  stratPaintFieldConflicts();
+  renderStrategyPage();
+  toast("已解除策略绑定", "ok", "当前参数原样保留，可以当纯手调配置继续用", 3800);
+}
+
+function stratDialog(opts) {
+  return new Promise((resolve) => {
+    const mask = el("div", "strat-dlg-mask");
+    const box = el("div", "strat-dlg");
+    const hd = el("div", "strat-dlg-head");
+    hd.innerHTML = `<h3>${esc(opts.title || "策略冲突")}</h3><span class="x">✕</span>`;
+    box.appendChild(hd);
+    box.appendChild(el("div", "strat-dlg-body", opts.html || ""));
+    const foot = el("div", "strat-dlg-foot");
+    (opts.options || []).forEach((op) => {
+      const b = el("button", "btn " + (op.primary ? "primary" : "ghost"), esc(op.label));
+      if (op.desc) b.title = op.desc;
+      b.onclick = () => { mask.remove(); resolve(op.value); };
+      foot.appendChild(b);
+    });
+    box.appendChild(foot);
+    mask.appendChild(box);
+    const close = () => { mask.remove(); resolve(opts.cancelValue); };
+    mask.onclick = (e) => { if (e.target === mask) close(); };
+    hd.querySelector(".x").onclick = close;
+    document.body.appendChild(mask);
+  });
+}
+
+async function stratPickMain(id) {
+  const p = stratGetPick();
+  const st = stratById(id);
+  if (!st || st.kind !== "main") return;
+  if (p.main === id) return;
+  const badSubs = (p.subs || []).filter((sid) => stratConflictBetween(id, sid));
+  if (badSubs.length) {
+    const lis = badSubs.map((sid) =>
+      `<li><b>「${esc(stratName(sid))}」</b>：${esc(stratConflictBetween(id, sid))}</li>`).join("");
+    const v = await stratDialog({
+      title: "主策略与已选副策略冲突",
+      html: `<p>你选的副策略和主策略「${esc(st.name)}」合不来，不能同时留着：</p>
+        <ul class="strat-dlg-list">${lis}</ul>
+        <p class="hint">怎么解决：可以换主策略，自动去掉和它冲突的副策略（不冲突的副策略保留）；也可以取消，继续用现在的主策略。</p>`,
+      options: [
+        { label: "取消", value: false, desc: "保持原来的主策略和副策略" },
+        { label: "换主策略，去掉冲突副策略", value: true, primary: true,
+          desc: "主「" + st.name + "」生效，取消 " + badSubs.map(stratName).join("、") },
+      ],
+      cancelValue: false,
+    });
+    if (!v) return;
+    p.subs = p.subs.filter((sid) => !badSubs.includes(sid));
+  }
+  p.main = id;
+  stratSaveState();
+  renderStrategyPage();
+}
+
+async function stratPickSub(id) {
+  const p = stratGetPick();
+  const st = stratById(id);
+  if (!st || st.kind !== "sub") return;
+  if (p.subs.includes(id)) {
+    p.subs = p.subs.filter((x) => x !== id);
+    stratSaveState();
+    renderStrategyPage();
+    return;
+  }
+  const con = [];
+  if (p.main && stratConflictBetween(p.main, id)) {
+    con.push({ id: p.main, main: true, why: stratConflictBetween(p.main, id) });
+  }
+  p.subs.forEach((sid) => {
+    const w = stratConflictBetween(sid, id);
+    if (w) con.push({ id: sid, main: false, why: w });
+  });
+  if (!con.length) {
+    p.subs.push(id);
+    stratSaveState();
+    renderStrategyPage();
+    return;
+  }
+  const lis = con.map((c) =>
+    `<li><b>${c.main ? "主" : "副"}「${esc(stratName(c.id))}」</b>：${esc(c.why)}</li>`).join("");
+  let html = `<p>「${esc(st.name)}」和已经选中的这些项互斥，不能一起用：</p>
+    <ul class="strat-dlg-list">${lis}</ul>`;
+  const options = [{ label: "取消", value: "cancel", desc: "保持现在的选择" }];
+  const hasMain = con.some((c) => c.main);
+  if (hasMain) {
+    const remainSubs = p.subs.filter((sid) => !con.some((c) => !c.main && c.id === sid));
+    const cand = ((S.strat && S.strat.main) || []).find((m) =>
+      m.id !== p.main && !stratConflictBetween(m.id, id)
+      && remainSubs.every((sid) => !stratConflictBetween(m.id, sid)));
+    if (cand) {
+      html += `<p class="hint">怎么解决：把主策略换成「${esc(cand.name)}」，去掉和它冲突的旧项，再把「${esc(st.name)}」加进来；不冲突的副策略保留。</p>`;
+      options.push({
+        label: `改主策略为「${cand.name}」并选它`, value: "switch", primary: true,
+        desc: "会取消：主「" + stratName(p.main) + "」及冲突副策略",
+        _swap: { main: cand.id, dropSubs: con.filter((c) => !c.main).map((c) => c.id) },
+      });
+    }
+  } else {
+    html += `<p class="hint">怎么解决：取消与它冲突的副策略，改选「${esc(st.name)}」；其他副策略不动。</p>`;
+    options.push({ label: "取消冲突副策略并改选它", value: "swap", primary: true, desc: "取消 " + con.map((c) => stratName(c.id)).join("、") });
+  }
+  const v = await stratDialog({ title: "副策略冲突", html, options, cancelValue: "cancel" });
+  if (!v || v === "cancel") return;
+  if (v === "switch") {
+    const opt = options.find((o) => o.value === "switch");
+    if (opt && opt._swap) {
+      p.main = opt._swap.main;
+      p.subs = p.subs.filter((sid) => !opt._swap.dropSubs.includes(sid)
+        && !stratConflictBetween(p.main, sid));
+    }
+  } else {
+    p.subs = p.subs.filter((sid) => !stratConflictBetween(sid, id));
+  }
+  if (!p.subs.includes(id)) p.subs.push(id);
+  stratSaveState();
+  renderStrategyPage();
+}
+
+function stratCard(st, selected, pick) {
+  const kindMain = st.kind === "main";
+  const card = el("div", "strat-card " + (kindMain ? "main" : "sub") + (selected ? " on" : ""));
+  const conflicts = [];
+  if (kindMain) {
+    (pick.subs || []).forEach((sid) => {
+      const w = stratConflictBetween(st.id, sid);
+      if (w) conflicts.push({ id: sid, why: w });
+    });
+  } else {
+    if (pick.main && stratConflictBetween(pick.main, st.id)) {
+      conflicts.push({ id: pick.main, main: true, why: stratConflictBetween(pick.main, st.id) });
+    }
+    (pick.subs || []).forEach((sid) => {
+      if (sid === st.id) return;
+      const w = stratConflictBetween(sid, st.id);
+      if (w) conflicts.push({ id: sid, why: w });
+    });
+  }
+  if (conflicts.length && !selected) card.classList.add("blocked");
+
+  const top = el("div", "strat-card-top");
+  top.innerHTML = `<span class="strat-mark">${kindMain ? (selected ? "◉" : "○") : (selected ? "☑" : "☐")}</span>
+    <b class="strat-name">「${esc(st.name)}」</b>
+    ${st.badge ? `<span class="strat-badge">${esc(st.badge)}</span>` : ""}
+    ${selected ? `<span class="strat-on-tag">已选</span>` : ""}`;
+  card.appendChild(top);
+  card.appendChild(el("div", "strat-slogan", esc(st.slogan)));
+  card.appendChild(el("div", "strat-detail", esc(st.detail)));
+  const suits = el("div", "strat-suits");
+  suits.innerHTML = `<b>适用</b><span>${esc(st.suits)}</span>`;
+  card.appendChild(suits);
+
+  const others = Object.keys(st.conflicts || {});
+  if (others.length) {
+    const cf = el("div", "strat-cf");
+    cf.innerHTML = `<b>互斥</b> ` + others.map((id) =>
+      `<span class="strat-cf-chip" title="${esc((st.conflicts || {})[id] || "")}">${esc(stratName(id))}</span>`).join("");
+    card.appendChild(cf);
+  }
+  if (conflicts.length && !selected) {
+    const note = el("div", "strat-block-note");
+    note.innerHTML = `⚠ 与已选 ${conflicts.map((c) => `「${esc(stratName(c.id))}」`).join("、")} 冲突 —— 点它会弹出冲突原因和解决方式`;
+    card.appendChild(note);
+  }
+  card.onclick = () => { if (kindMain) stratPickMain(st.id); else stratPickSub(st.id); };
+  return card;
+}
+
+function renderStratStatusPanel(box) {
+  if (!box) return;
+  const st = S.stratState || {};
+  const app = st.applied;
+  box.innerHTML = "";
+  if (!app) {
+    box.appendChild(el("div", "strat-empty-status",
+      "还没套用任何赛博人格。下面挑一个主策略（单选）+ 若干副策略（多选），点「沙盘预览并套用」；套用后每一项仍可在左栏单独改。"));
+    return;
+  }
+  const d = S.stratDev || [];
+  const confActive = d.filter((x) => x.conflict && !x.acked).length;
+  const confAcked = d.filter((x) => x.conflict && x.acked).length;
+  const wrap = el("div", "strat-status");
+  const head = el("div", "strat-status-head");
+  const names = [`主「${esc(stratName(app.main))}」`]
+    .concat((app.subs || []).map((s) => `副「${esc(stratName(s))}」`));
+  head.innerHTML = `<div class="strat-status-title"><span class="strat-k">当前生效</span> ${names.join(" + ")}
+      <span class="strat-when">${app.at ? new Date(app.at).toLocaleString("zh-CN", { hour12: false }) : ""}</span></div>
+    <div class="strat-status-btns">
+      <button class="btn xs ghost" id="strat-realign" title="把所有被手动改过的项恢复成策略值">重新对齐全部</button>
+      <button class="btn xs ghost" id="strat-unbind" title="解除绑定，配置保持现状">解除策略绑定</button>
+    </div>`;
+  wrap.appendChild(head);
+  const sum = el("div", "strat-summary " + (confActive ? "bad" : (d.length ? "warn" : "ok")));
+  sum.innerHTML = d.length
+    ? (confActive
+      ? `⚠ 有 <b>${d.length}</b> 项被手动改过，其中 <b>${confActive}</b> 项与已选策略冲突${confAcked ? `（另有 ${confAcked} 项已确认保留）` : ""} —— 下面逐条列出，可「恢复策略值」或「保留手改」。`
+      : `有 <b>${d.length}</b> 项被手动改过（不算冲突，只是偏离策略值）${confAcked ? `，其中 ${confAcked} 项已确认保留` : ""}；不想要可逐条恢复。`)
+    : `与策略完全对齐 ✓ 当前配置就是「${esc(stratName(app.main))}」+ ${(app.subs || []).length} 个副策略的样子。`;
+  wrap.appendChild(sum);
+  if (d.length) {
+    const list = el("div", "strat-dev-list");
+    d.forEach((it, idx) => {
+      const row = el("div", "strat-dev-item" + (it.conflict ? " conflict" : "") + (it.acked ? " acked" : ""));
+      const cur = _showVal(it.cur) + (it.unit && typeof it.cur === "number" ? " " + it.unit : "");
+      const tgt = _showVal(it.target) + (it.unit && typeof it.target === "number" ? " " + it.unit : "");
+      row.innerHTML = `<div class="sdi-line"><b>${esc(it.label)}</b>
+          <span class="sdi-cur">当前 ${esc(cur)}</span><span class="sdi-arrow">→</span>
+          <span class="sdi-tgt">策略 ${esc(tgt)}</span>
+          ${it.conflict ? `<span class="sdi-tag">${it.acked ? "已确认保留" : "冲突"}</span>` : ""}</div>
+        ${it.conflict ? `<div class="sdi-why">⚠ ${esc(it.why || it.risk || "与所选策略的承诺不一致")}</div>` : ""}
+        <div class="sdi-acts">
+          <button class="btn xs ghost" data-act="restore" data-i="${idx}">↩ 恢复策略值</button>
+          ${it.conflict && !it.acked ? `<button class="btn xs ghost" data-act="keep" data-i="${idx}">保留手改（确认风险）</button>` : ""}
+          ${it.acked ? `<button class="btn xs ghost" data-act="unkeep" data-i="${idx}">撤销保留</button>` : ""}
+        </div>`;
+      list.appendChild(row);
+    });
+    wrap.appendChild(list);
+    list.querySelectorAll("button[data-act]").forEach((b) => {
+      b.onclick = async () => {
+        const it = d[Number(b.dataset.i)];
+        if (!it) return;
+        const act = b.dataset.act;
+        if (act === "restore") await stratRestoreItem(it);
+        else if (act === "keep") await stratKeepManual(it);
+        else if (act === "unkeep") {
+          if (S.stratState && S.stratState.ack) { delete S.stratState.ack[it.key]; stratSaveState(); }
+          refreshStrategyConflicts();
+        }
+      };
+    });
+  }
+  box.appendChild(wrap);
+  const realign = $("strat-realign");
+  if (realign) realign.onclick = stratRealignAll;
+  const unbind = $("strat-unbind");
+  if (unbind) unbind.onclick = stratUnbind;
+}
+
+function renderStrategyPage() {
+  const host = $("strategy-page");
+  if (!host || !S.strat) return;
+  const pick = stratGetPick();
+  host.innerHTML = "";
+
+  const intro = el("div", "strat-intro");
+  intro.innerHTML = `<h3>赛博人格 <span class="badge-sm">主策略单选 · 副策略多选</span></h3>
+    <p>选一套人设，把参数快速预配置到当前草稿：<b>主策略单选</b>（定钱和资源的基调），
+    <b>副策略可多选</b>（前提是不冲突，冲突项会自动拦下来并告诉你怎么解决）。</p>
+    <p class="strat-hint">套用前会弹「沙盘」列出每一项的旧值 → 新值，并粗估本地资源、Token、审核群负载与合规风险；
+    敏感放宽项标红二次确认。套用只是写进草稿，<b>不会自动保存</b>，之后每一项仍可在左栏单独改；
+    已套用后若手改出冲突，会在左栏字段旁和本页顶部一起标出来。
+    策略不会动连接 / 群号 / 投放目标 / 密钥 / 路径 / 管理员 / 端口。最下面的「出厂默认推荐」是审核加强版。</p>`;
+  host.appendChild(intro);
+
+  const statusBox = el("div", "strat-status-host");
+  statusBox.id = "strat-conflict-box";
+  host.appendChild(statusBox);
+  renderStratStatusPanel(statusBox);
+
+  const app = (S.stratState || {}).applied;
+  const pickDiffers = !app || app.main !== pick.main
+    || JSON.stringify([...(app.subs || [])].sort()) !== JSON.stringify([...(pick.subs || [])].sort());
+  if (pickDiffers) {
+    const pending = el("div", "strat-pending");
+    pending.id = "strat-pending";
+    pending.innerHTML = `<b>待套用：</b>主「${esc(stratName(pick.main))}」`
+      + ((pick.subs || []).length
+        ? " + 副" + pick.subs.map((s) => `「${esc(stratName(s))}」`).join("")
+        : "（不选副策略）")
+      + (app
+        ? ` —— 当前生效的还是主「${esc(stratName(app.main))}」${(app.subs || []).length ? " + " + app.subs.length + " 个副策略" : ""}，点下面按钮套用新选择。`
+        : " —— 还没套用。");
+    host.appendChild(pending);
+  }
+
+  const mainH = el("div", "strat-sec-head");
+  mainH.innerHTML = `<h4>🎖 主策略 <span>单选 · 骑墙会被系统判定为「赛博太监」</span></h4>`;
+  host.appendChild(mainH);
+  const mainGrid = el("div", "strat-grid main-grid");
+  (S.strat.main || []).forEach((st) => mainGrid.appendChild(stratCard(st, pick.main === st.id, pick)));
+  host.appendChild(mainGrid);
+
+  const subH = el("div", "strat-sec-head");
+  subH.innerHTML = `<h4>🧩 副策略 <span>可多选 · 冲突项会互相哈气；主策略选定后可以叠加多个不冲突的副策略</span></h4>`;
+  host.appendChild(subH);
+  const subGrid = el("div", "strat-grid sub-grid");
+  (S.strat.subs || []).forEach((st) => subGrid.appendChild(stratCard(st, (pick.subs || []).includes(st.id), pick)));
+  host.appendChild(subGrid);
+
+  const bar = el("div", "strat-actionbar");
+  const applyBtn = el("button", "btn primary",
+    `沙盘预览并套用（主「${stratName(pick.main)}」+ ${(pick.subs || []).length} 个副策略）`);
+  applyBtn.id = "strat-apply";
+  applyBtn.onclick = openStrategySandbox;
+  bar.appendChild(applyBtn);
+  const def = S.strat.default || {};
+  if (def.main) {
+    const defBtn = el("button", "btn",
+      `出厂默认推荐：${stratName(def.main)} + ${(def.subs || []).map(stratName).join(" + ")}`);
+    defBtn.id = "strat-default-apply";
+    defBtn.title = "把待选恢复成默认推荐组合，并打开沙盘预览（审核加强版，适合分发默认）";
+    defBtn.onclick = () => {
+      S.stratPick = { main: def.main, subs: [...(def.subs || [])] };
+      stratSaveState();
+      renderStrategyPage();
+      openStrategySandbox();
+    };
+    bar.appendChild(defBtn);
+  }
+  if (app && pickDiffers) {
+    const backBtn = el("button", "btn ghost", "撤销待选，回到当前生效组合");
+    backBtn.onclick = () => {
+      S.stratPick = { main: app.main, subs: [...(app.subs || [])] };
+      stratSaveState();
+      renderStrategyPage();
+    };
+    bar.appendChild(backBtn);
+  }
+  bar.appendChild(el("span", "strat-bar-note", "套用后仍需点底部「保存」；策略只是预设，不会自动改连接 / 群号 / 密钥"));
+  host.appendChild(bar);
+}
+
+function stratSandbox(cfg) {
+  const n = (v, d = 0) => { const x = Number(v); return Number.isFinite(x) ? x : d; };
+  const on = (p) => !!cfg[p];
+
+  const localOn = on("local_model.enabled");
+  const triageOn = on("vision_triage.enabled");
+  let load = 0;
+  if (localOn) load += 1;
+  if (on("vision.use_local_vl")) load += 1;
+  if (triageOn) {
+    load += 1;
+    if (on("vision_triage.scan_all")) load += 1;
+    const heavy = ["vision_triage.style_enabled", "vision_triage.person_enabled",
+      "vision_triage.gallery_enabled", "vision_triage.organ_enabled"].filter((p) => on(p)).length;
+    if (heavy >= 3) load += 1;
+    if (on("vision_triage.gallery_enabled") && on("vision_triage.gallery_on_real")) load += 1;
+    if (n(cfg["vision_triage.person_threads"], 2) + n(cfg["vision_triage.organ_threads"], 2) >= 5) load += 1;
+    if (n(cfg["vision_triage.idle_release_s"], 300) <= 60) load -= 0.5;
+  }
+  if (localOn && on("local_model.lazy")) load -= 0.5;
+  const triDesc = triageOn ? (on("vision_triage.scan_all") ? "全量" : "抽样") : "关";
+  let res;
+  if (!localOn && !triageOn) {
+    res = { label: "躺平 · 0 显存", cls: "ok", desc: "本地 VLM 与本地鉴图都关着，显卡表示今天不上班。" };
+  } else if (load >= 4.5) {
+    res = { label: "起飞 · 赛博火炉", cls: "bad",
+      desc: `本地 VLM ${localOn ? "开" : "关"} · 鉴图${triDesc} · 线程 ${n(cfg["vision_triage.person_threads"], 2)}/${n(cfg["vision_triage.organ_threads"], 2)} · 空闲 ${n(cfg["vision_triage.idle_release_s"], 300)} 秒退进程` };
+  } else if (load >= 2.5) {
+    res = { label: "中等 · 风扇会喘", cls: "warn",
+      desc: `本地 VLM ${localOn ? "开" : "关"} · 鉴图${triDesc} · ${on("local_model.lazy") ? "懒加载" : "常驻"}` };
+  } else if (load > 0) {
+    res = { label: "轻量 · 偶尔嗡一下", cls: "ok",
+      desc: `本地 VLM ${localOn ? "开" : "关"} · 鉴图${triDesc} · ${on("local_model.lazy") ? "懒加载" : "常驻"}` };
+  } else {
+    res = { label: "躺平 · 0 显存", cls: "ok", desc: "基本没有本地重活，风扇安静如鸡。" };
+  }
+
+  let t = 30;
+  const anytime = cfg["offpeak.cloud_policy"] === "anytime";
+  if (anytime) t += 22;
+  if (!localOn) t += 10;
+  else if (cfg["local_model.decide"] === "local") t -= 12;
+  const vp = cfg["vision.policy"];
+  t += vp === "always" ? 18 : vp === "never" ? -10 : 2;
+  t += n(cfg["vision.max_images"], 1) * 6;
+  t += Math.max(0, n(cfg["llm_max_images"], 3) - 2) * 3;
+  if (on("llm.roast_enabled")) t += 6;
+  if (on("llm.fact_check")) t += 7;
+  if (on("text_only.enabled")) t += 5;
+  if (on("offpeak.defer_to_offpeak")) t -= 6;
+  t += Math.round((7.5 - n(cfg["offpeak.peak_api_min_share"], 7.5)) * 4);
+  if (triageOn && on("vision_triage.publish_checked_only")) t -= 6;
+  if (on("dedupe_store_enabled")) t -= 2;
+  t = Math.max(0, Math.min(100, t));
+  const tok = t >= 65 ? { label: "烧 · 给赛博女友刷火箭", cls: "bad" }
+    : t >= 38 ? { label: "中 · 细水长流", cls: "warn" }
+    : { label: "省 · 铁公鸡转世", cls: "ok" };
+  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("llm.fact_check") ? "开" : "关"}`;
+
+  const enf = cfg["sensitive.enforcement"] || "quarantine";
+  const ENF = { quarantine: "隔离（一个群都不发）", staging: "发中转群", allow: "擦边项可直投目标群", review: "全部发审核群（原不判定）" };
+  let r = enf === "quarantine" ? 42 : enf === "review" ? 70 : enf === "staging" ? 45 : 18;
+  if (on("sensitive.review_images")) r += 6;
+  if (on("sensitive.review_video")) r += 4;
+  if (on("review.real_batch")) r += 6;
+  if (on("aggregate.flood_enabled")) r += 4;
+  const band = n(cfg["share.border_band"], 0);
+  if (band > 0) r += Math.min(20, Math.round(band * 12));
+  const white = (cfg["sensitive.side_allow_kinds"] || []).length;
+  if (white) r -= Math.min(12, white * 4);
+  if (enf === "allow") r -= 8;
+  r = Math.max(0, Math.min(100, r));
+  const rev = r >= 62 ? { label: "滴滴滴 · 群友陪审团加班", cls: "bad" }
+    : r >= 34 ? { label: "正常营业 · 偶尔响一下", cls: "warn" }
+    : { label: "清静 · 基本不打扰", cls: "ok" };
+  rev.desc = `执法档位：${ENF[enf] || enf} · 审核群带图${on("sensitive.review_images") ? "✓" : "✗"} / 视频${on("sensitive.review_video") ? "✓" : "✗"} · 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 擦线复核带 ${band} 分 · 直投白名单 ${white} 类`;
+
+  let l = 12;
+  if (enf === "allow") l += 30;
+  if (enf === "staging") l += 10;
+  l += white * 14;
+  if (!on("privacy.anonymize_sender")) l += 8;
+  if (!on("privacy.strip_qq_number")) l += 6;
+  if (on("privacy.keep_raw_source_text")) l += 10;
+  if (!on("sensitive.political_quarantine")) l += 8;
+  if (!on("sensitive.minor_news_quarantine")) l += 10;
+  l = Math.max(0, Math.min(100, l));
+  const leg = l >= 58 ? { label: "高 · 擦边项能直投，出事自己扛", cls: "bad" }
+    : l >= 30 ? { label: "中 · 有人工兜底但别浪", cls: "warn" }
+    : { label: "低 · 稳稳的幸福", cls: "ok" };
+  leg.desc = `执法：${ENF[enf] || enf} · 直投白名单：${white ? white + " 类" : "空"} · 发送者${on("privacy.anonymize_sender") ? "匿名" : "露名"} / 号码${on("privacy.strip_qq_number") ? "抹掉" : "保留"} · 原始聊天${on("privacy.keep_raw_source_text") ? "落盘" : "不落盘"}`;
+
+  return {
+    tiles: [
+      { key: "res", title: "本地资源 / 风扇", label: res.label, cls: res.cls, desc: res.desc },
+      { key: "tok", title: "Token 花费", label: tok.label, cls: tok.cls, desc: tok.desc },
+      { key: "rev", title: "审核群负载", label: rev.label, cls: rev.cls, desc: rev.desc },
+      { key: "leg", title: "合规 / 法律风险", label: leg.label, cls: leg.cls, desc: leg.desc },
+    ],
+    sentence: `应用后：本地资源【${res.label}】，Token【${tok.label}】，审核群【${rev.label}】，合规风险【${leg.label}】。请确认你是否还打算做人。`,
+  };
+}
+
+function openStrategySandbox() {
+  if (!S.strat) { toast("策略目录还没加载", "err", "", 2400); return; }
+  const pick = stratGetPick();
+  if (!pick.main) { toast("先选一个主策略", "warn", "主策略单选，副策略可以在它基础上多选", 2800); return; }
+  const resolved = stratResolve(pick);
+  const fields = _schemaFieldMap();
+  const diffs = [];
+  Object.entries(resolved.values).forEach(([path, val]) => {
+    const old = S.cfg[path];
+    if (JSON.stringify(old) === JSON.stringify(val)) return;
+    const f = fields[path] || {};
+    diffs.push({ kind: "field", path, label: f.label || path, old, newv: val, risk: f.risk || "", unit: unitOf(path) });
+  });
+  const catDiffs = [];
+  Object.entries(resolved.cats).forEach(([cat, rule]) => {
+    Object.entries(rule || {}).forEach(([k, val]) => {
+      const old = (S.cats[cat] || {})[k];
+      if (JSON.stringify(old) === JSON.stringify(val)) return;
+      catDiffs.push({
+        kind: "cat", cat, field: k,
+        label: "分类·" + cat + "·" + (k === "weight" ? "权重" : k === "min_score" ? "门槛" : k),
+        old, newv: val, risk: "", unit: "",
+      });
+    });
+  });
+  const allDiffs = [...diffs, ...catDiffs];
+  const risky = diffs.filter((d) => d.risk);
+  const fin = Object.assign({}, S.cfg);
+  Object.entries(resolved.values).forEach(([k, v]) => { fin[k] = v; });
+  const sb = stratSandbox(fin);
+  const mainSt = stratById(pick.main);
+  const subNames = (pick.subs || []).map((s) => `副「${stratName(s)}」`).join(" + ");
+
+  const mask = el("div", "strat-dlg-mask");
+  const box = el("div", "strat-dlg strat-sb-dlg");
+  box.innerHTML = `
+    <div class="strat-dlg-head"><h3>套用前沙盘 · 主「${esc(mainSt.name)}」${subNames ? " + " + esc(subNames) : ""}</h3><span class="x">✕</span></div>
+    <div class="strat-dlg-body">
+      <div class="strat-sb-grid">${sb.tiles.map((t) =>
+        `<div class="strat-sb-tile ${t.cls}"><div class="sbt-title">${esc(t.title)}</div>
+          <div class="sbt-val">${esc(t.label)}</div><div class="sbt-desc">${esc(t.desc)}</div></div>`).join("")}</div>
+      <div class="strat-sb-sentence">${esc(sb.sentence)}</div>
+      <div class="strat-sb-note">沙盘只是按当前参数做的粗估（不是精确预测），用来帮你挑人格；真正花费以模型服务商账单为准。</div>
+      <div class="strat-diff-head">会改动 <b>${allDiffs.length}</b> 项参数（旧值 → 草稿新值）</div>
+      ${allDiffs.length ? `<div class="strat-diff-list">${allDiffs.map((d) => {
+        const oldTxt = _showVal(d.old) + (d.unit && typeof d.old === "number" ? " " + d.unit : "");
+        const newTxt = _showVal(d.newv) + (d.unit && typeof d.newv === "number" ? " " + d.unit : "");
+        return `<div class="strat-diff-item${d.risk ? " risk" : ""}">
+          <div class="sdi-line"><span class="sdp">${esc(d.label)}</span>
+            <span class="sdi-cur">${esc(oldTxt)}</span><span class="sdi-arrow">→</span>
+            <span class="sdi-tgt">${esc(newTxt)}</span></div>
+          ${d.risk ? `<div class="sdi-why">⚠ 敏感 / 风险项：${esc(d.risk)}</div>` : ""}
+        </div>`;
+      }).join("")}</div>` : `<div class="strat-no-diff">当前草稿已经和这套人格完全一致，套用只会记录策略绑定。</div>`}
+      ${risky.length ? `<label class="strat-risk-ok"><input type="checkbox" id="strat-risk-ok"> 我已阅读上面标红的 ${risky.length} 项放宽 / 敏感改动说明，确认仍要套用</label>` : ""}
+    </div>
+    <div class="strat-dlg-foot">
+      <span class="hint" style="flex:1">套用只写入草稿、不会自动保存；不改动连接 / 群号 / 密钥 / 路径 / 端口</span>
+      <button class="btn ghost" id="strat-sb-cancel">取消</button>
+      <button class="btn primary" id="strat-sb-ok" ${risky.length ? "disabled" : ""}>套用到草稿（${allDiffs.length} 项）</button>
+    </div>`;
+  mask.appendChild(box);
+  document.body.appendChild(mask);
+  const close = () => mask.remove();
+  box.querySelector(".strat-dlg-head .x").onclick = close;
+  mask.onclick = (e) => { if (e.target === mask) close(); };
+  box.querySelector("#strat-sb-cancel").onclick = close;
+  const cb = box.querySelector("#strat-risk-ok");
+  const okBtn = box.querySelector("#strat-sb-ok");
+  if (cb) cb.onchange = () => { okBtn.disabled = !cb.checked; };
+  okBtn.onclick = () => {
+    if (cb && !cb.checked) return;
+    if (risky.length) {
+      const set = _riskAckSet();
+      risky.forEach((d) => {
+        const nv = d.newv;
+        set.add("cfg:" + d.path + ":" + (Array.isArray(nv) ? nv.join("|") : String(nv)));
+      });
+      _riskAckSave(set);
+    }
+    stratApplyResolved(resolved, pick, allDiffs.length);
+    close();
+  };
+}
+
+function stratApplyResolved(resolved, pick, nChanged) {
+  Object.entries(resolved.values).forEach(([path, val]) => {
+    _stratSetCfg(path, JSON.parse(JSON.stringify(val)));
+  });
+  Object.entries(resolved.cats).forEach(([cat, rule]) => {
+    Object.entries(rule || {}).forEach(([k, v]) => { _stratSetCat(cat, k, JSON.parse(JSON.stringify(v))); });
+  });
+  if (!S.stratState) S.stratState = { pick: null, applied: null, ack: {} };
+  S.stratState.applied = {
+    main: pick.main,
+    subs: [...(pick.subs || [])],
+    values: JSON.parse(JSON.stringify(resolved.values)),
+    cats: JSON.parse(JSON.stringify(resolved.cats)),
+    at: Date.now(),
+  };
+  S.stratState.ack = {};
+  S.stratState.pick = { main: pick.main, subs: [...(pick.subs || [])] };
+  S.stratPick = { main: pick.main, subs: [...(pick.subs || [])] };
+  stratSaveState();
+  const body = $("sections");
+  const top = body ? body.scrollTop : 0;
+  try { renderSections(); renderCats(); } finally { if (body) body.scrollTop = top; }
+  syncSaveBar();
+  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
+  refreshStrategyConflicts();
+  if (S.tab === "strategy") renderStrategyPage();
+  const subTxt = (pick.subs || []).length ? " + " + (pick.subs || []).length + " 个副策略" : "";
+  toast(`已套用：「${stratName(pick.main)}」${subTxt}`, "ok",
+    nChanged ? `草稿改动 ${nChanged} 项，还没保存 —— 检查左侧后点底部「保存」`
+      : "已记录策略绑定，草稿没变化 —— 改完参数记得点底部「保存」", 5400);
+}
+
+/* ------------------------------------------------------------------ 事件绑定 */
+document.addEventListener("DOMContentLoaded", () => {
+  $("btn-save").onclick = save;
+  $("btn-save-2").onclick = save;
+  $("btn-discard").onclick = () => {
+    S.dirty = {}; S.catDirty = {}; reloadConfig();
+  };
+  $("btn-reload").onclick = reloadConfig;
+  const _btnExport = $("btn-export-cfg");
+  if (_btnExport) _btnExport.onclick = async () => {
+    try {
+      const r = await api("/api/config/export", { method: "POST", body: "{}" });
+      const blob = new Blob([JSON.stringify(r.config, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `banshi_config_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      toast("已导出配置（已隐去隐私项）", "ok", r.note || "");
+    } catch (e) { toast("导出失败", "err", e.message); }
+  };
+  const _btnImport = $("btn-import-cfg");
+  const _fileImport = $("cfg-import-file");
+  if (_btnImport && _fileImport) {
+    _btnImport.onclick = () => _fileImport.click();
+    _fileImport.onchange = async () => {
+      const f = _fileImport.files && _fileImport.files[0];
+      _fileImport.value = "";
+      if (!f) return;
+      try {
+        const txt = await f.text();
+        const obj = JSON.parse(txt);
+        const cfg = obj && obj.config ? obj.config : obj;
+        if (!confirm("确定导入这份配置？当前配置会先备份，留空的隐私项保留本机值，导入后立即热更新。")) return;
+        const r = await api("/api/config/import", { method: "POST", body: JSON.stringify({ config: cfg }) });
+        toast("配置已导入", "ok", r.error || "已热更新");
+        setTimeout(() => location.reload(), 800);
+      } catch (e) { toast("导入失败", "err", e.message); }
+    };
+  }
+  $("btn-fold-all").onclick = () => foldAllSections(true);
+  $("btn-unfold-all").onclick = () => foldAllSections(false);
+  $("btn-disclaimer").onclick = () => showDisclaimer(false);
+  const _btnGuide = $("btn-guide");
+  if (_btnGuide) _btnGuide.onclick = () => showGuide();
+  // Token 提醒弹窗：三个出口都收起来；「去调参数」顺手切页。
+  const tkX = $("tk-modal-x");
+  const tkLater = $("tk-modal-later");
+  const tkGo = $("tk-modal-go");
+  if (tkX) tkX.onclick = closeTkModal;
+  if (tkLater) tkLater.onclick = closeTkModal;
+  if (tkGo) tkGo.onclick = () => { closeTkModal(); switchTabTo("token"); };
+  $("btn-help").onclick = showUsage;
+  $("btn-stop").onclick = stopCurator;
+  $("btn-stopped-close").onclick = () => { $("stopped-mask").hidden = true; };
+  $("q-refresh").onclick = loadQuarantine;
+  $("q-selectall").onclick = () => {
+    const boxes = Array.from(document.querySelectorAll('#q-list input[data-qid]'));
+    const allOn = boxes.every((b) => b.checked);
+    boxes.forEach((b) => { b.checked = !allOn; });
+    $("q-selectall").textContent = allOn ? "全选" : "取消全选";
+  };
+  $("q-destroy").onclick = () => quarantineBulk(
+    "quarantine_destroy",
+    "确定销毁这些条目？\n\n· 记录会被标记为 destroyed\n· 本地图片会被删除，无法恢复"
+  );
+  $("q-release").onclick = () => quarantineBulk(
+    "quarantine_release",
+    "确定放行这些条目？\n\n· 在「仅中转」里的会直接发到目标群\n· 被隔离的会回到待投队列\n· 报道体涉未成年不会回队列（会被再判一次），要发请用「发到中转群 / 发到目标群」\n· 被举报时「我只是放行」不是抗辩理由"
+  );
+  const qStage = $("q-stage");
+  if (qStage) qStage.onclick = () => quarantineBulk(
+    "quarantine_stage",
+    "把这些条目发到中转群？\n\n· 只进中转群，不发目标群，也不占投放额度\n· 发完可以在同一页点「发到目标群」，会合并成一张卡\n· 已拦截（原图已删）和已经在中转群的会跳过"
+  );
+  $("q-send").onclick = () => releaseBulk();
+  const sendAll = $("q-send-all");
+  if (sendAll) sendAll.onclick = () => forwardAllStaged();
+  // 候选队列：勾选 → 批量删 / 清理过期
+  $("c-selectall").onclick = () => {
+    const allOn = S.cands.length && selectedCids().length >= S.cands.length;
+    S.candSel.clear();
+    if (!allOn) S.cands.forEach((c) => S.candSel.add(String(c.id)));
+    document.querySelectorAll("#cands input[data-cid]").forEach((b) => {
+      b.checked = !allOn && S.candSel.has(String(b.dataset.cid));
+    });
+    updateCandSel();
+  };
+  $("c-destroy").onclick = destroyCands;
+  $("c-clean").onclick = cleanNow;
+  $("c-regate").onclick = regateNow;
+  // 浏览器可能还缓存着旧的 index.html：没有这个按钮时不能把整段绑定炸掉
+  const bfBtn = $("c-backfill");
+  if (bfBtn) bfBtn.onclick = backfillNow;
+  $("cands").addEventListener("change", (e) => {
+    const t = e.target;
+    if (!t.matches("input[data-cid]")) return;
+    const id = String(t.dataset.cid);
+    if (t.checked) S.candSel.add(id); else S.candSel.delete(id);
+    updateCandSel();
+  });
+  $("btn-pause").onclick = () => {
+    S.logPaused = !S.logPaused;
+    $("btn-pause").textContent = S.logPaused ? "继续" : "暂停";
+    $("btn-pause").classList.toggle("primary", S.logPaused);
+  };
+  $("btn-clear").onclick = () => {
+    S.logs = [];
+    $("log").innerHTML = `<div class="empty">清屏了。新日志会继续刷。</div>`;
+    $("log-cnt").textContent = "0 行";
+    $("log-count").textContent = "0";
+  };
+  $("level-seg").onclick = (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    S.level = b.dataset.level;
+    document.querySelectorAll("#level-seg button").forEach((x) => x.classList.toggle("on", x === b));
+    applyLogFilter();
+  };
+  $("log-search").oninput = (e) => {
+    S.q = e.target.value.trim().toLowerCase();
+    applyLogFilter();
+  };
+  // 定时攒批开关一动，下面的攒批参数立刻淡掉 / 恢复
+  document.addEventListener("change", (e) => {
+    const row = e.target && e.target.closest && e.target.closest("[data-path]");
+    if (row && row.dataset.path === "publish.scheduled.enabled") syncBatchDim();
+  });
+
+  $("search").oninput = (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    $("search-wrap").classList.toggle("has", !!q);
+    document.querySelectorAll(".section").forEach((sec) => {
+      let hits = 0;
+      sec.querySelectorAll(".field").forEach((f) => {
+        const txt = f.textContent.toLowerCase();
+        const show = !q || txt.includes(q) || (f.dataset.path || "").toLowerCase().includes(q);
+        f.style.display = show ? "" : "none";
+        if (show) hits++;
+      });
+      if (q) {
+        sec.style.display = hits ? "" : "none";
+        if (hits) sec.classList.remove("closed");
+      } else {
+        sec.style.display = "";
+      }
+    });
+  };
+  $("search-clr").onclick = () => {
+    $("search").value = "";
+    $("search").dispatchEvent(new Event("input"));
+  };
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.onclick = () => switchTabTo(t.dataset.tab);
+  });
+  // 页面真的要没了：用 bye 明确告诉服务端「我这个标签页关了」。
+  // 服务端只摘掉这一个标签页，剩 0 个才收工；刷新时新页面会马上重新报到，不会误杀。
+  window.addEventListener("pagehide", () => {
+    heartbeatOnce({ bye: 1 });
+    HEARTBEAT.on = false;
+    stopHeartbeat();
+  });
+  // 切前台/后台都报一次：让服务端知道人还在，只是页面被切到后台了
+  document.addEventListener("visibilitychange", () => {
+    heartbeatOnce();
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      save();
+    }
+    if (e.key === "Escape") {
+      if (!$("modal").classList.contains("show")) return;
+      const x = $("modal-x"); if (x && x.onclick) x.onclick();
+    }
+  });
+  boot();
+});
