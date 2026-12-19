@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""测黄图 —— 单独跑裸露检测 + 风格 + 图库，看一张图到底被判成什么。
+"""测黄图 —— 单独跑风格 + 器官检测，看一张图到底被判成什么。
 
 不连协议端、不写数据库、不发消息，只读本地图片文件。
 用法（在搬屎目录下）：
@@ -10,11 +10,11 @@
     py -3 tools/测黄图.py 图1.jpg 图2.png --nude-only
     py -3 tools/测黄图.py data/images --csv 结果.csv --limit 50
 
-输出的是「真实链路里那三层」的原始结论：
+输出的是「真实链路里那两层」的原始结论：
   ① 风格（anime / real / rendered）——决定器官检测走哪条轨
   ② 器官检测（部位框：胸 / 生殖器 / 肛门 / 臀）——过阈值才叫「黄」
-  ③ 图库 23 类（栏目名 + 置信度）
-以及 judge_one 最终给的 action（block / drop / figure / none）。
+以及 judge_one 最终给的 action（block / none）。
+（原「图库 23 类分类模型」（SigLIP）已在分发版弃用，本工具只测前两层。）
 
 注意三件事，否则会误读结果：
   · 2026-12-12 起整图的 i3（porn/hentai 五分类）已删除。83 张样本上它对二次元
@@ -23,8 +23,8 @@
     （sc_local.SAFETY_PROMPT），不在这个工具里。
   · 露臀默认不算违规（organ_block_buttocks=false）：泳装、丁字裤、健身照都长那样，
     实测误报全部来自这一个标签。它会出现在部位里留痕，但不参与定罪。
-  · 图库 23 类是「收藏夹栏目名」，不是内容分类；softmax 永远会给一个 top1，
-    所以「不符合 23 类」不存在，只有「置信度不够、不采信」。
+  · 器官检测报「疑似」时本地不定罪，结论是 none 并带 nude_hint，交云端连图带文字判；
+    只有明确暴露（explicit）才是 block，或没配 key + 纯图 + 框够大时的兜底 block。
 """
 from __future__ import annotations
 
@@ -72,10 +72,10 @@ def track_of(st: dict) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(add_help=True, description="单独测裸露检测 / 风格 / 图库")
+    ap = argparse.ArgumentParser(add_help=True, description="单独测裸露检测 / 风格")
     ap.add_argument("paths", nargs="+", help="图片文件或目录")
     ap.add_argument("--nude-only", "--nsfw-only", dest="nude_only", action="store_true",
-                    help="只跑裸检，不跑图库（风格仍要跑，约 60ms，用来选轨道）")
+                    help="只跑裸检，不跑风格（约 60ms，用来选轨道）")
     ap.add_argument("--limit", type=int, default=0, help="最多测几张（0 = 全部）")
     ap.add_argument("--csv", default="", help="把结果写成 CSV，方便自己标误判")
     args = ap.parse_args()
@@ -106,7 +106,7 @@ def main() -> int:
         print(f"   路径 {p}")
 
         st = {"ok": False, "label": "", "conf": 0.0}
-        if o["style"]:
+        if o["style"] and not args.nude_only:
             st = sc_vision._style(p, cfg)
             print(f"   风格  {st.get('label') or '没跑'} {fmt_pct(st.get('conf') or 0)}")
         track = track_of(st)
@@ -128,20 +128,7 @@ def main() -> int:
             print(f"   臀部  {float(og['butt']):.2f}"
                   f"（{'参与定罪' if org['block_buttocks'] else '只留痕，不定罪'}）")
 
-        gal = {"ok": False, "label": "", "conf": 0.0, "top": []}
-        if not args.nude_only and o["gallery"]:
-            real_photo = (str(st.get("label")) == "real" and st.get("ok")
-                          and float(st.get("conf") or 0) >= 0.6)
-            if not real_photo or o["gallery_on_real"]:
-                gal = sc_vision._gallery(p, cfg)
-                if gal.get("ok"):
-                    t3 = "｜".join(f"{t['label']} {t['p']:.0%}"
-                                   for t in (gal.get("top") or [])[:3])
-                    print(f"   图库  {gal['label']} {gal['conf']:.0%}（top3：{t3}）")
-                else:
-                    print(f"   图库  没跑：{gal.get('error') or '未配置'}")
-
-        one = sc_vision.judge_one(st, gal, {"organ": og}, cfg)
+        one = sc_vision.judge_one(st, {"ok": True, "organ": og}, cfg)
         act = one.get("action")
         if act == "block":
             if og.get("level") == "explicit":
@@ -149,28 +136,26 @@ def main() -> int:
             else:
                 n_suspect += 1
         print(f"   结论  {act}"
-              + (f"（分类 {one.get('category')}）" if one.get("category") else "")
-              + (f" — {one.get('why') or one.get('gallery_note')}"
-                 if (one.get("why") or one.get("gallery_note")) else ""))
+              + (f" — {one.get('why')}" if one.get("why") else "")
+              + (f"｜提示 {one.get('nude_hint')}" if one.get("nude_hint") else ""))
         rows.append({
             "file": p, "style": st.get("label"), "style_conf": st.get("conf"),
             "track": track, "organ": og.get("level"), "organ_score": og.get("score"),
             "organ_model": og.get("model"), "butt": og.get("butt"),
             "parts": top, "trim": trim,
-            "gallery": gal.get("label"), "gallery_conf": gal.get("conf"),
-            "action": act, "why": one.get("why"), "gallery_note": one.get("gallery_note"),
+            "action": act, "why": one.get("why"), "nude_hint": one.get("nude_hint"),
         })
 
     print("\n" + "=" * 78)
     tested = len([r for r in rows if "error" not in r])
     print(f"测了 {tested} 张：明确露点 {n_block} 张，疑似（转人看）{n_suspect} 张。")
     if args.nude_only:
-        print("（--nude-only：没跑图库，所以 action 只由裸检决定。）")
+        print("（--nude-only：没跑风格，器官检测按真人轨走。）")
 
     if args.csv:
         cols = ["file", "style", "style_conf", "track", "organ", "organ_score",
-                "organ_model", "butt", "parts", "trim", "gallery", "gallery_conf",
-                "action", "why", "gallery_note", "error"]
+                "organ_model", "butt", "parts", "trim",
+                "action", "why", "nude_hint", "error"]
         with open(args.csv, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
             w.writeheader()

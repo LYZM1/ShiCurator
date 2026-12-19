@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""sc_vlmapi —— 免费视觉语言模型 API 池：多填几个，哪个通就用哪个。
+"""sc_vlmapi —— 视觉语言模型 API 池：多填几个，哪个通就用哪个。
 
 为什么单独一层
 --------------
-本地 VLM（Ollama / LM Studio）没连上时，图片就只剩「图库 23 类 + NSFW」这一层，
-文字初分也只能靠规则。智谱 GLM-4V-Flash、SiliconFlow 的免费视觉模型、
-OpenRouter 的 :free 模型都能补上这一块，但它们共同的特点是：
-  · 免费额度按天/按模型给，单个经常 429；
+本地 VLM（Ollama / LM Studio）没连上时，图片就只剩「器官检测 + 安全预筛」这一层，
+文字初分也只能靠规则。智谱 GLM-4V-Flash、SiliconFlow、OpenRouter 等都有可用的视觉模型
+（部分服务带免费额度，超出按量计费），但它们共同的特点是：
+  · 额度与限流按服务/按模型给，单个经常 429，不一定是免费的；
   · 有的要实名、有的要海外网络，**通不通得现场试**，看文档看不出来。
 
 所以这里不做「选一个主模型」，做的是一个池：一次探活全部并发打一遍，
@@ -191,7 +191,7 @@ def _classify(exc) -> str:
         if exc.code == 404:
             return "路径不对（404）：base 应该到 /v1 或 /v4，末尾不要再拼 /chat/completions"
         if exc.code == 429:
-            return "限流（429）：免费额度用完了，等明天或换下一个"
+            return "限流（429）：额度用完或触发限速，等一会儿或换下一个"
         if exc.code >= 500:
             return f"服务端错误（{exc.code}）：过一会儿再试"
         return f"HTTP {exc.code}"
@@ -220,7 +220,7 @@ def _get(url: str, key: str, timeout: float):
 def _rank_models(names: list) -> list:
     """把服务商返回的模型名排个序（去重）：
     能看图的在前（按 _MM_HINTS 顺序），其次名字带 flash/free/lite/mini/turbo/air 的
-    （便宜、通常是免费档），再按名字长短。只是排序，不会过滤掉任何模型——
+    （通常更便宜、可能带免费额度），再按名字长短。只是排序，不会过滤掉任何模型——
     排后面的也会被逐个尝试。"""
     names = [str(n).strip() for n in (names or []) if str(n).strip()]
     if not names:

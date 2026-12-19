@@ -1,30 +1,25 @@
 # -*- coding: utf-8 -*-
-"""本地鉴图漏斗：风格 → 图片分类模型 → 器官检测，全部 0 token。
+"""本地鉴图漏斗：风格 → 器官检测，全部 0 token。
 
 为什么需要它：云端 VLM 是整条链里最贵的一环，而「这张图根本不值得发」这件事
-往往在看清画面之前就能判掉 —— 一张纯壁纸、一张不符合审美的糊图、一张露点的图，
-不需要任何语言模型参与。
+往往在看清画面之前就能判掉 —— 一张糊图、一张露点的图，不需要任何语言模型参与。
 
-三段，按成本从低到高排：
+两段，按成本从低到高排：
 
   ① 风格（EfficientNetV2-S，约 60ms）：anime / rendered / real。
      它的作用不是分类内容，而是决定「后面几步要不要跑」：
-     real 的照片不必过二次元分类模型，real/anime 分别决定器官检测走哪条轨。
-  ② 图片分类模型（SigLIP 23 类，约 1.1s）：你训练的那套图片分类模型分类规则。
-     命中「不符合审美」直接丢；命中「趣图 / 思维视野扩充 / 内容派」按栏目抬分或交云端，
-     连本地裁判和云端都不用跑；其余高分二次元图打上「二次元图」。
-     注意：这 23 个标签是**图片分类模型栏目名**，不是画风标签 —— 「趣图」「思维，视野扩充」
-     里本来就有真人截图、表情包、新闻图。所以 real 照片也要过这一层，
-     只是只采信「跨风格」的标签（审美/语录/趣图/思维视野），
-     二次元专属的栏目（内容派、百合、壁纸…）在 real 上不采信。
-  ③ 器官检测（双轨，15–60ms）：直接输出「有没有明确暴露的部位」。
+     real/anime 分别决定器官检测走哪条轨，也是真人图成批转审的依据。
+  ② 器官检测（双轨，15–60ms）：直接输出「有没有明确暴露的部位」。
      它只认部位（胸 / 生殖器 / 肛门，臀默认不算），不判「行为」——
-     「没露点但明显是性行为」那类交给本地 VLM 的安全预筛（见 sc_local.SAFETY_PROMPT）。
-     2026-12-12 之前这里还有一层 i3（整图 porn/hentai 五分类），已整条删除：
-     83 张样本上它对二次元「多抓 0 张、多冤枉 0 张」，对真人 19 张露点只抓到 3 张，
-     还要为它维护 9 个旋钮、一个 exe 路径和 89MB 模型。
+     「没露点但明显是性行为」那类交给本地 VLM 的安全预筛（见 sc_local.SAFETY_PROMPT）
 
-三个模型都是懒加载：第一次用到才载入，一批处理完可以立刻释放（release_all）。
+【已弃用】原来中间还有一层「图库 23 类分类模型」（SigLIP，判别图片属于哪个
+收藏夹栏目）。该模型权重与栏目标签不随公开分发版提供，2026-12-20 起在分发版中
+整层移除：配置项、模型加载、判定分支和面板开关都已删掉。下游代码里对
+action（pass_funny / pass_knowledge / pass_content / pass_cloud / pass_single /
+figure）的判断保留着，现在只可能收到 block / none 两种。
+
+模型都是懒加载：第一次用到才载入，一批处理完可以立刻释放（release_all）。
 在 8G 显存/内存都紧张的机器上，「用完就放」比「常驻」安全得多——尤其当用户
 同时还在打游戏的时候。
 
@@ -48,13 +43,11 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 
 _LOCK = threading.RLock()
 _MODELS: dict = {}
-_STATE = {"siglip": "", "style": "",
-          "last_used": 0.0, "released_at": 0.0}
+_STATE = {"style": "", "last_used": 0.0, "released_at": 0.0}
 _FREE = {"at": 0.0, "gb": 0.0}
-# 视觉推理跑在子进程里。为什么不在主进程里跑：torch + SigLIP 载入后 RSS 会到
-# 2.2GB（mmap 读 checkpoint 之前是 3.7GB），release 在 Windows 上还不掉——
-# 分配器不把内存还给系统。搬屎本身常驻，用户看到的就是「什么都没干却占着 2G」。
-# 子进程一杀，内存整块归还。
+# 视觉推理跑在子进程里。为什么不在主进程里跑：torch + 风格模型载入后 RSS 会到
+# 2.2GB（release 在 Windows 上还不掉——分配器不把内存还给系统）。搬屎本身常驻，
+# 用户看到的就是「什么都没干却占着几个 G」。子进程一杀，内存整块归还。
 _WORKER = {"proc": None, "pid": 0, "started_at": 0.0, "loaded": [], "last_error": ""}
 # 一次只允许一个请求在途：多条消息并发时，两个线程各写一行、各读一行会把结果配错。
 _W_LOCK = threading.Lock()
@@ -161,8 +154,7 @@ def _worker_stop() -> None:
         p = _WORKER.get("proc")
         _WORKER.update({"proc": None, "pid": 0, "loaded": []})
         _MODELS.clear()
-        for k in ("style", "gallery"):
-            _STATE[k] = ""
+        _STATE["style"] = ""
     if p is None:
         return
     try:
@@ -241,44 +233,8 @@ def _worker_rss_mb() -> float:
     except Exception:  # noqa: BLE001
         return 0.0
 
-# 图片分类模型 checkpoint 里的标签（顺序必须与 standard_classes 一致）。
-# 这里只作为「checkpoint 读不出来」时的兜底；真正用的时候读 checkpoint。
-DEFAULT_CLASSES = [
-    "tho（内容派）", "v.c.内容派", "▼◆▼（VOCALOID）", "不符合审美", "丝启足玉",
-    "人外｜机娘（进阶）", "修女", "可可爱爱", "壁纸", "夹杂了一些奇怪东西的语录",
-    "女仆", "巨撩人心", "思维，视野扩充", "撩人心弦", "无色之色",
-    "此生无悔入东方，来世愿生幻想乡！", "百合花开", "百合花开（内容派）",
-    "短篇_单图", "神椿", "聚人心", "褐色美学", "趣图",
-]
-
-# 这些标签命中就算「认出来了」：分类可以直接采纳，不必再让文本模型重新猜。
-# 「短篇_单图」单独一条：它跟百合花开/内容派共用一个下限时，谁也调不动——
-# 二者误判率不是一个量级（用户 2026-12-05：其余二次元图、IP 向、百合花开/内容派
-# 的图片分类模型判定可靠，误判高的是短篇_单图/趣图/思维视野）。分开才能各给各的分。
-#
-# 2026-12-13 按用户点名的清单重新分成两组（23 栏全覆盖，别再漏项）：
-#   PASS_CONTENT = 认得出就能直发：这些栏的判定实测可靠，抬分下限之后按本地分走。
-PASS_CONTENT = (
-    "tho（内容派）", "v.c.内容派", "百合花开", "百合花开（内容派）",
-    "巨撩人心", "可可爱爱", "此生无悔入东方，来世愿生幻想乡！",
-    "丝启足玉", "人外｜机娘（进阶）", "褐色美学", "聚人心",
-)
-#   PASS_CLOUD = 认得出也不算数：栏目本身跟「值不值得发」无关（壁纸/女仆/修女/
-#   无色之色/神椿/撩人心弦），本地分给多少都不能定稿，只采纳分类、交云端判。
-#   趣图/短篇_单图/思维视野本来就在这一档，见下面各自的常量。
-PASS_CLOUD = ("撩人心弦", "壁纸", "女仆", "修女", "无色之色", "神椿")
-PASS_SINGLE = ("短篇_单图",)
-DROP_SPAM = ("夹杂了一些奇怪东西的语录",)
-PASS_KNOWLEDGE = ("思维，视野扩充",)
-PASS_FUNNY = ("趣图",)
-DROP_UGLY = ("不符合审美",)
-
-# 图片分类模型栏目名是「收藏夹名字」，不是画风标签：趣图里有真人表情包，思维视野里有新闻截图。
-# 所以 real 照片也过图片分类模型，但只用下面这几组「跨风格」的结论；二次元专属栏目不采信。
-REAL_MARGIN = 0.05      # 真人图与 23 类图片分类模型天然不匹配，softmax 容易给个虚高，阈值抬一点
-# 风格模型「有把握」的线。三处判定共用同一条：算不算真人照片、算不算 i3 的域内
-# anime、域内要不要跳过翻转复核。以前这个 0.6 在 5 个地方各写一遍，改一处漏四处
-# 就会出现「real 判定松了但翻转复核还按老的走」这种半新半旧的状态。
+# 风格模型「有把握」的线。算不算真人照片（决定器官检测走哪条轨、要不要按真人图
+# 转审核）都看这一条，别在多处各写一遍。
 STYLE_CONFIDENT = 0.6
 
 
@@ -293,34 +249,9 @@ def opts(cfg: dict | None = None) -> dict:
         "enabled": bool(v.get("enabled", True)),
         "style": bool(v.get("style_enabled", True)),
         "style_path": str(v.get("style_model") or ""),
-        # 2026-12-17 第 7 条：色情分类关闭（一刀切档）时，本地图片分类模型（SigLIP 图库 23 栏）
-        # 不启用，避免本地误判把正常内容按擦边一刀切掉。
-        "gallery": (bool(v.get("gallery_enabled", True))
-                    and bool(((((cfg or {}).get("categories") or {}).get("色情") or {})
-                              .get("enabled", True)))),
-        "gallery_path": str(v.get("gallery_model") or ""),
-        "gallery_on_real": bool(v.get("gallery_on_real", True)),
-        "gallery_min_free_gb": float(v.get("gallery_min_free_gb", 2.0) or 0),
         "release_after": bool(v.get("release_after", False)),
         "idle_release_s": float(v.get("idle_release_s", 300) or 0),
         "max_images": max(1, int(v.get("max_images", 3) or 3)),
-        "ugly_conf": float(v.get("gallery_drop_conf", 0.70) or 0.70),
-        "spam_conf": float(v.get("gallery_spam_conf", 0.60) or 0.60),
-        "pass_conf": float(v.get("gallery_pass_conf", 0.50) or 0.50),
-        # 真人图的「趣图」单独一条线。为什么不能靠 REAL_MARGIN 统一抬：
-        # REAL_MARGIN 同时作用于 spam_conf，一抬就会把语录刷屏那几张表情包放回来
-        # （实测 0.71 的两张正是该丢的）。所以只动「采信搞笑」这一类。
-        # 实测依据：猫眼选座截图 0.62 被判「趣图」→ 当成搞笑，其实是整屏文字截图。
-        "funny_conf_real": float(v.get("funny_conf_real", 0.65) or 0.65),
-        # 抬分下限。图片分类模型那 23 类是栏目名，不是可发判定：只对「图片分类模型确实看得出来」
-        # 的两类（内容派/百合、其余二次元栏目）给底线，其余一律按本地/云端判。
-        # 趣图、短篇_单图、思维视野 这三类实测误判率高（商品页/票务/币价/直播界面
-        # 都能被塞进「趣图」），已经改成「不抬分、直接交云端」，参数也删了。
-        # 抬分下限已停用（2026-12-13）：图片分类模型那 23 类是栏目名，不是可发判定。
-        # 实测「其余二次元图」抬到 7.0，会把糊成一团的 3D 渲染、动画宣发海报直接送出去。
-        # 仍返回 0 只是让老调用方不用改。
-        "floor_content": 0.0,
-        "floor_figure": 0.0,
         # scan_all = 每张图都过一遍漏斗。默认开：采样漏掉的那几张，正是
         # 「九图连发里夹着一张不能发的」最容易出事的地方——省下的几秒不值这个险。
         # 关掉才退回 sample_max 的预算采样（这时没看过的图也不投放，见 plan/triage）。
@@ -332,8 +263,8 @@ def opts(cfg: dict | None = None) -> dict:
         "sample_max": max(0, int(v.get("sample_max") if v.get("sample_max") is not None else 6)),
         "sample_similar": max(0, int(v.get("sample_similar", 12) or 0)),
         # 同史折叠：合并聊天里图片一多（>fold_min），先用 dHash 把「同一个史」的
-        # 连续帧聚成一组，每组只精读一张（风格+图片分类模型），组内其余只跑器官检测。
-        # 为什么敢这么做：同套图的画风、题材、构图几乎一样，图片分类模型给同一类的概率极高；
+        # 连续帧聚成一组，每组只精读一张（风格），组内其余只跑器官检测。
+        # 为什么敢这么做：同套图的画风几乎一样，风格判定大概率同轨；
         # 但器官检测必须逐张跑——同一套图里「第 3 张才露」是最常见的情况。
         "fold": bool(v.get("fold_same_series", True)),
         "fold_min": max(2, int(v.get("fold_min", 10) or 10)),
@@ -358,8 +289,6 @@ def available(cfg: dict | None = None) -> dict:
     return {
         "enabled": o["enabled"],
         "style": bool(o["style"] and o["style_path"] and os.path.isdir(o["style_path"])),
-        "gallery": bool(o["gallery"] and o["gallery_path"] and os.path.isfile(o["gallery_path"])),
-        "gallery_on_real": o["gallery_on_real"],
         "loaded": _loaded_kinds(),
         # 视觉推理在子进程里：面板要能看出「有没有进程在跑、吃多少内存」，
         # 否则用户只会在任务管理器里看到一个 3G 的 python 进程，不知道是谁。
@@ -409,47 +338,6 @@ def _load_style(path: str):
     return {"model": model, "tf": tf, "labels": labels, "arch": arch}
 
 
-def _load_siglip(path: str):
-    """你的 SigLIP 图片分类模型分类器：vision tower + 三层分类头。
-
-    结构是照训练脚本推出来的（Dropout → Linear(1152,512) → GELU → Dropout → Linear(512,N)），
-    权重键名能完全对上，不用重新训练或转换。
-    """
-    import torch
-    import torch.nn as nn
-    from transformers import SiglipVisionConfig, SiglipVisionModel
-
-    # mmap=True：1.6G 的 checkpoint 不整个读进堆，只按页映射；load_state_dict 时才
-    # 把权重拷进模型。不然「读进来一份 + 模型里一份」峰值就是 3.2G。
-    try:
-        ck = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-    except (TypeError, RuntimeError):
-        ck = torch.load(path, map_location="cpu", weights_only=False)
-    sd = ck["model_state_dict"]
-    labels = list(ck.get("standard_classes") or DEFAULT_CLASSES)
-    n = int(ck.get("num_classes") or len(labels))
-    vcfg = SiglipVisionConfig(hidden_size=1152, intermediate_size=4304, num_hidden_layers=27,
-                              num_attention_heads=16, image_size=384, patch_size=14)
-    tower = SiglipVisionModel(vcfg)
-    tower.load_state_dict({k[len("siglip_vision."):]: v
-                           for k, v in sd.items() if k.startswith("siglip_vision.")}, strict=True)
-    head = nn.Sequential(nn.Dropout(0.3), nn.Linear(1152, 512), nn.GELU(),
-                         nn.Dropout(0.2), nn.Linear(512, n))
-    head.load_state_dict({k[len("classifier."):]: v
-                          for k, v in sd.items() if k.startswith("classifier.")}, strict=True)
-    tower.eval()
-    head.eval()
-    # checkpoint 本身就有 1.6G，权重又拷进模型一份；不主动放掉就是两份常驻（3.2G）。
-    # 权重已经 load 进 module 了，这里可以安全删掉原始 state_dict。
-    del sd, ck
-    try:
-        import gc
-        gc.collect()
-    except Exception:  # noqa: BLE001
-        pass
-    return {"tower": tower, "head": head, "labels": labels}
-
-
 def _get(kind: str, path: str):
     with _LOCK:
         cur = _MODELS.get(kind)
@@ -458,8 +346,6 @@ def _get(kind: str, path: str):
         t0 = time.time()
         if kind == "style":
             m = _load_style(path)
-        elif kind == "gallery":
-            m = _load_siglip(path)
         else:
             raise RuntimeError(f"未知模型 {kind}")
         m["path"] = path
@@ -601,8 +487,7 @@ def release_all() -> dict:
     with _LOCK:
         freed = [k for k, v in _MODELS.items() if v]
         _MODELS.clear()
-        for k in ("style", "gallery"):
-            _STATE[k] = ""
+        _STATE["style"] = ""
         _STATE["released_at"] = time.time()
         timer = _IDLE.get("timer")
         if timer:
@@ -645,48 +530,6 @@ def _style_here(path: str, cfg: dict) -> dict:
     return out
 
 
-def _gallery_here(path: str, cfg: dict) -> dict:
-    o = opts(cfg)
-    out = {"ok": False, "label": "", "conf": 0.0, "top": [], "ms": 0, "error": ""}
-    if not (o["gallery"] and o["gallery_path"] and os.path.isfile(o["gallery_path"])):
-        out["error"] = "未配置分类模型"
-        return out
-    # 显存闸门只在这里做：主进程没有 torch，拿不到显存信息。
-    if o["gallery_min_free_gb"] > 0:
-        try:
-            import torch
-            if torch.cuda.is_available():
-                free = torch.cuda.mem_get_info()[0] / (1024 ** 3)
-                if 0 < free < o["gallery_min_free_gb"]:
-                    out["error"] = (f"显存不足（空闲 {free:.1f}G < "
-                                    f"{o['gallery_min_free_gb']:.1f}G），跳过图片分类模型")
-                    return out
-        except Exception:  # noqa: BLE001
-            pass
-    t0 = time.time()
-    try:
-        import numpy as np
-        import torch
-        m = _get("gallery", o["gallery_path"])
-        im = _open_rgb(path).resize((384, 384))
-        x = torch.tensor(np.asarray(im), dtype=torch.float32).permute(2, 0, 1) / 255.0
-        x = ((x - 0.5) / 0.5).unsqueeze(0)
-        with torch.no_grad():
-            o_ = m["tower"](pixel_values=x)
-            feat = o_.pooler_output if o_.pooler_output is not None else o_.last_hidden_state[:, 0, :]
-            prob = torch.softmax(m["head"](feat), dim=1)[0]
-        top = torch.topk(prob, min(3, prob.shape[0]))
-        out.update({"ok": True,
-                    "label": str(m["labels"][int(top.indices[0])]),
-                    "conf": round(float(top.values[0]), 3),
-                    "top": [{"label": str(m["labels"][int(i)]), "p": round(float(v), 3)}
-                            for v, i in zip(top.values, top.indices)]})
-    except Exception as exc:  # noqa: BLE001
-        out["error"] = f"{type(exc).__name__}: {str(exc)[:100]}"
-    out["ms"] = int((time.time() - t0) * 1000)
-    return out
-
-
 def _loaded_kinds() -> list:
     return sorted(k for k, v in _MODELS.items() if v)
 
@@ -706,19 +549,6 @@ def style_of(path: str, cfg: dict | None = None) -> dict:
     """单张图的风格判定（anime / rendered / real）。给「动图先看是不是三次元」等
     只需要风格、不想跑整套 triage 的地方用（2026-12-18 第 8 条）。"""
     return _style(path, cfg or {})
-
-
-def _gallery(path: str, cfg: dict) -> dict:
-    """主进程入口：图片分类模型推理也走子进程。首次载入 SigLIP 约 20 秒，超时给足 4 分钟。"""
-    if not opts(cfg)["gallery"]:
-        return {"ok": False, "label": "", "conf": 0.0, "top": [], "ms": 0,
-                "error": "未配置分类模型"}
-    r = _worker_call("gallery", path, cfg, 240.0)
-    r.setdefault("label", "")
-    r.setdefault("conf", 0.0)
-    r.setdefault("top", [])
-    r["loaded"] = _loaded_kinds()
-    return r
 
 
 # ---------------------------------------------------------------- 规则判定
@@ -747,67 +577,30 @@ def _nude_fallback(cfg: dict | None, og: dict, text: str, ocr: str) -> str:
             f"没人能复核 → 先隔离，你一眼就放行")
 
 
-def judge_one(style: dict, gal: dict, ns: dict, cfg: dict | None = None,
+def judge_one(style: dict, ns: dict, cfg: dict | None = None,
               *, text: str = "", ocr: str = "") -> dict:
-    """把三段结果压成一个动作。纯函数，方便回归。
+    """把鉴图结果压成一个动作。纯函数，方便回归。
+
+    图库 23 类分类模型已在分发版弃用，现在只由器官检测出结论：
+      block   器官检测判出**明确**暴露，或疑似但没人能复核（兜底），进隔离区
+      none    交给后面的本地裁判 / 云端；器官疑似时带 nude_hint + cloud=True，
+              表示「本地不定罪，交云端连图带文字判」
 
     text / ocr 只给「器官疑似」的兜底用（_nude_fallback）：判断这张图是不是
     纯图、有没有上下文能让云端或人来复核。其余判定不看它们。
-
-    返回 action：
-      drop           直接丢（不符合审美 / 语录刷屏）
-      block           器官检测判出**明确**暴露，或疑似但没人能复核（兜底），进隔离区
-      （器官疑似时 action 不一定非要是 block：会继续走图库分类，返回的 dict 上
-        带 nude_hint + cloud=True，表示「本地不定罪，交云端连图带文字判」）
-      pass_funny     趣图 → 搞笑
-      pass_knowledge 思维视野 → 见闻/知识
-      pass_content   内容派/百合花开等 11 栏 → 二次元图，抬分后可直接走本地分
-      pass_cloud     壁纸/女仆/修女/无色之色/神椿/撩人心弦 → 只采纳分类，交云端判
-      pass_single    短篇_单图 → 二次元图（下限单列，误判率跟内容派不是一个量级）
-      figure         高分二次元图 → 二次元图
-      none           交给后面的本地裁判 / 云端
     """
-    o = opts(cfg)
-    label = str((gal or {}).get("label") or "")
-    conf = float((gal or {}).get("conf") or 0)
-    st = str((style or {}).get("label") or "")
-    st_conf = float((style or {}).get("conf") or 0)
-    # 明确是真人照片（风格模型有把握）→ 只采信跨风格标签。
-    # 「有把握的 real」才这样：风格模型自己都在犹豫时，宁可当二次元图继续看。
-    real_photo = st == "real" and st_conf >= STYLE_CONFIDENT
-    tag = "真人图·" if real_photo else ""
-    # 真人图的阈值统一抬 5 个点：图片分类模型 23 类是为二次元栏目训的，
-    # 拿真人截图去 softmax，Top-1 的置信度会虚高，不抬就会把路人照认成「趣图」。
-    m = REAL_MARGIN if real_photo else 0.0
-    # ---- 器官检测：整条判定里唯一一条「扛硬证据」的裸检 ----
-    # 旧注释里那句「i3 判真人等于没判」在 2026-12-12 之后可以彻底删掉：
-    # i3 整条已经删了（83 张样本上二次元多抓 0 张、真人 19 张只抓 3 张）。
-    # 现在只剩器官检测，三个出口都不许静默，失败也不能当「干净」
-    # （ok=False 直接走图片分类模型/后面的流程，不冒充 clean）：
-    #   explicit   露得明确 → 拦，进隔离区
-    #   suggestive 像露但没到线 → 本地不定罪，交云端判（见下面 organ 段）
-    #   clean      才允许继续
-    # 图片分类模型已经判死的（刷屏 / 不符合审美）先行：这张图本来就不发，裸露检测没有安全收益，
-    # 却会把「该丢」升级成「推审核群」。实测两个卡通表情包被判「疑似」0.475，正是
-    # 这一路：风格模型把卡通判成 real(1.00) → 人形框 73% → 部位检测误报。
-    gal_drop = False
-    if (gal or {}).get("ok"):
-        gal_drop = ((label in DROP_UGLY and conf >= min(1.0, o["ugly_conf"] + m))
-                    or (label in DROP_SPAM and conf >= min(1.0, o["spam_conf"] + m)))
     # ---- 双轨器官检测：部位框是直接证据 ----
     # 它只回答「有没有明确暴露的部位、多大、多确信」，算不算主体仍交给 sc_safety。
     #
-    # 2026-12-13 拆成两个出口（用户定稿）：
-    #   explicit   露得明确 → 本地直接拦，进隔离区。这一档不再看有没有配 key。
+    # 两个出口（2026-12-13 定稿）：
+    #   explicit     露得明确 → 本地直接拦，进隔离区。这一档不再看有没有配 key。
     #   suggestive/hint 像露但没到线 → **不在本地定罪**，只记 nude_hint、标 cloud=True，
-    #              交云端连图带文字一起判。当天三条器官命中全是这一档、且全是副模型
-    #              独报（黑枣 37%/原神红果 33%/推特半裸男 37%，主模型都判 0），
-    #              本地拿分数分不开「真擦边」和「红果实/黑枣」，云端看得见图也看得见
-    #              「射在你体内」这种正文，让它判比本地猜准。
-    #              唯一例外是兜底（_nude_fallback）：没配 key + 纯图 + 框够大，
-    #              没人复核又不能当没看见，才退回隔离。
+    #                交云端连图带文字一起判（实测这一档常有误报：黑枣/红果实/半裸男）。
+    #                唯一例外是兜底（_nude_fallback）：没配 key + 纯图 + 框够大，
+    #                没人复核又不能当没看见，才退回隔离。
+    #   ok=False 不冒充 clean：直接交给后面的流程。
     og = (ns or {}).get("organ") or {}
-    if og.get("ok") and not gal_drop:
+    if og.get("ok"):
         og_level = str(og.get("level") or "")
         og_score = float(og.get("score") or 0)
         if og_level in ("explicit", "suggestive", "hint"):
@@ -815,9 +608,6 @@ def judge_one(style: dict, gal: dict, ns: dict, cfg: dict | None = None,
             top = next((x for x in (og.get("parts") or []) if x.get("hard")), {})
             where = top.get("cls") or "部位"
             if og_level == "hint":
-                # 副模型独报疑似带（sc_organ 已降级）：本地不定罪，但一样要交云端看一眼。
-                # 三条实测全部落在这一档，其中推特半裸男那张是真擦边——只留痕不上云
-                # 等于把它悄悄放出去了。
                 why = "器官检测 " + str(og.get("hint_why") or "单一模型报到疑似带，本地不定罪")
             else:
                 why = (f"器官检测 {og_score:.0%}（{where}，"
@@ -831,82 +621,11 @@ def judge_one(style: dict, gal: dict, ns: dict, cfg: dict | None = None,
                 return {"action": "block", "category": "", "hits": ["nude"],
                         "nude_trusted": False, "organ_level": og_level,
                         "why": (why + "；" + hold)}
-            r = _gal_verdict(gal, o, label, conf, st, real_photo, m, tag)
-            r.update(nude_hint=why, organ_level=og_level, cloud=True)
-            return r
-    return _gal_verdict(gal, o, label, conf, st, real_photo, m, tag)
-
-
-
-def _gal_verdict(gal: dict, o: dict, label: str, conf: float, st: str,
-                real_photo: bool, m: float, tag: str) -> dict:
-    """图库 23 栏的出口 + 「都没命中」的解释。纯逻辑，judge_one 的两个分支共用。
-
-    抽出来是因为「器官检测疑似」也要走这一遍：不能因为器官报了疑似，
-    就把一张图库判死的语录图（该 drop）升级成隔离；也不能让一张
-    内容派/壁纸图丢掉它本该有的分类（真要交云端，分类也得跟着走）。
-    """
-    if (gal or {}).get("ok"):
-        # 23 个栏目全部采信。栏目名虽然是收藏夹名字，但训练时的正样本就是它们，
-        # 阈值（0.5 / 0.6 / 0.7）已经把「没把握」的那部分挡在外面了。
-        if label in DROP_UGLY and conf >= min(1.0, o["ugly_conf"] + m):
-            return {"action": "drop", "category": "", "hits": [],
-                    "why": f"{tag}图片分类模型判「{label}」{conf:.0%}"}
-        if label in DROP_SPAM and conf >= min(1.0, o["spam_conf"] + m):
-            return {"action": "drop", "category": "", "hits": [],
-                    "why": f"{tag}图片分类模型判「{label}」{conf:.0%}（防刷屏）"}
-        # A 组（PASS_CLOUD）：栏目名只说明「像哪一栏」，不说明值不值得发。
-        # 壁纸/女仆/修女/无色之色/神椿/撩人心弦 连分数都不可信 → 只采纳分类、交云端。
-        # 真人照片被分到这些二次元栏目只是噪声，连分类都不采信（落到下面 note 交裁判）。
-        if label in PASS_CLOUD and conf >= min(1.0, o["pass_conf"] + m):
-            if not real_photo:
-                return {"action": "pass_cloud", "category": "二次元图", "hits": [],
-                        "why": f"图片分类模型判「{label}」{conf:.0%}"
-                               f"（这一类本地判不准，只采纳分类、交云端）"}
-        if label in PASS_KNOWLEDGE and conf >= min(1.0, o["pass_conf"] + m):
-            return {"action": "pass_knowledge", "category": "见闻", "hits": [],
-                    "why": f"{tag}图片分类模型判「{label}」{conf:.0%}"}
-        # 「趣图」是唯一一个真人图也采信的跨风格栏目——真人表情包确实是搞笑图。
-        # 但真人截图（选座、抽奖、账单）的置信度天然虚高，所以真人走单独的线，
-        # 不跟 pass_conf + REAL_MARGIN 走，也不许借道把 spam 线一起抬高。
-        if label in PASS_FUNNY:
-            funny_need = o["funny_conf_real"] if real_photo else o["pass_conf"]
-            if conf >= min(1.0, funny_need):
-                return {"action": "pass_funny", "category": "搞笑", "hits": [],
-                        "why": f"{tag}图片分类模型判「{label}」{conf:.0%}（线 {funny_need:.0%}）"}
-        # 下面两类只在「画出来的东西」上成立：
-        # 内容派 / 壁纸 / 女仆 这些是二次元栏目名，真人照片被分到它们只是噪声。
-        if not real_photo:
-            if label in PASS_SINGLE and conf >= o["pass_conf"]:
-                return {"action": "pass_single", "category": "二次元图", "hits": [],
-                        "why": f"图片分类模型判「{label}」{conf:.0%}"}
-            if label in PASS_CONTENT and conf >= o["pass_conf"]:
-                return {"action": "pass_content", "category": "二次元图", "hits": [],
-                        "why": f"图片分类模型判「{label}」{conf:.0%}"}
-            if st in ("anime", "rendered") and conf >= o["pass_conf"]:
-                return {"action": "figure", "category": "二次元图", "hits": [],
-                        "why": f"图片分类模型判「{label}」{conf:.0%}（{st}）"}
-    # 走到这里 = 图片分类模型没给出可采信的结论。这件事必须能解释，否则面板上
-    # 就是「跑了一秒、什么都没发生」，用户只能猜是坏了还是没配。
-    # 23 类是 softmax，永远有 top1，所谓「不符合 23 项分类」在数学上不存在；
-    # 真实情况只有三种：置信度不够、真人图命中二次元专属栏目、图片分类模型压根没跑。
-    note = ""
-    if (gal or {}).get("ok"):
-        if real_photo and label:
-            note = (f"图片分类模型判「{label}」{conf:.0%}，但这是真人图——"
-                    f"23 类是二次元栏目名，真人图只采信「趣图/思维视野」这类跨风格结论")
-        elif label:
-            need = min(1.0, o["pass_conf"] + m)
-            note = (f"图片分类模型判「{label}」{conf:.0%}，没够着采信线 {need:.0%}，"
-                    f"不当结论，交后面的裁判/云端")
-        else:
-            note = "图片分类模型没给出标签"
-    elif (gal or {}).get("error"):
-        note = f"图片分类模型没跑（{gal.get('error')}）"
-    elif not (gal or {}).get("ok"):
-        note = "图片分类模型没跑（未配置，或按开关跳过）"
-    return {"action": "none", "category": "", "hits": [], "why": "",
-            "gallery_note": note}
+            return {"action": "none", "category": "", "hits": [], "why": "",
+                    "nude_hint": why, "organ_level": og_level, "cloud": True}
+    # 风格参数保留在签名里只为兼容旧调用方；图库分类弃用后本函数只看器官检测。
+    _ = style
+    return {"action": "none", "category": "", "hits": [], "why": ""}
 
 
 # ---------------------------------------------------------------- 多图采样
@@ -981,7 +700,7 @@ def plan(paths, cfg: dict | None = None) -> dict:
         # 混档时用户一眼能看出「九个图其实是四个帖子拼的」。
         #
         # 同史折叠：合并聊天一进来就是十几二十张，其实只是三四个史，
-        # 每张都跑 SigLIP 要 20 秒起步。这里把每个史收成一组，只精读组首；
+        # 每张都起风格推理要重新载入模型，慢。这里把每个史收成一组，只精读组首；
         # 组内其余图**仍然逐张跑器官检测**（triage 里做），安全不下预算。
         if o["fold"] and n >= o["fold_min"]:
             fthr = o["fold_similar"] or thr
@@ -1096,17 +815,10 @@ def triage(paths, cfg: dict | None = None, ocr_text: str = "", text: str = "") -
            # hints：留给「报了但没采信」的提示（i3 时代是翻转不复现，现在没有
            # 来源了，但面板还在读这个键，留着免得下游 KeyError）。
            "hints": [],
-           # gallery_notes：图片分类模型没给出结论的原因（置信度不够 / 真人图 / 没跑）。
-           # 不产生动作，只用来回答「跑了一秒怎么什么都没判」。
-           "gallery_notes": [],
            "publishable": [p for p in (paths or []) if p]}
     if not o["enabled"] or not paths:
         res["ms"] = int((time.time() - t0) * 1000)
         return res
-
-    # 显存闸门在子进程里（主进程没有 torch，拿不到显存）；这里只保留一个占位，
-    # 免得以后有人以为「主进程能判断显存」。
-    gate = ""
 
     actions = []
     pl = plan(paths, cfg)
@@ -1130,25 +842,15 @@ def triage(paths, cfg: dict | None = None, ocr_text: str = "", text: str = "") -
                 st = f_st.result()
             if f_pe:
                 pe = f_pe.result()
-        # real 的照片也过图片分类模型，但只采信跨风格标签（judge_one 里筛）。
-        # 为什么不让 real 直接跳过：图片分类模型 23 个标签是「栏目名」，
-        # 「趣图」「思维，视野扩充」里本来就有真人截图/表情包/新闻图；
-        # 跳过等于把真人趣图和真人知识图全判成「没结论」，白跑一趟。
-        # 只有用户明确关掉 gallery_on_real 时才恢复旧的「real 不跑图片分类模型」。
-        gal = {"ok": False, "label": "", "conf": 0.0}
+        # 图库分类模型已弃用：这里只有风格判定 + 真人图成批判断要用的 real_photo。
         st_label = str(st.get("label") or "")
         st_conf = float(st.get("conf") or 0)
         real_photo = st_label == "real" and bool(st.get("ok")) and st_conf >= STYLE_CONFIDENT
-        if (o["gallery"] and not gate
-                and (not real_photo or o["gallery_on_real"])):
-            gal = _gallery(p, cfg)
         nude = _nude_for(p, cfg, st_label, real_photo)
-        one = judge_one(st, gal, nude, cfg, text=text, ocr=ocr_text)
-        one.update({"path": p, "style": st, "gallery": gal, "nude": nude, "person": pe})
+        one = judge_one(st, nude, cfg, text=text, ocr=ocr_text)
+        one.update({"path": p, "style": st, "nude": nude, "person": pe})
         res["images"].append(one)
         actions.append(one)
-        if one.get("gallery_note") and one["gallery_note"] not in res["gallery_notes"]:
-            res["gallery_notes"].append(one["gallery_note"])
         # 已经判出「进隔离区」就没必要再看后面：一张 block 就够定罪，
         # 九图连发时这一步能省掉一大半推理。drop 不能提前 ——
         # 「只有全部该丢才丢」，少看一张就可能把能发的丢掉。
@@ -1168,14 +870,13 @@ def triage(paths, cfg: dict | None = None, ocr_text: str = "", text: str = "") -
             if not base:
                 continue
             st = base.get("style") or {"ok": False, "label": ""}
-            gal = base.get("gallery") or {"ok": False}
             st_label = str(st.get("label") or "")
             st_conf = float(st.get("conf") or 0)
             real_photo = st_label == "real" and bool(st.get("ok")) and st_conf >= STYLE_CONFIDENT
             pe = sc_person.detect(p, cfg) if o["person"] else {"ok": False, "has": None}
             nude = _nude_for(p, cfg, st_label, real_photo)
-            one = judge_one(st, gal, nude, cfg, text=text, ocr=ocr_text)
-            one.update({"path": p, "style": st, "gallery": gal, "nude": nude,
+            one = judge_one(st, nude, cfg, text=text, ocr=ocr_text)
+            one.update({"path": p, "style": st, "nude": nude,
                         "person": pe, "reused_from": rep})
             res["images"].append(one)
             actions.append(one)
@@ -1220,15 +921,6 @@ def triage(paths, cfg: dict | None = None, ocr_text: str = "", text: str = "") -
         res["hits"] = sorted({h for a in actions for h in (a.get("hits") or [])})
         res["ms"] = int((time.time() - t0) * 1000)
         return _finish(res, cfg)
-    # 采信取最具体的一条
-    for act in ("pass_single", "pass_cloud", "pass_content", "pass_knowledge", "pass_funny", "figure"):
-        for a in actions:
-            if a["action"] == act:
-                res["action"] = act
-                res["category"] = a.get("category") or ""
-                res["why"] = a.get("why") or ""
-                res["ms"] = int((time.time() - t0) * 1000)
-                return _finish(res, cfg)
     res["ms"] = int((time.time() - t0) * 1000)
     return _finish(res, cfg)
 
@@ -1239,10 +931,10 @@ _IDLE = {"timer": None}
 def _finish(res: dict, cfg) -> dict:
     """一批跑完之后的收尾。
 
-    默认不是「立刻卸掉」——队列是连续的，每条消息一批，立刻卸就等于每条都重载
-    SigLIP（约 20 秒），比省下的内存贵得多。默认改成「空闲 N 秒后退出」：
-    连着来十条只起一次进程，安静下来了再整块还内存（子进程一杀，3G 真的会消失，
-    不像在主进程里 release 完还剩 2G）。真想每条都放就把 idle 设成 0。
+    默认不是「立刻卸掉」——队列是连续的，每条消息一批，立刻卸就等于每条都重新
+    载入模型，比省下的内存贵得多。默认改成「空闲 N 秒后退出」：
+    连着来十条只起一次进程，安静下来了再整块还内存（子进程一杀，内存真的会消失，
+    不像在主进程里 release 完还剩一半）。真想每条都放就把 idle 设成 0。
     """
     o = opts(cfg)
     if o["release_after"]:
@@ -1267,8 +959,8 @@ def status(cfg: dict | None = None) -> dict:
 def _worker_main() -> None:
     """子进程主循环：一行一个 JSON 请求，一行一个 JSON 结果。
 
-    这里才 import torch / transformers / timm。主进程永远不碰这三个库，
-    所以「空闲时占 3G」这件事从根上没了。
+    这里才 import torch / timm。主进程永远不碰这两个库，
+    所以「空闲时占内存」这件事从根上没了。
     """
     # 启动留痕：子进程如果「静默退出」，这一行是唯一能分辨「根本没进来」和
     # 「进来了但 stdin 立刻 EOF」的证据（2026-12-14 排查「视觉进程无响应」用）。
@@ -1292,8 +984,6 @@ def _worker_main() -> None:
         path = str(req.get("path") or "")
         if cmd == "style":
             res = _style_here(path, cfg)
-        elif cmd == "gallery":
-            res = _gallery_here(path, cfg)
         elif cmd == "ping":
             res = {"ok": True}
         elif cmd == "release":
@@ -1328,6 +1018,5 @@ if __name__ == "__main__":  # 手工跑：python sc_vision.py 图1 图2
         print(f"{p}\n  {r['action']} {r['category']} {r['why']}  {r['ms']}ms")
         for im in r["images"]:
             print("   style", im["style"].get("label"), im["style"].get("conf"),
-                  "| gal", im["gallery"].get("label"), im["gallery"].get("conf"),
                   "| nude", (im.get("nude") or {}).get("organ", {}).get("level"),
                   (im.get("nude") or {}).get("organ", {}).get("score"))

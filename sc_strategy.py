@@ -124,9 +124,9 @@ MAIN = [
         "id": "taihu",
         "kind": "main",
         "name": "我，神威太湖之光使用者参上！",
-        "slogan": "本地 OCR、SigLIP、器官检测全开，懒加载用完就卸，峰谷调度拉满，谷时才让云端出血。",
+        "slogan": "本地 OCR、风格、器官检测全开，懒加载用完就卸，峰谷调度拉满，谷时才让云端出血。",
         "detail": (
-            "本地模型全量接管：OCR / 风格 / 图库 / 人形 / 器官检测全开，本地定稿、"
+            "本地模型全量接管：OCR / 风格 / 人形 / 器官检测全开，本地定稿、"
             "能本地判就不上云；峰时门槛抬到 9 分、谷时 7.5 分，AI 吐槽与查真假关掉省输出；"
             "本地模型懒加载，空闲 2 分钟就下班。"
         ),
@@ -148,8 +148,6 @@ MAIN = [
             "vision_triage.publish_checked_only": True,
             "vision_triage.style_enabled": True,
             "vision_triage.person_enabled": True,
-            "vision_triage.gallery_enabled": True,
-            "vision_triage.gallery_on_real": True,
             "vision_triage.organ_enabled": True,
             "vision_triage.fold_same_series": True,
             "vision_triage.fold_min": 10,
@@ -265,8 +263,8 @@ SUBS = [
         "name": "本地深度鉴图",
         "slogan": "图图必查，显存嗷嗷叫，电脑变成赛博火炉。",
         "detail": (
-            "每张图都不采样、逐张过本地鉴图：风格、人形、23 类图库、双轨器官检测全开，"
-            "真人图也过分类模型，每条最多看 6 张。"
+            "每张图都不采样、逐张过本地鉴图：风格、人形、双轨器官检测全开，"
+            "一张都不放过，每条最多看 6 张。"
         ),
         "suits": (
             "显卡闲置到发慌、显存多到不知道干嘛的硬件富哥；"
@@ -279,8 +277,6 @@ SUBS = [
             "vision_triage.publish_checked_only": True,
             "vision_triage.style_enabled": True,
             "vision_triage.person_enabled": True,
-            "vision_triage.gallery_enabled": True,
-            "vision_triage.gallery_on_real": True,
             "vision_triage.organ_enabled": True,
             "vision_triage.max_images": 6,
         },
@@ -297,7 +293,7 @@ SUBS = [
         "slogan": "电脑是拿来用的，不是拿来烤红薯的；能少跑一个模型，风扇就少嚎一声。",
         "detail": (
             "本地鉴图改成抽样看 3 张、同套图折叠只精读一张、人形/器官检测线程各降到 1、"
-            "空闲 30 秒退进程；真人图不跑图库模型，本地模型懒加载。"
+            "空闲 30 秒退进程；本地模型懒加载。"
         ),
         "suits": (
             "核显 / 轻薄本 / 老伙计，风扇一转整个宿舍都知道你在干嘛的苦主；"
@@ -312,7 +308,6 @@ SUBS = [
             "vision_triage.person_threads": 1,
             "vision_triage.organ_threads": 1,
             "vision_triage.idle_release_s": 30.0,
-            "vision_triage.gallery_on_real": False,
             "local_model.lazy": True,
         },
         "cats": {},

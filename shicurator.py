@@ -4141,8 +4141,8 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
 #   实测 24 张动图里，风格模型把 10 张二次元/卡通/像素画判成 real（置信度 0.84–1.0，3 帧全 real），
 #   单靠单帧/多帧投票救不回来。
 #   · 先取中段 3 帧各判一次：至少 need 帧（3 帧→2）判 real、且没有一帧有把握地判成 non-real，才进下一步；
-#   · 再拿「6 帧联系表」整张给风格模型再看一次（图库 23 栏分类模型是动漫收藏夹栏目，对真人照片
-#     也会给出 0.7–0.94 的高分，不能拿来否决，实测会误伤真猫/真动物动图）；
+#   · 再拿「6 帧联系表」整张给风格模型再看一次（原图库 23 栏模型对真人照片也会误判，
+#     已弃用；现在只用风格模型本身的判定）；
 #     联系表这一眼能把被逐帧误判的动画/像素画翻回 anime/rendered（实测 10 张误判救回 6 张，
 #     7 张本来判对的三次元一张没被误伤）。联系表也判 real 才按三次元转审核群。
 _GIF_STYLE_FRAMES = 3
@@ -5060,14 +5060,14 @@ def _route_why(route: dict, local: dict, score: float) -> str:
     except (TypeError, ValueError):
         lscore = 0.0
     rough = str(local.get("engine") or "").startswith("heuristic")
-    # 「规则初筛」四个字太含糊：用户看不出是「本地 VLM 没开」还是「本地图片分类也没跑」。
-    # 面板上默认只知道「本地模型离线」，而图片分类模型明明可能在判图。这里把主体点出来。
+    # 「规则初筛」四个字太含糊：用户看不出是「本地 VLM 没开」还是「本地鉴图也没跑」。
+    # 面板上默认只知道「本地模型离线」，而鉴图模型明明可能在判图。这里把主体点出来。
     lead = (f"规则初筛（本地 VLM 未连） {lscore:.1f} 分" if rough
             else f"本地裁判（VLM） {lscore:.1f} 分")
-    if "本地图片分类" in why:
-        # 分数是规则给的，但分类是图片分类给的——不说这一句，卡片上会像
+    if "本地鉴图" in why:
+        # 分数是规则给的，但分类是本地鉴图给的——不说这一句，卡片上会像
         # 「规则瞎猜了一个分类」，用户就不敢信那 7 分。
-        lead = lead.replace(" 分", " 分（分类来自本地图片分类）", 1)
+        lead = lead.replace(" 分", " 分（分类来自本地鉴图）", 1)
     if route.get("route") == "api":
         lead += f" → 云端定稿 {score:g} 分"
     return f"{lead}｜{why}" if why else lead
@@ -5163,7 +5163,7 @@ def _evidence(agg: dict | None, ss: dict | None, tflag: dict | None,
     if route_why:
         d["route_why"] = str(route_why)[:160]
     if vt_no_review:
-        # 图片分类模型判「趣图/短篇单图/思维视野」本该交云端复核，没配 key 就退回本地分。
+        # 鉴图模型判「趣图/短篇单图/思维视野」本该交云端复核，没配 key 就退回本地分。
         # 这行只是提醒，不动分数：面板得能区分「本地判它不好笑」和「根本没人复核」。
         d["vt_no_review"] = str(vt_no_review)[:200]
     if agg and (agg.get("parts", 0) > 1 or agg.get("split")):
@@ -5487,7 +5487,7 @@ def _funny_delight_cap(local: dict, cfg: dict, group_name: str = "") -> bool:
 
     为什么要有这一刀：heuristic 的「增（信息量）」对满屏文字的图天然高——
     商品页 增 6.8、乐 1.7，_blend 仍给 5.9，再叠「图文成套 +0.8」就过了搞笑线。
-    图片分类模型那条路只贡献了零星几条，这才是误发的大头。
+    鉴图模型那条路只贡献了零星几条，这才是误发的大头。
 
     只在规则初筛（heuristic）给了乐分时生效：模型分支没有 delight 这个分项，
     不能拿 0 当「不好笑」。放在关键词直通之前，用户点名要的仍然可以覆盖这一刀。
@@ -5516,7 +5516,7 @@ def _funny_delight_cap(local: dict, cfg: dict, group_name: str = "") -> bool:
     return True
 
 
-# 图片分类模型在这些栏上判不准：要么实测 top-1 是商品页/票务/币价/直播界面
+# 鉴图模型在这些栏上判不准：要么实测 top-1 是商品页/票务/币价/直播界面
 # （趣图/短篇_单图/思维视野），要么栏目本身跟「值不值得发」无关（壁纸/女仆/
 # 修女/无色之色/神椿/撩人心弦）。一律不抬分、采纳分类后交云端看一眼。
 # 参数也从面板删了，不再给用户「调低了就直通」的口子。
@@ -5524,18 +5524,18 @@ VT_CLOUD_ACTIONS = ("pass_funny", "pass_single", "pass_knowledge", "pass_cloud")
 
 
 def _vt_known_local(vt: dict) -> bool:
-    """图片分类模型是不是真的认出了这一栏（内容派 / 其余二次元）。"""
+    """鉴图模型是不是真的认出了这一栏（内容派 / 其余二次元）。"""
     return (vt or {}).get("action") in ("pass_content", "figure")
 
 
 def _vt_can_finalize(vt: dict, local: dict) -> bool:
-    """「图片分类认得 + 分数不是猜的」才允许本地定稿。
+    """「本地鉴图认得 + 分数不是猜的」才允许本地定稿。
 
-    分类模型（SigLIP）只回答「像哪一栏」，不回答「好不好笑、值不值得发」；
-    抬分下限早就不保送了，它最多把分抬到 floor_min（出厂 5.0）。
+    【已弃用路径】原图库 23 类分类模型（SigLIP）只回答「像哪一栏」，不回答「好不好笑、
+    值不值得发」；分发版已整层移除，此函数恒返回 False（vt 里不再有 category）。
     本地 VLM 没连时分数是拿配文猜的（score_kind=heuristic），拿它定稿的后果
     不是「判得严」，是「一包多图共用一个瞎猜分」：2026-12-13 16:44 的 #544，
-    四张互不相干的图 + 一句配文并成一包，图片分类判「二次元图」→ 本地定稿 5.9 分
+    四张互不相干的图 + 一句配文并成一包，本地鉴图判「二次元图」→ 本地定稿 5.9 分
     整包判死；同一梭子里单图的几条都走了云端，其中一条拿到 7 分。
     """
     if not _vt_known_local(vt):
@@ -5548,7 +5548,7 @@ def _vt_can_finalize(vt: dict, local: dict) -> bool:
 def _all_to_cloud_mode(cfg: dict, local: dict, vt: dict | None = None) -> bool:
     """本地 VLM 没连时，是否把这一条的判定押到云端。纯逻辑，方便单测。
 
-    以前这里给「图片分类模型认得的两类」开后门：分类（SigLIP）跟 VLM 在不在线无关，
+    以前这里给「鉴图模型认得的两类」开后门：原图库分类（SigLIP，分发版已弃用）跟 VLM 在不在线无关，
     押过去是白花一次调用。但**分类可信 ≠ 分数可信**——后门留着，多图包就会拿
     一套规则瞎猜的分统一定稿（#544 就是这么死的）。
     猫眼（分类）可以借，秤（分数）不能借：本地没秤，就把秤交给云端。
@@ -5566,7 +5566,7 @@ def _all_to_cloud_mode(cfg: dict, local: dict, vt: dict | None = None) -> bool:
 
 
 def _vt_cloud_promote(route: dict, vt_cloud: bool, kw_hit: bool, cfg: dict) -> dict:
-    """图片分类模型判「本地判不准的那几栏」→ 交云端看一眼。纯逻辑，方便单测。
+    """鉴图模型判「本地判不准的那几栏」→ 交云端看一眼。纯逻辑，方便单测。
 
     包含：趣图/短篇_单图/思维视野（实测 top-1 是商品页/票务/直播），
     以及 2026-12-13 补进来的壁纸/女仆/修女/无色之色/神椿/撩人心弦
@@ -5586,7 +5586,7 @@ def _vt_cloud_promote(route: dict, vt_cloud: bool, kw_hit: bool, cfg: dict) -> d
     if not sc_vlmapi.primary(cfg):
         return dict(route, _vt_no_key=True)
     return dict(route, route="api",
-                reason="图片分类模型判的这栏本地判不准（趣图/短篇单图/思维视野/壁纸女仆等），交云端看一眼")
+                reason="鉴图模型判的这栏本地判不准（趣图/短篇单图/思维视野/壁纸女仆等），交云端看一眼")
 
 
 def _only_offpeak_gate(route: dict, cfg: dict, now=None) -> tuple:
@@ -5617,7 +5617,7 @@ def _local_decide_route(route: dict, local: dict, cfg: dict, *, vt_cloud: bool =
     unsure_conf 时才改送云端复核。auto = 老逻辑（峰谷门槛说了算），这里不动。
 
     三个例外不该被这个开关翻掉：
-      · vt_cloud：图片分类模型判「趣图/短篇单图/思维视野」，这三类必须上云（9.-2c 定了）；
+      · vt_cloud：鉴图模型判「趣图/短篇单图/思维视野」，这三类必须上云（9.-2c 定了）；
       · kw_hit：关键词命中，用户明确要它，不花 token；
       · 影视截图按开关不送云端。
     """
@@ -5672,9 +5672,10 @@ def _floor_cap(cfg: dict) -> float:
 
 def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
                     group_name: str = "") -> bool:
-    """图片分类模型结论落地：能定的抬分，判不准的交云端。就地改 local，返回「要不要上云」。
+    """鉴图模型结论落地：能定的抬分，判不准的交云端。就地改 local，返回「要不要上云」。
 
-    图片分类模型那 23 类是二次元栏目名，「命中」只说明这张图像某一栏，不说明它值得发。
+    【已弃用路径】原图库 23 类分类模型（SigLIP）的结论落地：分发版已整层移除，
+    此函数保留只为兼容旧配置/旧数据（vt.get("category") 恒空，不会命中任何分支）。
     所以只有两类真给下限（内容派/百合、其余二次元栏目）：
     这两栏的判定实测可靠，抬到位就能按本地分走。
 
@@ -5708,16 +5709,15 @@ def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
             local["score_kind"] = "floor"
             lifted = f"本地 {old:.1f} → 抬到下限 {floor:g}"
             if group_name:
-                log(f"[vt] {group_name} 图片分类模型判「{vt.get('category') or '二次元图'}」"
+                log(f"[vt] {group_name} 鉴图模型判「{vt.get('category') or '二次元图'}」"
                     f"，{lifted}")
         if vt.get("category"):
-            # 2026-12-16：图库 23 栏只是「像哪一栏」，不是最终分类。本地模型已经判成
-            # 纯美图（二次元美图/三次元美图）时保留它——否则攒批分类永远进不去，
-            # 精心画的插画全被图库按老栏目名硬改回 二次元图、单张就发出去了。
+            # 2026-12-16：原图库 23 栏只是「像哪一栏」，不是最终分类（分发版已弃用）。本地模型已经判成
+            # 纯美图（二次元美图/三次元美图）时保留它——否则攒批分类永远进不去。
             _lc = str(local.get("category") or "")
             if not (_lc in ("二次元美图", "三次元美图") and vt["category"] in ("二次元图", "三次元图")):
                 local["category"] = vt["category"]
-        local["comment"] = ("图片分类模型判「" + (vt.get("category") or "二次元图") + "」"
+        local["comment"] = ("鉴图模型判「" + (vt.get("category") or "二次元图") + "」"
                             + ("（" + lifted + "）" if lifted else "")
                             + "｜" + (local.get("comment") or "")).strip("｜")
         if action == "pass_cloud":
@@ -5727,7 +5727,7 @@ def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
             local["comment"] = (local["comment"]
                                 + "｜这一类本地判不准，交云端复判").strip("｜")
             if group_name:
-                log(f"[vt] {group_name} 图片分类模型判「{vt.get('category') or '二次元图'}」"
+                log(f"[vt] {group_name} 鉴图模型判「{vt.get('category') or '二次元图'}」"
                     f"（{vt.get('why') or ''}）→ 本地判不准，交云端")
             return True
         return False
@@ -5739,10 +5739,10 @@ def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
         why = {"pass_funny": "趣图", "pass_single": "短篇_单图",
                "pass_knowledge": "思维视野",
                "pass_cloud": "撩人心弦/壁纸/女仆/修女/无色之色/神椿"}[action]
-        local["comment"] = (f"图片分类模型判「{why}」但这类判不准，交云端｜"
+        local["comment"] = (f"鉴图模型判「{why}」但这类判不准，交云端｜"
                             + (local.get("comment") or "")).strip("｜")
         if group_name:
-            log(f"[vt] {group_name} 图片分类模型判「{why}」（{vt.get('why') or ''}）"
+            log(f"[vt] {group_name} 鉴图模型判「{why}」（{vt.get('why') or ''}）"
                 f" → 这类不做本地定论，改送云端")
         return True
     return False
@@ -6421,8 +6421,8 @@ def process_source_event(evt: dict) -> None:
                 f" → {ss['why']}")
 
     # 7.34b 电商商品页截图：群里聊装机、砍价、抢券时甩出来的商品页，转发出去没有任何价值。
-    #   必须放在鉴图之前，原因是图片分类模型 23 类对它只会硬塞一个「趣图」（softmax 没有「都不是」），
-    #   一旦过线就会被抬到 7 分、直接过 6.0 的搞笑门槛——2026-12-05 连发 4 条商品页就是这么来的。
+    #   必须放在鉴图之前，原因是画面模型对这类图只会硬塞一个「有内容」（softmax 没有「都不是」），
+    #   一旦过线就可能被抬分、直接过搞笑门槛——2026-12-05 连发 4 条商品页就是这么来的。
     #   判据全在 OCR 文字里（控件词成片出现 + 带价格），0 token。
     sp = sc_shop.screen_many(recon, images, _cfg) if images else {"hit": False}
     if sp.get("hit"):
@@ -6444,9 +6444,8 @@ def process_source_event(evt: dict) -> None:
         if not images:
             return
 
-    # 7.35 本地鉴图漏斗（0 token）：风格 → 图片分类模型 → 器官检测
-    #   放在本地视觉兜底（7.4）之前：这三步都是毫秒~秒级、不花 token，而且
-    #   「不符合审美 / 语录刷屏」这类图根本不该让 VLM 再描述一遍。
+    # 7.35 本地鉴图漏斗（0 token）：风格 → 人形检测 → 器官检测
+    #   放在本地视觉兜底（7.4）之前：这几步都是毫秒~秒级、不花 token。
     #   任何一步缺模型都只是跳过，不影响后面的流程。
     vt = {"action": "none", "category": "", "drop": False, "block": False,
           "hits": [], "why": "", "ok": False}
@@ -6455,13 +6454,13 @@ def process_source_event(evt: dict) -> None:
             vt = sc_vision.triage(images, _cfg, ocr_text, text=text)
         except Exception as exc:  # noqa: BLE001
             vt["error"] = f"{type(exc).__name__}: {str(exc)[:80]}"
-            log(f"[vt] {group_name} 本地图片分类出错，已跳过：{vt['error']}")
+            log(f"[vt] {group_name} 本地鉴图出错，已跳过：{vt['error']}")
         if vt.get("action") not in ("none", "", None):
-            log(f"[vt] {group_name} 本地图片分类 {vt['action']}"
+            log(f"[vt] {group_name} 本地鉴图 {vt['action']}"
                 f"{('·' + vt['category']) if vt.get('category') else ''}"
                 f"（{vt.get('why') or '无理由'}，{vt.get('ms') or 0}ms，0 token）")
         elif (vt.get("plan") or {}).get("why"):
-            log(f"[vt] {group_name} 本地图片分类无结论（{(vt.get('plan') or {}).get('why')}，"
+            log(f"[vt] {group_name} 本地鉴图无结论（{(vt.get('plan') or {}).get('why')}，"
                 f"{vt.get('ms') or 0}ms，0 token）")
         # 器官检测判「疑似」的图：本地不定罪，但这条必须交云端连图带文字看一眼。
         # 以前这一档直接进隔离区，实测三条里两条是误报（黑枣、红色果实），
@@ -6471,11 +6470,6 @@ def process_source_event(evt: dict) -> None:
         if vt.get("nude_hints"):
             log(f"[vt] {group_name} 器官检测疑似（{vt['nude_hints'][0]}）"
                 f"→ 本地不定罪，交云端连图带文字判")
-        # 图片分类模型跑了但没给出可采信结论时，把原因说出来：要么置信度不够、
-        # 要么真人图命中了二次元栏目、要么图片分类模型根本没跑。三种情况的修法完全不同，
-        # 只写「无结论」等于让用户自己猜。
-        for note in (vt.get("gallery_notes") or [])[:2]:
-            log(f"[vt] {group_name} {note}")
         # hints 是 i3 时代「翻转不复现」的留痕，现在没有来源了。
         # 这里保留判断只是兼容旧数据（面板还在读这个键），正常情况下恒为空。
         if vt.get("hints"):
@@ -6549,23 +6543,23 @@ def process_source_event(evt: dict) -> None:
         vl = sc_local.describe_image(images[0], _cfg)
         _va = sc_vlmapi.opts(_cfg)
         if not vl.get("ok") and _va["enabled"] and _va["auto_fallback"]:
-            # 本地 VLM 没连上：池里还有免费的视觉模型就补一次描述。
-            # 为什么放在这里而不是更早：它花钱、又慢（3 秒级），只有「OCR 一个字
+            # 本地 VLM 没连上：池里还有可用的视觉 API 就补一次描述。
+            # 为什么放在这里而不是更早：它可能计费、又慢（3 秒级），只有「OCR 一个字
             # 都没读出来」这种本地真没辙的情况才值得动用。
             av = sc_vlmapi.describe_image(images[0], _cfg)
             if av.get("ok"):
                 vl = {"ok": True, "text": av.get("text") or "", "keywords": [],
                       "ms": av.get("ms") or 0, "model": av.get("model") or "",
                       "via": av.get("api") or ""}
-                log(f"[vision] {group_name} 本地 VLM 不可用 → 免费 API「{av.get('api')}」"
+                log(f"[vision] {group_name} 本地 VLM 不可用 → API 池「{av.get('api')}」"
                     f"补了一次描述（{av.get('model')}，{av.get('ms')}ms）")
             elif av.get("error"):
-                log(f"[vision] {group_name} 免费 API 也没看成：{av['error'][:120]}")
+                log(f"[vision] {group_name} API 池也没看成：{av['error'][:120]}")
         if vl.get("ok"):
             ocr_text = (ocr_text + "\n[本地视觉] " + vl["text"]).strip()
             merged = list(dict.fromkeys(keywords + list(vl.get("keywords") or [])))
             keywords = merged[:sc_ocr.kw_opts(_cfg)["top"]]
-            tag = "免费API" if vl.get("via") else "本地"
+            tag = "API池" if vl.get("via") else "本地"
             log(f"[vision] {group_name} 视觉兜底命中（{tag}·{vl.get('model')}，"
                 f"{vl.get('ms')}ms{'，花了 token' if vl.get('via') else '，0 token'}）")
 
@@ -6658,7 +6652,7 @@ def process_source_event(evt: dict) -> None:
         if not images:
             guesses = [g for g in guesses if g not in image_only_cats()]
         hint = guesses[0] if guesses else ""
-    # 本地图片分类已经给出了确定分类（趣图/内容派/二次元图…），它比关键词猜的更可靠：
+    # 本地鉴图已经给出了确定分类（趣图/内容派/二次元图…），它比关键词猜的更可靠：
     # 关键词只看到字，鉴图看到的是画面本身。
     if vt.get("category"):
         hint = vt["category"]
@@ -6670,7 +6664,7 @@ def process_source_event(evt: dict) -> None:
     if not keywords:
         keywords = list(local.get("keywords") or [])[:sc_ocr.kw_opts(_cfg)["top"]]
 
-    # 8.05 图片分类模型结论落地：内容派/其余二次元图给抬分下限；
+    # 8.05 鉴图模型结论落地：内容派/其余二次元图给抬分下限；
     #   趣图 / 短篇_单图 / 思维视野 这三类不抬分，只采纳分类，然后标 vt.cloud
     #   交给云端判（这三栏的 top-1 实测是商品页/票务/直播界面，本地说了不算）。
     vt_cloud = _apply_vt_floor(local, vt, ocr_text, _cfg, group_name)
@@ -6723,7 +6717,7 @@ def process_source_event(evt: dict) -> None:
 
     # 8.3 搞笑只收「好笑的」：乐分不够就压到线以下。
     #   heuristic 的「增（信息量）」对满屏文字的图天然高：商品页 增 6.8、乐 1.7，
-    #   _blend 仍给 5.9，再叠「图文成套 +0.8」就过 6.0——图片分类模型那条路只贡献了 3 条，
+    #   _blend 仍给 5.9，再叠「图文成套 +0.8」就过 6.0——鉴图模型那条路只贡献了 3 条，
     #   这才是 17 条误发里的大头。2026-12-02~05 已发「搞笑」20 条里，乐 < 2 的 6 条
     #   （#403/#404/#405/#419/#420/#424）全部是商品页/购物车，0 条真梗图。
     #   只在 heuristic 给了乐分时生效：模型分支没有这个分项，不能拿 0 当「不好笑」。
@@ -6748,7 +6742,7 @@ def process_source_event(evt: dict) -> None:
     # 「本地没判出来 + 只在谷时上云」：这时分是规则猜的，不能拿它判死——
     # 用户要的是「没本地模型就把判定全攒到谷时交云端」，不是「规则分低就直接扔」。
     # 跳过 decide() 的三档划分，只按当前时段决定「送」还是「等」。
-    # 图片分类模型认出内容派/其余二次元的那几条除外：见 _all_to_cloud_mode。
+    # 鉴图模型认出内容派/其余二次元的那几条除外：见 _all_to_cloud_mode。
     _all_to_cloud = _all_to_cloud_mode(_cfg, local, vt)
     _prov = sc_vlmapi.provider_key(_cfg)
     if _all_to_cloud:
@@ -6815,17 +6809,17 @@ def process_source_event(evt: dict) -> None:
             log(f"[route] {group_name} 连发 {_n_img} 张图 + 本地 VLM 没连（分是规则猜的）"
                 f" → 整包交云端按最值得发的一张判")
 
-    # 9.-2b 图片分类模型确实认得出的那两类（内容派/其余二次元），且本地分**不是猜的**
+    # 9.-2b 鉴图模型确实认得出的那两类（内容派/其余二次元），且本地分**不是猜的**
     #   → 不必再花云端。本地 VLM 在线（score_kind=model）时，分类和分数都是当地判的，
     #   云端再看一遍只是重复；本地 VLM 没连时分数是启发式拿配文猜的，
     #   这种分不能定稿——上面 9.-2 刚把它升级成 api，这里就是不许再翻回来。
     if _vt_can_finalize(vt, local) and route["route"] == "api":
         route = {"route": "local",
-                 "reason": f"图片分类模型已认定「{vt.get('category') or '二次元图'}」"
+                 "reason": f"鉴图模型已认定「{vt.get('category') or '二次元图'}」"
                            f"（{vt.get('why') or vt.get('action')}），本地分可信，不花云端"}
         force_vision = False
 
-    # 9.-2c 图片分类模型判「趣图 / 短篇_单图 / 思维视野」→ 这三类本地说了不算，交云端。
+    # 9.-2c 鉴图模型判「趣图 / 短篇_单图 / 思维视野」→ 这三类本地说了不算，交云端。
     #   它们不做本地定论（8.05 里已经不给下限），所以不管峰谷怎么算，
     #   只要配了 key 就送一次；没配 key 就退回本地分，至少还能发出去。
     #   关键词命中的不在此列：上面刚把它的路由钉成 local（用户点名要的），
@@ -6840,7 +6834,7 @@ def process_source_event(evt: dict) -> None:
             log(f"[route] {group_name} 器官检测疑似（{vt['nude_hints'][0]}），"
                 f"本该交云端连图带文字判；没配 key → 本地不定罪、也没人复核")
         else:
-            log(f"[route] {group_name} 图片分类模型判「{vt.get('category') or '趣图'}」，这一类本地判不准，"
+            log(f"[route] {group_name} 鉴图模型判「{vt.get('category') or '趣图'}」，这一类本地判不准，"
                 f"本该交云端复核；没配 key → 这个分是本地单方面结论，没人推翻它")
     if vt.get("nude_hints") and kw_hit:
         # 关键词是用户点名要的，9.-5 也让过它；这里只把「没送云端」这件事留痕，
@@ -6887,7 +6881,7 @@ def process_source_event(evt: dict) -> None:
 
     # 9.-6 只在谷时花云端：走到这里还挂着 api 的，峰时就改成「先存着」。
     #   不看分数、不看分类——该不该上云前面已经定了，这里只决定「什么时候」。
-    #   覆盖 9.-2c（图片分类模型三类）、9.-5（本地拿不准）、以及本地离线那几条。
+    #   覆盖 9.-2c（鉴图模型三类）、9.-5（本地拿不准）、以及本地离线那几条。
     route, _held = _only_offpeak_gate(route, _cfg)
     if _held:
         force_vision = False
@@ -7269,7 +7263,7 @@ def process_source_event(evt: dict) -> None:
                          f"本该交云端连图带文字复核；没配 DeepSeek key，"
                          f"所以这个 {score} 分和「疑似」都没人复核过"
                          if vt.get("nude_hints") else
-                         f"图片分类模型判「{vt.get('category') or '趣图'}」，"
+                         f"鉴图模型判「{vt.get('category') or '趣图'}」，"
                          f"这一类本地判不准、本该交云端复核；没配 DeepSeek key，"
                          f"所以这个 {score} 分是本地单方面结论，没有任何一方推翻过它")
                         if _vt_no_key else ""))
@@ -7319,7 +7313,7 @@ def process_source_event(evt: dict) -> None:
         sc_bus.bump("tokens_saved", saved)
 
     # 这行就是以前黑窗口里那句「6分 三次元图 coser颜值高，配文小故事有趣」的替代品：
-    # 云端理由只在真调云端时才有，图内关键词则永远免费。
+    # 云端理由只在真调云端时才有，图内关键词则在本地筛，不花 token。
     detail = _kw_text(keywords) or reason[:24]
     agg_tag = ("｜" + sc_aggregate.agg_brief(agg)) if agg.get("parts", 0) > 1 else ""
     # 本地裁判那一票也要写进来：只写「云端精修·cloud」，出了「为什么上云」的问题
@@ -7620,7 +7614,7 @@ def flush_deferred(limit: int | None = None) -> int:
     """谷时（或挂太久）批量补处理挂起项。
 
     只补云端那一步：OCR 文本、本地分、关键词、图片路径都是峰时就算好存进去的，
-    这里不重跑本地流程（图库分类一次 3–20 秒，谷时要是重跑一遍才是真的资源猛增）。
+    这里不重跑本地流程（本地鉴图一次要几秒，谷时要是重跑一遍才是真的资源猛增）。
     """
     ov = _cfg.get("offpeak") or {}
     if not ov.get("enabled", True):
@@ -12402,7 +12396,7 @@ def _emergency_stop(reason: str = "控制台紧急停止指令") -> None:
     _write_pause_flag(reason)
     log(f"[stop] 急停（{reason}）：业务已暂停（不采集/不判分/不投放），"
         f"QQ 协议连接保持在线；/恢复 继续，/重启 重启搬屎")
-    # 本地占资源的进程/模型立即释放：视觉子进程（风格+图库+器官+人形）、OCR 引擎、
+    # 本地占资源的进程/模型立即释放：视觉子进程（风格+器官+人形）、OCR 引擎、
     # 由本进程拉起的本地 VLM 服务（LM Studio / Ollama）。释放后下次用到会自动重新加载，
     # /恢复 或 /重启 都不受影响。放后台线程做：杀进程/停服务可能要等几秒，
     # 别把 WS 线程（还要收 /恢复 /重启）卡住。
@@ -13559,7 +13553,7 @@ def main() -> None:
     # 那条路有看门狗，attach 到 Ollama / LM Studio 时没有——这条补的就是那个空档。
     try:
         sc_guard.start(lambda: _cfg, targets=[
-            ("视觉鉴图（SigLIP 子进程）", 10, sc_vision.release_all),
+            ("视觉鉴图（风格子进程）", 10, sc_vision.release_all),
             ("器官/人体检测", 20,
              lambda: (sc_organ.release(), sc_person.release())),
             ("本地 VLM（从搬屎卸载）", 30,

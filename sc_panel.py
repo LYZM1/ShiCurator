@@ -268,35 +268,35 @@ def _runtime_mode(cfg: dict, lm: dict, vt: dict) -> dict:
 
     三种组合经常被混为一谈：
       · 本地视觉语言模型（Ollama/LM Studio 的 VLM）——初分、看图、写理由
-      · 本地图片分类（SigLIP 图片分类模型 + 风格 + NSFW）——判图，0 token
+      · 本地鉴图（风格 + 人形 + 器官检测）——判图，0 token
       · 云端（DeepSeek）——定稿、写吐槽，按 token 收费
     只有第三样可用时，每一条内容都要花钱，而且用户往往不知道自己在烧钱。
     """
     api = bool(str(cfg.get("deepseek_api_key") or "").strip())
     lm_ok = bool(lm.get("ok")) and bool((cfg.get("local_model") or {}).get("enabled", True))
-    vt_on = bool(vt.get("enabled")) and bool(vt.get("style") or vt.get("gallery")
+    vt_on = bool(vt.get("enabled")) and bool(vt.get("style")
                                                or (vt.get("organ") or {}).get("enabled"))
     if not api:
         return {"key": "local_only", "cloud": False, "vlm": lm_ok, "vision": vt_on,
                 "why": "没配云端 key，全部本地处理"}
     if not lm_ok and not vt_on:
         return {"key": "cloud_only", "cloud": True, "vlm": False, "vision": False,
-                "why": "本地视觉语言模型没连上，本地图片分类也没配好，每条都要靠云端"}
+                "why": "本地视觉语言模型没连上，本地鉴图也没配好，每条都要靠云端"}
     if not lm_ok:
         return {"key": "cloud_heavy", "cloud": True, "vlm": False, "vision": True,
-                "why": "本地图片分类在跑，但本地 VLM 没连上：文字初分只能靠规则，"
+                "why": "本地鉴图在跑，但本地 VLM 没连上：文字初分只能靠规则，"
                        "够线的仍要送云端"}
     return {"key": "local_first", "cloud": True, "vlm": True, "vision": vt_on,
-            "why": "本地 VLM + 图片分类都在，云端只做定稿"}
+            "why": "本地 VLM + 本地鉴图都在，云端只做定稿"}
 
 
 def _status_payload() -> dict:
     cfg = _cfg()
     ocr = sc_ocr.engine_status()
     lm = sc_local.status_cached(cfg=cfg, auto=True)
-    # 本地图片分类是另一套东西：SigLIP 图片分类模型 + 风格 + NSFW，跑在子进程里。
+    # 本地鉴图是另一套东西：风格 + 人形 + 器官检测，跑在子进程里。
     # 和上面那个「本地视觉语言模型」混在一起显示，用户永远分不清
-    # 「图片分类模型明明在判图，为什么说本地模型离线」。
+    # 「本地鉴图明明在跑，为什么说本地模型离线」。
     vt = sc_vision.available(cfg)
     heartbeat = {}
     try:

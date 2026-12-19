@@ -1297,8 +1297,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
         out = heuristic(text, ocr_text, keywords, category_hint, recent, cfg)
         err = str(st.get("error") or "")[:60]
         # 说清楚是谁没答话：这一票是「本地视觉语言模型（VLM，Ollama/LM Studio 里那个
-        # Qwen-VL 之类）」给的，不是「本地图片分类（SigLIP 图片分类模型 + 风格 + NSFW）」。
-        # 两者一起叫「本地模型」时，用户看到「本地模型离线」但图片分类模型明明在跑，
+        # Qwen-VL 之类）」给的，不是「本地鉴图（风格 + 人形 + 器官检测）」。
+        # 两者一起叫「本地模型」时，用户看到「本地模型离线」但本地鉴图明明在跑，
         # 只会以为程序在瞎说。
         out["engine"] = ("heuristic(本地视觉语言模型已卸载)" if is_detached()
                          else f"heuristic(本地视觉语言模型未连接{(':' + err) if err else ''})")
