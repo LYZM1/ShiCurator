@@ -9984,6 +9984,23 @@ def _quote_strip_cid(rest: str, cid: int) -> str:
     return rest
 
 
+def _review_cmd_text(segs) -> str:
+    """审核群指令文本：先去掉「引用段」和「@ 段」，再取文字。
+
+    QQ / 手机端「引用回复」会自动在消息里塞一个 @机器人 段，seg_text 会把它
+    渲染成「@某人」，整句变成「@某人 发」——指令正则从行首匹配永远对不上，
+    表现就是「引用了、回了指令、机器人一点反应都没有」。@ 段本来就不是指令
+    的一部分，统一剥掉；个别协议端把 @ 直接写进 text 段的也兜底剥掉。
+    """
+    if not isinstance(segs, list):
+        return seg_text(segs)
+    cleaned = [s for s in segs
+               if not (isinstance(s, dict) and s.get("type") in ("reply", "at"))]
+    txt = seg_text(cleaned)
+    txt = re.sub(r"^(?:\s*@[^\s@]+\s*)+", "", txt)
+    return txt.strip()
+
+
 def _review_reply(gid: int, text: str) -> None:
     try:
         OB.call("send_group_msg", {"group_id": int(gid),
@@ -10176,9 +10193,11 @@ def handle_review_cmd(evt: dict) -> None:
     其他聊天一律不碰——审核群里也会有人闲聊。
     """
     segs = evt.get("message") or []
-    text = seg_text(segs)
+    text = _review_cmd_text(segs)
     gid = int(evt.get("group_id") or 0)
     uid = int(evt.get("user_id") or 0)
+    _has_reply = isinstance(segs, list) and any(
+        isinstance(s, dict) and s.get("type") == "reply" for s in segs)
 
     # [1] 引用回复：从被引用的那条推送消息反查条目号，指令里不用再写编号
     qcid = _review_reply_cid(evt)
@@ -10197,6 +10216,10 @@ def handle_review_cmd(evt: dict) -> None:
         if cmd in ("直发", "发"):
             rest = _quote_strip_cid(rest, qcid)
             if rest:
+                # 「发的什么玩意」「发个屁」这种以指令字开头的闲聊别当群序号去报错，
+                # 只有长得像序号（数字 / 群N / 分隔符）才按「只发指定群」解析。
+                if not re.fullmatch(r"[\d\s,，、;；群#＃]+", rest):
+                    return
                 only, err = _parse_target_pick(rest)
                 if err:
                     _review_reply(gid, err)
@@ -10213,7 +10236,7 @@ def handle_review_cmd(evt: dict) -> None:
         return
 
     # [2] /发（不带编号、没引用）→ 目标群名单 + 用法
-    if _REVIEW_DIRECT_LIST_RX.match(text or ""):
+    if not _has_reply and _REVIEW_DIRECT_LIST_RX.match(text or ""):
         if not _review_perm_ok(uid):
             _review_reply(gid, "目标群列表只能由管理员查看"
                                "（在「连接与群号」页填审核管理员，或配 admin_qq）")
@@ -10238,6 +10261,17 @@ def handle_review_cmd(evt: dict) -> None:
                 return
         threading.Thread(target=_review_cmd_do, args=(gid, cmd, cid, only), daemon=True).start()
         return
+
+    # [3.5] 引用了旧消息（重启前推的 / 超 30 天清掉的，查不到映射）又只回了指令
+    # → 别静默装死，告诉对方这条认不出来 + 老写法兜底
+    if _has_reply:
+        qm2 = _REVIEW_QUOTE_RX.match((text or "").strip())
+        if qm2:
+            r2 = (qm2.group(2) or "").strip()
+            if not r2 or re.fullmatch(r"[\d\s,，、;；群#＃]+", r2):
+                _review_reply(gid, "没认出引用的那条（可能是重启前推的旧消息，没记到映射）。"
+                                   "老写法照样能用：/发 条目号 [群序号]、/丢 条目号、/撤 条目号")
+                return
 
     # [4] 只回了 /撤、/丢、/看 却既没引用也没写编号 → 教一下怎么用
     if _REVIEW_BARE_RX.match(text or ""):
