@@ -3867,12 +3867,17 @@ def _review_cmd_lines(cid: int = 0) -> str:
 
     2026-12-19：改成「引用本条消息回复指令」，不用再打 /发 12 这种编号——
     推送出去的每条消息（摘要文字 / 合并卡 / 逐张图）都记了 msg_id → cid 映射，
-    群里引用任意一条回 /发、/发 1,3、/撤、/丢 就行。cid 参数保留只为兼容老调用。
+    群里引用任意一条回 /发、/发 1,3、/撤、/丢 就行。
+    2026-12-20：卡片顶部和底部都保留「编号 #cid」与老写法，引用失败 / 旧消息 /
+    没记到映射时，照样能直接看到条目号手打 /发 1357。
     """
+    tail = (f"老写法：/发 {cid} [群序号] · /撤 {cid} · /丢 {cid}"
+            if cid else "老写法：/发 条目号 [群序号] · /撤 条目号 · /丢 条目号")
     return ("引用本条消息回复（不用打编号）：\n"
             "/发 [到全部目标群；/发 1,3 只发指定群]\n"
             "/撤 [撤回已发（2 分钟内）]\n"
-            "/丢 [后台删掉该条]")
+            "/丢 [后台删掉该条]\n"
+            + tail)
 
 
 def _review_map_add(msg_id, cid: int) -> None:
@@ -3895,9 +3900,64 @@ def _review_map_add(msg_id, cid: int) -> None:
 
 
 def _review_map_note(sent, cid: int) -> None:
-    """把 OB.call 的返回（data dict，带 message_id）记进引用映射表。"""
-    if cid and isinstance(sent, dict):
-        _review_map_add(sent.get("message_id"), cid)
+    """把 OB.call 的返回（data dict，带 message_id）记进引用映射表。
+
+    有的协议端返回的不是 dict（直接给 int / 字符串 / 列表），或者 data 是 null；
+    这里尽量把 message_id 捞出来，捞不到就写日志——以前静默 return，映射没记上
+    也没人知道，只能等用户引用回复时才发现「没认出引用的那条」。
+    """
+    if not cid:
+        return
+    mid = 0
+    if isinstance(sent, dict):
+        mid = sent.get("message_id") or sent.get("msg_id") or sent.get("id") or 0
+    elif isinstance(sent, (int, str)):
+        mid = sent
+    elif isinstance(sent, list) and sent:
+        first = sent[0]
+        if isinstance(first, dict):
+            mid = first.get("message_id") or first.get("msg_id") or first.get("id") or 0
+        elif isinstance(first, (int, str)):
+            mid = first
+    if not mid:
+        log(f"[review] #{cid} 推送已发出，但协议端没返回 message_id"
+            f"（{type(sent).__name__}: {str(sent)[:60]}）→ 引用映射没记上，请用卡片上的编号老写法")
+        return
+    _review_map_add(mid, cid)
+
+
+def _review_cid_from_quote(mid: int) -> int:
+    """映射表查不到时，用 OneBot get_msg 把被引用的那条消息读回来，从正文里认「编号 #123」。
+
+    有些协议端不返回 message_id（或旧进程推的消息/映射被清），只靠映射表就永远认不出。
+    卡片正文里写了编号，只要能读回原文就能兜底；协议端不支持 get_msg 时静默返回 0。
+    """
+    if OB is None or not mid:
+        return 0
+    try:
+        data = OB.call("get_msg", {"message_id": int(mid)}, timeout=5)
+    except Exception:  # noqa: BLE001
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    parts = []
+    for key in ("raw_message", "message"):
+        v = data.get(key)
+        if isinstance(v, str):
+            parts.append(v)
+        elif isinstance(v, list):
+            parts.append(seg_text(v))
+    txt = "\n".join(parts)
+    m = re.search(r"编号\s*[：:#＃]?\s*[#＃]?\s*(\d{1,9})", txt)
+    if not m:
+        return 0
+    cid = int(m.group(1))
+    if cid <= 0:
+        return 0
+    # 能读到就顺手把这条引用补记进映射，下次不用再 get_msg。
+    _review_map_add(mid, cid)
+    log(f"[review] 引用映射缺失，已从被引用消息正文认出 #{cid}（msg_id={mid}）")
+    return cid
 
 
 def _review_reply_cid(evt: dict) -> int:
@@ -3923,6 +3983,10 @@ def _review_reply_cid(evt: dict) -> int:
                     return int(row["cid"])
     except Exception as exc:  # noqa: BLE001
         log(f"[review] 查引用映射失败：{exc}")
+    for mid in mids:
+        cid = _review_cid_from_quote(mid)
+        if cid:
+            return cid
     return 0
 
 
@@ -3940,7 +4004,10 @@ def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
     """
     vd = vd or {}
     head = vd.get("badge") or title or category or "待审"
-    body = (f"【待审】{head} · {float(score or 0):g} 分\n"
+    # 2026-12-20：条目号必须留在卡片上——引用映射丢了（旧进程推的 / 重启前）
+    # 或者协议端不返回 message_id 时，用户还能照着编号手打 /发 1357。
+    cid_txt = f" · 编号 #{int(cid)}" if cid else ""
+    body = (f"【待审】{head} · {float(score or 0):g} 分{cid_txt}\n"
             f"来源：{group_name}（{group}）\n发送者：{nickname}\n")
     if sent_at:
         body += f"发送时间：{sent_at}\n"
@@ -4511,6 +4578,10 @@ def _handle_flood_bundle(evt: dict, agg: dict, group: int, group_name: str, send
         f"来源群：{group_name} ({group})",
         f"发送者：{nickname}",
         f"时间：{datetime.now().strftime('%H:%M:%S')}",
+    ]
+    if cid:
+        lines.append(f"条目编号：#{cid}")
+    lines += [
         f"这一包 {parts} 条，本地估计「能转发」的不同史 {distinct} 个（超过上限）",
         "已跳过云端逐条判分（0 token），整包原样合在下面这张卡里，请人工处理：",
     ]
@@ -10263,8 +10334,8 @@ def handle_review_cmd(evt: dict) -> None:
         if qm2:
             r2 = (qm2.group(2) or "").strip()
             if not r2 or re.fullmatch(r"[\d\s,，、;；群#＃]+", r2):
-                _review_reply(gid, "没认出引用的那条（可能是重启前推的旧消息，没记到映射）。"
-                                   "老写法照样能用：/发 条目号 [群序号]、/丢 条目号、/撤 条目号")
+                _review_reply(gid, "没认出引用的那条（可能是重启前推的旧消息/协议端没给消息号）。"
+                                   "看卡片顶部的「编号 #xxx」或老写法：/发 条目号 [群序号]、/丢 条目号、/撤 条目号")
                 return
 
     # [4] 只回了 /撤、/丢、/看 却既没引用也没写编号 → 教一下怎么用
