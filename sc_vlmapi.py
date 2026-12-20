@@ -73,9 +73,14 @@ def opts(cfg: dict | None = None) -> dict:
         "enabled": bool(v.get("enabled", False)),
         "items": list(v.get("items") or []),
         "timeout_s": max(1.0, float(v.get("timeout_s", 3) or 3)),
-        "auto_fallback": bool(v.get("auto_fallback", True)),
-        "max_tokens": max(32, int(v.get("max_tokens", 220) or 220)),
-        "detail": str(v.get("detail") or "low"),
+        # 下面三项 2026-12-20 起从面板/配置里删除，写死为最优值（旧 config 里残留的键一律忽略）：
+        #   auto_fallback=True：池子开着 + 本地 VLM 不可用就去调用，没有「只探活不调用」模式；
+        #   max_tokens=220：只要两三句画面描述，够说清主体 / 有没有文字 / 是不是截图；
+        #   detail="low"：按 512px 一档切图、每张约 85 token；high 会按 512px 切块翻好几倍；
+        #   读图里的小字是本地 OCR 的活，不靠把云端看图档位开高。
+        "auto_fallback": True,
+        "max_tokens": 220,
+        "detail": "low",
     }
 
 

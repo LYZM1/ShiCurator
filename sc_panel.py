@@ -398,7 +398,7 @@ def _cloud_payload(cfg: dict, lm: dict) -> dict:
                                 if it["name"] == api.get("name")), None)},
         "text_model": text_model, "text_key": text_key,
         "pool_enabled": bool(pool.get("enabled")),
-        "auto_fallback": pool.get("auto_fallback", True) is not False,
+        "auto_fallback": True,   # 2026-12-20 起写死：池子开着即兜底（旧配置里的 false 不再生效）
         "items": items,
         "rows": rows,
         "local_ok": bool((lm or {}).get("ok")),

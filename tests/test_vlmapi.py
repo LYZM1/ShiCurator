@@ -112,6 +112,23 @@ def case_cache():
     ok("缓存生效（面板反复刷新不会刷爆额度）")
 
 
+def case_fixed_reply_opts():
+    print("[8] 看图回复参数写死：旧 config 的 auto_fallback / max_tokens / detail 不再生效")
+    o = A.opts({"vlm_api": {"enabled": True, "items": [],
+                            "auto_fallback": False, "max_tokens": 800, "detail": "high"}})
+    assert o["auto_fallback"] is True and o["max_tokens"] == 220 and o["detail"] == "low", o
+    ok("sc_vlmapi.opts 固定为 auto_fallback=True / max_tokens=220 / detail=low")
+    # 配置 schema 里也不再有这三个字段（面板不再展示）；旧 config 的残留键 normalize 时被丢掉
+    import sc_config
+    paths = {f["path"] for _, f in sc_config.all_fields()}
+    for gone in ("vlm_api.auto_fallback", "vlm_api.max_tokens", "vlm_api.detail"):
+        assert gone not in paths, gone
+    c = sc_config.normalize({"vlm_api": {"enabled": False, "items": [],
+                                         "auto_fallback": False, "max_tokens": 900, "detail": "high"}})
+    assert c["vlm_api"] == {"enabled": False, "items": [], "timeout_s": 3.0}, c["vlm_api"]
+    ok("schema / normalize 已删除这三个字段，旧键被忽略")
+
+
 def main():
     case_parse()
     case_no_hidden_fallback()
@@ -120,6 +137,7 @@ def main():
     case_refused()
     case_disabled_and_empty()
     case_cache()
+    case_fixed_reply_opts()
     print("\n全部通过")
 
 
