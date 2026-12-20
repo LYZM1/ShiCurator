@@ -22,7 +22,8 @@
 配置格式（一行一个，| 分隔）
    智谱GLM4V | https://open.bigmodel.cn/api/paas/v4 | glm-4v-flash | sk-xxx
    SiliconFlow | https://api.siliconflow.cn/v1 | Qwen/Qwen2-VL-7B-Instruct | sk-xxx
-key 可以留空，用全局 vlm_api_key 兜底（几个服务共用一个 key 时省事）。
+每行各带各的 key（推荐「地址 | key」或「地址 | 模型名 | key」写法，key 直接写在行内；
+没用到的「通用 key / 默认模型名」两个旧配置项已删——API 列表本身就能干这两件事）。
 """
 from __future__ import annotations
 
@@ -73,8 +74,6 @@ def opts(cfg: dict | None = None) -> dict:
         "items": list(v.get("items") or []),
         "timeout_s": max(1.0, float(v.get("timeout_s", 3) or 3)),
         "auto_fallback": bool(v.get("auto_fallback", True)),
-        "key_fallback": str(v.get("key_fallback") or ""),
-        "default_model": str(v.get("default_model") or ""),
         "max_tokens": max(32, int(v.get("max_tokens", 220) or 220)),
         "detail": str(v.get("detail") or "low"),
     }
@@ -103,11 +102,11 @@ def parse(cfg: dict | None = None) -> list:
     """把一行一条解析成 [{name, base, model, key}]。坏行直接跳过。
 
     能吃四种写法（越短越省事）：
-        https://.../v1 | sk-xxx                 ← 只粘地址和 key（模型名走默认/自动挑）
+        https://.../v1 | sk-xxx                 ← 只粘地址和 key（模型名自动问服务要列表挑）
         https://.../v1 | 模型名 | sk-xxx
         名称 | https://.../v1 | 模型名 | sk-xxx
         https://.../v1 sk-xxx                   ← 空格当分隔符（复制粘贴最常见）
-    model 允许为空：真要用的时候由 _eff_model() 补（默认模型名 / 问服务要列表）。
+    model 允许为空：真要用的时候由 _eff_model() 补（问服务要模型列表自动挑）。
     """
     o = opts(cfg)
     out = []
@@ -128,7 +127,7 @@ def parse(cfg: dict | None = None) -> list:
         if len(parts) < 2:
             continue
         if len(parts) == 2:
-            # 只剩「名字/地址 | 地址」：模型名和 key 都留空，走默认值
+            # 只剩「名字/地址 | 地址」：模型名和 key 都留空（模型名问服务列表挑；key 空会在探活里提示）
             name, base, model, key = parts[0], parts[1], "", ""
         elif len(parts) == 3:
             # 「地址 | X」：X 是 key 还是模型名？看长相决定，别让用户背格式。
@@ -141,8 +140,8 @@ def parse(cfg: dict | None = None) -> list:
         base = (base or "").strip()
         if not re.match(r"^https?://", base):
             continue
-        model = (model or "").strip() or o["default_model"]
-        key = (key or "").strip() or o["key_fallback"]
+        model = (model or "").strip()
+        key = (key or "").strip()
         if not name:
             name = re.sub(r"^https?://", "", base).split("/")[0] or f"api{i}"
         out.append({"name": name, "base": base.rstrip("/"), "model": model, "key": key})
@@ -283,15 +282,12 @@ def _auto_model(base: str, key: str, timeout: float = 3.0) -> str:
 
 
 def resolve_models(it: dict, o: dict | None = None, vision: bool = False) -> list:
-    """这一行真正要试的模型名候选：行内 > 默认模型名 > 问服务自动挑（可能多个）。
+    """这一行真正要试的模型名候选：行内写了就用行内的；没写就问服务自动挑（可能多个）。
     调用方拿到列表后逐个试，遇到 429/没额度/模型不存在就换下一个。"""
     o = o or {}
     model = str(it.get("model") or "").strip()
     if model:
         return [model]
-    dm = str(o.get("default_model") or "").strip()
-    if dm:
-        return [dm]
     ranked = _auto_models(it.get("base") or "", it.get("key") or "",
                           float(o.get("timeout_s") or 3))
     # 上次真调通的模型排最前：服务商模型列表按字母/类型排，不代表「有额度」；
@@ -320,7 +316,7 @@ def note_model_ok(base: str, key: str = "", model: str = "") -> None:
 
 
 def _eff_model(it: dict, o: dict | None = None) -> str:
-    """这一行真正要用的模型名：行内 > 默认模型名 > 问服务自动挑。"""
+    """这一行真正要用的模型名：行内写了就用；没写就问服务自动挑。"""
     o = o or {}
     cands = resolve_models(it, o)
     return cands[0] if cands else ""
@@ -341,8 +337,8 @@ def probe_one(item: dict, cfg: dict | None = None) -> dict:
     o = opts(cfg)
     t0 = time.time()
     item = dict(item)
-    # 行里只写了「地址 | key」时，模型名先看默认值 / 上次调通的，还是空就等下面拿到列表再挑。
-    item["model"] = str(item.get("model") or o["default_model"]
+    # 行里只写了「地址 | key」时，模型名先看上次调通的，还是空就等下面拿到列表再挑。
+    item["model"] = str(item.get("model")
                         or _picked_model(item["base"], item.get("key") or "") or "")
     row = {"name": item["name"], "base": item["base"], "model": item["model"],
            "ok": False, "ms": 0, "how": "", "error": "", "models": 0}

@@ -31,7 +31,7 @@ _STATE: dict = {}
 # 不进控制台的段：纯界面/内部迁移项，改了也没意义
 _SKIP_SECS = {"keywords"}  # 关键词抽取在「OCR 侦察兵」里已有明确项，避免重复
 _SECRET_AUTO = ("password",)
-_MASK_PATHS = {"snowluma_token", "vlm_api.key_fallback"}
+_MASK_PATHS = {"snowluma_token", "fact_check.search_apis"}
 _VALUE_TRUE = {"开", "开启", "打开", "启用", "true", "1", "yes", "on", "是", "对"}
 _VALUE_FALSE = {"关", "关闭", "关掉", "禁用", "停用", "false", "0", "no", "off", "否", "不"}
 _MIN_MAX = ("min", "max")

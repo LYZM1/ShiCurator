@@ -128,7 +128,7 @@ _EXPORT_BLANK_PATHS = {
     "snowluma_ws": "", "snowluma_token": "", "admin_qq": 0, "review_admin": 0,
     "source_groups": [], "ignore_senders": [], "targets": [], "staging_group": 0,
     "review_group": 0, "target_group": 0, "target_privates": [],
-    "sensitive.self_qq": 0, "vlm_api.key_fallback": "",
+    "sensitive.self_qq": 0,
 }
 _EXPORT_SCRUB_NOTE = "已隐去 QQ 号、群号、WS 地址/令牌与 API key；导入时留空项保留本机当前值。"
 
@@ -169,7 +169,28 @@ def export_config_scrubbed(cfg: dict | None = None) -> dict:
                            _scrub_vlm_items(sc_config.get_path(cfg, "vlm_api.items", []) or []))
     except Exception:  # noqa: BLE001
         pass
+    try:
+        sc_config.set_path(cfg, "fact_check.search_apis",
+                           _scrub_search_apis(sc_config.get_path(cfg, "fact_check.search_apis", []) or []))
+    except Exception:  # noqa: BLE001
+        pass
     return cfg
+
+
+def _scrub_search_apis(items):
+    """搜索 API 列表每行是「地址 | key」或「名称 | 地址 | key」，导出时把 key 段抹掉。"""
+    out = []
+    for raw in (items or []):
+        line = str(raw or "").strip()
+        if not line:
+            continue
+        parts = [x.strip() for x in re.split(r"[|｜]", line)]
+        if len(parts) >= 3 and re.match(r"^https?://", parts[1]):
+            parts = parts[:2]
+        elif len(parts) == 2 and re.match(r"^https?://", parts[0]):
+            parts = parts[:1]
+        out.append(" | ".join(parts))
+    return out
 
 
 def merge_import_config(old: dict, incoming: dict) -> dict:

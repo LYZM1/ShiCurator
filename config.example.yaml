@@ -637,25 +637,65 @@ images:
   meme_max_side: 400
 
 # ---------- 去重与索引 ----------
-# 投放前查目标群：用文本归一化 hash + 图片 dHash 双重比对。
+# 投放前查目标群：归一化文本 hash + 字符 3-gram 近似 + 图片 16x16 dHash / md5 + 图内 OCR 文字。
+#   别人发的消息实时进索引；图片里没字时图片相似就去重，图里有字必须「图片相似且文字相似」；
+#   内置的表比文本只认包含/相似，不要求逐字一样。实时失效时由定时/发送前兜底重扫补漏。
 #   建议：保持开启。关掉之后重复率会肉眼可见地上升。
 dedupe_target: true
-# 每群回溯条数：拉取目标群最近多少条消息建索引。
-#   建议：200–500。协议端拉历史有频率限制，别设太大。
+# 别人发的也实时进索引：目标群任何人发的消息收到就写进去重库（含图片指纹）。
+#   建议：保持开启。只在协议端拉图特别慢、或目标群特别吵时才考虑关。
+dedupe_index_others: true
+# 兜底重扫每群回溯条数：拉目标群最近多少条消息补索引；历史新消息的图片全部算指纹，不再限张数。
+#   建议：200 就够（协议端单次上限约 200 条）。
 target_history_count: 200
-# 最多翻几页：每页约 100 条。
-#   建议：1–2 页足够覆盖近期内容。
-target_history_max_pages: 1
-# 每轮最多解析几张历史图：历史图只算 dHash，不花 token，但下载耗时。
-#   建议：30 张约 20 秒。网络慢就降到 15。
-target_history_max_images: 30
-# 索引刷新间隔（分钟）：定期重扫目标群，把别人发的新内容也纳入去重库。
+# 兜底重扫间隔（分钟）：补实时收录漏掉的（离线期间别人发的）；启动与发送前发现索引超过 5 分钟也会自动补刷。
 #   建议：10–30 分钟。太频繁会被协议端限流。
 target_index_refresh_minutes: 10
-target_index_stale_s: 300      # 发之前索引最多旧多少秒，超过先补刷
-target_history_force_pages: 2  # 临发补刷翻几页
-dedupe_fuzzy: true             # 近似查重（改标点/加字也算重复）
-dedupe_fuzzy_scan: 1500        # 近似查重最多比多少条
+# 近似查重（改标点/加字也算重复）：在精确 hash 之外再用字符 3-gram 相似度比一遍，≥0.8 算重复。
+#   建议：保持开启。误杀正常内容就关掉，只留精确匹配。
+dedupe_fuzzy: true
+# 近似查重最多比多少条：每个目标群只比最近这么多条（按索引时间倒序）；已缓存 shingle + 长度预筛，3000 条也只有几十毫秒。
+#   建议：3000（默认）。群特别活跃可加到 6000。
+dedupe_fuzzy_scan: 3000
+# 哈希去重仓（发过的图 / 长文字）：发往目标群前再查一次 N 天内是否发过同款（图片指纹 + 图内 OCR 双闸门）。
+dedupe_store_enabled: true
+dedupe_store_days: 7           # 去重仓保留几天
+dedupe_store_text_min: 50      # 超过多少字的纯文字才进去重仓
+
+# ---------- 查真假发布前闸门 ----------
+# 见闻/知识过门槛后、发布前搜证据交本地模型比对：存疑不投放转审核群；判不出照常投但标注「未核验」。
+fact_check:
+  gate_enabled: false
+  categories: ["见闻", "知识"]
+  # 免费搜索链（0 元）：cn_bing → so360 → baidu 顺序轮询，谁先出结果用谁。
+  local_search: true
+  # 搜索 API 列表（一行一个，可选；顺序即优先级，全失败再走上面的免费链）：
+  # 适配博查 / Tavily / Serper / Brave / Bing / 自建 SearXNG 等常见 web-search，
+  # 搜索由程序直接调接口（不是让模型调工具），所以云端提示词不用改。
+  # 写法：地址 | key    或    名称 | 地址 | key（已写全端点就原样用，只写域名会自动补路径）
+  #   https://api.bochaai.com/v1/web-search | sk-xxx
+  #   Tavily | https://api.tavily.com | tvly-xxx
+  #   Serper | https://google.serper.dev/search | xxx
+  #   SearXNG | http://127.0.0.1:8080 | （自建可不填 key）
+  search_apis: []
+  cloud_fallback: false
+  annotate_skip: true
+  search_timeout_seconds: 5
+
+# ---------- 链接审查漏斗 ----------
+link_policy:
+  # 链接黑名单（追加，一行一个）：程序内置血腥/邪教/反动站点黑名单（只读、不可删、面板不展示具体域名）；
+  # 这里只填你要额外拦的域名或「域名/路径前缀」，与内置项取并集、同一套 host 后缀边界匹配。
+  blacklist: []
+  # 链接白名单（追加，一行一个）：内置已覆盖常见网站；这里补你信任的域名（子域同样生效）。
+  whitelist: []
+  expand_short_links: true        # 短链先展开再判
+  local_review_enabled: true      # 陌生链接先抓页面给本地 VLM 预筛
+  fetch_timeout_seconds: 8
+  html_max_chars: 4000
+  cloud_review_enabled: false     # 陌生链接云端复核（可选，花 token）
+  on_unreachable: review          # 网页抓不到时：review=转审 / publish=放行
+  unknown_action: review          # 漏斗兜底：没结论的陌生链接默认转审核群
 
 # ---------- 启动补采（关机那几个小时的消息） ----------
 # 程序只认「它在线时收到的推送」。关机、断网、重启那段时间群里发的东西，
@@ -942,15 +982,16 @@ vision_triage:
 # ⚠ 这些服务按 token 计费，和本地模型不一样。
 vlm_api:
   enabled: false
-  # 一行一个：名称 | 接口地址 | 模型名 | key。顺序就是优先级。
+  # 一行一个，顺序就是优先级。key 和模型名都写在同一行里（不再有单独的「通用 key / 默认模型名」）：
+  #   四段：名称 | 接口地址 | 模型名 | key
+  #   三段：接口地址 | 模型名 | key（名称自动按服务类型起）
+  #   两段：接口地址 | key（模型名自动问服务商要列表挑一个能看图的）
   #   DeepSeek | https://api.deepseek.com | deepseek-flash | sk-xxxxxxxx（key 自带 sk-）
   #   智谱GLM4V | https://open.bigmodel.cn/api/paas/v4 | glm-4.5v | e9db95a4.xxxxxxxx（智谱 key 自带点号，别加 sk-）
   #   SiliconFlow | https://api.siliconflow.cn/v1 | Qwen/Qwen2-VL-7B-Instruct | sk-xxx
   #   OpenRouter | https://openrouter.ai/api/v1 | qwen/qwen2.5-vl-72b-instruct:free | sk-or-xxx
-  # 地址填到 /v1 或 /v4 为止，不要带 /chat/completions；key 留空就用下面的通用 key。
-  # 只填三段（名称|地址|模型）也行，key 走 key_fallback。
+  # 地址填到 /v1 或 /v4 为止，不要带 /chat/completions。
   items: []
-  key_fallback: ""
   # 单次心跳最多等多久。超过 3 秒没回应就算「网络不通」，不再傻等——
   #   探活是并发跑的，不会因为一个慢服务拖住整张表。
   #   国内直连海外服务常卡在 3 秒边缘；真连不上就换国内接口，别把超时调到 30。

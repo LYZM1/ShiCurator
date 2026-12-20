@@ -833,8 +833,7 @@ function unitOf(path) {
     "score_threshold": "分", "offpeak.peak_api_min_share": "分", "offpeak.offpeak_api_min_share": "分",
     "panel.port": "端口", "panel.max_log_lines": "行", "image_send_delay_ms": "毫秒",
     "batch_images_threshold": "张", "batch_flush_minutes": "分钟", "batch_max_items": "条",
-    "target_history_count": "条", "target_history_max_pages": "页", "target_history_max_images": "张",
-    "target_index_stale_s": "秒", "target_history_force_pages": "页", "dedupe_fuzzy_scan": "条",
+    "target_history_count": "条", "dedupe_fuzzy_scan": "条",
     "max_images_per_message": "张", "max_images_publish": "张", "llm_max_images": "张",
     "image_max_side": "px", "forward_batch_nodes": "条/卡",
   };
@@ -1563,7 +1562,7 @@ function renderKPIs() {
   const _today = st.today || {};
   const _pubSplit = `投放细分：图片 ${fmtInt(_today.pub_images)} 张 / 文字 ${fmtInt(_today.pub_texts)} 条`
     + ` · 云端分析：图 ${fmtInt(_today.cloud_images)} 张 / 文字 ${fmtInt(_today.cloud_texts)} 字`
-    + ` · 云端输出 ${fmtInt(_today.cloud_out_chars)} 字`;
+    + ` · 云端有效输出 ${fmtInt(_today.cloud_out_chars)} 字`;
   $("k-pub-sub").textContent = `上限 ${fmtInt(S.cfg.max_publish_per_day)} 条 · 待投 ${fmtInt(st.pending)} 条`
     + (_batch ? ` · 攒批 ${fmtInt(_batch)} 条` : "")
     + (_pendBad ? `（另有 ${fmtInt(_pendBad)} 条未达标）` : "")

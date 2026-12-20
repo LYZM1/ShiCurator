@@ -40,6 +40,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta
+from functools import lru_cache
 from io import BytesIO
 
 import requests
@@ -53,6 +54,7 @@ import sc_config
 import sc_env
 import sc_guard
 import sc_lex
+import sc_linkguard
 import sc_local
 import sc_models
 import sc_ocr
@@ -1362,6 +1364,82 @@ def _img_dup_against(cand_fp: dict, cand_ocr: str, cand_known: bool,
     return _img_text_gate(cand_ocr, cand_known, stored_ocr, stored_known)
 
 
+# ---------------------------------------------------------------- 图片指纹查询索引（性能）
+# 库里几千条图片指纹时，逐行 json.loads(dh16s) + 汉明距离是 O(N) 且每次都要解码。
+# 这里把已存行预处理成：md5 精确表 + 16 段 16bit 分桶（256bit 汉明 ≤14 时，16 段里
+# 至少有 2 段完全相同，所以查任一段相同的桶 = 一定包含所有可能命中的行）。
+# 判定仍走 _img_dup_against（md5 快路径 + dHash 汉明 + OCR 双闸门），语义完全一致。
+def _dh16_bands(h: str) -> tuple:
+    h = str(h or "")
+    if len(h) != 64:
+        return ()
+    return tuple(h[i:i + 4] for i in range(0, 64, 4))
+
+
+def _row_val(row, key):
+    try:
+        return row[key]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class _ImgIndex:
+    """已存图片指纹的查询索引。行需含 md5 / dh16 / dh16s / dhash / ocr_text。"""
+    __slots__ = ("rows", "_by_md5", "_by_band", "_legacy")
+
+    def __init__(self, rows):
+        self.rows = []
+        self._by_md5 = {}
+        self._by_band = {}
+        self._legacy = []
+        for r in rows:
+            self.add(r)
+
+    def add(self, r) -> None:
+        i = len(self.rows)
+        self.rows.append(r)
+        md5 = str(_row_val(r, "md5") or "")
+        if md5:
+            self._by_md5.setdefault(md5, []).append(i)
+        hs = _parse_dh16s(_row_val(r, "dh16s"), str(_row_val(r, "dh16") or ""))
+        if not hs:
+            if str(_row_val(r, "dhash") or _row_val(r, "dh") or ""):
+                self._legacy.append(i)      # 只有旧 8x8 dHash 的行：保留旧距离 ≤5 兜底
+            return
+        for h in hs:
+            for b in _dh16_bands(h):
+                self._by_band.setdefault(b, []).append(i)
+
+    def possible(self, fp: dict) -> set:
+        """可能命中的行下标（超集）：同 md5 + 任一段 16bit 分桶相同 + 旧 8x8 行。"""
+        idx = set(self._legacy)
+        cm = str(fp.get("md5") or "")
+        if cm:
+            got = self._by_md5.get(cm)
+            if got:
+                idx.update(got)
+        for h in fp.get("dh16s") or []:
+            for b in _dh16_bands(str(h)):
+                got = self._by_band.get(b)
+                if got:
+                    idx.update(got)
+        return idx
+
+    def hit(self, fp: dict, ocr: str, known: bool) -> bool:
+        """有没有任意一行与候选图算同图（完整判定含 OCR 双重闸门）。"""
+        for i in self.possible(fp):
+            r = self.rows[i]
+            if _img_dup_against(fp, ocr, known,
+                                str(_row_val(r, "md5") or ""),
+                                str(_row_val(r, "dh16") or ""),
+                                _row_val(r, "dh16s"),
+                                str(_row_val(r, "dhash") or _row_val(r, "dh") or ""),
+                                _row_val(r, "ocr_text"),
+                                _row_val(r, "ocr_text") is not None):
+                return True
+        return False
+
+
 def _ocr_enabled() -> bool:
     try:
         return bool((_cfg.get("ocr") or {}).get("enabled", True))
@@ -2529,6 +2607,20 @@ def _seg_could_be_anim(seg) -> bool:
     return True
 
 
+def _seg_looks_anim(seg) -> bool:
+    """不下载、只凭字段判断「像动图」：summary 写了动画表情/动图，或文件名/地址以 .gif 结尾。
+    协议端给动图套了图片段、又没带表情包标记（sub_type/summary）时，用它先认出来。"""
+    d = (seg or {}).get("data") or {}
+    sm = str(d.get("summary") or "")
+    if "动画表情" in sm or "动图" in sm:
+        return True
+    for _k in ("file", "url", "file_name"):
+        _v = str(d.get(_k) or "").strip().lower()
+        if _v and re.search(r"\.gif(?:\?|&|#|$)", _v):
+            return True
+    return False
+
+
 def _seg_is_animated(seg) -> bool:
     """下载原始字节看是不是多帧图（不落盘、不转 JPG；任何失败按静态处理）。
 
@@ -2589,11 +2681,12 @@ def _seg_has_image_meta(seg) -> bool:
 def _agg_sticker_only(evt: dict) -> bool:
     """2026-12-19 第 1 条：这条消息是不是「只有表情包/动画表情」——不进连发聚合窗。
 
-    单条纯动画表情包的口径是「不进判定流程」（静态的 0 token 丢、动图单独处理）；
+    单条纯表情包的口径是「不进判定流程」（静态和动图都 0 token 丢）；
     可它在 AGG.feed 之前还没被摘掉，会开窗、把后面同一个人发的正常图文并进同一包，
     结果整个表情包连发被当成判定对象整包判、甚至触发「三次元动图」整包转审。
-    只认「全部媒体段都是协议标记的表情包图片/mface，且没有文字/合并记录/视频/文件」；
-    混在图文里的表情包、图文混排/多图/合并记录里的动图不算，照常随包走判定。
+    只认「全部媒体段都是表情包图片/mface（协议表情标记，或文件名/摘要看得出是动图），
+    且没有文字/合并记录/视频/文件」；混在图文里的表情包、图文混排/多图/合并记录里的动图
+    不算，照常随包走判定。
     """
     segs = evt.get("message")
     if not isinstance(segs, list) or not segs:
@@ -2607,7 +2700,7 @@ def _agg_sticker_only(evt: dict) -> bool:
             if str((s.get("data") or {}).get("text") or "").strip():
                 return False
         elif t in ("image", "mface"):
-            if not _seg_sticker_meta(s):
+            if not (_seg_sticker_meta(s) or _seg_looks_anim(s)):
                 return False
             has_sticker = True
         elif t in ("face", "bface", "sface"):
@@ -2617,6 +2710,30 @@ def _agg_sticker_only(evt: dict) -> bool:
         else:
             return False                 # forward / video / file / at 等：算正常内容
     return has_sticker
+
+
+def _agg_image_only(evt: dict) -> bool:
+    """整条消息只有图片/表情（image/mface，可带小黄脸/引用），没有任何文字、
+    合并记录、视频、文件、@ 等。用来兜「单发动态图但协议端没带表情标记」的情况：
+    实测全部是多帧动图时按单发动态图表情包丢，不进动图判定流程。"""
+    segs = evt.get("message")
+    if not isinstance(segs, list) or not segs:
+        return False
+    has_img = False
+    for s in segs:
+        if not isinstance(s, dict):
+            return False
+        t = s.get("type")
+        if t == "text":
+            if str((s.get("data") or {}).get("text") or "").strip():
+                return False
+        elif t in ("image", "mface"):
+            has_img = True
+        elif t in ("face", "bface", "sface", "reply"):
+            continue
+        else:
+            return False
+    return has_img
 
 
 def meme_check(images, body_text: str) -> str:
@@ -2858,7 +2975,7 @@ CATEGORY_HELP = {'搞笑': '真好笑/神反转',
  '见闻': '可验证的事件/新闻/奇闻/新发现/新规；纯日常不算',
  '知识': '有信息量的科普/技巧/讲解',
  '争议': '观点冲突但没踩红线',
- '日常': '流水/随手拍，有反差翻车才有看点',
+ '日常': '随手拍流水（吃/买/开箱/路上随手按）；专门构图整活（抽象/摆拍/搞笑）才算有看点',
  '广告': '引流带货拉群',
  '色情': '露骨性内容：全裸/露点/性行为特写',
  '暴力': '单纯打架冲突',
@@ -2883,13 +3000,13 @@ CATEGORY_RULES = {'搞笑': '真笑出来才 7+（画面感/反转/节奏）；�
  '见闻': '具体可验证、能当谈资的事件/新闻/奇闻/新发现/新规（不要求刚发生）：有细节/新闻性 7+；旧事或二手转述 4-6；纯日常、模糊传闻、无配文/字幕/吐槽或离谱 bug 的单张游戏动画截图 ≤4，不算见闻',
  '故事': '单条讲完完整过程（起因→经过→结果，有反转/离谱收尾）7-9；没头没尾「今天遇到件怪事」3-5；纯转述段子 ≤4',
  '知识': '能学到具体可用的（原理/数据/方法）才 7+；常识复述、泛泛而谈 ≤4',
- '日常': '分两档、不查真假：流水（买周边/吃饭/开箱/抽卡/随手拍/抱怨）≤5 不转；有看点（反差/翻车/社死/神操作/离谱小事）6-8。有梗好笑归搞笑/离谱，有剧情归故事，有新闻性/可验证/有信息量归见闻/知识；带相机水印的精致照也算日常，不归图类',
+ '日常': '分两档、不查真假：随手拍流水（买周边/吃饭/开箱/抽卡/对镜/路上随手按、随手构图）没反差 ≤4 不转；专门构图整活（抽象/摆拍/搞笑/神操作/刻意避开主体/抓拍神瞬间/翻车/社死/离谱小事）按看点 6-8。有梗好笑归搞笑/离谱，有剧情归故事，有新闻性/可验证/有信息量归见闻/知识；带相机水印的精致照说明是专门拍的，照常按看点打，但不算图类',
  '色情': '只认全裸、露点、性行为特写，≤1；擦边、暧昧、荤段子或性只是附带、主看点在别处 → 按搞笑/离谱/见闻打分，不归这里（sensitive_kind 填 色情、role 填 side 当擦边标签）',
  '暴力': '没笑点的打斗/欺负人标这里，≤2；暴力只是附带、笑点在别处 → 按搞笑/离谱打分（sensitive_kind 填 暴力、role 填 side）',
  '血腥': '只认真实/逼真、主体即卖点的伤口/尸体/内脏/重度创伤，≤1；虚构血浆、轻伤、红色食物、正常医疗科普不归；一闪而过/附带的按搞笑/离谱打分（sensitive_kind 填 血腥、role 填 side）；只看画面不看配文',
  '政治': '≤2；中性/正面国际时政、不带立场的社会新闻标 见闻正常打分；顺带提到、主看点在别处 role 填 mention/side，别埋掉整条',
  '广告': '≤1',
- '三次元图': '纯美图归 三次元美图；有事故/翻车/离谱按 搞笑/离谱 打分，普通日常照 ≤5；融合梗图不受 5 分封顶，按美图段世界冲突打分',
+ '三次元图': '纯美图归 三次元美图；有事故/翻车/离谱按 搞笑/离谱 打分；普通随手拍/路人照/没摆过的日常照 ≤4；专门摆拍整活/抽象构图/刻意造梗不受 5 分封顶，按看点打分；融合梗图不受 5 分封顶，按美图段世界冲突打分',
  '三次元美图': '拼颜值/画质/氛围：真好看、想存图 7-9；普通自拍、路人感、滤镜过重 ≤5。有梗/冲突/故事归 三次元图/搞笑/见闻',
  '二次元图': '实拍（含手办）不归，按 日常/见闻 判；纯美图归 二次元美图。漫画格子/梗图按好笑（笑出来 7-9，普通 ≤5）；粗糙崩坏低质 ≤4。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）再精致最高 3 分',
  '二次元美图': '拼画质/画风/构图/完成度：精致耐看想当壁纸 7-9；普通套图、模板脸 4-5；AI 崩坏/粗糙/低质 ≤3。有梗/剧情/文字笑点归 二次元图。游戏过场/角色同框截图（带状态栏、无台词字幕/配文吐槽/离谱剧情）最高 5 分，别因画风精细给 7+',
@@ -3154,6 +3271,7 @@ def validate_prompt_template(text: str) -> dict:
 # 得点「看拼装结果」，想改措辞则完全无从下手。现在抽成常量 + 两个配置项：
 # 配置留空 = 用这里这份，填了就整段替换。
 DEFAULT_IMAGE_BLOCK = """有图时以画面为准：配文是口号、玩梗、标签堆砌、顺口一提时，按画面主体分类，不按配文。
+随手拍和专门构图分开看：吃饭/开箱/买周边/路上随手按、主体没摆过的算随手拍（没反差/事故/笑点 ≤4）；专门摆拍、整活、抽象、抓拍神瞬间、刻意安排构图的按梗和看点打分，别因为「像日常照/不够精修」压成随手拍；反过来带相机水印、滤镜精致也不自动加分。
 多图先判成不成套：配文有情侣/配对/同款/前后对比，或画面明显对应、对比、递进、互补 → 整套当一条判，reason 写各张作用，别只挑最好看的一张；不成套按最值得发的一张判，别把「几张放一起」当反差；单看平平、合起来才成立就按整体给分；单条消息的多图/图文混排整条判，不拆成几条；成套不等于加分，照样看整体有没有看点。"""
 
 
@@ -3884,6 +4002,19 @@ def _mark_always_think(base: str, model: str) -> None:
             _ALWAYS_THINK.pop(k, None)
 
 
+def _strip_think(raw: str) -> str:
+    """去掉混在 content 里的思考段（少数兼容端点把思考文字拼进 content），
+    只留最终回答；没有思考标签就原样返回。"""
+    s = str(raw or "")
+    _low = s.lower()
+    if "<think" not in _low and "</think" not in _low and "思考>" not in s:
+        return s.strip()
+    s = re.sub(r"(?is)<think(?:ing)?\b[^>]*>[\s\S]*?</think(?:ing)?>", "", s)
+    if re.search(r"(?is)</think(?:ing)?>", s):
+        s = re.split(r"(?is)</think(?:ing)?>", s)[-1]
+    return s.strip()
+
+
 def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
               has_images: bool | None = None) -> dict:
     """
@@ -3974,12 +4105,20 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
         # 截断=解析失败=回落启发式，省下的几十个 token 换一次整条判废，不划算。
         want_roast = bool((_cfg.get("llm") or {}).get("roast_enabled", True))
         short_tokens = 400 if want_roast else 280
+        full_tokens = 900 if want_roast else 500
 
         variants = []
-        _no_think_ok = not _always_think_recent(api.get("base") or "", _model)
+        # 2026-12-20 第 10 条：已知是「始终思考」模型（code 1210）时直接走低思考档。
+        # 以前记住之后只剩「默认」一档：模型把 500 token 全烧在思考上，content 为空或被
+        # 截断 → 解析失败再重试，既白花 token 又把「云端输出字数」虚高记一倍。
+        _think_model = _always_think_recent(api.get("base") or "", _model)
+        _no_think_ok = not _think_model
         if _cfg.get("disable_thinking", True) and _no_think_ok:
             variants.append(("关思考", {**base, "thinking": {"type": "disabled"}, "max_tokens": short_tokens}))
-        variants.append(("默认", {**base, "max_tokens": 900 if want_roast else 500}))
+        if _think_model:
+            variants.append(("低思考", {**base, "reasoning_effort": "low", "max_tokens": full_tokens}))
+        else:
+            variants.append(("默认", {**base, "max_tokens": full_tokens}))
 
         for idx, (label, payload) in enumerate(variants, 1):
             try:
@@ -3995,7 +4134,7 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
                         log(f"[llm] {api.get('name')}/{_model} 是「始终思考」模型（不支持关思考）"
                             f"→ 自动改用低思考档（reasoning_effort=low）重试")
                         variants.insert(idx, ("低思考", {**base, "reasoning_effort": "low",
-                                                        "max_tokens": 900 if want_roast else 500}))
+                                                        "max_tokens": full_tokens}))
                         continue
                     log(f"[llm] API 报错 ({resp.status_code}): {resp.text}")
                     # 第 1 个变体带「关思考」：有的模型不接受 disabled；这时不能把整家/整模型
@@ -4011,11 +4150,21 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
                     resp.raise_for_status()
                 
                 data = resp.json()
-                raw = (data["choices"][0]["message"]["content"] or "").strip()
-                # 2026-12-17 第 5 条：云端输出文字总数（原始输出长度，0 token 成本）
-                record_usage(data.get("usage") or {}, len(raw))
-                raw = re.sub(r"^```(json)?|```$", "", raw, flags=re.MULTILINE).strip()
-                out = json.loads(raw)
+                usage = data.get("usage") or {}
+                msg = (data.get("choices") or [{}])[0].get("message") or {}
+                raw = str(msg.get("content") or "").strip()
+                # 思考文本不算输出：兼容端点把思考段拼在 content 里的先剥掉
+                raw = _strip_think(raw)
+                try:
+                    raw = re.sub(r"^```(json)?|```$", "", raw, flags=re.MULTILINE).strip()
+                    out = json.loads(raw)
+                except Exception:
+                    # 解析失败（截断 / 思考吃光 token 导致 content 为空）：token 照记（真花了），
+                    # 但 completion_chars 记 0 ——「云端输出字数」只统计解析成功的有效输出。
+                    record_usage(usage, 0)
+                    raise
+                # 2026-12-17 第 5 条 / 2026-12-20 第 10 条：云端有效输出字数（解析成功才计入）
+                record_usage(usage, len(raw))
                 main = str(out.get("category", "日常"))[:20]
                 # 模型偶尔会选一个不在清单里的名字（老习惯、或它自己造的）。
                 # 直接落库会把这条挂到一个投不出去的名义上，分再高也永远轮不到——
@@ -4466,23 +4615,117 @@ def _urls_in_text(txt: str) -> list:
 #   risky   = 风险特征（电报/Discord 引流域名、短链+风险词、图内文字带博彩/色情/开票等）→ 转审；
 #   unknown = 白名单和特征库都没有的陌生域名 → 走链接审查漏斗（本地预筛→云端复核→默认转审）。
 _SAFE_LINK_HOSTS = {
-    "bilibili.com", "b23.tv", "bilivideo.com", "weibo.com", "weibo.cn",
-    "zhihu.com", "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com",
-    "qq.com", "weixin.qq.com", "tenpay.com", "baidu.com", "bdstatic.com",
-    "163.com", "126.net", "youku.com", "iqiyi.com", "v.qq.com",
-    "taobao.com", "tmall.com", "jd.com", "pinduoduo.com", "yangkeduo.com",
-    "github.com", "stackoverflow.com", "steampowered.com", "steamcommunity.com",
-    "kuaishou.com", "gifshow.com", "acfun.cn", "douban.com", "maoyan.com",
-    "csdn.net", "juejin.cn", "jianshu.com", "36kr.com", "sina.com.cn",
-    "sohu.com", "kugou.com", "kuwo.cn", "qm.qq.com", "jq.qq.com",
+    # —— 视频 / 弹幕 / 直播 ——
+    "bilibili.com", "b23.tv", "bilivideo.com", "hdslb.com", "biliimg.com",
+    "biliintl.com", "acfun.cn", "douyin.com", "iesdouyin.com", "ixigua.com",
+    "douyinpic.com", "douyinvod.com", "kuaishou.com", "gifshow.com", "kwaixiaodian.com",
+    "youku.com", "tudou.com", "iqiyi.com", "qiyi.com", "mgtv.com", "le.com",
+    "pptv.com", "1905.com", "wasu.cn", "huya.com", "douyu.com", "yy.com",
+    "youtube.com", "youtu.be", "twitch.tv", "tiktok.com", "vimeo.com",
+    # —— 社交 / 社区 / 问答 / 资讯 ——
+    "weibo.com", "weibo.cn", "sina.com.cn", "sina.cn", "sinaimg.cn", "weibocdn.com",
+    "zhihu.com", "zhimg.com", "xiaohongshu.com", "xhslink.com", "douban.com",
+    "doubanio.com", "reddit.com", "x.com", "twitter.com", "facebook.com",
+    "instagram.com", "threads.net", "pinterest.com", "bsky.app", "mastodon.social",
+    "tumblr.com", "vk.com", "quora.com", "nga.cn", "nga.178.com", "v2ex.com",
+    "chiphell.com", "hostloc.com", "52pojie.cn", "tianya.cn", "hupu.com",
+    "ifeng.com", "thepaper.cn", "guancha.cn", "jiemian.com", "caixin.com",
+    "yicai.com", "huxiu.com", "36kr.com", "sspai.com", "ifanr.com", "ithome.com",
+    "cnbeta.com", "oschina.net", "infoq.cn", "segmentfault.com", "csdn.net",
+    "juejin.cn", "jianshu.com", "cnblogs.com", "58.com", "ganji.com", "ke.com",
+    "lianjia.com", "anjuke.com", "fang.com",
+    # —— 腾讯 / 微信生态 ——
+    "qq.com", "qpic.cn", "gtimg.com", "gtimg.cn", "weixin.com", "wechat.com",
+    "servicewechat.com", "weixinbridge.com", "tencent.com", "tencent-cloud.com",
+    "myqcloud.com", "qcloud.com",
+    # —— 阿里 / 蚂蚁 / 字节 / 百度 / 网易 / 搜狐 / 新浪 ——
+    "taobao.com", "tmall.com", "tmall.hk", "alipay.com", "alibaba.com", "1688.com",
+    "aliyun.com", "aliyuncs.com", "dingtalk.com", "uc.cn", "quark.cn",
+    "alipayobjects.com", "aliyundrive.com", "alipan.com", "fliggy.com",
+    "alitrip.com", "toutiao.com", "snssdk.com", "byteimg.com", "feishu.cn",
+    "larkoffice.com", "bytedance.com", "baidu.com", "bdstatic.com", "bdimg.com",
+    "baidupcs.com", "baidupan.com", "163.com", "126.net", "126.com", "163yun.com",
+    "netease.com", "yeah.net", "188.com", "sohu.com", "sohu.com.cn", "sogou.com",
+    "sina.com",
+    # —— 电商 / 生活 / 出行 / 票务 ——
+    "jd.com", "jd.hk", "360buyimg.com", "pinduoduo.com", "yangkeduo.com",
+    "suning.com", "vip.com", "mogujie.com", "dewu.com", "meituan.com",
+    "meituan.net", "dianping.com", "ele.me", "eleme.cn", "ctrip.com", "qunar.com",
+    "ly.com", "12306.cn", "damai.cn", "maoyan.com", "taopiaopiao.com",
+    "smzdm.com", "xiachufang.com", "autohome.com.cn", "dongchedi.com",
+    "pcauto.com.cn", "yiche.com", "bitauto.com", "didiglobal.com", "hellobike.com",
+    "amap.com", "gaode.com",
+    # —— 支付 / 金融 / 财经 ——
+    "tenpay.com", "unionpay.com", "95516.com", "cmbchina.com", "icbc.com.cn",
+    "ccb.com", "boc.cn", "abchina.com", "bankcomm.com", "psbc.com",
+    "citicbank.com", "eastmoney.com", "10jqka.com.cn", "xueqiu.com", "hexun.com",
+    "cninfo.com.cn", "sse.com.cn", "szse.cn", "csindex.com.cn", "jrj.com.cn",
+    "wallstreetcn.com", "cls.cn", "stcn.com", "21jingji.com",
+    # —— 新闻 / 政务 / 官方 ——
+    "gov.cn", "edu.cn", "people.com.cn", "xinhuanet.com", "news.cn", "cctv.com",
+    "cctv.cn", "cntv.cn", "chinanews.com.cn", "chinanews.com", "china.com.cn",
+    "china.org.cn", "gmw.cn", "cnr.cn", "youth.cn", "cyol.com", "ce.cn",
+    "china.com", "chinadaily.com.cn", "globaltimes.cn", "huanqiu.com",
+    "xuexi.cn", "12377.cn", "cac.gov.cn", "weather.com.cn", "cma.gov.cn",
+    # —— 技术 / 开发者 / 开源 / AI ——
+    "github.com", "githubusercontent.com", "github.io", "gitlab.com", "gitee.com",
+    "stackoverflow.com", "stackexchange.com", "serverfault.com", "python.org",
+    "pypi.org", "pythonhosted.org", "npmjs.com", "nodejs.org", "golang.org",
+    "go.dev", "rust-lang.org", "crates.io", "mozilla.org", "w3.org",
+    "w3school.com.cn", "runoob.com", "microsoft.com", "learn.microsoft.com",
+    "azure.com", "apple.com", "icloud.com", "cloudflare.com", "docker.com",
+    "hub.docker.com", "k8s.io", "kubernetes.io", "apache.org", "nginx.org",
+    "mysql.com", "postgresql.org", "redis.io", "sqlite.org", "jetbrains.com",
+    "visualstudio.com", "vscode.dev", "cursor.com", "huggingface.co",
+    "modelscope.cn", "arxiv.org", "doi.org", "openai.com", "anthropic.com",
+    "deepseek.com", "bigmodel.cn", "zhipuai.cn", "moonshot.cn",
+    # —— 搜索 / 百科（仅常见主站，不放通用二级站） ——
+    "google.com", "googleapis.com", "gstatic.com", "wikipedia.org",
+    "wikimedia.org", "baike.baidu.com", "tieba.baidu.com",
+    # —— 游戏 / 动漫 / 影视 / 资料库 ——
+    "steampowered.com", "steamcommunity.com", "steamstatic.com", "steamdb.info",
+    "epicgames.com", "wegame.com", "mihoyo.com", "miyoushe.com", "hoyoverse.com",
+    "4399.com", "7k7k.com", "taptap.cn", "taptap.com", "17173.com",
+    "gamersky.com", "3dmgame.com", "ali213.net", "gcores.com", "indienova.com",
+    "tgbus.com", "duowan.com", "battle.net", "blizzard.com", "nintendo.com",
+    "playstation.com", "xbox.com", "ea.com", "ubisoft.com", "rockstargames.com",
+    "nexusmods.com", "curseforge.com", "modrinth.com", "fandom.com",
+    "wikia.org", "bgm.tv", "bangumi.tv", "dmzj.com", "manhuagui.com",
+    "copymanga.com", "mangadex.org", "webtoons.com", "u17.com", "wenku8.net",
+    "linovelib.com", "pixiv.net", "imdb.com", "themoviedb.org", "tmdb.org",
+    # —— 音乐 / 音频 ——
+    "kugou.com", "kuwo.cn", "migu.cn", "xiami.com", "lizhi.fm", "ximalaya.com",
+    "qingting.fm",
+    # —— 网盘 / 文档 / 办公 / 会议 / 设计 ——
+    "pan.baidu.com", "pan.quark.cn", "123pan.com", "lanzoui.com", "lanzoux.com",
+    "lanzoub.com", "lanzouw.com", "dropbox.com", "drive.google.com",
+    "docs.google.com", "notion.so", "notion.site", "yuque.com", "processon.com",
+    "figma.com", "canva.cn", "canva.com", "shimo.im", "wps.cn", "kdocs.cn",
+    "docs.qq.com", "zoho.com", "slack.com", "zoom.us", "tencentmeeting.com",
+    "meeting.qq.com", "voovmeeting.com",
+    # —— 图床 / 数码 / 硬件 / 工具 ——
+    "imgur.com", "giphy.com", "tenor.com", "unsplash.com", "pexels.com",
+    "mi.com", "xiaomi.com", "huawei.com", "honor.com", "oppo.com", "vivo.com",
+    "oneplus.com", "samsung.com", "lenovo.com", "dell.com", "hp.com",
+    "asus.com", "msi.com", "nvidia.com", "amd.com", "intel.com",
+    "qualcomm.com", "realme.com", "meizu.com", "coolapk.com", "wandoujia.com",
+    "sj.qq.com", "12345.cn",
+    # —— 学习 / 教育 / 医疗 / 招聘 ——
+    "icourse163.org", "chaoxing.com", "zhihuishu.com", "xuetangx.com",
+    "coursera.org", "edx.org", "khanacademy.org", "duolingo.com", "dxy.com",
+    "dxy.cn", "haodf.com", "medlive.cn", "39.net", "zhipin.com", "lagou.com",
+    "51job.com", "liepin.com", "zhaopin.com", "kanzhun.com", "maimai.cn",
 }
 _RISKY_LINK_HOSTS = {
-    "t.me", "telegram.me", "telegram.dog", "telegram.org", "tx.me",
-    "discord.gg", "discord.com", "wa.me", "whatsapp.com", "signal.org",
+    "t.me", "telegram.me", "telegram.dog", "telegram.org", "tx.me", "telegra.ph",
+    "discord.gg", "discord.com", "discordapp.com", "discord.media",
+    "wa.me", "whatsapp.com", "whatsapp.net", "signal.org", "signal.me",
 }
 _SHORT_LINK_HOSTS = {
-    "t.cn", "url.cn", "dwz.cn", "tb.cn", "bit.ly", "tinyurl.com",
-    "is.gd", "cutt.ly", "rb.gy", "mrw.so",
+    "t.cn", "url.cn", "dwz.cn", "tb.cn", "bit.ly", "tinyurl.com", "tiny.cc",
+    "is.gd", "v.gd", "cutt.ly", "rb.gy", "mrw.so", "ow.ly", "buff.ly", "goo.gl",
+    "t.co", "rebrand.ly", "shorturl.at", "s.id", "urlz.fr", "clck.ru", "suo.im",
+    "w.url.cn", "3.cn", "u.jd.com", "s.click.taobao.com", "m.tb.cn",
 }
 _RISKY_LINK_WORDS = (
     "赌", "博彩", "六合彩", "棋牌", "现金网", "上分", "威尼斯", "葡京", "澳门",
@@ -4490,6 +4733,20 @@ _RISKY_LINK_WORDS = (
     "vpn", "电报群", "飞机群", "开票", "代开", "发票", "约炮", "援交", "裸聊",
     "casino", "onlyfans", "porn",
 )
+_RISKY_WORD_RE = re.compile(
+    "|".join(re.escape(w) for w in sorted(_RISKY_LINK_WORDS, key=len, reverse=True)), re.I)
+
+
+def _risk_words_in(text: str) -> list:
+    """风险词包含匹配（一条正则扫一遍，替代原来 30 个词逐个 in 两次）。"""
+    out = []
+    for m in _RISKY_WORD_RE.finditer(str(text or "")):
+        w = m.group(0)
+        if w not in out:
+            out.append(w)
+            if len(out) >= 3:
+                break
+    return out
 
 
 def _link_host(u: str) -> str:
@@ -4501,15 +4758,32 @@ def _link_host(u: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
-def _host_match(host: str, pool: set) -> bool:
-    return host in pool or any(host.endswith("." + x) for x in pool)
+def _host_match(host: str, pool) -> bool:
+    """后缀边界匹配：example.com 命中 example.com 及子域，evil-example.com 不命中。
+    pool 是 set/frozenset 时按标签逐段查（O(标签数)），几百个域名也是一瞬。"""
+    h = str(host or "").lower().strip(".")
+    if not h:
+        return False
+    if isinstance(pool, (set, frozenset)):
+        start = 0
+        while True:
+            if h[start:] in pool:
+                return True
+            j = h.find(".", start)
+            if j < 0:
+                return False
+            start = j + 1
+    for x in pool or ():
+        x = str(x or "").lower().strip(".")
+        if x and (h == x or h.endswith("." + x)):
+            return True
+    return False
 
 
 def _link_risk(urls: list, ocr_text: str = "") -> tuple:
     """(level, why)：safe / risky / unknown。risky 优先级最高。"""
-    low_text = str(ocr_text or "").lower()
-    words = [w for w in _RISKY_LINK_WORDS
-             if w in low_text or any(w in str(u).lower() for u in (urls or []))]
+    blob = str(ocr_text or "").lower() + "\n" + "\n".join(str(u).lower() for u in (urls or []))
+    words = _risk_words_in(blob)
     for u in urls or []:
         h = _link_host(u)
         if _host_match(h, _RISKY_LINK_HOSTS):
@@ -4542,8 +4816,9 @@ def _lp_cfg() -> dict:
 def _lp_pool(kind: str) -> tuple:
     """内置表 + 用户追加项。返回 (host 集合, path 前缀列表)（路径前缀只有黑名单用）。"""
     import sc_linkfetch as _lf
-    # 黑名单只收用户自己加的（内置引流域域走「风险特征→转审」而非一票否决）
-    base = set(_SAFE_LINK_HOSTS) if kind == "whitelist" else set()
+    # 白名单 = 扩展后的常见网站主域；黑名单 = 只读内置黑名单（血腥/邪教/反动，编码随仓库
+    # 分发、加载时解码）+ 用户追加。内置引流域名仍走「风险特征→转审」而非一票否决。
+    base = set(_SAFE_LINK_HOSTS) if kind == "whitelist" else set(sc_linkguard.builtin_blacklist())
     hosts, paths = set(base), []
     raw = _lp_cfg().get(kind) or []
     if isinstance(raw, str):
@@ -4669,10 +4944,15 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
     shown = [str(u) for u in (links or [])][:5]
     if mode == "all":
         return {"action": "review", "links": shown[:3], "why": "见链接就转审（老行为，mode=all）"}
-    # ① 黑名单：一票否决，整条不投放
+    # ① 黑名单：一票否决，整条不投放。内置黑名单（血腥/邪教/反动，只读）命中时
+    #    不返回、不打印具体域名——面板不展示、日志和候选理由只写类目。
+    _builtin_bl = sc_linkguard.builtin_blacklist()
     bl_hosts, bl_paths = _lp_pool("blacklist")
     for u in shown:
         h = _lf.norm_host(u)
+        if _lf.host_match(h, _builtin_bl):
+            return {"action": "veto", "links": [], "hidden": True,
+                    "why": "内置黑名单命中（血腥/邪教/反动类）→ 一票否决"}
         if _lf.host_match(h, bl_hosts) or any(p in str(u).lower() for p in bl_paths):
             return {"action": "veto", "links": [u], "why": f"黑名单域名 {h}"}
     # ② 白名单：豁免「链接目标检查」（OCR、判分等照常，不豁免内容本身）
@@ -4699,6 +4979,9 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
                     fh = _lf.norm_host(fu)
                     if _lf.host_match(fh, wl):
                         continue
+                    if _lf.host_match(fh, _builtin_bl):
+                        return {"action": "veto", "links": [], "hidden": True,
+                                "why": "内置黑名单命中（血腥/邪教/反动类，短链展开后）→ 一票否决"}
                     if _lf.host_match(fh, bl_hosts):
                         return {"action": "veto", "links": [fu], "why": f"短链展开后命中黑名单 {fh}"}
                     u, h = fu, fh
@@ -4834,12 +5117,18 @@ def _fact_gate_run(row) -> dict:
         return {"verdict": "skip", "why": "正文太短没有可核查的说法"}
     import sc_linkfetch as _lf
     results = []
-    if fc.get("local_search", True):
-        results = _lf.search_web(text[:80],
-                                 timeout=float(fc.get("search_timeout_seconds", 5) or 5),
-                                 max_results=int(fc.get("max_results", 5) or 5),
-                                 bocha_key=str(fc.get("bocha_api_key") or ""))
-        log(f"[fact] 搜索链返回 {len(results)} 条结果")
+    _fc_apis = fc.get("search_apis") or []
+    _fc_free = bool(fc.get("local_search", True))
+    if _fc_free or _fc_apis:
+        # 搜索 API 列表（博查/Tavily/Serper/Brave/Bing/SearXNG…）优先；
+        # 全失败且免费链开着时自动退回 cn_bing→so360→baidu。
+        results = _lf.search_web(
+            text[:80],
+            timeout=float(fc.get("search_timeout_seconds", 5) or 5),
+            max_results=int(fc.get("max_results", 5) or 5),
+            apis=_lf.parse_search_apis(_fc_apis),
+            chain=("cn_bing", "so360", "baidu") if _fc_free else ())
+        log(f"[fact] 搜索返回 {len(results)} 条结果")
     if results:
         jd = _fact_judge_with(text, results)
         if jd.get("verdict") == "unavailable" and fc.get("cloud_fallback"):
@@ -6694,8 +6983,15 @@ def process_source_event(evt: dict) -> None:
         if _tops:
             _proto_img_meta = all(_seg_has_image_meta(s) for s in _tops)
             _stickers = [s for s in _tops if _seg_sticker_meta(s)]
-            if _stickers:
-                # 2026-12-19 修正（第 1 条口径）：整条消息**只有**协议标记的表情包
+            # 2026-12-20 第 8 条：协议端没带表情标记的纯动图消息（文件/摘要看得出是 .gif，
+            # 整条没有文字/其他媒体）同样按单发动态图表情包处理，不进动图判定流程。
+            _pure_gif = (not _stickers) and _agg_image_only(evt) \
+                and all(_seg_looks_anim(s) for s in _tops)
+            if _stickers or _pure_gif:
+                _sdesc = (_seg_sticker_meta(_stickers[0]) if _stickers
+                          else "动图表情包（协议端未带表情标记）")
+                _slist = _stickers or _tops
+                # 2026-12-19 修正（第 1 条口径）：整条消息**只有**表情包/动态图
                 # （没有文字、没有普通图/合并记录/其他媒体）→ 单发表情包，静态和动图
                 # 都不进判定流程：不落盘、不 OCR、不判分、不推动图分流/审核群，0 token 丢。
                 # 动图只做一次内存多帧核实，日志里说清（以前把动图留下来进动图判定，
@@ -6703,14 +6999,14 @@ def process_source_event(evt: dict) -> None:
                 # 表情包动图不走这里，照常按流程判。
                 if _agg_sticker_only(evt):
                     _n_anim = 0
-                    for _s in _stickers:
+                    for _s in _slist:
                         try:
                             if _seg_could_be_anim(_s) and _seg_is_animated(_s):
                                 _n_anim += 1
                         except Exception:  # noqa: BLE001
                             pass
-                    log(f"[skip] {group_name} 单发表情包（{_seg_sticker_meta(_stickers[0])}，"
-                        f"共 {len(_stickers)} 张"
+                    log(f"[skip] {group_name} 单发表情包（{_sdesc}，"
+                        f"共 {len(_slist)} 张"
                         + (f"，其中 {_n_anim} 张是动图" if _n_anim else "")
                         + "）→ 不进判定流程（不判分/不转审核群），0 token 丢弃")
                     sc_bus.bump("skipped")
@@ -6824,6 +7120,22 @@ def process_source_event(evt: dict) -> None:
     # ---------------------------------------------------------------- 4. 基础文本/图片过滤
     image_path = images[0] if images else ""
     body = _formalize_body(forward_text or text)
+
+    # ---- 2026-12-20 第 8 条：协议端没带任何动图/表情字段的纯图消息，若全部图片实测
+    #      都是多帧动图（整条只有动图、无文字无其他媒体）→ 单发动态图表情包，0 token 丢，
+    #      不进去下面的动图风格判定/审核群。已经下载的图只用 PIL 数帧，不调任何模型。
+    if images and _agg_image_only(evt):
+        try:
+            import sc_gif as _sc_gif0
+            _anim_files = [p for p in images if _sc_gif0.is_animated(p)]
+        except Exception:  # noqa: BLE001
+            _anim_files = []
+        if _anim_files and len(_anim_files) == len(images):
+            log(f"[skip] {group_name} 单发动态图表情包（整条只有 {len(images)} 张动图，"
+                f"无文字/其他内容，协议端未带表情标记）→ 不进判定流程，0 token 丢弃")
+            sc_bus.bump("skipped")
+            _day_bump("meme")
+            return
 
     if not body and not image_path:
         # 这条以前是静默 return：用户只看到「发了消息，候选没有、日志也没有」。
@@ -7728,7 +8040,9 @@ def process_source_event(evt: dict) -> None:
                 if _gate.get("action") in ("veto", "block", "review"):
                     _uls = "、".join(_gate.get("links") or [])
                     if _gate.get("action") == "veto":
-                        _uwhy = f"链接黑名单命中（{_uls}）→ 一票否决，不投放不进队列"
+                        # 内置黑名单命中：只写类目，不落任何域名（_gate.links 为空）
+                        _uwhy = (f"链接审查：{_gate.get('why')}" if _gate.get("hidden")
+                                 else f"链接黑名单命中（{_uls}）→ 一票否决，不投放不进队列")
                     elif _gate.get("action") == "block":
                         _uwhy = f"链接审查判高风险：{_gate.get('why')}（{_uls}）→ 不投放"
                     else:
@@ -8502,18 +8816,43 @@ def norm_hash(text: str) -> str:
 
 
 
+@lru_cache(maxsize=16384)
+def _shingles_frozen(text: str) -> frozenset:
+    """字符 3-gram 集合（缓存版：索引里同一条 preview 每轮都拿来比，别重复切）。"""
+    t = re.sub(r"[\s\u3000，。！？、,.!?~～\-—_…·:：;；\"'“”‘’()（）\[\]【】]", "", str(text or ""))
+    if len(t) < 3:
+        return frozenset((t,)) if t else frozenset()
+    return frozenset(t[i:i + 3] for i in range(len(t) - 2))
+
+
 def _shingles(text: str, n: int = 3) -> set:
     """字符 n-gram 集合。用于「同一段话改了标点/加了个字」的近似查重。"""
+    if n == 3:
+        return set(_shingles_frozen(str(text or "")))
     t = re.sub(r"[\s\u3000，。！？、,.!?~～\-—_…·:：;；\"'“”‘’()（）\[\]【】]", "", str(text or ""))
     if len(t) < n:
         return {t} if t else set()
     return {t[i:i + n] for i in range(len(t) - n + 1)}
 
 
-def _jaccard(a: set, b: set) -> float:
-    if not a or not b:
+def _jaccard(a, b) -> float:
+    la, lb = len(a or ()), len(b or ())
+    if not la or not lb:
         return 0.0
-    return len(a & b) / len(a | b)
+    inter = len(set(a) & set(b)) if not isinstance(a, (set, frozenset)) else len(a & b)
+    return inter / (la + lb - inter)
+
+
+def _jaccard_hit(a: set, b: frozenset, thr: float = 0.8) -> bool:
+    """Jaccard ≥ thr 的快速判：先按长度比淘汰（≥0.8 要求两个集合大小相差不到 20%），
+    避免对大部分不相关行做集合求交。"""
+    la, lb = len(a), len(b)
+    if not la or not lb:
+        return False
+    if min(la, lb) < thr * max(la, lb):
+        return False
+    inter = len(a & b)
+    return inter / (la + lb - inter) >= thr
 
 
 def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: str = "",
@@ -8542,13 +8881,7 @@ def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: 
         if target:
             q += " AND target=?"
             args.append(target)
-        for row in conn.execute(q, args):
-            if _img_dup_against(fp, ocr, ocr_known,
-                                row["md5"] or "", row["dh16"] or "", row["dh16s"],
-                                row["dhash"] or "", row["ocr_text"],
-                                row["ocr_text"] is not None):
-                return True
-        return False
+        return _ImgIndex(conn.execute(q, args)).hit(fp, ocr, ocr_known)
     th = norm_hash(text)
     if th:
         q, args = "SELECT 1 FROM target_index WHERE hash=?", [th]
@@ -8557,10 +8890,11 @@ def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: 
             args.append(target)
         if conn.execute(q, args).fetchone():
             return True
-        # 近似匹配：只取最近 N 条有预览的，别把整个索引扫一遍
+        # 近似匹配：只取最近 N 条有预览的，别把整个索引扫一遍。
+        # shingle 缓存 + 长度预筛（长度差超 20% 不可能 ≥0.8），1500~3000 条也很快。
         if _cfg.get("dedupe_fuzzy", True) and len(text or "") >= 12:
             base = _shingles(text)
-            lim = max(50, int(_cfg.get("dedupe_fuzzy_scan", 1500) or 1500))
+            lim = max(50, int(_cfg.get("dedupe_fuzzy_scan", 3000) or 3000))
             q2 = ("SELECT preview FROM target_index WHERE length(preview)>=12 "
                   "ORDER BY created_at DESC LIMIT ?")
             args2 = [lim]
@@ -8569,7 +8903,8 @@ def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: 
                       "ORDER BY created_at DESC LIMIT ?")
                 args2 = [target, lim]
             for row in conn.execute(q2, args2):
-                if _jaccard(base, _shingles(row["preview"])) >= 0.8:
+                pv = row["preview"]
+                if pv and _jaccard_hit(base, _shingles_frozen(pv)):
                     return True
     return False
 
@@ -8686,9 +9021,12 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
             q += " AND target=?"
             args.append(target)
         q += " LIMIT 5000"
-        for rr in conn.execute(q, args):
-            stored_known = rr["ocr_text"] is not None
-            for fp in fps:
+        _rows = conn.execute(q, args).fetchall()
+        _idx = _ImgIndex(_rows)
+        for fp in fps:
+            for i in _idx.possible(fp):
+                rr = _idx.rows[i]
+                stored_known = rr["ocr_text"] is not None
                 if _img_dup_against(fp, cand_ocr, ocr_known,
                                     rr["md5"] or "", rr["dh16"] or "", rr["dh16s"],
                                     rr["dh"] or "", rr["ocr_text"], stored_known):
@@ -9092,17 +9430,16 @@ def backfill_sources(force: bool = False, reason: str = "启动") -> dict:
     return res
 
 
-# 每个目标群上次成功刷索引的时间。发送前用它判断「索引还新不新」。
+# 每个目标群上次成功刷索引（或实时收录到新消息）的时间。发送前用它判断「索引还新不新」。
+# 阈值内置 300 秒（原来做成配置项、0=不检查，等于给去重留了个静默失灵的开关，已删）。
 _INDEX_SEEN: dict = {}
+_INDEX_FRESH_S = 300.0
 
 
 def _target_index_stale(label: str) -> bool:
-    max_age = float(_cfg.get("target_index_stale_s", 300) or 0)
-    if max_age <= 0:
-        return False
     at, ok = _INDEX_SEEN.get(label, (0.0, False))
     age = time.time() - at
-    return age > (max_age if ok else min(max_age, 60))
+    return age > (_INDEX_FRESH_S if ok else 60.0)
 
 
 def ensure_target_index(label: str = "") -> bool:
@@ -9117,8 +9454,7 @@ def ensure_target_index(label: str = "") -> bool:
         except ValueError:
             gid = 0
     try:
-        refresh_target_index(group_id=gid or None,
-                             max_pages=int(_cfg.get("target_history_force_pages", 2) or 2))
+        refresh_target_index(group_id=gid or None)
         return True
     except Exception as exc:  # noqa: BLE001
         log(f"[dedupe] 发送前补刷失败（{label}）：{type(exc).__name__}: {exc}")
@@ -9137,8 +9473,7 @@ def _refresh_target_index(count: int | None = None, max_pages: int | None = None
         return 0
     label = f"group:{group_id}"
     page = int(count or _cfg.get("target_history_count", 200))
-    pages = max(1, int(max_pages or _cfg.get("target_history_max_pages", 1)))
-    img_budget = int(_cfg.get("target_history_max_images", 30))
+    pages = max(1, int(max_pages or 1))
     with db() as conn:
         known = {r["msg_id"] for r in conn.execute(
             "SELECT msg_id FROM target_index WHERE msg_id IS NOT NULL AND target=?", (label,))}
@@ -9146,7 +9481,10 @@ def _refresh_target_index(count: int | None = None, max_pages: int | None = None
     seq = None
     used_pages = 0
     # ⚠️ SnowLuma 忽略 message_seq 游标、单次上限 200 条，真分页拿不到，
-    # 所以保持 pages=1 + count=200，用高频刷新覆盖未读。
+    # 所以默认翻 1 页 × 200 条，靠实时收录 + 定时兜底刷新覆盖未读。
+    # 2026-12-20：取消「每轮最多解析几张历史图」上限——以前超额的消息只按文本入索引，
+    # 之后 msg_id 已在 known 里，它的图片指纹永远补不上（去重静默漏图）；历史新消息
+    # 的图一律解析，旧消息（已在 known）不会重复下载。
     for p in range(pages):
         used_pages = p + 1
         params = {"group_id": group_id, "count": page}
@@ -9167,11 +9505,12 @@ def _refresh_target_index(count: int | None = None, max_pages: int | None = None
             break
         scanned += len(msgs)
         new_here, oldest = 0, None
-        # 图片索引行整批载入内存（只读一次）；查重在下面的短事务里对着内存列表做
+        # 图片索引行整批载入内存并建分桶索引（只读一次）；查重在下面的短事务里做。
         with db() as conn:
             _img_rows = [dict(r) for r in conn.execute(
                 "SELECT dhash,dh16,dh16s,md5,ocr_text FROM target_index "
                 "WHERE (dhash!='' OR dh16!='' OR dh16s!='') AND target=?", (label,))]
+        _img_idx = _ImgIndex(_img_rows)
         # —— 无事务段：逐条做重活（下载图 / 指纹 / OCR）。
         #    以前这些网络+OCR 秒级操作全在写事务里做，一条 200 条的页能把库锁住
         #    一分多钟，worker 和投放补刷全部报 database is locked（2026-12-20 修复）。
@@ -9190,8 +9529,7 @@ def _refresh_target_index(count: int | None = None, max_pages: int | None = None
                 text = seg_text(segs)
                 img = ""
                 img_seg = first_image(segs)
-                if img_seg and img_budget > 0:
-                    img_budget -= 1
+                if img_seg:
                     img = _fetch_tmp_image(img_seg)
             try:
                 th = norm_hash(text)
@@ -9224,13 +9562,7 @@ def _refresh_target_index(count: int | None = None, max_pages: int | None = None
                 dup = bool(th) and conn.execute(
                     "SELECT 1 FROM target_index WHERE hash=? AND target=?", (th, label)).fetchone()
                 if not dup and (dh16 or dh or md5):
-                    for row in _img_rows:
-                        if _img_dup_against(fp or {"dh8": ""}, _otxt, _known,
-                                            row["md5"] or "", row["dh16"] or "", row["dh16s"],
-                                            row["dhash"] or "", row["ocr_text"],
-                                            row["ocr_text"] is not None):
-                            dup = True
-                            break
+                    dup = _img_idx.hit(fp or {"dh8": ""}, _otxt, _known)
                 if not dup:
                     conn.execute(
                         "INSERT OR REPLACE INTO target_index "
@@ -9238,6 +9570,9 @@ def _refresh_target_index(count: int | None = None, max_pages: int | None = None
                         "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (th or f"img:{uuid.uuid4().hex}", label, "history", it["preview"], mid, dh,
                          now_str(), dh16, dh16s, md5, ocr_val))
+                    # 新写入的行也进内存索引：同一批里后处理的同图消息才能互相命中
+                    _img_idx.add({"md5": md5, "dh16": dh16, "dh16s": dh16s,
+                                  "dhash": dh, "ocr_text": ocr_val})
                     added += 1
                     new_here += 1
                 if mid is not None:
@@ -11378,6 +11713,8 @@ def _index_target_msg(evt: dict, gid: int) -> None:
             img_seg = first_image(segs)
         if not text and not img_seg:
             return
+        # 实时收到目标群消息 = 这份索引刚刚被刷过，发送前不必再为「超过 5 分钟」拉一次历史
+        _INDEX_SEEN[f"group:{int(gid)}"] = (time.time(), True)
         img = ""
         if img_seg:
             img = _fetch_tmp_image(img_seg)
@@ -11398,14 +11735,11 @@ def _index_target_msg(evt: dict, gid: int) -> None:
                                        (th, label)).fetchone():
                     return
                 if dh16 or dh or md5:
-                    for row in conn.execute(
-                            "SELECT dhash,dh16,dh16s,md5,ocr_text FROM target_index "
-                            "WHERE (dhash!='' OR dh16!='' OR dh16s!='') AND target=?", (label,)):
-                        if _img_dup_against(fp, _otxt, _known,
-                                            row["md5"] or "", row["dh16"] or "", row["dh16s"],
-                                            row["dhash"] or "", row["ocr_text"],
-                                            row["ocr_text"] is not None):
-                            return
+                    _same = conn.execute(
+                        "SELECT dhash,dh16,dh16s,md5,ocr_text FROM target_index "
+                        "WHERE (dhash!='' OR dh16!='' OR dh16s!='') AND target=?", (label,))
+                    if _ImgIndex(_same).hit(fp, _otxt, _known):
+                        return
                 conn.execute(
                     "INSERT OR IGNORE INTO target_index "
                     "(hash,target,kind,preview,msg_id,dhash,created_at,dh16,dh16s,md5,ocr_text) "

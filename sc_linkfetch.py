@@ -65,10 +65,24 @@ def norm_host(url: str) -> str:
 
 def host_match(host: str, pool) -> bool:
     """后缀边界匹配：example.com 命中池子里的 example.com 和其子域，
-    但 evil-example.com 不会命中 example.com。"""
+    但 evil-example.com 不会命中 example.com。
+
+    2026-12-20 性能：池子是 set/frozenset 时按标签逐段剥（a.b.example.com →
+    b.example.com → example.com → com），O(标签数) 次集合查询，池子扩展到
+    几百个域名也不影响速度；语义与逐个 endswith("." + x) 完全一致。
+    """
     h = str(host or "").lower().strip(".")
     if not h:
         return False
+    if isinstance(pool, (set, frozenset)):
+        start = 0
+        while True:
+            if h[start:] in pool:
+                return True
+            j = h.find(".", start)
+            if j < 0:
+                return False
+            start = j + 1
     for x in pool or ():
         x = str(x or "").lower().strip(".")
         if not x:
@@ -192,33 +206,208 @@ def _strip_html(html: str) -> str:
 
 
 # ---------------------------------------------------------------- 查真假·搜索
-_BOCHA_API = "https://api.bochaai.com/v1/web-search"
+# 2026-12-20 第 1 条：不再只认博查一家。可配置「搜索 API 列表」，程序按地址
+# 域名自动识别常见 web-search 服务（博查 / Tavily / Serper / Brave / Bing /
+# 自建 SearXNG），统一成 [{"title","snippet","url"}]；全部失败或没配时退回
+# 免费搜索链（cn_bing → so360 → baidu）。
+# 搜索是**程序直接调用接口**，不是模型调工具（抓取/调用都在程序侧做），
+# 云端提示词不需要任何改动——搜到的标题摘要只作为证据交给本地模型交叉比对。
+_DEFAULT_WS = {
+    "bocha": "https://api.bochaai.com/v1/web-search",
+    "tavily": "https://api.tavily.com/search",
+    "serper": "https://google.serper.dev/search",
+    "brave": "https://api.search.brave.com/res/v1/web/search",
+    "bing": "https://api.bing.microsoft.com/v7.0/search",
+}
+_WS_ALIASES = {
+    "bocha": "bocha", "博查": "bocha",
+    "tavily": "tavily",
+    "serper": "serper", "serper.dev": "serper",
+    "brave": "brave",
+    "bing": "bing", "bingapi": "bing",
+    "searx": "searxng", "searxng": "searxng",
+}
+_WS_NAMES = {"bocha": "博查", "tavily": "Tavily", "serper": "Serper",
+             "brave": "Brave", "bing": "Bing", "searxng": "SearXNG"}
+
+
+def _ws_kind(url: str, hint: str = "") -> str:
+    """按主机名（或显式类型提示）认搜索服务；未知主机按 SearXNG 兼容接口试。"""
+    h = norm_host(url)
+    if "bochaai" in h:
+        return "bocha"
+    if "tavily" in h:
+        return "tavily"
+    if "serper" in h:
+        return "serper"
+    if "search.brave.com" in h or h == "brave.com" or h.endswith(".brave.com"):
+        return "brave"
+    if "bing.microsoft.com" in h or h.endswith("bing.com"):
+        return "bing"
+    if hint in _WS_ALIASES:
+        return _WS_ALIASES[hint]
+    return "searxng"
+
+
+def _ws_url(kind: str, url: str) -> str:
+    """把用户粘进来的地址补成完整端点：只填域名/前缀时补上各家默认路径，
+    已经写全（带 /search、/web-search 等）就原样保留。"""
+    u = str(url or "").strip().rstrip("/")
+    try:
+        path = urlparse(u).path.strip("/")
+    except Exception:  # noqa: BLE001
+        path = ""
+    if kind == "bocha":
+        if "web-search" not in path:
+            if not path:
+                u += "/v1/web-search"
+            elif path.endswith("/v1") or path == "v1":
+                u += "/web-search"
+            else:
+                u += "/web-search"
+        return u
+    if kind in _DEFAULT_WS and not path:
+        return _DEFAULT_WS[kind]
+    if kind == "searxng" and not path.endswith("search"):
+        return u + "/search"
+    if kind in ("tavily", "serper") and not path.endswith("search"):
+        return u + "/search"
+    return u
+
+
+def parse_search_apis(items) -> list:
+    """解析搜索 API 列表：一行一个，支持 `地址 | key`、`名称 | 地址 | key`
+    （也认 `地址 key` 空格写法、`博查 | 地址 | key` 显式类型）。
+    key 可留空（自建 SearXNG 不需要）；顺序就是尝试优先级。"""
+    out = []
+    for raw in (items or []):
+        s = str(raw or "").strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = [p.strip() for p in re.split(r"[|｜]", s)]
+        if len(parts) == 1:
+            seg = [x for x in re.split(r"\s+", s) if x]
+            if len(seg) >= 2 and re.match(r"^https?://", seg[0]):
+                parts = seg
+        url_i = next((i for i, p in enumerate(parts) if re.match(r"^https?://", p)), -1)
+        if url_i < 0:
+            continue
+        first = parts[0] if url_i > 0 else ""
+        hint = first.lower() if first.lower() in _WS_ALIASES else ""
+        url = parts[url_i]
+        rest = parts[url_i + 1:]
+        key = rest[0] if rest else ""
+        kind = _ws_kind(url, hint)
+        name = "" if hint else first
+        url = _ws_url(kind, url)
+        if not name:
+            name = _WS_NAMES.get(kind, kind)
+        out.append({"name": name, "provider": kind, "url": url, "key": key})
+    return out
+
+
+def _ws_call(api: dict, q: str, timeout: float, n: int) -> list:
+    """按服务类型发一次请求并归一化成 [{"title","snippet","url"}]。失败返回 []。"""
+    kind, key, url = api.get("provider") or "", str(api.get("key") or ""), api.get("url") or ""
+    headers = {"User-Agent": UA, "Accept": "application/json"}
+    if kind == "bocha":
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        r = requests.post(url, json={"query": q, "summary": True, "count": max(1, min(50, n))},
+                          headers=headers, timeout=timeout)
+        if r.status_code != 200:
+            return []
+        rows = (((r.json() or {}).get("data") or {}).get("webPages") or {}).get("value") or []
+        items = [{"title": w.get("name"), "snippet": w.get("summary") or w.get("snippet"),
+                  "url": w.get("url")} for w in rows if isinstance(w, dict)]
+    elif kind == "tavily":
+        body = {"query": q, "max_results": max(1, min(20, n)), "search_depth": "basic"}
+        if key:
+            body["api_key"] = key          # 兼容旧版（body 里的 api_key）
+            headers["Authorization"] = f"Bearer {key}"   # 新版 header
+        r = requests.post(url, json=body, headers=headers, timeout=timeout)
+        if r.status_code != 200:
+            return []
+        rows = (r.json() or {}).get("results") or []
+        items = [{"title": w.get("title"), "snippet": w.get("content"),
+                  "url": w.get("url")} for w in rows if isinstance(w, dict)]
+    elif kind == "serper":
+        headers["X-API-KEY"] = key
+        r = requests.post(url, json={"q": q, "num": max(1, min(20, n))},
+                          headers=headers, timeout=timeout)
+        if r.status_code != 200:
+            return []
+        data = r.json() or {}
+        rows = data.get("organic") or data.get("news") or []
+        items = [{"title": w.get("title"), "snippet": w.get("snippet"),
+                  "url": w.get("link") or w.get("url")} for w in rows if isinstance(w, dict)]
+    elif kind == "brave":
+        headers["X-Subscription-Token"] = key
+        r = requests.get(url, params={"q": q, "count": max(1, min(20, n))},
+                         headers=headers, timeout=timeout)
+        if r.status_code != 200:
+            return []
+        rows = ((r.json() or {}).get("web") or {}).get("results") or []
+        items = [{"title": w.get("title"), "snippet": w.get("description"),
+                  "url": w.get("url")} for w in rows if isinstance(w, dict)]
+    elif kind == "bing":
+        headers["Ocp-Apim-Subscription-Key"] = key
+        r = requests.get(url, params={"q": q, "count": max(1, min(50, n))},
+                         headers=headers, timeout=timeout)
+        if r.status_code != 200:
+            return []
+        rows = ((r.json() or {}).get("webPages") or {}).get("value") or []
+        items = [{"title": w.get("name"), "snippet": w.get("snippet"),
+                  "url": w.get("url")} for w in rows if isinstance(w, dict)]
+    else:                                   # searxng / 其他兼容 JSON 搜索
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        r = requests.get(url, params={"q": q, "format": "json"}, headers=headers, timeout=timeout)
+        if r.status_code != 200:
+            return []
+        rows = (r.json() or {}).get("results") or []
+        items = [{"title": w.get("title"), "snippet": w.get("content") or w.get("snippet"),
+                  "url": w.get("url")} for w in rows if isinstance(w, dict)]
+    out = []
+    for it in items:
+        t = str(it.get("title") or "").strip()
+        sn = str(it.get("snippet") or "").strip()
+        u = str(it.get("url") or "").strip()
+        if not t and not sn:
+            continue
+        out.append({"title": t[:120], "snippet": sn[:300], "url": u})
+        if len(out) >= n:
+            break
+    return out
 
 
 def search_web(query: str, timeout: float = 5.0,
                chain=("cn_bing", "so360", "baidu"), max_results: int = 5,
-               bocha_key: str = "") -> list:
-    """免费搜索链：按顺序试，谁先出结果用谁；全部失败返回 []（调用方按「未完成」处理）。
-    填了 bocha_key 优先走博查（结构化、更稳）；不填也能用（纯免费轮询）。
+               bocha_key: str = "", apis=None) -> list:
+    """搜证据：先按顺序试配置的搜索 API（apis / bocha_key），全失败或没配时
+    走免费搜索链（cn_bing → so360 → baidu，0 元），谁先出结果用谁；
+    全部失败返回 []（调用方按「未完成」处理）。
     返回 [{"title","snippet","url"}, ...]，最多 max_results 条。"""
     q = str(query or "").strip()
     if not q:
         return []
+    cand = []
+    for a in (apis or []):
+        if isinstance(a, dict):
+            if a.get("url"):
+                cand.append(a)
+        else:
+            cand.extend(parse_search_apis([a]))
     if bocha_key:
+        cand.insert(0, {"name": "博查", "provider": "bocha",
+                        "url": _DEFAULT_WS["bocha"], "key": str(bocha_key)})
+    for api in cand:
         try:
-            r = requests.post(_BOCHA_API, json={"query": q, "summary": True, "count": max_results},
-                              headers={"Authorization": f"Bearer {bocha_key}",
-                                       "User-Agent": UA}, timeout=timeout)
-            if r.status_code == 200:
-                out = []
-                for w in ((r.json().get("data") or {}).get("webPages") or {}).get("value") or []:
-                    out.append({"title": str(w.get("name") or "")[:120],
-                                "snippet": str(w.get("summary") or w.get("snippet") or "")[:300],
-                                "url": str(w.get("url") or "")})
-                if out:
-                    return out[:max_results]
+            res = _ws_call(api, q, timeout, max_results)
+            if res:
+                return res[:max_results]
         except Exception:  # noqa: BLE001
-            pass  # 博查失败退回免费链
+            continue
     for name in chain or ():
         try:
             if name == "cn_bing":
