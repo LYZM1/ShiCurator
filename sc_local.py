@@ -307,8 +307,10 @@ def status_cached(probe: bool = False, cfg: dict | None = None,
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "models": []}
     with _LOCK:
         st = dict(_STATUS)
-    if (auto and not st.get("ok") and _conn_fail(st.get("error"))
-            and time.time() - float(st.get("checked_at") or 0) > 25):
+    if auto and not st.get("ok") and (
+            not st.get("checked_at")
+            or (_conn_fail(st.get("error"))
+                and time.time() - float(st.get("checked_at") or 0) > 25)):
         try:
             return detect(cfg or {}, force=True)
         except Exception:  # noqa: BLE001
@@ -620,9 +622,17 @@ def _vl_ready(vm: str, st: dict, cfg: dict) -> tuple:
     """
     if not bool(((cfg or {}).get("local_model") or {}).get("vl_manual", True)):
         return True, ""
-    if _model_loaded(vm, (st or {}).get("loaded")):
+    loaded = [x for x in ((st or {}).get("loaded") or []) if x]
+    if loaded:
+        if _model_loaded(vm, loaded):
+            return True, ""
+        return False, f"视觉模型未载入显存：{vm}（手动载入后才用，不再自动拉起）"
+    # llama-server / llama.cpp 不提供「已载入」列表（loaded=[]）：
+    # 只要 /v1/models 里有它、此刻服务也在线，就当作已就绪（否则纯 llama-server 会用不了视觉角色）。
+    serving = [str(x) for x in ((st or {}).get("models") or []) if x]
+    if not serving or _model_loaded(vm, serving):
         return True, ""
-    return False, f"视觉模型未载入显存：{vm}（手动载入后才用，不再自动拉起）"
+    return False, f"视觉模型未载入显存：{vm}（服务端只提供：{'、'.join(serving[:3])}）"
 
 
 def describe_image(path: str, cfg: dict) -> dict:
