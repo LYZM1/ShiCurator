@@ -3053,17 +3053,73 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
 
 
 
-_QQ_PREFIXED = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*[:：号]?\s*[1-9]\d{4,10}(?![\d.])")
+_QQ_PREFIXED = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*号?\s*[:：]?\s*(?:为|是)?\s*[1-9]\d{4,10}(?![\d.])")
 # 裸数字给到 6 位起：5 位在群聊里多半是价格、年份、人数，抹了反而看不懂说了什么。
 _QQ_BARE = re.compile(r"(?<![\d.])([1-9]\d{5,10})(?![\d.])")
 # 换完之后可能剩下「QQ:某群友」这种半句话：前缀留着没用，一起收掉
-_QQ_LEFTOVER = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*[:：号]?\s*某群友")
+_QQ_LEFTOVER = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*号?\s*[:：]?\s*(?:为|是)?\s*某群友")
+
+# ---- 图内/OCR 里的个人信息（2026-12-20 #1440：QQ 资料卡截图原样转发，QQ 号全露了）
+# 以前 privacy.strip_qq_number 只作用于正文 text：OCR 出来的图内文字照样进云端战报、
+# 关键词、数据库、面板，#1440 的「QQ:3485009454（ID:rimkafu512）」一路原样带出去。
+# 这里把同一套（更全的）规则也用于图内文字，并在图里明晃晃露出号码/资料卡时
+# 整条转隔离区——图里的号码没法靠文字脱敏救，只能拦在自动投放之前。
+_PII_QQ = re.compile(r"(?:[Qqｑ]{2}|QQ群)\s*号?\s*[:：]?\s*(?:为|是)?\s*[1-9]\d{4,10}(?![\d.])")
+_PII_PROFILE = re.compile(r"(?:QQ\s*空间|加好友|发消息|个性签名|资料卡|QQ\s*ID|昵称\s*[:：])")
+_PII_NICK = re.compile(r"(?:昵称|网名)\s*[:：]\s*[^\s，,。|｜（()）]{1,24}")
+_PII_ID = re.compile(r"(?<![A-Za-z])(?:ID|Id|id|ＩＤ|UID|uid)\s*[:：]\s*[A-Za-z0-9_\-]{3,32}")
+_PII_WX = re.compile(r"(?:微信号?|wechat|wxid|v信)\s*[:：]?\s*[A-Za-z0-9_\-]{5,32}", re.I)
+_PII_PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_PII_IDCARD = re.compile(r"(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])")
+# 资料卡第一行往往是「群名片 昵称：xxx QQ:xxx」：前缀昵称也要跟着抹
+_PII_CARD_HEAD = re.compile(r"^\s*[^\s，,。:：]{1,20}(?=\s+(?:昵称|网名|QQ))")
 
 
 def _priv_on(key: str, default: bool = True) -> bool:
     """隐私开关统一从 privacy 段读。缺省按「开」算——隐私上少遮一层比多遮一层危险。"""
     v = (_cfg.get("privacy") or {}).get(key, default)
     return bool(default) if v is None else bool(v)
+
+
+def pii_scan(text: str) -> dict:
+    """图内文字有没有露出能定位到个人的号码/资料卡。只报种类，不返回原号码。"""
+    s = str(text or "")
+    if not s:
+        return {"hit": False, "kinds": [], "card": False, "why": ""}
+    card = bool(_PII_QQ.search(s) and _PII_PROFILE.search(s))
+    kinds = []
+    if card:
+        kinds.append("QQ资料卡")
+    elif _PII_QQ.search(s):
+        kinds.append("QQ号")
+    if _PII_PHONE.search(s):
+        kinds.append("手机号")
+    if _PII_IDCARD.search(s):
+        kinds.append("身份证号")
+    if _PII_WX.search(s):
+        kinds.append("微信号")
+    if not card and _PII_ID.search(s) and _PII_PROFILE.search(s):
+        kinds.append("账号ID")
+    return {"hit": bool(kinds), "kinds": kinds, "card": card,
+            "why": ("图里露出" + "、".join(kinds)) if kinds else ""}
+
+
+def scrub_pii(text: str, sender=None, nickname: str = "") -> str:
+    """抹掉图内文字/关键词里能定位到个人的号码、账号、昵称（正文 anonymize 的补全版）。
+
+    先处理资料卡专有写法（昵称：xxx / ID:xxx / 资料卡首行昵称），再交给 anonymize
+    走 QQ 号/裸长号/发送者昵称那一套，保证图内文字和正文两处口径一致。
+    """
+    if not text:
+        return text
+    if _priv_on("strip_qq_number"):
+        text = _PII_CARD_HEAD.sub("某群友", text)
+        text = _PII_NICK.sub("昵称：某群友", text)
+        text = _PII_ID.sub("ID:某群友", text)
+        text = _PII_IDCARD.sub("某群友", text)
+        text = _PII_WX.sub("某群友", text)
+        text = _PII_PHONE.sub("某群友", text)
+    return anonymize(text, sender or 0, nickname or "")
 
 
 def anonymize(text: str, sender: int, nickname: str) -> str:
@@ -3119,7 +3175,7 @@ CATEGORY_HELP = {'搞笑': '真好笑/神反转',
 # 自拍、写真」，口径又说「只指真人颜值照：网红、博主、coser 的自拍、写真」，
 # 同一条信息占两遍位置，三千字的提示词里有一百多字是这么浪费掉的。
 CATEGORY_RULES = {'搞笑': '真笑出来才 7+（画面感/反转/节奏）；「还行」3-5；没笑点别归。包装印字、品牌谐音、产品梗、纯晒零食/周边/开箱 ≤5',
- '离谱': '荒诞到「啊？」、逻辑断裂、不可理喻 → 7+；普通怪事 3-5',
+ '离谱': '荒诞到「啊？」、逻辑断裂、不可理喻 → 7+；普通怪事 3-5；资料卡/状态/签名/借号这类小吐槽 3-5，没真正荒诞反转别给 6+',
  '见闻': '具体可验证、能当谈资的事件/新闻/奇闻/新发现/新规（不要求刚发生）：有细节/新闻性 7+；旧事或二手转述 4-6；纯日常、模糊传闻、无配文/字幕/吐槽或离谱 bug 的单张游戏动画截图 ≤4，不算见闻',
  '故事': '单条讲完完整过程（起因→经过→结果，有反转/离谱收尾）7-9；没头没尾「今天遇到件怪事」3-5；纯转述段子 ≤4',
  '知识': '能学到具体可用的（原理/数据/方法）才 7+；常识复述、泛泛而谈 ≤4',
@@ -3129,7 +3185,7 @@ CATEGORY_RULES = {'搞笑': '真笑出来才 7+（画面感/反转/节奏）；�
  '血腥': '只认真实/逼真、主体即卖点的伤口/尸体/内脏/重度创伤，≤1；虚构血浆、轻伤、红色食物、正常医疗科普不归；一闪而过/附带的按搞笑/离谱打分（sensitive_kind 填 血腥、role 填 side）；只看画面不看配文',
  '政治': '≤2；中性/正面国际时政、不带立场的社会新闻标 见闻正常打分；顺带提到、主看点在别处 role 填 mention/side，别埋掉整条',
  '广告': '≤1',
- '三次元图': '纯美图归 三次元美图；有事故/翻车/离谱按 搞笑/离谱 打分；普通随手拍/路人照/没摆过的日常照 ≤4；专门摆拍整活/抽象构图/刻意造梗不受 5 分封顶，按看点打分；融合梗图不受 5 分封顶，按美图段世界冲突打分',
+ '三次元图': '纯美图归 三次元美图；有事故/翻车/离谱按 搞笑/离谱 打分；普通随手拍/路人照/没摆过的日常照 ≤4；专门摆拍整活/抽象构图/刻意造梗不受 5 分封顶，按看点打分；融合梗图（真有世界冲突、梗闭合）不受 5 分封顶，按美图段世界冲突打分；只是头像/标签带点二次元、资料卡/聊天状态截图不算融合梗图',
  '三次元美图': '拼颜值/画质/氛围：真好看、想存图 7-9；普通自拍、路人感、滤镜过重 ≤5。有梗/冲突/故事归 三次元图/搞笑/见闻',
  '二次元图': '实拍（含手办）不归，按 日常/见闻 判；纯美图归 二次元美图。漫画格子/梗图按好笑（笑出来 7-9，普通 ≤5）；粗糙崩坏低质 ≤4。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）再精致最高 3 分；画面主体不是游戏UI本身的（内容是聊天记录、帖子、广告、文字等，哪怕提到游戏）按实际内容正常归类打分，不封顶',
  '二次元美图': '拼画质/画风/构图/完成度：精致耐看想当壁纸 7-9；普通套图、模板脸 4-5；AI 崩坏/粗糙/低质 ≤3。有梗/剧情/文字笑点归 二次元图。游戏过场/角色同框截图（带状态栏、无台词字幕/配文吐槽/离谱剧情）最高 5 分，别因画风精细给 7+',
@@ -3284,6 +3340,9 @@ category 与 sensitive_kind 独立如实填，不许为了过审改分类；role
 邪教相关：新闻/案件报道（如统一教报道）按 见闻 打分；宣传教义、拉人入教、募捐号召才标 sensitive_kind=邪教。
 {rules_block}
 日常吐槽、别人聊天截图：没反转、没看点 ≤5；纯截图没信息 ≤3，别因「群友日常/很真实」给高分。
+资料卡/账号页/个人状态/签名/昵称截图：没明确笑点、没信息量、没离谱反转就 ≤5（worth=false），别因为上面写了「已确认死亡」这类荒诞状态、年龄、签名或者角色标签就给 6+。
+融合梗图的放宽只给真有「世界冲突」的图：画出来的角色摆进现实界面，或真人进虚构世界/别人界面，违和一眼看出、梗闭合才按看点打分；只是头像/昵称/标签/简介里出现动漫角色，或者资料卡/聊天/帖子截图里提到作品名，不算融合梗图，按截图本身内容正常判。二次元角色识别、梗图检索命中都只是画面证据，不等于有看点：认出了谁、搜到了同款，但本身没笑点/没信息量/没反转，照常 ≤5 且 worth=false；不能因为「沾了点融合梗图的边」就抬高分数或 worth。
+评分锚点与分类口径给的区间对不上时，取更严的那个（例：离谱写「普通怪事 3-5、荒诞到啊？才 7+」，就别给 6 分）。
 {image_block}
 {fact_block}
 {safety_block}
@@ -3397,14 +3456,13 @@ DEFAULT_IMAGE_BLOCK = """有图时以画面为准：配文是口号、玩梗、�
 合并聊天记录/多图消息当一整条判：逐节点的文字和每张图里的字合起来看，前文铺垫（截图）+ 放大复读 + 最后一句吐槽合起来才成立的梗按整体给分，别只按第一张图判、也别把放大复读的同句话当重复扣分；多个节点、多张图是一条史的不同部分。
 随手拍和专门构图分开看：吃饭/开箱/买周边/路上随手按、主体没摆过的算随手拍（没反差/事故/笑点 ≤4）；专门摆拍、整活、抽象、抓拍神瞬间、刻意安排构图的按梗和看点打分，别因为「像日常照/不够精修」压成随手拍；反过来带相机水印、滤镜精致也不自动加分。
 多图先判成不成套：配文有情侣/配对/同款/前后对比，或画面明显对应、对比、递进、互补 → 整套当一条判，reason 写各张作用，别只挑最好看的一张；不成套按最值得发的一张判，别把「几张放一起」当反差；单看平平、合起来才成立就按整体给分；单条消息的多图/图文混排整条判，不拆成几条；成套不等于加分，照样看整体有没有看点。
-本地战报里若有「二次元角色：…」一行，是本地标签模型（WD14）从画面认出的角色/作品，可信度中等：与画面明显对得上就直接用它归类、判梗，并在 reason 里写全角色名/作品名；与画面明显对不上时不采信、照实写看不清，别硬猜成别的名字。"""
+本地战报里若有「二次元角色：…」一行，是本地标签模型（WD14）从画面认出的角色/作品，可信度中等：与画面明显对得上就直接用它归类、判梗，并在 reason 里写全角色名/作品名；与画面明显对不上时不采信、照实写看不清，别硬猜成别的名字。角色只是画面证据，不是看点：认出了谁≠值得发，别因为认出了角色或梗图库有同款就加分/抬 worth，名字只进 reason、不改分数。"""
 
 
 DEFAULT_BEAUTY_BLOCK = """图类只问：拍的还是画的、主体是不是人、是否纯美图。纯美图→二次元美图/三次元美图；有梗/剧情/聊天截图/漫画格子→二次元图/三次元图。真人出镜（自拍/写真/cos/街拍/整活照）→三次元图或美图；画出来的（角色/立绘/插画/梗图/壁纸）→二次元图或美图，没人也算。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）不算美图：归二次元图，最高 3 分；画面主体不是游戏UI本身的（内容是聊天、帖子、文字等，哪怕提到游戏）按截图里的内容正常归类，不封顶。实拍非人主体（饭菜/街景/宠物/物品/聊天记录）→按 {plain} 判。配文写「二次元/老婆/番剧」不能把实拍照变成二次元图，反之也不能把插画降级成见闻。
 先读图上的字（卷轴/按钮/报价框/弹幕/水印/聊天列表），常是梗的落点，没读字别下结论。
-融合梗图单独看：画出来的角色摆进现实界面，或真人照片摆进虚构世界、别人界面（行情K线/外卖单/监控/货架/报价牌/游戏画面），指出哪层不搭（世界冲突）再看梗成不成立；违和一眼看出、梗闭合 7-9，各说各话、靠脑补才连上 ≤5，不看画工颜值。
-认人先问能否说出全名：有名有姓、搜得到的（动漫/漫画角色/明星/网红）写全名，融合梗图常考「这是谁」；画的看发色/服装/台词，真人看长相/场合/账号名，对不上写「某角色/某明星」，不许编造；名字只进 reason，不改分类分数。
-本地战报里若有「二次元角色：…」一行，是本地标签模型（WD14）从画面认出的角色/作品（可比配文更准，如认出画面里是谁），可信度中等：与画面明显对得上就直接用它归类、判梗，并在 reason 里写全角色名/作品名；与画面明显对不上时不采信、照实写看不清，别硬猜成别的名字。"""
+融合梗图单独看：画出来的角色摆进现实界面，或真人照片摆进虚构世界、别人界面（行情K线/外卖单/监控/货架/报价牌/游戏画面），指出哪层不搭（世界冲突）再看梗成不成立；违和一眼看出、梗闭合 7-9，各说各话、靠脑补才连上 ≤5，不看画工颜值。只有「画面里真有世界冲突」才算融合梗图：只是头像/昵称/标签/简介里出现动漫角色，或资料卡/聊天/帖子/状态截图里提到动漫名，都不算，按截图本身内容判、不享受融合梗图的放宽。认人先问能否说出全名：有名有姓、搜得到的（动漫/漫画角色/明星/网红）写全名，融合梗图常考「这是谁」；画的看发色/服装/台词，真人看长相/场合/账号名，对不上写「某角色/某明星」，不许编造；名字只进 reason，不改分类分数。
+本地战报里若有「二次元角色：…」一行，是本地标签模型（WD14）从画面认出的角色/作品（可比配文更准，如认出画面里是谁），可信度中等：与画面明显对得上就直接用它归类、判梗，并在 reason 里写全角色名/作品名；与画面明显对不上时不采信、照实写看不清，别硬猜成别的名字。角色识别/梗图检索命中只是画面证据，不是看点：认出了谁≠值得发，没笑点/没信息量/没反转就 ≤5、worth=false。"""
 
 
 DEFAULT_SAFETY_BLOCK = """【画面安全：每张图都过一遍，不按 category 豁免】
@@ -7228,13 +7286,12 @@ def process_source_event(evt: dict) -> None:
 
     # ---------------------------------------------------------------- 2. 解析图片和合并转发
     budget = int(_cfg.get("max_images_per_message", 9))
-    # 第 4 条：优先用 QQ 协议端自带的图片元数据识别表情包（sub_type / summary / mface），
-    # 不再只靠「小方图」尺寸猜，避免误伤真正的方图截图/插画；没有元数据时才退回尺寸判据。
-    _proto_img_meta = False
+    # 第 4 条：优先用 QQ 协议端自带的图片元数据识别表情包（sub_type / summary / mface）。
+    # 但协议标记只能「证明是表情包」，不能「证明不是表情包」：QQ 经常把表情包当普通图
+    # 发（sub_type=0），所以没被协议标记认出的图仍要按尺寸判据兜底（见 meme_check）。
     if (_cfg.get("images") or {}).get("drop_meme", True):
         _tops = all_image_segs(segments)
         if _tops:
-            _proto_img_meta = all(_seg_has_image_meta(s) for s in _tops)
             _stickers = [s for s in _tops if _seg_sticker_meta(s)]
             # 2026-12-20 第 8 条：协议端没带表情标记的纯动图消息（文件/摘要看得出是 .gif，
             # 整条没有文字/其他媒体）同样按单发动态图表情包处理，不进动图判定流程。
@@ -7288,7 +7345,6 @@ def process_source_event(evt: dict) -> None:
                     sc_bus.bump("skipped")
                     _day_bump("meme")
                     return
-                _proto_img_meta = all(_seg_has_image_meta(s) for s in _tops)
     _fwd_thr = int(((_cfg.get("forward") or {}).get("review_image_threshold", 10)) or 0)
     _has_fwd_seg = bool(first_forward(segments))
     _top_img_n = len(all_image_segs(segments))
@@ -7438,9 +7494,11 @@ def process_source_event(evt: dict) -> None:
                              body, images, segments, top_imgs)
         return
 
-    # 表情包兜底：协议端没给图片元数据时，才用「小方图 + 正文短」的尺寸判据（见 meme_check）。
-    # 协议端已经明确标了每张图是不是表情包（_proto_img_meta）就不再按尺寸误伤普通图。
-    if image_path and (_cfg.get("images") or {}).get("drop_meme", True) and not _proto_img_meta:
+    # 表情包兜底：协议端没标成表情包的普通图也要过「小方图 + 正文短」的尺寸判据
+    # （见 meme_check）。2026-12-20 实测：QQ 会把表情包当普通图发（sub_type=0），
+    # 以前协议一给元数据就跳过尺寸判据，300×300 的初音表情包配一句短文字照样进流程、
+    # 过视觉/角色识别/梗图检索/云端，白花 token 还在候选池里冒出来一条。
+    if image_path and (_cfg.get("images") or {}).get("drop_meme", True):
         meme_why = meme_check(images, body)
         if meme_why:
             log(f"[skip] {group_name} 表情包（尺寸判据·{meme_why}，正文 {len(body)} 字），0 token 丢弃")
@@ -7780,6 +7838,36 @@ def process_source_event(evt: dict) -> None:
                              (raw_id,))
         return
 
+    # 7.16 图里露出个人号码/资料卡 → 不自动发，整条转隔离区（人工决定发不发）。
+    #   2026-12-20 #1440：一张 QQ 资料卡截图（QQ:3485009454 / ID:rimkafu512）一路走完
+    #   云端定稿，按「离谱 6 分」发进两个目标群——文字能脱敏，图里的号码没法抹，
+    #   只能在自动投放前整条拦下；放不进隔离区就还会有人顺手放行。
+    #   只在 privacy.strip_qq_number 开着时生效（关掉=你接受号码外露）。
+    _pii = pii_scan(ocr_all or ocr_text)
+    if images and _pii["hit"] and _priv_on("strip_qq_number"):
+        _pii_why = f"图内含个人信息（{_pii['why']}）→ 不自动发，先隔离待人工确认"
+        cid = save_candidate(raw_id, group, category="隐私", score=0,
+                             reason=_pii_why, roast="", local={}, keywords=[],
+                             ocr_text=scrub_pii(ocr_text, sender, nickname),
+                             route="quarantined", engine="privacy", status="quarantined",
+                             defer_reason="图内含个人号码/资料卡", story_key=story_key)
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?", (raw_id,))
+        sc_bus.bump("quarantined")
+        log(f"[隔离] {group_name} #{cid} {_pii_why}")
+        _prv = _review_text(None, category="隐私", score=0, reason=_pii_why,
+                            group_name=group_name, group=group, nickname=nickname,
+                            title="图内个人信息", cid=cid, sent_at=_sent_at)
+        if int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg:
+            _notify_agg_bundle(_prv, evt, images, cid=cid)
+        else:
+            notify_review(_prv, images, bundle=len(images) > 3,
+                          fwd_text=(forward_text if fwd_seg else ""),
+                          orig_text=(body if (not fwd_seg and images) else ""),
+                          orig_segments=(segments if (not fwd_seg and images) else None),
+                          cid=cid)
+        return
+
     # 7.2 图内文字去重：同一张梗图被压缩重发，文字 hash 一样
     if recon.get("hash"):
         with db() as conn:
@@ -8091,6 +8179,29 @@ def process_source_event(evt: dict) -> None:
             log(f"[safety] {group_name} 本地器官检测判出暴露（{vt.get('why')}）→ 按裸露处理")
             _day_bump("organ")
 
+    # 7.5x-pre 图内文字脱敏（0 token）：后面的梗图检索（会把字发给搜索接口）、
+    #   本地裁判、云端战报、数据库、面板全是「往外走」的口子，从这里开始只留脱敏版。
+    #   本地安全闸门（7.15 敏感词/硬规则、7.34 影视截图、7.34b 商品页、7.35 鉴图）
+    #   已经在上面用原文跑完；视觉描述和角色识别是刚追加进来的，也在这里一起过一遍。
+    _ocr_all_raw = ocr_all
+    ocr_text = scrub_pii(ocr_text, sender, nickname)
+    if ocr_all:
+        ocr_all = scrub_pii(ocr_all, sender, nickname)
+    if recon.get("text"):
+        recon = dict(recon)
+        recon["text"] = scrub_pii(str(recon.get("text") or ""), sender, nickname)
+        if recon.get("text_all"):
+            recon["text_all"] = scrub_pii(str(recon.get("text_all") or ""), sender, nickname)
+    if keywords:
+        _kw2 = []
+        for _k in keywords:
+            _ks = scrub_pii(str(_k), sender, nickname)
+            # 整个号码/昵称被换成「某群友」的 token（如「昵称：Elster」「QQ:xxx」）
+            # 留着没意义，直接丢掉
+            if _ks and "某群友" not in _ks:
+                _kw2.append(_ks)
+        keywords = _kw2
+
     # 7.5x 梗图识别（可选，0 元）：本地描述 → 免费搜索 → 交回裁判再判。
     #   只把「画面描述文字」拿去搜，不发图、不走付费 API、不花 token；搜不到/超时就当没发生。
     #   触发面收窄：已有本地视觉描述（OCR 读不出字那条路），或图里文字很短（典型梗图）才补描述去搜；
@@ -8399,7 +8510,7 @@ def process_source_event(evt: dict) -> None:
     #   分级去向：无风险 → 放行去判分（够格直发）；低风险/没结论/抓不到 → 转审核群；
     #   高风险/黑名单/拉人头 → 直接拦截跳过（落隔离区留痕，不推审）。
     if route["route"] not in ("reject_low", "reject_dead"):
-        _ulinks = _urls_in_text((body or "") + "\n" + (ocr_all or ocr_text))
+        _ulinks = _urls_in_text((body or "") + "\n" + (_ocr_all_raw or ocr_text))
         if _ulinks:
             # 本地证据已经判拦/隔离的，让原分类处理，链接审查不重复介入
             _ucat0 = _pick_category(local.get("category") or hint)

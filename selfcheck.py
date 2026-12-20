@@ -1223,13 +1223,22 @@ def check_privacy() -> None:
         got = S.anonymize("小明说加我QQ:123456789 或者群号 987654321", 0, "小明")
         # ④ 边界：5 位以下的裸数字不是号码（步数、年份、价格），不能被吃掉
         small = S.anonymize("我走了12345步，2026年再说", 0, "小明")
+        # ⑤ 图内 OCR/资料卡：#1440 那种 QQ:号 + 昵称 + ID 要整段脱敏、并被扫出隐私
+        card = "观测者-澜 昵称：Elster QQ:3485009454（ID:rimkafu512) 已确认死亡 他的QQ空间 加好友"
+        scr = S.scrub_pii(card, 0, "")
+        scan = S.pii_scan(card)
+        plain = S.pii_scan("已确认死亡 52岁 神椿市 初音未来")
         S._cfg = keep
         if "小明" in got or "123456789" in got or "987654321" in got:
             print(f"{BAD} 没抹干净：{got!r}")
         elif "12345" not in small or "2026" not in small:
             print(f"{BAD} 把日常数字也抹了（P7 回归）：{small!r}")
+        elif (any(x in scr for x in ("Elster", "3485009454", "rimkafu512", "观测者-澜"))
+              or not scan["hit"] or plain["hit"]):
+            print(f"{BAD} 图内个人信息脱敏/扫描不对：{scr!r} {scan} {plain}")
         else:
             print(f"{OK} 正文匿名：{got!r}；5 位以下不误伤：{small!r}")
+            print(f"{OK} 图内资料卡扫描：{scan['why']}；脱敏后：{scr[:36]!r}…")
     except Exception as exc:  # noqa: BLE001
         print(f"{BAD} 隐私自检异常：{type(exc).__name__}: {exc}")
 

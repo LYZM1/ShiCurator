@@ -251,6 +251,37 @@ def test_helpers():
     print("  ok _agg_image_only / _seg_looks_anim 口径")
 
 
+def test_normal_image_square_sticker_dropped():
+    """协议端标成普通图（sub_type=0）的小方图 + 短文字，仍按尺寸判据当表情包丢。
+
+    2026-12-20 现场：300×300 的初音表情包被协议端挂成普通图（sub_type=0），
+    以前只要协议给了图片元数据就跳过尺寸判据 → 进流程、过角色识别/梗图检索/云端，
+    候选池里多出一条「初音未来」低质记录。协议标记只能证明是表情包，不能证明不是。
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        setup(tmp)
+        jpg = os.path.join(tmp, "miku.jpg")
+        Image.new("RGB", (300, 300), (120, 200, 220)).save(jpg)
+        real_dl = S.download_images
+        S.download_images = lambda segs, budget: [jpg]
+        try:
+            mark = logs_mark()
+            S.process_source_event(evt(15, [
+                {"type": "image", "data": {"file": "miku.jpg", "url": "http://stub/m",
+                                           "sub_type": 0, "summary": "[图片]"}},
+                {"type": "text", "data": {"text": "那红sc很多了"}},
+                {"type": "text", "data": {"text": "[表情]"}}]))
+        finally:
+            S.download_images = real_dl
+        with S.db() as conn:
+            n_raw = conn.execute("SELECT count(*) FROM raw_messages").fetchone()[0]
+            n_cand = conn.execute("SELECT count(*) FROM candidate_pool").fetchone()[0]
+        assert n_raw == 0 and n_cand == 0, (n_raw, n_cand)
+        lg = logs_since(mark)
+        assert "表情包（尺寸判据" in lg and "300x300" in lg and "0 token 丢弃" in lg, lg[-500:]
+        print("  ok sub_type=0 小方图表情包 + 短文字：尺寸判据兜底，0 token 丢弃")
+
+
 def main():
     test_single_anim_sticker_dropped()
     test_single_static_sticker_dropped()
@@ -260,6 +291,7 @@ def main():
     test_unmarked_anim_downloaded_dropped()
     test_unmarked_static_not_dropped()
     test_unmarked_gif_with_text_not_dropped()
+    test_normal_image_square_sticker_dropped()
     print("全部通过")
 
 
