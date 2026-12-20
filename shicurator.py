@@ -4807,10 +4807,12 @@ def _link_risk(urls: list, ocr_text: str = "") -> tuple:
 
 
 # ---------------------------------------------------------------- 链接审查漏斗（2026-12-20）
-#  流程：黑名单一票否决 → 白名单豁免链接检查 → 风险特征立即转审 → 短链展开再判 →
-#  陌生链接：本地 VLM 抓页面预筛（0 元）→ 云端复核（可选）→ 兜底 unknown_action（默认转审）。
-#  失败/超时/不确定一律不自动放行——陌生链接可能是血腥/邪教/诈骗站，宁可多看一眼。
-#  抓取由程序自己完成（sc_linkfetch），模型只负责判断内容风险，不要求推理栈支持工具调用。
+#  流程：黑名单一票否决 → 拉人头/助力参数直接拦 → 白名单豁免（mode=all 时白名单也过模型）
+#  → 风险特征直接拦 → 短链展开再判 → 陌生链接模型复核（本地 VLM 预筛 0 元 → 云端可选：
+#  high 直接拦截跳过 / low 转审核群 / none 无风险放行 → 兜底 unknown_action 默认转审）。
+#  分级处理：不是一律转审——无风险放行去判分（够格直发），低风险/没结论/抓不到才转审，
+#  高风险/黑名单/拉人头直接拦截绝不投放。抓取由程序自己完成（sc_linkfetch），
+#  模型只负责判断内容风险，不要求推理栈支持工具调用。
 
 
 def _lp_cfg() -> dict:
@@ -4822,7 +4824,7 @@ def _lp_pool(kind: str) -> tuple:
     """内置表 + 用户追加项。返回 (host 集合, path 前缀列表)（路径前缀只有黑名单用）。"""
     import sc_linkfetch as _lf
     # 白名单 = 扩展后的常见网站主域；黑名单 = 只读内置黑名单（血腥/邪教/反动，编码随仓库
-    # 分发、加载时解码）+ 用户追加。内置引流域名仍走「风险特征→转审」而非一票否决。
+    # 分发、加载时解码）+ 用户追加。内置引流域名/拉人头参数走「风险特征→直接拦截跳过」。
     base = set(_SAFE_LINK_HOSTS) if kind == "whitelist" else set(sc_linkguard.builtin_blacklist())
     hosts, paths = set(base), []
     raw = _lp_cfg().get(kind) or []
@@ -4856,14 +4858,41 @@ def _parse_risk_json(raw: str) -> tuple:
     return jd
 
 
+_LINK_REVIEW_SYS = (
+    "你是链接安全审查员。给你一条陌生链接抓回来的网页正文（可能附带消息上下文），"
+    "判断这个链接指向的内容风险等级。只回一个 JSON："
+    '{"risk":"high|low|none|uncertain","why":"一句话理由"}。'
+    "high=明确高风险（血腥暴力、邪教、诈骗引流、赌博、色情、违禁品、钓鱼、拉人头等）；"
+    "low=有可疑苗头但没实锤（软广硬钩子、站源不明、与消息无关的跳转页、擦边）；"
+    "none=正常内容，与消息上下文相符，没发现风险；"
+    "拿不准填 uncertain，不许猜。"
+)
+
+
+def _norm_link_risk(v) -> str:
+    """把模型/旧数据里的风险等级归一成 high / low / none / uncertain。"""
+    r = str(v or "").strip().lower()
+    if r in ("high", "risky", "danger", "unsafe", "bad"):
+        return "high"
+    if r in ("low", "medium", "mid", "suspicious"):
+        return "low"
+    if r in ("none", "safe", "no", "no_risk", "clean", "ok"):
+        return "none"
+    return "uncertain"
+
+
 def _link_local_judge(urls: list, body: str = "", ocr: str = "",
                       lp: dict | None = None) -> dict:
     """本地 VLM 预筛：抓页面正文给本地模型判内容风险。
     返回 {"ok": True, "results": {url: (verdict, why)}, "unreached": {url: reason}}
-    或 {"ok": False, "why": "本地模型不可用"}。verdict: high / low / uncertain。"""
+    或 {"ok": False, "why": "本地模型不可用"}。verdict: high / low / none / uncertain。"""
     import sc_linkfetch as _lf
     import sc_local
     lp = lp or {}
+    # 本地模型是否参与，看主策略 / 参数里的「启用本地模型」总闸
+    # （用户可在左列参数直接关掉，不必再单独关 link_policy.local_review_enabled）
+    if not bool((_cfg.get("local_model") or {}).get("enabled", True)):
+        return {"ok": False, "why": "本地模型已关闭（local_model.enabled=false）"}
     st = sc_local.status_cached(cfg=_cfg)
     if not st.get("ok"):
         return {"ok": False, "why": "本地模型不可用"}
@@ -4874,10 +4903,6 @@ def _link_local_judge(urls: list, body: str = "", ocr: str = "",
     lm = {"base": st.get("base") or "http://127.0.0.1:11434", "model": model,
           "backend": st.get("backend") or "auto",
           "timeout": float(lp.get("fetch_timeout_seconds", 8) or 8) * 2}
-    sys_p = ("你是链接安全审查员。给你一条陌生链接抓回来的网页正文和消息上下文，判断这个链接指向"
-             "的内容是否高风险（血腥暴力、邪教、诈骗引流、赌博、色情、违禁品、钓鱼等）。"
-             '只回一个 JSON：{"risk":"high|low|uncertain","why":"一句话理由"}。'
-             "正文里看不出风险就填 low；拿不准就填 uncertain，不许猜。")
     results, unreached = {}, {}
     for u in urls[:2]:  # 最多细看 2 条陌生链接，兜住总时长
         fr = _lf.fetch(u, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8),
@@ -4888,12 +4913,11 @@ def _link_local_judge(urls: list, body: str = "", ocr: str = "",
         prompt = (f"消息上下文：{(body or ocr or '')[:200] or '（无）'}\n"
                   f"链接：{u}\n网页正文（截断）：\n{fr.get('content')}")
         try:
-            raw = sc_local._chat_raw(prompt, lm, system=sys_p, json_mode=False, max_tokens=120)
+            raw = sc_local._chat_raw(prompt, lm, system=_LINK_REVIEW_SYS,
+                                     json_mode=False, max_tokens=120)
             jd = _parse_risk_json(raw)
-            risk = str(jd.get("risk") or "uncertain").lower()
-            if risk not in ("high", "low", "uncertain"):
-                risk = "uncertain"
-            results[u] = (risk, str(jd.get("why") or "")[:120])
+            verdict = _norm_link_risk(jd.get("risk"))
+            results[u] = (verdict, str(jd.get("why") or "")[:120])
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "why": f"本地模型判断失败：{type(exc).__name__}"}
     return {"ok": True, "results": results, "unreached": unreached}
@@ -4951,15 +4975,23 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0) -> str:
 
 def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
     """链接审查漏斗主入口（只判定，不落库不推送）。返回
-    {"action": "pass|review|block|veto", "why": str, "links": [...]}。"""
+    {"action": "pass|block|veto|review", "why": str, "links": [...]}。
+
+    pass   → 无风险（或白名单豁免）：正常走判分与门槛，够格就直发
+    veto   → 黑名单 / 拉人头参数：直接拦截跳过（不投放、不转审核群，隔离区留痕）
+    block  → 风险特征或模型判高风险：直接拦截跳过（同上）
+    review → 低风险、抓不到、没结论：转审核群人工复核
+
+    顺序：黑名单 → 拉人头参数（任何域名都拦）→ 白名单豁免（mode=all 时白名单也过模型）
+    → 风险特征 → 短链展开再判 → 本地/云端模型复核（high 拦 / low 转审 / none 放行）。
+    本地、云端复核开不开看 link_policy.*（主策略/左列参数可直接改）；本地总闸关着时跳过本地层。
+    """
     import sc_linkfetch as _lf
     lp = _lp_cfg()
     mode = str((_cfg.get("image_link_gate") or {}).get("mode") or "risky").lower()
     if mode == "off":
         return {"action": "pass", "why": "链接审查已关闭"}
     shown = [str(u) for u in (links or [])][:5]
-    if mode == "all":
-        return {"action": "review", "links": shown[:3], "why": "见链接就转审（老行为，mode=all）"}
     # ① 黑名单：一票否决，整条不投放。内置黑名单（血腥/邪教/反动，只读）命中时
     #    不返回、不打印具体域名——面板不展示、日志和候选理由只写类目。
     _builtin_bl = sc_linkguard.builtin_blacklist()
@@ -4971,27 +5003,35 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
                     "why": "内置黑名单命中（血腥/邪教/反动类）→ 一票否决"}
         if _lf.host_match(h, bl_hosts) or any(p in str(u).lower() for p in bl_paths):
             return {"action": "veto", "links": [u], "why": f"黑名单域名 {h}"}
-    # ② 白名单：豁免「链接目标检查」（OCR、判分等照常，不豁免内容本身）
-    #    但带邀请/助力参数的链接即使是白名单域名也不豁免（y.music.163.com 的
-    #    「邀请你助力」在 2026-12-20 就是这样被放过并投放的）→ 直接转审。
-    wl, _wp = _lp_pool("whitelist")
-    unk = []
+    # ② 邀请/助力参数（拉人头）：不管域名多正规（白名单也一样）→ 直接拦截跳过，
+    #    不转审核群。y.music.163.com 的「邀请你助力」就是这样被放过并投放的（2026-12-20）。
     for u in shown:
         _bh = sc_lex.boost_link_hit(u)
         if _bh["hit"]:
-            return {"action": "review", "links": [u],
-                    "why": f"链接带邀请/助力参数（拉人头）：{_bh['param']}"}
-        h = _lf.norm_host(u)
-        if not h or _lf.host_match(h, wl):
-            continue
-        unk.append((u, h))
+            return {"action": "veto", "links": [u],
+                    "why": f"链接带邀请/助力参数（拉人头）：{_bh['param']} → 直接拦截跳过"}
+    # ③ 白名单：豁免「链接目标检查」（OCR、判分等照常，不豁免内容本身）。
+    #    mode=all = 全部链接都过漏斗（白名单也让本地/云端模型看一遍，但照样按判定分级，不是一律转审）。
+    wl, _wp = _lp_pool("whitelist")
+    if mode == "all":
+        unk = [(u, _lf.norm_host(u)) for u in shown]
+    else:
+        unk = []
+        for u in shown:
+            h = _lf.norm_host(u)
+            if not h or _lf.host_match(h, wl):
+                continue
+            unk.append((u, h))
+        if not unk:
+            return {"action": "pass", "why": "全部是常见/白名单网站，链接检查豁免"}
     if not unk:
-        return {"action": "pass", "why": "全部是常见/白名单网站，链接检查豁免"}
-    # ③ 风险特征（引流域名 / 正文或图内风险词）：立即转审
+        return {"action": "pass", "why": "没有需要检查的链接"}
+    # ④ 风险特征（引流域名 / 正文或图内风险词）：高风险 → 直接拦截跳过
     lvl, why = _link_risk([u for u, _ in unk], ocr_all or body)
     if lvl == "risky":
-        return {"action": "review", "links": [u for u, _ in unk[:3]], "why": f"风险特征：{why}"}
-    # ④ 短链展开到最终地址，再判一次黑/白/风险特征
+        return {"action": "block", "links": [u for u, _ in unk[:3]],
+                "why": f"高风险特征：{why} → 直接拦截跳过"}
+    # ⑤ 短链展开到最终地址，再判一次黑/白/风险特征
     if lp.get("expand_short_links", True):
         expanded = []
         for u, h in unk:
@@ -4999,7 +5039,7 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
                 fu, okf = _lf.expand_short(u, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8))
                 if okf and fu:
                     fh = _lf.norm_host(fu)
-                    if _lf.host_match(fh, wl):
+                    if mode != "all" and _lf.host_match(fh, wl):
                         continue
                     if _lf.host_match(fh, _builtin_bl):
                         return {"action": "veto", "links": [], "hidden": True,
@@ -5009,61 +5049,90 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
                     u, h = fu, fh
             expanded.append((u, h))
         unk = expanded
-        lvl, why = _link_risk([u for u, _ in unk], ocr_all or body)
-        if lvl == "risky":
-            return {"action": "review", "links": [u for u, _ in unk[:3]],
-                    "why": f"短链展开后出现风险特征：{why}"}
-    # ⑤ 陌生链接漏斗：本地 VLM 预筛 → 云端复核（可选）→ 兜底
-    cleared, suspicious, unreachable = [], [], {}
+        if unk:
+            lvl, why = _link_risk([u for u, _ in unk], ocr_all or body)
+            if lvl == "risky":
+                return {"action": "block", "links": [u for u, _ in unk[:3]],
+                        "why": f"短链展开后出现高风险特征：{why} → 直接拦截跳过"}
+    # ⑥ 模型复核漏斗：本地 VLM 预筛 → 云端复核（可选）。
+    #    high=直接拦截；low=低风险转审；none=无风险放行；uncertain/抓不到=留给兜底。
+    cleared = []          # 判无风险的说明
+    low_items = []        # (u, h, 说明)：低风险 → 转审核群
+    bad = []              # (u, h, 说明)：高风险 → 直接拦截
+    unreachable = {}      # u -> 原因
     pending = list(unk)
     if lp.get("local_review_enabled", True):
         _lj = _link_local_judge([u for u, _ in pending], body=body, ocr=ocr_all, lp=lp)
         if _lj.get("ok"):
             unreached = dict(_lj.get("unreached") or {})
+            unreachable.update(unreached)
             nxt = []
             for u, h in pending:
                 if u in unreached:
-                    continue  # 抓取失败，留给兜底
+                    nxt.append((u, h))      # 抓不到：留到云端/兜底，不能当无风险
+                    continue
                 verdict, vwhy = (_lj["results"].get(u) or ("uncertain", "没有结论"))
                 if verdict == "high":
-                    suspicious.append(f"{h}（本地预筛判高风险：{vwhy}）")
-                elif verdict == "low":
+                    bad.append((u, h, f"{h}（本地预筛判高风险：{vwhy}）"))
+                elif verdict == "none":
                     cleared.append(f"{h}（本地预筛无风险）")
+                elif verdict == "low":
+                    low_items.append((u, h, f"{h}（本地预筛判低风险：{vwhy}）"))
                 else:
                     nxt.append((u, h))
             pending = nxt
         else:
             log(f"[link] 本地预筛跳过：{_lj.get('why')}")
     if pending and lp.get("cloud_review_enabled"):
-        sys_p = ("你是链接安全审查员。判断链接指向的内容是否高风险（血腥/邪教/诈骗/赌博/色情/钓鱼）。"
-                 '只回 JSON：{"risk":"high|low|uncertain","why":"一句话"}，拿不准填 uncertain。')
-        for u, h in pending[:2]:
-            fr = _lf.fetch(u, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8),
-                           html_max_chars=int(lp.get("html_max_chars", 4000) or 4000))
-            if fr.get("status") != "ok":
-                unreachable[u] = f"{fr.get('status')}：{fr.get('reason')}"
-                continue
-            try:
-                raw = _link_cloud_chat(f"链接：{u}\n网页正文（截断）：\n{fr.get('content')}",
-                                       sys_p, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8) * 2)
-                jd = _parse_risk_json(raw)
-                risk = str(jd.get("risk") or "uncertain").lower()
-                vwhy = str(jd.get("why") or "")[:120]
-                if risk == "high":
-                    suspicious.append(f"{h}（云端复核判高风险：{vwhy}）")
-                elif risk == "low":
-                    cleared.append(f"{h}（云端复核无风险）")
-            except Exception as exc:  # noqa: BLE001
-                log(f"[link] 云端复核失败：{exc}")
-                break  # 云端全挂，剩下的交给兜底
-    if suspicious:
-        return {"action": "block", "links": [u for u, _ in pending[:3]],
-                "why": "；".join(suspicious[:2])}
-    # ⑥ 兜底：unknown_action（兼容 image_link_gate.unknown_risky 老开关，默认转审）
-    still = [u for u, _ in pending]
-    if not still:
+        _cloud_ok = True
+        try:
+            import sc_vlmapi as _va
+            _cloud_ok = bool(_va.call_order(_cfg))
+        except Exception:  # noqa: BLE001
+            _cloud_ok = True
+        if not _cloud_ok:
+            log("[link] 云端复核跳过：没配云端 API 池")
+        else:
+            _cloud_done = set()
+            for u, h in pending[:2]:
+                fr = _lf.fetch(u, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8),
+                               html_max_chars=int(lp.get("html_max_chars", 4000) or 4000))
+                if fr.get("status") != "ok":
+                    unreachable[u] = f"{fr.get('status')}：{fr.get('reason')}"
+                    continue
+                try:
+                    raw = _link_cloud_chat(
+                        f"消息上下文：{(body or ocr_all or '')[:200] or '（无）'}\n"
+                        f"链接：{u}\n网页正文（截断）：\n{fr.get('content')}",
+                        _LINK_REVIEW_SYS, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8) * 2)
+                    jd = _parse_risk_json(raw)
+                    verdict = _norm_link_risk(jd.get("risk"))
+                    vwhy = str(jd.get("why") or "")[:120]
+                    if verdict == "high":
+                        bad.append((u, h, f"{h}（云端复核判高风险：{vwhy}）"))
+                        _cloud_done.add(u)
+                    elif verdict == "none":
+                        cleared.append(f"{h}（云端复核无风险）")
+                        _cloud_done.add(u)
+                    elif verdict == "low":
+                        low_items.append((u, h, f"{h}（云端复核判低风险：{vwhy}）"))
+                        _cloud_done.add(u)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[link] 云端复核失败：{exc}")
+                    break  # 云端全挂，剩下的交给兜底
+            pending = [(u, h) for u, h in pending if u not in _cloud_done]
+    if bad:
+        return {"action": "block", "links": [u for u, _, _ in bad][:3],
+                "why": "；".join(t for _, _, t in bad[:2])}
+    if low_items:
+        return {"action": "review", "links": [u for u, _, _ in low_items][:3],
+                "why": ("；".join(t for _, _, t in low_items[:2])
+                        + " → 低风险转审核群人工复核")}
+    # ⑦ 兜底：审查无结果（模型说不准 / 抓不到 / 预筛全关）按 unknown_action 处理
+    if not pending:
         return {"action": "pass",
-                "why": "陌生链接经预筛确认无风险（" + "；".join(cleared[:2]) + "）"}
+                "why": "链接经模型复核确认无风险（" + "；".join(cleared[:2]) + "）"}
+    still = [u for u, _ in pending]
     act = str(lp.get("unknown_action") or "review").lower()
     if act not in ("review", "publish"):
         # 老配置兼容：unknown_risky=True→review，False→publish
@@ -5071,7 +5140,7 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
     if act == "publish" and unreachable:
         act = str(lp.get("on_unreachable") or "review").lower()  # 抓不到 ≠ 可信
     if act == "publish":
-        return {"action": "pass", "why": "陌生链接未复核（预筛不可用），按配置放行"}
+        return {"action": "pass", "why": "链接审查无结论/抓不到，按配置放行"}
     _whybits = []
     if unreachable:
         _whybits.append(f"网页抓取不可达（{list(unreachable.values())[0]}）")
@@ -5079,8 +5148,8 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
         _whybits.append("本地/云端预筛都没能确认安全")
     return {"action": "review",
             "links": still[:3],
-            "why": (f"陌生链接 {'、'.join(_lf.norm_host(u) for u in still[:2])} "
-                    f"{'；'.join(_whybits)} → 转人工复核")}
+            "why": (f"链接审查无结果：{'、'.join(_lf.norm_host(u) for u in still[:2])} "
+                    f"{'；'.join(_whybits)} → 转审核群人工复核")}
 
 
 # ---------------------------------------------------------------- 查真假·发布前闸门（2026-12-20）
@@ -5989,7 +6058,7 @@ def handle_event(evt: dict) -> None:
     except Exception as exc:  # noqa: BLE001
         log(f"[console] 控制台处理失败: {exc}")
     # 急停（/急停）：业务全停，但 WS 还挂着（控制台在上面已经处理过，/恢复 /重启 仍可用）。
-    # 这段时间源群的消息不采集——协议端在线，/恢复 或 /重启 后靠启动补采把缺口翻回来。
+    # 这段时间源群的消息不采集——协议端在线，/恢复（或 /重启）后会自动启动补采把缺口翻回来。
     if _PAUSED.is_set():
         return
     # 黑名单：源群里这个人发的东西一律不进流程——不下载图、不跑 OCR、不进连发合并、
@@ -8117,10 +8186,11 @@ def process_source_event(evt: dict) -> None:
         saved += 420                                   # 没调文本打分 = 省下的对话 token
 
     # ================================================================ 9.-0 第 12 条：链接审查漏斗（2026-12-20）
-    #   链接来自正文 + 图内 OCR。流程：黑名单一票否决 → 白名单豁免链接检查 →
-    #   风险特征（引流域名/风险词）立即转审 → 陌生链接走漏斗：
-    #   本地 VLM 抓页面预筛（0 元）→ 云端复核（可选）→ 兜底 unknown_action（默认转审）。
-    #   失败/超时/不确定一律不自动放行。本地证据本来就会拦/隔离的交给原分类走。
+    #   链接来自正文 + 图内 OCR。顺序：黑名单一票否决 → 拉人头/助力参数直接拦 →
+    #   白名单豁免（mode=all 连白名单也过模型）→ 风险特征直接拦 → 短链展开再判 →
+    #   本地 VLM 预筛（0 元）→ 云端复核（可选）。
+    #   分级去向：无风险 → 放行去判分（够格直发）；低风险/没结论/抓不到 → 转审核群；
+    #   高风险/黑名单/拉人头 → 直接拦截跳过（落隔离区留痕，不推审）。
     if route["route"] not in ("reject_low", "reject_dead"):
         _ulinks = _urls_in_text((body or "") + "\n" + (ocr_all or ocr_text))
         if _ulinks:
@@ -8131,15 +8201,19 @@ def process_source_event(evt: dict) -> None:
                 log(f"[link] {group_name} 本地证据已判 {_uvd0.get('status')}，链接审查不重复介入")
             else:
                 _gate = _link_gate_run(_ulinks, body=body, ocr_all=(ocr_all or ocr_text))
-                if _gate.get("action") in ("veto", "block", "review"):
+                _act = _gate.get("action")
+                if _act in ("veto", "block", "review"):
                     _uls = "、".join(_gate.get("links") or [])
-                    if _gate.get("action") == "veto":
+                    if _act == "veto":
                         # 内置黑名单命中：只写类目，不落任何域名（_gate.links 为空）
+                        # 自定义黑名单 / 拉人头参数：直接拦截跳过，不推审核群
                         _uwhy = (f"链接审查：{_gate.get('why')}" if _gate.get("hidden")
-                                 else f"链接黑名单命中（{_uls}）→ 一票否决，不投放不进队列")
-                    elif _gate.get("action") == "block":
-                        _uwhy = f"链接审查判高风险：{_gate.get('why')}（{_uls}）→ 不投放"
+                                 else f"链接审查（{_uls}）：{_gate.get('why')}，不投放不进候选不转审")
+                    elif _act == "block":
+                        # 高风险（风险特征 / 模型判 high）直接拦截跳过：落隔离区留痕，不推审
+                        _uwhy = f"链接审查（{_uls}）：{_gate.get('why')}"
                     else:
+                        # 只有低风险 / 抓不到 / 没结论才转审核群人工复核
                         _uwhy = f"链接审查：{_gate.get('why')}（{_uls}）→ 转审核群人工复核，不自动投放"
                     _ucid = save_candidate(raw_id, group, category="链接审查", score=_score_of(local),
                                            reason=_uwhy, roast="", local=local, keywords=keywords,
@@ -8150,9 +8224,10 @@ def process_source_event(evt: dict) -> None:
                         conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?",
                                      (raw_id,))
                     sc_bus.bump("quarantined")
-                    log(f"[隔离] {group_name} #{_ucid} 链接审查：{_gate.get('why')}")
-                    if _gate.get("action") != "veto":
-                        # 黑名单是自己配的，落库+日志即可；review/block 推审核群让人复核
+                    log(f"[{'隔离' if _act == 'review' else '拦截'}] {group_name} #{_ucid} "
+                        f"链接审查：{_gate.get('why')}"
+                        + ("" if _act == "review" else "（直接拦截，不推审核群）"))
+                    if _act == "review":
                         _urv = _review_text(None, category="链接审查", score=_score_of(local),
                                             reason=_uwhy, group_name=group_name, group=group,
                                             nickname=nickname, title="链接审查", cid=_ucid,
@@ -14008,12 +14083,25 @@ def _read_pause_flag() -> str:
 
 
 def _resume_business() -> None:
-    """恢复（控制台 /恢复）：撤掉急停，业务从下一轮调度继续。"""
+    """恢复（控制台 /恢复）：撤掉急停，业务从下一轮调度继续。
+
+    恢复后立刻在后台补采一遍源群历史：急停期间新消息不进流程、启动补采也跳过了，
+    不补的话「恢复」只接得到今后的消息，暂停那段时间群里的内容永远漏掉——
+    用户看到的现象就是「/恢复 了怎么还不搬史、像不监听群聊了」（2026-12-20）。
+    补采按水位线只翻上次之后的消息，已入库的会跳过；不花 token。
+    """
     _clear_pause_flag()
     if not _PAUSED.is_set():
         return
     _PAUSED.clear()
     log("[stop] 已恢复（控制台 /恢复）：采集/判分/投放继续，聚合缓冲按原时间接着算")
+    try:
+        if OB is not None and not _STOP.is_set():
+            log("[补采] 恢复后补采：后台翻回急停期间源群漏掉的消息（按水位线，不花 token）")
+            threading.Thread(target=backfill_sources, kwargs={"reason": "恢复"},
+                             name="backfill", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[补采] 恢复后补采启动失败（忽略，不影响恢复）：{exc}")
 
 
 def _restart_engine(reason: str = "控制台重启指令") -> None:
@@ -15196,7 +15284,7 @@ def main() -> None:
     # 历史请求把启动流程卡住（面板这时已经在浏览器里打开了）。
     if not (args.once or args.dry_run):
         if _PAUSED.is_set():
-            log("[补采] 急停中：启动补采跳过；/恢复 后发 /重启 会把这段时间的翻回来")
+            log("[补采] 急停中：启动补采跳过；/恢复 时会自动补采，或发 /重启 也会翻回来")
         else:
             threading.Thread(target=backfill_sources,
                              kwargs={"reason": "启动", "force": args.backfill},

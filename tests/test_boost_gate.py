@@ -58,15 +58,15 @@ def main():
             assert sc_lex.boost_link_hit("https://x.example/a?inviterUserId=1")["hit"]
             assert not sc_lex.boost_link_hit("https://www.bilibili.com/x?a=1")["hit"]
 
-            # ---------- 链接审查：白名单域名的邀请链接转审，不再豁免 ----------
+            # ---------- 链接审查：白名单域名的邀请链接直接拦截跳过（不豁免、不转审） ----------
             g = S._link_gate_run(["https://y.music.163.com/ph/landing?inviteCode=abc&x=1"])
-            assert g["action"] == "review", g
-            assert "邀请" in g["why"] or "助力" in g["why"], g
+            assert g["action"] == "veto", g
+            assert "邀请" in g["why"] and "直接拦截" in g["why"], g
             g = S._link_gate_run(["https://y.music.163.com/m/song?id=12345"])
             assert g["action"] == "pass", g
             g = S._link_gate_run(["https://www.bilibili.com/video/BV1xx"])
             assert g["action"] == "pass", g
-            print("  ok 白名单 + 邀请参数 → 转审；普通白名单链接照常放行")
+            print("  ok 白名单 + 邀请参数 → 直接拦截跳过（不转审）；普通白名单链接照常放行")
 
             # ---------- 本地定稿理由：优先 why，再拼 comment ----------
             assert S._local_reason({"why": "分享十周年活动链接", "comment": ""}) == "分享十周年活动链接"

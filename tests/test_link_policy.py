@@ -68,7 +68,7 @@ def main():
             set_link_cfg(blacklist=[] if False else None)
             cfg["link_policy"]["blacklist"] = ["evil-club.com", "bad.com/swap"]
             g = S._link_gate_run(["https://t.me/somechannel"], body="", ocr_all="")
-            assert g["action"] == "review" and "引流域名" in g["why"], g  # 内置引流域 → 风险特征转审
+            assert g["action"] == "block" and "引流域名" in g["why"], g  # 风险特征 → 直接拦截跳过
             g = S._link_gate_run(["https://www.evil-club.com/post/1"], body="", ocr_all="")
             assert g["action"] == "veto", g
             g = S._link_gate_run(["http://bad.com/swap/xxx"], body="", ocr_all="")
@@ -85,10 +85,10 @@ def main():
             assert g["action"] == "pass", g
             print("  ok 白名单/常见网站豁免链接检查")
 
-            # ---------- 风险特征立即转审 ----------
+            # ---------- 风险特征直接拦截跳过（不转审、不推审核群） ----------
             g = S._link_gate_run(["https://t.me/joinchat/abc"], body="加群", ocr_all="赌博 开票")
-            assert g["action"] == "review" and "风险特征" in g["why"], g
-            print("  ok 风险特征（引流域名/风险词）立即转审")
+            assert g["action"] == "block" and "风险特征" in g["why"], g
+            print("  ok 风险特征（引流域名/风险词）直接拦截跳过")
 
             # ---------- 陌生链接兜底：本地不可用 → 默认 review ----------
             set_link_cfg()
@@ -106,19 +106,36 @@ def main():
             assert g["action"] == "review", g         # 默认安全第一，绝不放行
             print("  ok 陌生链接本地预筛不可用 → 默认转审核群（不放行）")
 
-            # ---------- 陌生链接：本地预筛判高风险 → block ----------
+            # ---------- 陌生链接：本地预筛判高风险 → block；低风险 → review；无风险 → pass ----------
             _StubLocal.ok = True
             _StubLocal.replies = ['{"risk":"high","why":"血腥内容站"}']
             g = S._link_gate_run(["https://gore-strange.example/x"], body="", ocr_all="")
             assert g["action"] == "block" and "血腥" in g["why"], g
             assert _StubLocal.prompts and "链接安全审查员" in _StubLocal.prompts[-1]["system"]
-            print("  ok 本地 VLM 预筛判高风险 → 拦下不投放")
+            print("  ok 本地 VLM 预筛判高风险 → 直接拦截跳过（不推审）")
 
-            # ---------- 陌生链接：本地预筛判安全 → pass ----------
-            _StubLocal.replies = ['{"risk":"low","why":"普通博客"}']
-            g = S._link_gate_run(["https://blog-strange.example/post"], body="", ocr_all="")
-            assert g["action"] == "pass", g
-            print("  ok 本地 VLM 预筛判无风险 → 正常判分（0 云端 token）")
+            # 低风险：可疑但不实锤 → 转审核群（旧版是直接放行，用户嫌一律转审改成分级）
+            _StubLocal.replies = ['{"risk":"low","why":"看着像软广"}']
+            g = S._link_gate_run(["https://soft-ad-strange.example/"], body="", ocr_all="")
+            assert g["action"] == "review" and "低风险" in g["why"], g
+            print("  ok 本地 VLM 预筛判低风险 → 转审核群人工复核")
+
+            # 无风险（none / 兼容老字段 safe）→ 放行去判分，够格直发
+            for _r in ('{"risk":"none","why":"普通博客"}', '{"risk":"safe","why":"普通博客"}'):
+                _StubLocal.replies = [_r]
+                g = S._link_gate_run(["https://blog-strange.example/post"], body="", ocr_all="")
+                assert g["action"] == "pass" and "无风险" in g["why"], (g, _r)
+            print("  ok 本地 VLM 预筛判无风险 → 放行去判分（够门槛直发，0 云端 token）")
+
+            # 本地模型总闸关（local_model.enabled=false）→ 本地层直接跳过，不白等 → 默认兜底转审
+            cfg["local_model"]["enabled"] = False
+            _StubLocal.replies = ['{"risk":"none","why":"不应该被调用"}']
+            _n0 = len(_StubLocal.prompts)
+            g = S._link_gate_run(["https://off-strange.example/"], body="", ocr_all="")
+            assert g["action"] == "review", g
+            assert len(_StubLocal.prompts) == _n0, "总闸关了还调用本地模型"
+            cfg["local_model"]["enabled"] = True
+            print("  ok local_model.enabled=false → 跳过本地预筛（不看 link_policy 单开关），兜底转审")
 
             # ---------- 陌生链接：模型说 uncertain → 兜底 review ----------
             _StubLocal.replies = ['{"risk":"uncertain","why":"看不出"}']
@@ -150,10 +167,19 @@ def main():
             g = S._link_gate_run(["https://t.me/x"], body="", ocr_all="")
             assert g["action"] == "pass", g
             cfg["image_link_gate"]["mode"] = "all"
+            # all = 连白名单也过模型复核，但按四级判定分级，不是一律转审
+            _StubLocal.ok = True
+            _StubLocal.replies = ['{"risk":"none","why":"正常视频页"}']
+            g = S._link_gate_run(["https://www.bilibili.com/x"], body="", ocr_all="")
+            assert g["action"] == "pass" and "无风险" in g["why"], g
+            _StubLocal.replies = ['{"risk":"low","why":"可疑跳转"}']
             g = S._link_gate_run(["https://www.bilibili.com/x"], body="", ocr_all="")
             assert g["action"] == "review", g
+            _StubLocal.replies = ['{"risk":"high","why":"赌博页"}']
+            g = S._link_gate_run(["https://www.bilibili.com/x"], body="", ocr_all="")
+            assert g["action"] == "block", g
             cfg["image_link_gate"]["mode"] = "risky"
-            print("  ok mode=off 彻底关；mode=all 保留老的一刀切")
+            print("  ok mode=off 彻底关；mode=all 白名单也过模型但仍分级（none→pass / low→review / high→block）")
 
             # ---------- 查真假闸门 ----------
             cfg["fact_check"] = {"gate_enabled": False}

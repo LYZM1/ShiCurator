@@ -82,8 +82,8 @@ def main():
             g = S._link_gate_run(["https://some-strange-site.example/page"], body="", ocr_all="")
             assert g["action"] == "review", g
             g = S._link_gate_run(["https://t.me/somechannel"], body="", ocr_all="")
-            assert g["action"] == "review" and "风险特征" in g["why"], g
-            print("  ok 白名单扩展到 %d 主域；引流域名仍按风险特征转审" % len(wl))
+            assert g["action"] == "block" and "风险特征" in g["why"], g
+            print("  ok 白名单扩展到 %d 主域；引流域名按风险特征直接拦截跳过" % len(wl))
 
             # ---------- host 后缀匹配：集合/列表口径一致，evil- 不冒充 ----------
             pool = {"example.com", "foo.example.org", "bilibili.com"}

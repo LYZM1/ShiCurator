@@ -1344,6 +1344,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     base = st.get("base") or lm.get("base")
     cands = _judge_candidates(st, judge_model, base)
     last_exc: Exception | None = None
+    failed_models: list = []
     for mi, model in enumerate(cands):
         try:
             # 有备选时，第一个只给一半时间：慢到 25 秒还没出字的模型，
@@ -1387,8 +1388,16 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "tags": tags,
                 "engine": f"local:{model}",
             }
-            if mi:
-                out["engine"] += f"（{judge_model} 太慢或报错，已改用 {model}）"
+            if mi and failed_models:
+                # 要写真正失败的那个候选，不能写 judge_model：以前写的是「配置里指定
+                # 的裁判」，回退成功时它恰好就是成功的那个，于是出现
+                # 「Qwen2.5-VL-7B 太慢或报错，已改用 Qwen2.5-VL-7B」这种自我改用的鬼话。
+                # 只有确实换了另一个模型时才写「已改用」；同名不写。
+                if model not in failed_models:
+                    out["engine"] += (f"（{'、'.join(failed_models)} 太慢或报错，"
+                                      f"已改用 {model}）")
+                elif len(set(failed_models)) > 1:
+                    out["engine"] += f"（{'、'.join(failed_models)} 曾超时/报错，已重试成功）"
             _RUNTIME_JUDGE[str(base or "")] = model      # 下次直接用这个，不再先等一次超时
             with _LOCK:
                 if len(_CACHE) > 500:
@@ -1397,6 +1406,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
             out["ms"] = int((time.time() - t0) * 1000)
             return out
         except Exception as exc:  # noqa: BLE001
+            failed_models.append(model)
             last_exc = exc
             continue
     out = heuristic(text, ocr_text, keywords, category_hint, recent, cfg)

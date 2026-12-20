@@ -61,6 +61,7 @@ _BALANCED_BASE = {
     "link_policy.cloud_review_enabled": False,
     "link_policy.unknown_action": "review",
     "link_policy.on_unreachable": "review",
+    "image_link_gate.mode": "risky",
     "fact_check.gate_enabled": False,
     "fact_check.local_search": True,
     "fact_check.cloud_fallback": False,
@@ -220,8 +221,8 @@ MAIN = [
         "slogan": "器官检测、安全预筛、规则引擎全开，敏感一律送审核群，擦线宁可多看一遍。审核群滴滴滴，人工变成赛博流水线质检员。",
         "detail": (
             "成本走均衡档，但敏感全部上锁：执法档位隔离、色情/毒品/赌博/血腥直接拦死、"
-            "直投白名单清空、必拦规则全开、图内链接见一条转审一条、陌生链接没结论或抓不到一律转审、"
-            "云端链接复核开着；涉未成年与国内负面一律隔离；"
+            "直投白名单清空、必拦规则全开、图内链接走本地预筛＋云端复核：高风险直接拦截跳过、"
+            "低风险或没结论/抓不到一律转审、无风险才进判分；涉未成年与国内负面一律隔离；"
             "审核群带原图带视频、真人成批 2 张就送；隐私默认脱敏、原始聊天文本不落盘。"
         ),
         "suits": (
@@ -242,7 +243,6 @@ MAIN = [
             "link_policy.cloud_review_enabled": True,
             "link_policy.unknown_action": "review",
             "link_policy.on_unreachable": "review",
-            "image_link_gate.mode": "all",
             "image_link_gate.unknown_risky": True,
         },
         "cats": {},
@@ -604,16 +604,17 @@ SUBS = [
     {
         "id": "link_paranoid",
         "kind": "sub",
-        "name": "链接洁癖 · 陌生链接一律转审",
-        "slogan": "链接点开之前谁知道是天堂还是劝退；宁可审核群多看一眼，也不让陌生链接裸奔进群。",
+        "name": "链接洁癖 · 全链接本地+云端双审",
+        "slogan": "链接点开之前谁知道是天堂还是劝退；连白名单也过一遍本地和云端模型，干净的才放行。",
         "detail": (
-            "图中链接只要出现就转审、陌生链接开云端复核、抓不到网页或没结论一律转审（不放行）；"
-            "短链先展开再判、本地 VLM 预筛照常开；黑名单一票否决不变。"
+            "所有链接（连白名单域名也送审）都走链接审查：本地 VLM 抓页面预筛 + 云端复核双保险；"
+            "判无风险 → 正常判分、够门槛直发；低风险 / 抓不到 / 没结论 → 转审核群；"
+            "高风险 → 直接拦截跳过（不推审）；拉人头/邀请助力参数、黑名单一票否决、短链先展开再判照常。"
         ),
         "suits": (
             "群里什么链接都有人点、三天两头冒可疑短链的群主；"
-            "宁可审核群多一条提醒，也不想哪天一条钓鱼/引流链挂在群里的谨慎派；"
-            "适合「链接=薛定谔的猫」信徒：先开箱验证，再谈放行。"
+            "连 B 站 / 知乎这类白名单链接也想让模型看一眼内容的谨慎派；"
+            "适合「链接=薛定谔的猫」信徒：先开箱验证，确认干净再放行。"
         ),
         "values": {
             "link_policy.unknown_action": "review",
