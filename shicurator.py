@@ -4788,6 +4788,11 @@ def _link_risk(urls: list, ocr_text: str = "") -> tuple:
         h = _link_host(u)
         if _host_match(h, _RISKY_LINK_HOSTS):
             return "risky", f"引流域名 {h}"
+    # 带邀请/助力参数的活动链接（拉人头）：不管域名多正规都算风险特征
+    for u in urls or []:
+        _bh = sc_lex.boost_link_hit(u)
+        if _bh["hit"]:
+            return "risky", f"链接带邀请/助力参数（{_bh['param']}）"
     if words:
         return "risky", "图内文字带风险词：" + "、".join(words[:3])
     unk = []
@@ -4967,9 +4972,15 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
         if _lf.host_match(h, bl_hosts) or any(p in str(u).lower() for p in bl_paths):
             return {"action": "veto", "links": [u], "why": f"黑名单域名 {h}"}
     # ② 白名单：豁免「链接目标检查」（OCR、判分等照常，不豁免内容本身）
+    #    但带邀请/助力参数的链接即使是白名单域名也不豁免（y.music.163.com 的
+    #    「邀请你助力」在 2026-12-20 就是这样被放过并投放的）→ 直接转审。
     wl, _wp = _lp_pool("whitelist")
     unk = []
     for u in shown:
+        _bh = sc_lex.boost_link_hit(u)
+        if _bh["hit"]:
+            return {"action": "review", "links": [u],
+                    "why": f"链接带邀请/助力参数（拉人头）：{_bh['param']}"}
         h = _lf.norm_host(u)
         if not h or _lf.host_match(h, wl):
             continue
@@ -6085,6 +6096,21 @@ def _share_brief(local: dict) -> str:
             f"(新{local.get('freshness', 0):.1f}/增{local.get('info', 0):.1f}/乐{local.get('delight', 0):.1f})")
 
 
+def _local_reason(local: dict) -> str:
+    """本地裁判的一句话理由（落库成 candidate_pool.reason，面板卡片直接显示）。
+
+    2026-12-20 第 10 条：sc_local.judge 让模型把理由写在 why（「先写 why，最后写
+    score」），comment 只是 12 字内旁白、模型经常不填；但落库只读了 comment，
+    于是本地定稿在面板上全是「（无理由）」。这里优先用 why，再把 comment 里的
+    补充旁证（影视截图/清晰度等前缀）拼上，去重、限 80 字。
+    """
+    why = str((local or {}).get("why") or "").strip()
+    com = str((local or {}).get("comment") or "").strip()
+    if why and com and why not in com and com not in why:
+        return f"{com}｜{why}"[:80]
+    return (why or com)[:80]
+
+
 def _local_fail_why(local: dict, has_images: bool, brief: bool = False) -> str:
     """本地这一票为什么没成——按真实原因说，别一律写成「离线」。
 
@@ -6944,6 +6970,16 @@ def process_source_event(evt: dict) -> None:
         log(f"[skip] {group_name} 命中广告（{_ad['why']}），0 token 丢弃")
         sc_bus.bump("skipped")
         return
+    # 拉人头 / 活动助力（2026-12-20 第 9 条）：网易云「邀请你为TA助力解锁…」这类
+    # 不是广告词表里的加微/福利，链接又挂在白名单域名下会被链接审查豁免，本地
+    # 小模型还给了 6 分「见闻」→ 本地定稿投放。拉人头/助力/砍价/投票/邀请码一律
+    # 0 token 硬丢：不进判分、不进审核群、不投任何群。
+    _bst = sc_lex.boost_hit(text)
+    if _bst["hit"]:
+        log(f"[skip] {group_name} 命中拉人头/活动助力（{_bst['why']}），0 token 丢弃")
+        sc_bus.bump("skipped")
+        _day_bump("ad")
+        return
     # 敏感词：不丢，落库标 blocked。
     # 以前这里和广告一起 drop，结果是"内容凭空消失"——面板上看不到、日志翻不到、
     # 事后连它来过都说不清。现在留一条脱敏记录，理由码写明命中哪几个词。
@@ -7420,6 +7456,17 @@ def process_source_event(evt: dict) -> None:
         with db() as conn:
             conn.execute("UPDATE raw_messages SET status='skipped_ad' WHERE id=?", (raw_id,))
         sc_bus.bump("skipped")
+        return
+    # 7.1b 图里写着「邀请你为TA助力 / 帮我砍一刀 / 填我的邀请码」→ 同样是拉人头，
+    #   不看 ad_filter 开关（硬闸）：0 token 丢弃。用 ocr_all 覆盖全部图。
+    _bst_img = sc_lex.boost_hit(ocr_all or ocr_text)
+    if _bst_img["hit"]:
+        log(f"[skip] {group_name} 图内文字命中拉人头/活动助力（{_bst_img['why']}："
+            f"{(ocr_all or ocr_text)[:24]}…），0 token 丢弃")
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status='skipped_ad' WHERE id=?", (raw_id,))
+        sc_bus.bump("skipped")
+        _day_bump("ad")
         return
 
     # 7.15 图内文字也过一遍敏感词/硬规则。
@@ -8123,7 +8170,7 @@ def process_source_event(evt: dict) -> None:
     if route["route"] in ("reject_low", "reject_dead"):
         rej_status = "rejected_low" if route["route"] == "reject_low" else "rejected_dead"
         cid = save_candidate(raw_id, group, category=_pick_category(local.get("category") or hint),
-                             score=_score_of(local), reason=local.get("comment", ""),
+                             score=_score_of(local), reason=_local_reason(local),
                              roast="", local=local, keywords=keywords, ocr_text=ocr_text,
                              route=rej_status, engine=local.get("engine", ""), token_saved=saved,
                              status=rej_status, defer_reason=route["reason"])
@@ -8206,7 +8253,7 @@ def process_source_event(evt: dict) -> None:
                 log(f"[safety] {group_name} 涉未成年但属报道体 → 进隔离区，原图保留待人工")
             return
         cid = save_candidate(raw_id, group, category=_pick_category(local.get("category") or hint),
-                             score=_score_of(local), reason=local.get("comment", ""),
+                             score=_score_of(local), reason=_local_reason(local),
                              roast="", local=local, keywords=keywords, ocr_text=ocr_text,
                              route="defer", engine=local.get("engine", ""), token_saved=saved,
                              status="deferred",
@@ -8289,7 +8336,7 @@ def process_source_event(evt: dict) -> None:
         score = _score_of(local)
         score = max(0, min(10, score))
         category = "关键词" if kw_hit else _pick_category(local.get("category") or hint)
-        reason = (local.get("comment") or "") + ("｜" + "、".join(keywords[:3]) if keywords else "")
+        reason = _local_reason(local) + ("｜" + "、".join(keywords[:3]) if keywords else "")
         roast = ""
         engine = "keyword" if kw_hit else local.get("engine", "")
         sc_bus.bump("scored_local")

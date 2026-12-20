@@ -573,6 +573,72 @@ def ad_hit(text: str, cfg: dict | None = None) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- 拉人头 / 活动助力（2026-12-20 第 9 条）
+# 网易云「邀请你为TA助力解锁十周年音乐故事」这类消息：
+#   · 不是广告词表里的「加我/扫码/福利」，ad_hit 抓不到；
+#   · 链接挂在常见白名单域名（y.music.163.com）下，链接审查直接豁免；
+#   · 本地裁判（Qwen3B）给了 6 分「见闻」→ 本地定稿 → 已投放。
+# 这类「邀请助力 / 砍一刀 / 投票集赞 / 邀请码 / 拼团助力」本质是拉人头营销，
+# 不管挂在多正规的域名下都不能进搬史。
+#
+# 判定不靠单个词（「助力」「邀请」日常也常见，如「为梦想助力」「邀请你参加婚礼」），
+# 而是三种强信号任一命中：
+#   ① 活动话术：「邀请你…助力 / 帮我助力 / 砍一刀 / 邀请码 / 投票助力…」
+#   ② URL 带邀请参数：?inviteCode= / &inviterUserId= / invitePurpose= / assist= / bargain= …
+#   ③ 助力动作 + 利益结果：「助力…解锁/领红包/免费领/得现金」
+BOOST_STRONG = (
+    "砍一刀", "帮我砍", "帮我助力", "为我助力", "助我助力", "助力一下", "助力获取",
+    "助力领取", "助力免费", "助力链接", "助力码", "邀请码", "填我的码", "帮忙助力",
+    "帮忙砍", "帮忙投票", "投我一票", "帮我投票", "投票助力", "集赞", "求赞",
+    "助力解锁", "邀请有礼", "邀新有礼", "拉新有礼",
+)
+BOOST_STRONG_RE = re.compile(
+    r"邀请你.{0,10}(?:助力|砍价|拼单|投票|集赞|组队领|领红包|领现金|领福利|免费领"
+    r"|解锁.{0,6}(?:领|福利|礼|会员|故事|音乐))"
+    r"|(?:帮我|为我|助我|替我给?|给\s?[Tt][Aa]|给\s?[他她]|为\s?[Tt][Aa]).{0,4}助力"
+    r"|(?:助力|砍价|投票|集赞|拼单).{0,6}(?:免费领|领现金|领红包|得现金|解锁|领取|免费拿)"
+)
+# URL 查询串/路径里的邀请、助力参数（只认强特征，普通 ?id= 不算）
+BOOST_LINK_RE = re.compile(
+    r"(?:[?&#](?:invite|inviter|invitecode|inviteruserid|invitepurpose|inviteuserid|"
+    r"invitecode|invite_code|assist|bargain|referral|refcode|sharecode|share_token|"
+    r"sharetoken|teamcode|groupcode|promo|invit_)[a-z0-9_]*=)"
+    r"|(?:/(?:invite|assist|bargain|yaoqing)(?:[/?#]|$))",
+    re.I,
+)
+
+
+def boost_hit(text: str) -> dict:
+    """拉人头 / 活动助力判定（纯本地 0 token）。命中即丢，不进判分、不投任何群。"""
+    t = str(text or "")
+    out = {"hit": False, "why": "", "words": []}
+    if not t:
+        return out
+    for w in BOOST_STRONG:
+        if w in t:
+            out.update(hit=True, why=f"拉人头话术「{w}」", words=[w])
+            return out
+    m = BOOST_STRONG_RE.search(t)
+    if m:
+        out.update(hit=True, why=f"活动助力话术「{m.group(0)[:18]}」", words=[m.group(0)[:18]])
+        return out
+    m = BOOST_LINK_RE.search(t)
+    if m:
+        out.update(hit=True, why=f"链接带邀请/助力参数「{m.group(0)[:18]}」",
+                   words=[m.group(0)[:18]])
+        return out
+    return out
+
+
+def boost_link_hit(url: str) -> dict:
+    """单条 URL 是否带邀请/助力参数（链接审查用：白名单域名也要拦这类链接）。"""
+    u = str(url or "")
+    m = BOOST_LINK_RE.search(u) if u else None
+    if not m:
+        return {"hit": False, "why": "", "param": ""}
+    return {"hit": True, "param": m.group(0)[:24], "why": f"链接带邀请/助力参数「{m.group(0)[:18]}」"}
+
+
 def sensitive_groups() -> list:
     """面板展示用：敏感词按判定层分组，每组说明「为什么这层不需要凑条件」。
 
