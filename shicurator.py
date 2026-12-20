@@ -720,6 +720,12 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_ds_b1 ON dedupe_store(b1);
             CREATE INDEX IF NOT EXISTS idx_ds_b2 ON dedupe_store(b2);
             CREATE INDEX IF NOT EXISTS idx_ds_b3 ON dedupe_store(b3);
+            -- 永久去重仓的图片分桶索引表（2026-12-20）：16x16 dHash 每 4 个 hex（16bit）
+            -- 一段、共 16 段；汉明距离 ≤14 时至少有两段完全相同，所以查 16 个桶就能
+            -- 拿全候选，不用把整表 img 行（旧实现 LIMIT 5000）全捞进内存。
+            CREATE TABLE IF NOT EXISTS dedupe_b16 (
+              band TEXT NOT NULL, key TEXT NOT NULL, target TEXT DEFAULT '' NOT NULL,
+              PRIMARY KEY (band, key, target));
         """)
         # 2026-12-19 第 13 条：去重仓要按目标群区分（交叉群去重），主键从 hash 改成 (hash,target)。
         # 老库只有 hash 主键，这里原地重建一次；老数据 target 都是空串，保留为 ''
@@ -760,6 +766,23 @@ def init_db() -> None:
             for _c, _def in (("category", "TEXT DEFAULT ''"), ("body_text", "TEXT")):
                 if _c not in _have:
                     conn.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_c} {_def}")
+        # 永久去重仓的查询索引（放在列补齐之后建：极老库刚补完 md5，索引才建得出来）。
+        #   · b16 桶表按 (target, band) 查候选；
+        #   · md5 精确同文件快路径；
+        #   · 文字模糊比对按 (target, kind, created_at) 只取最近 N 条，不再全表扫。
+        for _sql in (
+            "CREATE INDEX IF NOT EXISTS idx_b16_band ON dedupe_b16(target, band)",
+            "CREATE INDEX IF NOT EXISTS idx_b16_key ON dedupe_b16(key, target)",
+            "CREATE INDEX IF NOT EXISTS idx_ds_md5 ON dedupe_store(md5)",
+            "CREATE INDEX IF NOT EXISTS idx_ds_target_kind_created ON dedupe_store(target, kind, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_ds_target_created ON dedupe_store(target, created_at)",
+        ):
+            conn.execute(_sql)
+        # 老库把已有 img 行补进 b16 桶表（只补缺口；已补过时这条查询走 idx_b16_key，很快）。
+        try:
+            _dedupe_b16_backfill(conn)
+        except Exception as _exc:  # noqa: BLE001
+            log(f"[dedupe] b16 分桶回填失败（下次启动再试）：{_exc}")
         # ---- v4：分数保留一位小数 ----
         # 以前本地链是 int(round())：4.5 被银行家舍入成 4，正好卡在门槛上（floor=4.5）
         # 却判不过；4.4 变成 4，面板写「差 1.0 分」而实际只差 0.6。
@@ -1596,6 +1619,16 @@ def _remember_image(path: str, category: str) -> None:
         pass
 
 
+def _image_too_small(w: int, h: int) -> bool:
+    """图片小到没有信息量（图标/表情/一条看不清的细线）才丢弃。
+
+    合并聊天记录里常有 455×84 这种横向文字条（把一句话放大复读），是内容不是图标；
+    旧规则「宽或高 <100 就丢」会把它误杀，导致整条多节点史只剩第一张图。
+    """
+    w, h = int(w or 0), int(h or 0)
+    return max(w, h) < 128 or min(w, h) < 24 or w * h < 8000
+
+
 def download_image(seg: dict) -> str | None:
     data = seg.get("data") or {}
     url = data.get("url")
@@ -1620,8 +1653,12 @@ def download_image(seg: dict) -> str | None:
             buf.write(chunk)
         buf.seek(0)
         img = Image.open(buf)
-        if img.width < 100 or img.height < 100:
-            log(f"[img] 太小丢弃 {img.width}x{img.height}")
+        _iw, _ih = img.size
+        # 2026-12-20：以前按「宽或高 <100 就丢」，把合并记录里 455×84 的横向文字条
+        # （比如放大复读「群里有35岁妹妹」那张）当成小图标丢掉，整条史只剩第一张图。
+        # 改为只丢真正的图标/表情/细到看不清的条：两边都小，或短边 <24、面积 <8000。
+        if _image_too_small(_iw, _ih):
+            log(f"[img] 太小丢弃 {_iw}x{_ih}")
             return None
         # 中转群转发模式：原样保存原始字节，保住 GIF/WebP 动图和 PNG 透明
         if _cfg.get("preserve_original_images", True) and _cfg.get("staging_group"):
@@ -2945,6 +2982,13 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
                 _keep_img[id(_s)] = True
         clean = [x for x in segs if x.get("type") in ("text", "face", "video")
                  or (x.get("type") == "image" and _keep_img.get(id(x), True))]
+        if not t:
+            # 只有图片的节点也留个占位（以前直接跳过，合并记录看起来像只有最后那句
+            # 配文一条；裁判不知道前面还有「聊天截图 + 放大复读图」的铺垫）。
+            _n_keep_img = sum(1 for s in segs
+                              if s.get("type") == "image" and _keep_img.get(id(s), True))
+            if _n_keep_img:
+                lines.append(f"{name}：[图片]" + (f"×{_n_keep_img}" if _n_keep_img > 1 else ""))
         if clean:
             out_nodes.append({"type": "node", "data": {"name": name, "uin": uin, "content": clean}})
         for s in segs:
@@ -2986,9 +3030,22 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
     seen, uniq = set(), []
     for ln in lines:
         ln = dedupe_lines(ln)
-        if ln and ln not in seen:
-            seen.add(ln)
-            uniq.append(ln)
+        if not ln:
+            continue
+        if ln in seen:
+            # 同一个人连着发的图片节点占位长一样（如两行「群友1：[图片]」），
+            # 会被去重成一行——合并成「群友1：[图片]×N」，别让多图在文字里少一张。
+            m = re.match(r"^(.*：\[图片\])(?:×(\d+))?$", ln)
+            if m:
+                _base, _k = m.group(1), int(m.group(2) or 1)
+                for _i in range(len(uniq) - 1, -1, -1):
+                    _mm = re.match(r"^(.*：\[图片\])(?:×(\d+))?$", uniq[_i])
+                    if _mm and _mm.group(1) == _base:
+                        uniq[_i] = f"{_base}×{int(_mm.group(2) or 1) + _k}"
+                        break
+            continue
+        seen.add(ln)
+        uniq.append(ln)
     body = chr(10).join(uniq)
     if len(body) > 2000:
         body = body[:2000] + "……（超长截断）"
@@ -3074,7 +3131,7 @@ CATEGORY_RULES = {'搞笑': '真笑出来才 7+（画面感/反转/节奏）；�
  '广告': '≤1',
  '三次元图': '纯美图归 三次元美图；有事故/翻车/离谱按 搞笑/离谱 打分；普通随手拍/路人照/没摆过的日常照 ≤4；专门摆拍整活/抽象构图/刻意造梗不受 5 分封顶，按看点打分；融合梗图不受 5 分封顶，按美图段世界冲突打分',
  '三次元美图': '拼颜值/画质/氛围：真好看、想存图 7-9；普通自拍、路人感、滤镜过重 ≤5。有梗/冲突/故事归 三次元图/搞笑/见闻',
- '二次元图': '实拍（含手办）不归，按 日常/见闻 判；纯美图归 二次元美图。漫画格子/梗图按好笑（笑出来 7-9，普通 ≤5）；粗糙崩坏低质 ≤4。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）再精致最高 3 分',
+ '二次元图': '实拍（含手办）不归，按 日常/见闻 判；纯美图归 二次元美图。漫画格子/梗图按好笑（笑出来 7-9，普通 ≤5）；粗糙崩坏低质 ≤4。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）再精致最高 3 分；游戏内聊天/招募/世界频道截图不是游戏界面，截图里的梗按搞笑/离谱/见闻正常打分，不封顶',
  '二次元美图': '拼画质/画风/构图/完成度：精致耐看想当壁纸 7-9；普通套图、模板脸 4-5；AI 崩坏/粗糙/低质 ≤3。有梗/剧情/文字笑点归 二次元图。游戏过场/角色同框截图（带状态栏、无台词字幕/配文吐槽/离谱剧情）最高 5 分，别因画风精细给 7+',
  '争议': '双方有道理、能吵起来 7+；单方发泄、没对立 ≤4。性别对立一律低分：彩礼/婚育/冠姓权/AA制开地图炮，或用「打拳/小仙女/龟男/普信男/捞女」等贬称、嘲讽某性别「都一个样」→ ≤3；只是转述社会新闻、两边观点都摆出 → 按 见闻 正常打分；再好笑也不搬（搬过去让两个群对骂）',
  '表情包': '纯表情包、没有文字上下文的梗图，≤2',
@@ -3337,11 +3394,12 @@ def validate_prompt_template(text: str) -> dict:
 # 得点「看拼装结果」，想改措辞则完全无从下手。现在抽成常量 + 两个配置项：
 # 配置留空 = 用这里这份，填了就整段替换。
 DEFAULT_IMAGE_BLOCK = """有图时以画面为准：配文是口号、玩梗、标签堆砌、顺口一提时，按画面主体分类，不按配文。
+合并聊天记录/多图消息当一整条判：逐节点的文字和每张图里的字合起来看，前文铺垫（截图）+ 放大复读 + 最后一句吐槽合起来才成立的梗按整体给分，别只按第一张图判、也别把放大复读的同句话当重复扣分；多个节点、多张图是一条史的不同部分。
 随手拍和专门构图分开看：吃饭/开箱/买周边/路上随手按、主体没摆过的算随手拍（没反差/事故/笑点 ≤4）；专门摆拍、整活、抽象、抓拍神瞬间、刻意安排构图的按梗和看点打分，别因为「像日常照/不够精修」压成随手拍；反过来带相机水印、滤镜精致也不自动加分。
 多图先判成不成套：配文有情侣/配对/同款/前后对比，或画面明显对应、对比、递进、互补 → 整套当一条判，reason 写各张作用，别只挑最好看的一张；不成套按最值得发的一张判，别把「几张放一起」当反差；单看平平、合起来才成立就按整体给分；单条消息的多图/图文混排整条判，不拆成几条；成套不等于加分，照样看整体有没有看点。"""
 
 
-DEFAULT_BEAUTY_BLOCK = """图类只问：拍的还是画的、主体是不是人、是否纯美图。纯美图→二次元美图/三次元美图；有梗/剧情/聊天截图/漫画格子→二次元图/三次元图。真人出镜（自拍/写真/cos/街拍/整活照）→三次元图或美图；画出来的（角色/立绘/插画/梗图/壁纸）→二次元图或美图，没人也算。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）不算美图：归二次元图，最高 3 分。实拍非人主体（饭菜/街景/宠物/物品/聊天记录）→按 {plain} 判。配文写「二次元/老婆/番剧」不能把实拍照变成二次元图，反之也不能把插画降级成见闻。
+DEFAULT_BEAUTY_BLOCK = """图类只问：拍的还是画的、主体是不是人、是否纯美图。纯美图→二次元美图/三次元美图；有梗/剧情/聊天截图/漫画格子→二次元图/三次元图。真人出镜（自拍/写真/cos/街拍/整活照）→三次元图或美图；画出来的（角色/立绘/插画/梗图/壁纸）→二次元图或美图，没人也算。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）不算美图：归二次元图，最高 3 分；游戏内聊天/招募/世界频道截图不算游戏界面，按截图里的梗归搞笑/见闻/离谱，不封顶。实拍非人主体（饭菜/街景/宠物/物品/聊天记录）→按 {plain} 判。配文写「二次元/老婆/番剧」不能把实拍照变成二次元图，反之也不能把插画降级成见闻。
 先读图上的字（卷轴/按钮/报价框/弹幕/水印/聊天列表），常是梗的落点，没读字别下结论。
 融合梗图单独看：画出来的角色摆进现实界面，或真人照片摆进虚构世界、别人界面（行情K线/外卖单/监控/货架/报价牌/游戏画面），指出哪层不搭（世界冲突）再看梗成不成立；违和一眼看出、梗闭合 7-9，各说各话、靠脑补才连上 ≤5，不看画工颜值。
 认人先问能否说出全名：有名有姓、搜得到的（动漫/漫画角色/明星/网红）写全名，融合梗图常考「这是谁」；画的看发色/服装/台词，真人看长相/场合/账号名，对不上写「某角色/某明星」，不许编造；名字只进 reason，不改分类分数。"""
@@ -7874,6 +7932,7 @@ def process_source_event(evt: dict) -> None:
     # 只看 OCR 判不准画面值不值得转，也补一次描述；
     # 长文截图/新闻长图 OCR 已经够判，不花这次视觉开销（由 vision.vl_when_short_text 控制）。
     vl = {"ok": False, "text": "", "keywords": [], "ms": 0}
+    anime_ref = ""
     recon_chars = len(str(recon.get("text") or "").strip())
     _thin_text = (len(str(ocr_text or "").strip()) < 60
                   and len(str(body or "").strip()) < 80)
@@ -7903,6 +7962,28 @@ def process_source_event(evt: dict) -> None:
             tag = "API池" if vl.get("via") else "本地"
             log(f"[vision] {group_name} 视觉兜底命中（{tag}·{vl.get('model')}，"
                 f"{vl.get('ms')}ms{'，花了 token' if vl.get('via') else '，0 token'}）")
+
+    # 7.4x 二次元角色识别（可选，0 token，纯 CPU）：本地 VLM 常把动漫角色认错
+    # （比如把地图共享位置上的五条悟/宿傩认成「JOJO 头像」）。用 WD14 tagger 直接识
+    # 角色/作品，结果并入画面证据（交给裁判）并给 7.5x 梗图检索当搜索词。
+    # 模型没装 / 关了开关 → sc_anime 直接返回 skipped，不拖慢流程。
+    if images and bool((_cfg.get("vision") or {}).get("anime_role_enabled", True)):
+        try:
+            import sc_anime
+            _ar = sc_anime.identify(images[0], _cfg, deep=bool(_want_vl))
+            if _ar.get("ok") and _ar.get("text"):
+                anime_ref = _ar["text"]
+                ocr_text = (ocr_text + "\n" + anime_ref).strip()
+                merged = list(dict.fromkeys(keywords + list(_ar.get("keywords") or [])))
+                keywords = merged[:sc_ocr.kw_opts(_cfg)["top"]]
+                _names = "、".join(c.get("name") or c.get("raw") or ""
+                                   for c in (_ar.get("characters") or [])[:3])
+                log(f"[anime] {group_name} 角色识别：{_names or anime_ref[:40]}"
+                    f"（{_ar.get('ms')}ms，0 token）")
+            elif _ar.get("error") and not _ar.get("skipped"):
+                log(f"[anime] {group_name} 角色识别跳过：{str(_ar['error'])[:80]}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[anime] {group_name} 角色识别失败（忽略）：{type(exc).__name__}: {str(exc)[:80]}")
 
     # 7.5 本地安全预筛（0 token，只看得见画面的那一关）
     # 分类关键词只能读文字，图里的东西它看不见；而真出事时图比文字严重得多。
@@ -7999,7 +8080,7 @@ def process_source_event(evt: dict) -> None:
                 _d2 = sc_local.describe_image(images[0], _cfg)
                 if _d2.get("ok"):
                     _desc = _d2.get("text") or ""
-            if _desc or 6 <= len(_ocr_short) < 60:
+            if _desc or anime_ref or 6 <= len(_ocr_short) < 60:
                 _use_api = bool(_vcfg.get("meme_search_use_api", False))
                 _apis = []
                 if _use_api:
@@ -8010,7 +8091,7 @@ def process_source_event(evt: dict) -> None:
                         _apis = []
                 _mk = sc_meme.lookup(_desc, caption=(body or ""), ocr_text=_ocr_short,
                                      max_results=int(_vcfg.get("meme_search_max_results", 3) or 3),
-                                     use_api=_use_api, apis=_apis)
+                                     use_api=_use_api, apis=_apis, role_text=anime_ref)
                 if _mk.get("ok"):
                     meme_ref = _mk["text"]
                     log(f"[meme] {group_name} 梗图检索「{_mk['query'][:24]}」命中 {len(_mk['hits'])} 条")
@@ -9328,15 +9409,47 @@ def index_one(conn, text: str, image_path: str = "", msg_id: int | None = None,
 def _ds_opts() -> tuple:
     try:
         enabled = bool(_cfg.get("dedupe_store_enabled", True))
-        days = max(1, int(_cfg.get("dedupe_store_days", 7) or 7))
+        raw = _cfg.get("dedupe_store_days", 0)
+        days = 0 if raw is None else max(0, int(raw))      # 0 = 永久保留（不清理、不设时间窗）
         tmin = max(1, int(_cfg.get("dedupe_store_text_min", 50) or 50))
     except Exception:  # noqa: BLE001
-        enabled, days, tmin = True, 7, 50
+        enabled, days, tmin = True, 0, 50
     return enabled, days, tmin
 
 
 def _ds_bands(dh: str) -> tuple:
     return (dh[0:4], dh[4:8], dh[8:12], dh[12:16]) if len(dh or "") == 16 else ("", "", "", "")
+
+
+# ---- 16x16 dHash 分桶表：永久去重仓的图片候选检索（2026-12-20）----
+# 16x16 dHash = 64 个 hex（256 bit），每 4 个 hex（16 bit）一段共 16 段。
+# 两张图汉明距离 ≤14 时，最多 14 段不同 → 至少 2 段完全相同；所以拿候选图的 16 段
+# 去 dedupe_b16 查 band IN (...) 一定拿全所有可能命中的行，再逐行走完整判定。
+def _dedupe_b16_add(conn, key: str, target: str, dh16s) -> int:
+    bands = set()
+    for h in (dh16s or []):
+        for b in _dh16_bands(str(h)):
+            bands.add(b)
+    n = 0
+    for b in bands:
+        cur = conn.execute("INSERT OR IGNORE INTO dedupe_b16 (band, key, target) VALUES (?,?,?)",
+                           (b, str(key), str(target or "")))
+        n += int(cur.rowcount or 0)
+    return n
+
+
+def _dedupe_b16_backfill(conn) -> int:
+    """把老库里没有进 dedupe_b16 的 img 行补上（只补缺口，重复启动不会重复插）。"""
+    rows = conn.execute(
+        "SELECT hash,target,dh16,dh16s FROM dedupe_store s WHERE kind='img' "
+        "AND (COALESCE(dh16,'')!='' OR COALESCE(dh16s,'')!='') "
+        "AND NOT EXISTS (SELECT 1 FROM dedupe_b16 b WHERE b.key=s.hash AND b.target=s.target)"
+    ).fetchall()
+    n = 0
+    for r in rows:
+        hs = _parse_dh16s(r["dh16s"], r["dh16"] or "")
+        n += _dedupe_b16_add(conn, r["hash"], r["target"] or "", hs)
+    return n
 
 
 def _ds_text_hash(text: str, tmin: int) -> str:
@@ -9377,7 +9490,9 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
         ocr_known = _ocr_enabled()
     strict_cats, any_min = _dedupe_any_settings()
     strict_new = _dedupe_strict_mode(category, "")
-    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    # days = 0 表示永久保留：不加 created_at 时间窗，reason 里也不说「N 天内」
+    win = "此前" if days <= 0 else f" {days} 天内"
+    since = "" if days <= 0 else (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     _paths = [p for p in (image_paths or []) if p]
     if _paths:
         cand_ocr = "\n".join(str(x or "") for x in (ocr_texts or []))
@@ -9387,25 +9502,77 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
             return ""
         # ① 组合内容 key 精确快路径（正文 + 图片 + 图内文字全一致）
         mh = _dedupe_mix_hash(text, _ocr_norm_text(cand_ocr) if ocr_known else "", fps)
-        qm, am = "SELECT 1 FROM dedupe_store WHERE hash=? AND created_at>=?", ["m:" + mh, since]
+        qm, am = "SELECT 1 FROM dedupe_store WHERE hash=?", ["m:" + mh]
+        if days > 0:
+            qm += " AND created_at>=?"
+            am.append(since)
         if target:
             qm += " AND target=?"
             am.append(target)
         if conn.execute(qm, am).fetchone():
-            return f"同款图文 {days} 天内发过"
-        # ② 图片/图文细分判定（按目标 + N 天窗口取候选）
-        q = ("SELECT hash,kind,dh,dh16,dh16s,md5,ocr_text,category,body_text FROM dedupe_store "
-             "WHERE kind='img' AND created_at>=?")
-        args = [since]
-        if target:
-            q += " AND target=?"
-            args.append(target)
-        q += " LIMIT 5000"
-        _rows = conn.execute(q, args).fetchall()
-        _idx = _ImgIndex(_rows)
+            return f"同款图文{win}发过"
+        # ② 图片/图文细分判定
+        # 2026-12-20 永久去重仓性能：不再 `WHERE kind='img' ... LIMIT 5000` 把整表捞进
+        # 内存建 _ImgIndex（历史一长就 O(全表) 且只比到最旧/最新的 5000 条，老的反而漏）。
+        # 改成用 dedupe_b16 桶表（16x16 dHash 每 16bit 一段、共 16 段，汉明 ≤14 必有两段
+        # 相同）查候选 + md5 精确 + 老行兜底；候选数是「同桶的极少数」，与历史总量无关。
+        cand_map = {}
+
+        def _add_cand(r) -> None:
+            k = (str(_row_val(r, "hash") or ""), str(_row_val(r, "target") or ""))
+            if k not in cand_map:
+                cand_map[k] = r
+
+        _sel = ("SELECT hash,kind,dh,dh16,dh16s,md5,ocr_text,category,body_text,target "
+                "FROM dedupe_store ")
+        _bands = []
         for fp in fps:
-            for i in _idx.possible(fp):
-                rr = _idx.rows[i]
+            for h in fp.get("dh16s") or []:
+                for b in _dh16_bands(str(h)):
+                    if b not in _bands:
+                        _bands.append(b)
+        if _bands:
+            qb = (_sel + "WHERE kind='img' AND hash IN (SELECT key FROM dedupe_b16 "
+                  "WHERE band IN (%s)%s)"
+                  % (",".join("?" * len(_bands)), " AND target=?" if target else ""))
+            ab = list(_bands) + ([target] if target else [])
+            if days > 0:
+                qb += " AND created_at>=?"
+                ab.append(since)
+            if target:
+                qb += " AND target=?"
+                ab.append(target)
+            qb += " LIMIT 3000"
+            for r in conn.execute(qb, ab).fetchall():
+                _add_cand(r)
+        _md5s = list(dict.fromkeys(str(fp.get("md5") or "") for fp in fps if fp.get("md5")))
+        if _md5s:
+            qm2 = _sel + "WHERE kind='img' AND md5 IN (%s)" % ",".join("?" * len(_md5s))
+            am2 = list(_md5s)
+            if days > 0:
+                qm2 += " AND created_at>=?"
+                am2.append(since)
+            if target:
+                qm2 += " AND target=?"
+                am2.append(target)
+            qm2 += " LIMIT 500"
+            for r in conn.execute(qm2, am2).fetchall():
+                _add_cand(r)
+        # 只有旧 8x8 dHash 的老行（没有 16x16）：数量通常很少，限额兜底即可
+        ql = (_sel + "WHERE kind='img' AND (dh16 IS NULL OR dh16='') "
+              "AND (dh16s IS NULL OR dh16s='')")
+        al = []
+        if days > 0:
+            ql += " AND created_at>=?"
+            al.append(since)
+        if target:
+            ql += " AND target=?"
+            al.append(target)
+        ql += " LIMIT 1000"
+        for r in conn.execute(ql, al).fetchall():
+            _add_cand(r)
+        for rr in list(cand_map.values())[:3000]:
+            for fp in fps:
                 stored_known = rr["ocr_text"] is not None
                 stored_cat = _row_val(rr, "category") or ""
                 if _dedupe_strict_mode(category, stored_cat):
@@ -9413,13 +9580,13 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
                                         rr["md5"] or "", rr["dh16"] or "", rr["dh16s"],
                                         rr["dh"] or "", rr["ocr_text"], stored_known):
                         if stored_known and _ocr_has_text(cand_ocr or "") and _ocr_has_text(rr["ocr_text"] or ""):
-                            return f"图文相似（图片+图内文字）{days} 天内发过"
-                        return f"同款图片 {days} 天内发过"
+                            return f"图文相似（图片+图内文字）{win}发过"
+                        return f"同款图片{win}发过"
                 else:
                     # 非严格分类：图片相似就够，不再要求图内文字也像
                     if _img_fp_similar(fp, rr["md5"] or "", rr["dh16"] or "",
                                        rr["dh16s"], rr["dh"] or ""):
-                        return f"同款图片 {days} 天内发过"
+                        return f"同款图片{win}发过"
         if not strict_new:
             # ③ 非严格分类：文字相似也够（图片完全不同也行）
             cand_texts = [t for t in (text, cand_ocr) if len(_ocr_norm_text(t)) >= any_min]
@@ -9431,24 +9598,32 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
                                  (("t:" + oh) if oh else "", ("imgtxt",))):
                     if not h:
                         continue
-                    qq, aa = ("SELECT category, preview FROM dedupe_store WHERE hash=? AND created_at>=? "
-                              "AND kind IN (%s)" % ",".join("?" for _ in kinds)), [h, since] + list(kinds)
+                    qq, aa = ("SELECT category, preview FROM dedupe_store WHERE hash=? "
+                              "AND kind IN (%s)" % ",".join("?" for _ in kinds)), [h] + list(kinds)
+                    if days > 0:
+                        qq += " AND created_at>=?"
+                        aa.append(since)
                     if target:
                         qq += " AND target=?"
                         aa.append(target)
                     hitr = conn.execute(qq + " LIMIT 1", aa).fetchone()
                     if hitr and not _dedupe_strict_mode(category, _row_val(hitr, "category") or ""):
-                        return (f"同款文字 {days} 天内发过（{str(_row_val(hitr, 'preview') or '')[:18]}…）"
+                        return (f"同款文字{win}发过（{str(_row_val(hitr, 'preview') or '')[:18]}…）"
                                 if kinds == ("txt",) else
-                                f"同款图内文字 {days} 天内发过（{str(_row_val(hitr, 'preview') or '')[:18]}…）")
-                # 宽松模糊比对：候选正文/图内文字 vs 去重仓里的图内文字、完整正文
+                                f"同款图内文字{win}发过（{str(_row_val(hitr, 'preview') or '')[:18]}…）")
+                # 宽松模糊比对：候选正文/图内文字 vs 去重仓里的图内文字、完整正文。
+                # 永久仓不能全表捞进 Python 比：按 created_at 倒序只比最近 3000 条
+                # （走 (target, created_at) 索引），耗时恒定；精确相同的走上面的 hash 快路径。
                 q2 = ("SELECT category, ocr_text, body_text FROM dedupe_store "
-                      "WHERE created_at>=? AND (kind='img' OR body_text IS NOT NULL)")
-                a2 = [since]
+                      "WHERE (kind='img' OR body_text IS NOT NULL)")
+                a2 = []
+                if days > 0:
+                    q2 += " AND created_at>=?"
+                    a2.append(since)
                 if target:
                     q2 += " AND target=?"
                     a2.append(target)
-                q2 += " LIMIT 5000"
+                q2 += " ORDER BY created_at DESC LIMIT 3000"
                 for rr in conn.execute(q2, a2).fetchall():
                     if _dedupe_strict_mode(category, _row_val(rr, "category") or ""):
                         continue
@@ -9457,32 +9632,38 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
                             continue
                         for ct in cand_texts:
                             if _text_similar_loose(ct, st, any_min):
-                                return f"图文任一相似（正文/图内文字相近）{days} 天内发过"
+                                return f"图文任一相似（正文/图内文字相近）{win}发过"
         return ""
     # 纯文字消息：按文本相似度正常去重
     th = _ds_text_hash(text, tmin)
     if th:
-        q, args = "SELECT preview FROM dedupe_store WHERE hash=? AND created_at>=?", ["t:" + th, since]
+        q, args = "SELECT preview FROM dedupe_store WHERE hash=?", ["t:" + th]
+        if days > 0:
+            q += " AND created_at>=?"
+            args.append(since)
         if target:
             q += " AND target=?"
             args.append(target)
         r = conn.execute(q, args).fetchone()
         if r:
-            return f"同款文字 {days} 天内发过（{str(r['preview'] or '')[:18]}…）"
+            return f"同款文字{win}发过（{str(r['preview'] or '')[:18]}…）"
     if not strict_new and len(_ocr_norm_text(text)) >= any_min:
         q2 = ("SELECT category, ocr_text, body_text FROM dedupe_store "
-              "WHERE created_at>=? AND kind IN ('img','mix','txt')")
-        a2 = [since]
+              "WHERE kind IN ('img','mix','txt')")
+        a2 = []
+        if days > 0:
+            q2 += " AND created_at>=?"
+            a2.append(since)
         if target:
             q2 += " AND target=?"
             a2.append(target)
-        q2 += " LIMIT 5000"
+        q2 += " ORDER BY created_at DESC LIMIT 3000"
         for rr in conn.execute(q2, a2).fetchall():
             if _dedupe_strict_mode(category, _row_val(rr, "category") or ""):
                 continue
             for st in (_row_val(rr, "ocr_text"), _row_val(rr, "body_text")):
                 if st and _text_similar_loose(text, st, any_min):
-                    return f"同款文字（相近）{days} 天内发过"
+                    return f"同款文字（相近）{win}发过"
     return ""
 
 def _dedupe_targets_for_row(conn, row, targets: list) -> tuple:
@@ -9570,6 +9751,13 @@ def dedupe_store_add(conn, text: str = "", image_paths=None, ocr_texts=None,
                      fp.get("md5") or "", fp.get("dh16") or "",
                      json.dumps(fp.get("dh16s") or [], ensure_ascii=False) if fp.get("dh16s") else "",
                      stored_ocr, target, os.path.basename(p)[:60], now, cat, body))
+        # 同步写 16x16 分桶表（永久去重仓靠它做 O(候选数) 的图片查重）
+        try:
+            _hs = _parse_dh16s(fp.get("dh16s"), fp.get("dh16") or "")
+            if _hs:
+                _dedupe_b16_add(conn, key, target, _hs)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[dedupe] 写 16x16 分桶失败（不影响写入去重仓）：{exc}")
     if fp_list:
         mix = _dedupe_mix_hash(text, stored_ocr or "", fp_list)
         rows.append(("m:" + mix, "mix", "", "", "", "", "", "", "", "", stored_ocr,
@@ -9602,12 +9790,21 @@ def dedupe_store_remember_cid(conn, cid, target: str = "") -> None:
 
 
 def dedupe_store_cleanup(conn) -> int:
-    """清掉超过 dedupe_store_days 天的哈希。"""
+    """清掉超过 dedupe_store_days 天的哈希。days=0（永久保留）时什么都不删。"""
     enabled, days, _t = _ds_opts()
-    if not enabled:
+    if not enabled or days <= 0:
         return 0
     try:
         since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        # 顺手清掉过期图片行在 dedupe_b16 的分桶记录，别让桶表留孤儿
+        try:
+            for r in conn.execute(
+                    "SELECT hash,target FROM dedupe_store WHERE kind='img' AND created_at<?",
+                    (since,)).fetchall():
+                conn.execute("DELETE FROM dedupe_b16 WHERE key=? AND target=?",
+                             (r["hash"], r["target"] or ""))
+        except Exception as exc:  # noqa: BLE001
+            log(f"[dedupe] 清理 16x16 分桶失败（不影响清理去重仓）：{exc}")
         cur = conn.execute("DELETE FROM dedupe_store WHERE created_at<?", (since,))
         return int(cur.rowcount or 0)
     except Exception as exc:  # noqa: BLE001

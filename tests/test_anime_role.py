@@ -1,0 +1,129 @@
+# -*- coding: utf-8 -*-
+"""2026-12-20 二次元角色识别（sc_anime，WD14 tagger，0 token 纯 CPU）单测。
+
+不依赖真实模型文件：
+  [1] 关开关 / 没装模型 / 图不存在 → skipped=True（调用方当没发生）
+  [2] _pick/_format：角色标签 + 作品映射成「[二次元角色] 五条悟（Gojou Satoru）｜作品：咒术回战」
+  [3] 推理布局：NHWC 输入形状按 [1,448,448,3] 送、NCHW 按 [1,3,448,448] 送
+  [4] deep=False 不做头像/分块深扫；deep=True 才扫（用假 _run 计数）
+  [5] sc_meme._role_terms 把角色文本拆成梗图检索搜索词
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import numpy as np
+from PIL import Image
+
+import sc_anime
+import sc_meme
+
+
+def test_skip_cases(tmp_path):
+    img = tmp_path / "a.png"
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(img)
+    miss = {"vision": {"anime_role_dir": str(tmp_path / "nope")}}
+    r = sc_anime.identify(str(img), miss)
+    assert not r["ok"] and r["skipped"], r
+    off = {"vision": {"anime_role_enabled": False,
+                      "anime_role_dir": str(tmp_path / "nope")}}
+    r = sc_anime.identify(str(img), off)
+    assert r["skipped"] and "关闭" in r["error"], r
+    r = sc_anime.identify(str(tmp_path / "missing.png"), miss)
+    assert r["skipped"], r
+    print("  ok 关开关/没装模型/图不存在 → skipped")
+
+
+def test_pick_format():
+    tags = [("1boy", 0), ("jujutsu_kaisen", 0), ("gojou_satoru", 4),
+            ("ryoumen_sukuna_(jujutsu_kaisen)", 4), ("monochrome", 0), ("meowth", 4)]
+    scores = np.array([0.9, 0.7, 0.812, 0.64, 0.95, 0.2], dtype=np.float32)
+    chars, series = sc_anime._pick(scores, tags, 0.35)
+    assert [c[1] for c in chars] == ["gojou_satoru", "ryoumen_sukuna_(jujutsu_kaisen)"]
+    assert series == ["咒术回战"]
+    fmt = sc_anime._format(chars, series)
+    assert fmt["text"] == "[二次元角色] 五条悟（Gojou Satoru）、两面宿傩（Ryoumen Sukuna）｜作品：咒术回战", fmt
+    assert "五条悟" in fmt["keywords"] and "咒术回战" in fmt["keywords"]
+    # 低于阈值的一个都不要（宁缺毋滥）
+    chars2, _ = sc_anime._pick(scores, tags, 0.85)
+    assert chars2 == []
+    print("  ok 角色标签 → 中文名/英文名/作品格式化 + 阈值过滤")
+
+
+def test_prep_layout():
+    im = Image.new("RGB", (100, 50), (10, 20, 30))
+    a = sc_anime._prep(im, 448, nhwc=True)
+    b = sc_anime._prep(im, 448, nhwc=False)
+    assert a.shape == (1, 448, 448, 3) and b.shape == (1, 3, 448, 448), (a.shape, b.shape)
+    # 白底补方：补出来的区域是 255
+    assert int(a[0, 0, 0, 0]) == 255
+    print("  ok 预处理：NHWC / NCHW 两种输入布局 + 白底补方")
+
+
+def test_deep_flag(tmp_path):
+    img = tmp_path / "m.png"
+    Image.new("RGB", (640, 640), (240, 240, 240)).save(img)
+    tags = [("gojou_satoru", 4), ("jujutsu_kaisen", 0)]
+    calls = {"n": 0, "boxes": 0}
+
+    def fake_run(meta, im, bgr=False):
+        calls["n"] += 1
+        return np.array([0.0, 0.0], dtype=np.float32)
+
+    class Meta(dict):
+        pass
+
+    meta = Meta(sess=None, input="input", size=448, tags=tags, nhwc=True)
+    old = (sc_anime._load, sc_anime._run, sc_anime._avatar_boxes, sc_anime._tiles, sc_anime._CACHE)
+    sc_anime._CACHE = {}
+    sc_anime._load = lambda d: meta
+    sc_anime._run = fake_run
+    sc_anime._avatar_boxes = lambda im, limit=4: (calls.__setitem__("boxes", calls["boxes"] + 1) or [])
+    sc_anime._tiles = lambda w, h: []
+    cfg = {"vision": {"anime_role_dir": str(tmp_path), "anime_role_min_score": 0.35}}
+    (tmp_path / "model.onnx").write_bytes(b"x")
+    (tmp_path / "selected_tags.csv").write_text("tag_id,name,category\n", encoding="utf-8")
+    try:
+        sc_anime._CACHE.clear()
+        sc_anime.identify(str(img), cfg, deep=False)
+        assert calls["boxes"] == 0, "deep=False 不该做头像裁剪深扫"
+        assert calls["n"] == 2, f"整图只该试 RGB/BGR 两次，实际 {calls['n']}"
+        sc_anime._CACHE.clear()
+        calls["boxes"] = 0
+        sc_anime.identify(str(img), cfg, deep=True)
+        assert calls["boxes"] == 1, "deep=True 应进入头像裁剪深扫"
+    finally:
+        (sc_anime._load, sc_anime._run, sc_anime._avatar_boxes,
+         sc_anime._tiles, sc_anime._CACHE) = old
+    print("  ok deep 开关：整图没认出才深扫，且只在 deep=True 时扫")
+
+
+def test_meme_role_terms():
+    t = "[二次元角色] 五条悟（Gojou Satoru）、两面宿傩（Ryoumen Sukuna）｜作品：咒术回战"
+    terms = sc_meme._role_terms(t)
+    assert "五条悟" in terms and "咒术回战" in terms, terms
+    assert sc_meme._role_terms("") == []
+    q = sc_meme.build_query("地图共享位置", caption="", ocr_text="", role_text=t)
+    assert "五条悟" in q or "咒术回战" in q, q
+    print("  ok 梗图检索搜索词：角色名/作品名优先，长度受限", len(q))
+
+
+def main():
+    import tempfile
+    from pathlib import Path
+    import inspect
+    sig = inspect.signature(test_skip_cases)
+    with tempfile.TemporaryDirectory() as d:
+        if "tmp_path" in sig.parameters:
+            test_skip_cases(Path(d))
+            test_deep_flag(Path(d))
+        else:
+            test_skip_cases()
+    test_pick_format()
+    test_prep_layout()
+    test_meme_role_terms()
+    print("全部通过")
+
+
+if __name__ == "__main__":
+    main()

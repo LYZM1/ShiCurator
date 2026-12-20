@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 
-_MAX_QUERY_CHARS = 26
+_MAX_QUERY_CHARS = 34
 _NOISE_RE = re.compile(
     r"^(这张图|图片|画面|图中|图上|该图|本图|这幅图|这是|这是一个|这是一张|看起来|似乎|可能)"
     r"[，,：:、\s]*")
@@ -58,14 +58,54 @@ def _main_clause(desc: str) -> str:
     return (m.group(1) if m else d).strip()
 
 
-def _terms(desc: str, caption: str = "", ocr_text: str = "") -> list:
-    """抽搜索词：优先短的原始配文/图内文字（常是梗原句），再从描述里补实词。"""
+def _role_terms(role_text: str = "") -> list:
+    """从 `[二次元角色] 五条悟（Gojo Satoru）、两面宿傩（…）｜作品：咒术回战` 提取搜索词。
+    角色中文名/英文名优先，其次作品名——认错角色时搜出来的全是无关结果，认对了才搜得到梗。
+    """
+    s = str(role_text or "").strip()
+    if not s:
+        return []
+    s = re.sub(r"^\[二次元角色\]\s*", "", s).strip()
+    body, _, series_part = s.partition("｜作品：")
+    out = []
+
+    def add(w: str):
+        w = re.sub(r"\s+", " ", str(w or "")).strip("，。！？、,.!?~～…·:：;；\"'“”‘’()（）[]【】｜")
+        if len(w) >= 2 and w not in out:
+            out.append(w)
+
+    for piece in re.split(r"[、;；/]", body):
+        piece = piece.strip()
+        if not piece:
+            continue
+        m = re.match(r"^([^（(]+)[（(]([^）)]+)[）)]", piece)
+        if m:
+            add(m.group(1))
+            add(m.group(2))
+        else:
+            add(piece)
+    for piece in re.split(r"[、;；/]", series_part):
+        add(piece)
+    return out
+
+
+def _terms(desc: str, caption: str = "", ocr_text: str = "",
+           role_text: str = "") -> list:
+    """抽搜索词：角色识别结果 > 短的原始配文/图内文字 > 描述里的实词。"""
     out = []
 
     def add(w: str):
         w = re.sub(r"\s+", "", str(w or "")).strip("，。！？、,.!?~～…·:：;；\"'“”‘’()（）[]【】")
         if len(w) >= 2 and w not in _GENERIC and w not in _EMPTY_WORDS and w not in out:
             out.append(w)
+
+    role_raw = _role_terms(role_text)
+    if role_raw:
+        # 最多两个角色名 + 一个作品名，别把搜索词冲淡
+        for w in role_raw[:3]:
+            add(w)
+        if len(out) >= 3:
+            return out[:4]
 
     cap = _clean(caption, 20)
     ocr = _clean(ocr_text, 24)
@@ -119,9 +159,9 @@ def _terms(desc: str, caption: str = "", ocr_text: str = "") -> list:
 
 
 def build_query(desc: str = "", caption: str = "", ocr_text: str = "",
-                max_chars: int = _MAX_QUERY_CHARS) -> str:
-    """把画面描述（+短配文/短 OCR）压成 2–4 个实词组成的搜索词。空串 = 没东西可搜。"""
-    terms = _terms(desc, caption, ocr_text)
+                max_chars: int = _MAX_QUERY_CHARS, role_text: str = "") -> str:
+    """把角色识别 + 画面描述（+短配文/短 OCR）压成 2–4 个实词组成的搜索词。空串 = 没东西可搜。"""
+    terms = _terms(desc, caption, ocr_text, role_text)
     if not terms:
         return ""
     q = " ".join(terms)
@@ -208,14 +248,16 @@ def _search_paid(q: str, timeout: float, n: int, apis) -> list:
 
 def lookup(desc: str = "", caption: str = "", ocr_text: str = "",
            max_results: int = 3, timeout: float = 4.0, search_fn=None,
-           use_api: bool = False, apis=None) -> dict:
+           use_api: bool = False, apis=None, role_text: str = "") -> dict:
     """本地描述 → 搜索 → 返回 {"ok","query","hits","text","why"}。
 
     search_fn 可注入（测试用）；默认 0 元免费链（不需要任何 API Key）。
     use_api=True 且给了 apis 时先用付费搜索 API，再退回免费链。
+    role_text 是 sc_anime 识别出的角色/作品（如 `[二次元角色] 五条悟（Gojo Satoru）｜作品：咒术回战`），
+    有它时优先拿角色名+作品名去搜。
     """
     out = {"ok": False, "query": "", "hits": [], "text": "", "why": ""}
-    q = build_query(desc, caption, ocr_text)
+    q = build_query(desc, caption, ocr_text, role_text=role_text)
     if not q:
         out["why"] = "没有可用的画面描述或图内文字"
         return out

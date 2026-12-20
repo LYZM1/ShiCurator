@@ -1,0 +1,519 @@
+# -*- coding: utf-8 -*-
+"""sc_anime —— 本地二次元角色/作品识别（WD14 tagger ONNX，0 token，纯 CPU）。
+
+为什么需要它：本地 VLM（Gemma/Qwen 小模型）看得懂「画面里有什么」，但经常认错
+冷门角色——比如把地图共享位置上的五条悟 / 两面宿傩认成「JOJO 头像」，裁判只拿到
+这句错误描述，融合梗就被判成「梗较弱」。WD14 tagger 是在 Danbooru 标签上训练的
+多标签模型，直接输出角色名（如 gojou_satoru / ryoumen_sukuna_(jujutsu_kaisen)）
+和作品标签，只跑 ONNX CPU，不占显存、不花 token。
+
+做法：
+  1) 整图先跑一次；
+  2) 整图认不出角色时，找「白底圆形小头像」裁出来放大再认（地图共享位置、聊天
+     截图里的头像框就是这种）；找不到再退 2×2 分块扫一遍；
+  3) 置信度够的角色标签映射成「中文名（英文名 / 作品）」拼成一行 `[二次元角色]`，
+     交给本地裁判当画面证据，同时把角色名/作品名喂给梗图检索当搜索词。
+
+边界：模型没安装 / 没装 onnxruntime / 图读不出来 → ok=False 并说明原因，调用方
+当这一步没发生，不影响搬运。模型约定目录（任一即可，自动找）：
+  <models_root>/wd-vit-tagger-v3、<脚本目录>/models/wd-vit-tagger-v3、
+  <脚本目录>/data/models/wd-vit-tagger-v3
+目录里放 model.onnx + selected_tags.csv（下载见 tools/fetch_anime_tagger.py）。
+配置：vision.anime_role_enabled / anime_role_dir / anime_role_min_score。
+"""
+from __future__ import annotations
+
+import csv
+import os
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+_LOCK = threading.RLock()
+_MODELS: dict = {}
+_CACHE: dict = {}
+_CACHE_MAX = 64
+_DIR_NAMES = ("wd-vit-tagger-v3", "wd14-tagger-v3", "wd14", "wd14-tagger")
+
+# 常用角色 → (中文名, 作品中文)。没收录的角色会退成英文原名（去下划线首字母大写），
+# 本地裁判与搜索引擎大多也认得；这里只补最常被转成梗图、中文名更直观的一批。
+_CHAR_MAP = {
+    "gojou_satoru": ("五条悟", "咒术回战"),
+    "ryoumen_sukuna_(jujutsu_kaisen)": ("两面宿傩", "咒术回战"),
+    "itadori_yuuji": ("虎杖悠仁", "咒术回战"),
+    "fushiguro_megumi": ("伏黑惠", "咒术回战"),
+    "kugisaki_nobara": ("钉崎野蔷薇", "咒术回战"),
+    "monkey_d_luffy": ("路飞", "海贼王"),
+    "roronoa_zoro": ("索隆", "海贼王"),
+    "nami_(one_piece)": ("娜美", "海贼王"),
+    "sanji_(one_piece)": ("山治", "海贼王"),
+    "uzumaki_naruto": ("漩涡鸣人", "火影忍者"),
+    "uchiha_sasuke": ("宇智波佐助", "火影忍者"),
+    "haruno_sakura": ("春野樱", "火影忍者"),
+    "hatake_kakashi": ("旗木卡卡西", "火影忍者"),
+    "uchiha_itachi": ("宇智波鼬", "火影忍者"),
+    "son_goku": ("孙悟空", "龙珠"),
+    "kurosaki_ichigo": ("黑崎一护", "死神"),
+    "kamado_tanjiro": ("灶门炭治郎", "鬼灭之刃"),
+    "kamado_nezuko": ("灶门祢豆子", "鬼灭之刃"),
+    "agatsuma_zenitsu": ("我妻善逸", "鬼灭之刃"),
+    "hashibira_inosuke": ("嘴平伊之助", "鬼灭之刃"),
+    "eren_yeager": ("艾伦·耶格尔", "进击的巨人"),
+    "mikasa_ackerman": ("三笠·阿克曼", "进击的巨人"),
+    "levi_(snk)": ("利威尔", "进击的巨人"),
+    "denji_(chainsaw_man)": ("电次", "电锯人"),
+    "makima_(chainsaw_man)": ("玛奇玛", "电锯人"),
+    "power_(chainsaw_man)": ("帕瓦", "电锯人"),
+    "anya_(spy_x_family)": ("阿尼亚", "间谍过家家"),
+    "yor_briar": ("约尔·福杰", "间谍过家家"),
+    "midoriya_izuku": ("绿谷出久", "我的英雄学院"),
+    "bakugou_katsuki": ("爆豪胜己", "我的英雄学院"),
+    "kujo_jotaro": ("空条承太郎", "JOJO的奇妙冒险"),
+    "jotaro_kujo": ("空条承太郎", "JOJO的奇妙冒险"),
+    "dio_brando": ("迪奥·布兰度", "JOJO的奇妙冒险"),
+    "hatsune_miku": ("初音未来", "VOCALOID"),
+    "frieren": ("芙莉莲", "葬送的芙莉莲"),
+    "fern_(sousou_no_frieren)": ("菲伦", "葬送的芙莉莲"),
+}
+
+_SERIES_CN = {
+    "jujutsu_kaisen": "咒术回战",
+    "one_piece": "海贼王",
+    "naruto": "火影忍者",
+    "bleach": "死神",
+    "dragon_ball": "龙珠",
+    "kimetsu_no_yaiba": "鬼灭之刃",
+    "demon_slayer": "鬼灭之刃",
+    "shingeki_no_kyojin": "进击的巨人",
+    "attack_on_titan": "进击的巨人",
+    "chainsaw_man": "电锯人",
+    "spy_x_family": "间谍过家家",
+    "boku_no_hero_academia": "我的英雄学院",
+    "my_hero_academia": "我的英雄学院",
+    "jojo_no_kimyou_na_bouken": "JOJO的奇妙冒险",
+    "vocaloid": "VOCALOID",
+    "sousou_no_frieren": "葬送的芙莉莲",
+    "frieren": "葬送的芙莉莲",
+}
+
+
+def _v(cfg: dict | None) -> dict:
+    return ((cfg or {}).get("vision") or {})
+
+
+def enabled(cfg: dict | None) -> bool:
+    return bool(_v(cfg).get("anime_role_enabled", True))
+
+
+def _has_model(d: str) -> bool:
+    return bool(d and os.path.isfile(os.path.join(d, "model.onnx"))
+                and os.path.isfile(os.path.join(d, "selected_tags.csv")))
+
+
+def model_dir(cfg: dict | None = None) -> str:
+    """找角色标签模型目录：先看配置，再按 models_root / 脚本目录自动找。"""
+    p = str(_v(cfg).get("anime_role_dir") or "").strip()
+    if p:
+        return p if os.path.isabs(p) else os.path.join(ROOT, p)
+    roots = []
+    lr = str(((cfg or {}).get("local_model") or {}).get("models_root") or "").strip()
+    if lr:
+        roots.append(lr)
+    roots += [os.path.join(ROOT, "models"), os.path.join(ROOT, "data", "models")]
+    for r in roots:
+        for name in _DIR_NAMES:
+            d = os.path.join(r, name)
+            if _has_model(d):
+                return d
+    return os.path.join(ROOT, "models", "wd-vit-tagger-v3")
+
+
+def available(cfg: dict | None = None) -> dict:
+    if not enabled(cfg):
+        return {"ok": False, "why": "二次元角色识别已关闭", "dir": ""}
+    d = model_dir(cfg)
+    if not _has_model(d):
+        return {"ok": False, "why": f"没有角色标签模型（{os.path.join(d, 'model.onnx')}）", "dir": d}
+    try:
+        import numpy  # noqa: F401
+        import onnxruntime  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "why": f"缺依赖：{type(exc).__name__}（需要 onnxruntime + numpy）",
+                "dir": d}
+    return {"ok": True, "why": "", "dir": d}
+
+
+def _load(d: str):
+    """加载 ONNX 会话 + 标签表（缓存）。"""
+    key = os.path.abspath(d)
+    with _LOCK:
+        hit = _MODELS.get(key)
+        if hit:
+            return hit
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+        so.inter_op_num_threads = 1
+        so.log_severity_level = 3
+        sess = ort.InferenceSession(os.path.join(d, "model.onnx"), sess_options=so,
+                                    providers=["CPUExecutionProvider"])
+        inp = sess.get_inputs()[0]
+        shape = list(getattr(inp, "shape", []) or [])
+        size = 448
+        if len(shape) >= 4 and isinstance(shape[2], int) and shape[2] > 0:
+            size = int(shape[2])
+        # 通道在前 [N,3,H,W] 还是通道在后 [N,H,W,3]：SmilingWolf 官方导出是 NHWC，
+        # 社区镜像 NCHW/NHWC 都有，按输入形状决定，不猜。
+        nhwc = bool(len(shape) >= 4 and shape[3] == 3 and shape[1] != 3)
+        tags = []
+        with open(os.path.join(d, "selected_tags.csv"), encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                try:
+                    cat = int(row.get("category") or 0)
+                except (TypeError, ValueError):
+                    cat = 0
+                tags.append((str(row.get("name") or "").strip(), cat))
+        meta = {"sess": sess, "input": inp.name, "size": size, "tags": tags, "nhwc": nhwc}
+        _MODELS[key] = meta
+        return meta
+
+
+def _prep(img, size: int, bgr: bool = False, nhwc: bool = False):
+    """白底补方 + 缩到模型尺寸，返回 float32（0–255，WD14 不归一化）。"""
+    import numpy as np
+    from PIL import Image
+    img = img.convert("RGB")
+    w, h = img.size
+    side = max(w, h)
+    canvas = Image.new("RGB", (side, side), (255, 255, 255))
+    canvas.paste(img, ((side - w) // 2, (side - h) // 2))
+    if side != size:
+        canvas = canvas.resize((size, size), Image.BICUBIC)
+    arr = np.asarray(canvas, dtype=np.float32)
+    if bgr:
+        arr = arr[:, :, ::-1]
+    if nhwc:
+        return np.ascontiguousarray(arr[None, ...])
+    return np.ascontiguousarray(arr.transpose(2, 0, 1)[None, ...])
+
+
+def _run(meta, img, bgr: bool = False):
+    """返回与 tags 对齐的概率向量（float32）。"""
+    import numpy as np
+    x = _prep(img, meta["size"], bgr=bgr, nhwc=bool(meta.get("nhwc")))
+    try:
+        y = meta["sess"].run(None, {meta["input"]: x})[0]
+    except Exception:
+        # 万一元数据没识别出布局：换另一种排布再试一次
+        x2 = _prep(img, meta["size"], bgr=bgr, nhwc=not bool(meta.get("nhwc")))
+        y = meta["sess"].run(None, {meta["input"]: x2})[0]
+        meta["nhwc"] = not bool(meta.get("nhwc"))
+    p = np.asarray(y, dtype=np.float32).reshape(-1)
+    if p.size != len(meta["tags"]):
+        # 个别镜像导出会多/少一行 rating；截到标签表长度
+        p = p[:len(meta["tags"])]
+    if p.size and (float(p.max()) > 1.001 or float(p.min()) < -0.001):
+        p = 1.0 / (1.0 + np.exp(-p))
+    return np.clip(p, 0.0, 1.0)
+
+
+def _components(mask):
+    """纯 numpy/Python 的 8 邻域连通域（mask 很小，几百×几百），返回 (x,y,w,h,area)。"""
+    h, w = mask.shape
+    seen = mask.copy()
+    out = []
+    for yy in range(h):
+        row = seen[yy]
+        for xx in range(w):
+            if not row[xx]:
+                continue
+            stack = [(yy, xx)]
+            seen[yy, xx] = False
+            x0 = x1 = xx
+            y0 = y1 = yy
+            area = 0
+            while stack:
+                cy, cx = stack.pop()
+                area += 1
+                if cx < x0:
+                    x0 = cx
+                if cx > x1:
+                    x1 = cx
+                if cy < y0:
+                    y0 = cy
+                if cy > y1:
+                    y1 = cy
+                for dy in (-1, 0, 1):
+                    ny = cy + dy
+                    if ny < 0 or ny >= h:
+                        continue
+                    for dx in (-1, 0, 1):
+                        nx = cx + dx
+                        if nx < 0 or nx >= w:
+                            continue
+                        if seen[ny, nx]:
+                            seen[ny, nx] = False
+                            stack.append((ny, nx))
+            out.append((x0, y0, x1 - x0 + 1, y1 - y0 + 1, area))
+    return out
+
+
+def _avatar_boxes(img, limit: int = 4):
+    """找图里「白底、近圆形」的小头像框（地图共享位置 / 聊天截图常见）。
+
+    返回原图坐标的裁剪框列表；都是启发式，找不到返回空，不报错。
+    """
+    import numpy as np
+    from PIL import Image
+    w, h = img.size
+    if min(w, h) < 160:
+        return []
+    g = img.convert("L")
+    scale = 1.0
+    if max(w, h) > 360:
+        scale = 360.0 / max(w, h)
+        g = g.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BILINEAR)
+    sw, sh = g.size
+    a = np.asarray(g)
+    mask = a > 212
+    cands = []
+    min_side = max(14, int(min(sw, sh) * 0.075))
+    max_side = int(min(sw, sh) * 0.34)
+    for (x, y, bw, bh, area) in _components(mask):
+        if bw < min_side or bh < min_side or bw > max_side or bh > max_side:
+            continue
+        ar = bw / float(max(1, bh))
+        fill = area / float(max(1, bw * bh))
+        if 0.72 <= ar <= 1.42 and fill >= 0.35:
+            # 边框本身算进裁剪：向四周多留 8%
+            pad_x, pad_y = int(bw * 0.08), int(bh * 0.08)
+            cands.append((area, x, y, bw, bh, pad_x, pad_y))
+    cands.sort(reverse=True)
+    boxes = []
+    inv = 1.0 / scale
+    for (_, x, y, bw, bh, px, py) in cands:
+        x0 = max(0, int((x - px) * inv))
+        y0 = max(0, int((y - py) * inv))
+        x1 = min(w, int((x + bw + px) * inv))
+        y1 = min(h, int((y + bh + py) * inv))
+        box = (x0, y0, x1, y1)
+        if any(abs(x0 - b[0]) < 12 and abs(y0 - b[1]) < 12 for b in boxes):
+            continue
+        boxes.append(box)
+        if len(boxes) >= limit:
+            break
+    return boxes
+
+
+def _tiles(w: int, h: int):
+    """2×2 带 18% 重叠的切块，兜底找小脸。"""
+    out = []
+    for gy in (0, 1):
+        for gx in (0, 1):
+            x0 = max(0, int(w * (0.5 * gx - 0.09)))
+            y0 = max(0, int(h * (0.5 * gy - 0.09)))
+            x1 = min(w, int(w * (0.5 * gx + 0.59)))
+            y1 = min(h, int(h * (0.5 * gy + 0.59)))
+            if x1 - x0 >= 64 and y1 - y0 >= 64:
+                out.append((x0, y0, x1, y1))
+    return out
+
+
+def _pretty(tag: str) -> str:
+    """hatsune_miku → Hatsune Miku；去掉括号里的作品限定。"""
+    t = tag.split("(")[0].strip("_")
+    words = [w for w in t.replace("-", "_").split("_") if w]
+    out = []
+    for w in words:
+        if w.isupper() or (len(w) <= 3 and w.isalpha() and w.lower() in ("ex", "vs", "d", "x")):
+            out.append(w)
+        else:
+            out.append(w[:1].upper() + w[1:])
+    return " ".join(out) or tag
+
+
+def _pick(scores, tags, min_score: float, top_chars: int = 4):
+    """从整段概率里挑角色标签（category 4），同时收集相关作品名。"""
+    chars = []
+    series = []
+    for i, (name, cat) in enumerate(tags):
+        if i >= len(scores):
+            break
+        if cat != 4:
+            continue
+        sc = float(scores[i])
+        if sc < min_score or not name:
+            continue
+        chars.append((sc, name))
+    chars.sort(reverse=True)
+    chars = chars[:top_chars]
+    for sc, name in chars:
+        cn = _CHAR_MAP.get(name)
+        if cn:
+            if cn[1] and cn[1] not in series:
+                series.append(cn[1])
+        if "(" in name and name.endswith(")"):
+            inner = name[name.find("(") + 1:-1].strip()
+            cn_s = _SERIES_CN.get(inner)
+            label = cn_s or _pretty(inner)
+            if label and label not in series:
+                series.append(label)
+    # 通用标签里也常直接带作品名（如 jujutsu_kaisen）
+    for i, (name, cat) in enumerate(tags):
+        if i >= len(scores) or cat != 0:
+            continue
+        if float(scores[i]) < max(0.4, min_score + 0.05):
+            continue
+        cn_s = _SERIES_CN.get(name)
+        if cn_s and cn_s not in series:
+            series.append(cn_s)
+    return chars, series[:3]
+
+
+def _merge(base, extra):
+    """按元素取最大，合并多次推理的角色/作品概率。"""
+    import numpy as np
+    return np.maximum(base, extra)
+
+
+def _format(chars, series) -> dict:
+    names_cn, names_en, labels = [], [], []
+    for sc, raw in chars:
+        cn = _CHAR_MAP.get(raw)
+        if cn:
+            cn_name = cn[0]
+            en = _pretty(raw)
+            if cn_name not in names_cn:
+                names_cn.append(cn_name)
+            if en and en.lower() not in [x.lower() for x in names_en]:
+                names_en.append(en)
+            labels.append(f"{cn_name}（{en}）" if en else cn_name)
+        else:
+            en = _pretty(raw)
+            if en and en not in names_cn:
+                names_cn.append(en)
+            labels.append(en)
+    if not labels:
+        return {"text": "", "keywords": []}
+    text = "、".join(dict.fromkeys(labels))
+    if series:
+        text += "｜作品：" + "、".join(series[:3])
+    kws = []
+    for x in names_cn + series:
+        x = str(x or "").strip()
+        if x and len(x) <= 12 and x not in kws:
+            kws.append(x)
+    return {"text": "[二次元角色] " + text, "keywords": kws[:5]}
+
+
+def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
+    """识别图片里的二次元角色/作品。返回：
+    {"ok","characters":[{"name","raw","score"}],"series":[...],"text","keywords",
+     "model","ms","error","skipped"}
+    ok=False 只表示这一步没结果，调用方当没发生即可。
+    deep=True：整图认不出时再做「白底圆头像裁剪 + 2×2 分块」深扫（每块一次 CPU
+    推理，约 0.3–1 秒）；调用方只在本来就要看图/文字很薄时开，长文截图不用付这个开销。
+    """
+    cfg = cfg or {}
+    out = {"ok": False, "characters": [], "series": [], "text": "", "keywords": [],
+           "model": "", "ms": 0, "error": "", "skipped": False}
+    t0 = time.time()
+    if not enabled(cfg):
+        out.update({"skipped": True, "error": "二次元角色识别已关闭"})
+        return out
+    try:
+        st = os.stat(path)
+    except Exception:
+        out.update({"skipped": True, "error": "图片不存在"})
+        return out
+    if not os.path.isfile(path):
+        out.update({"skipped": True, "error": "图片不存在"})
+        return out
+    d = model_dir(cfg)
+    if not _has_model(d):
+        out.update({"skipped": True, "error": "没有角色标签模型（可选功能，未安装）"})
+        return out
+    try:
+        import numpy as np
+        from PIL import Image
+        meta = _load(d)
+    except Exception as exc:  # noqa: BLE001
+        out.update({"skipped": True, "error": f"角色标签模型加载失败：{type(exc).__name__}: {str(exc)[:80]}"})
+        return out
+    ck = (os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size))
+    with _LOCK:
+        hit = _CACHE.get(ck)
+        if hit:
+            hit = dict(hit)
+            hit["ms"] = int((time.time() - t0) * 1000)
+            return hit
+    try:
+        min_score = float(_v(cfg).get("anime_role_min_score", 0.35) or 0.35)
+        with Image.open(path) as im:
+            img = im.convert("RGB")
+        # 模型输入是 RGB 还是 BGR：用同一张图两种都试，选有角色/标签更多的那种——
+        # 对普通图两者差不多；对细线头像，训练时的通道顺序差别很明显（多数 WD14 导出是 RGB）。
+        best_scores = None
+        for bgr in (False, True):
+            try:
+                sc = _run(meta, img, bgr=bgr)
+            except Exception:
+                continue
+            chars, series = _pick(sc, meta["tags"], min_score)
+            if best_scores is None or len(chars) > 0:
+                best_scores = sc
+            if chars:
+                break
+        if best_scores is None:
+            raise RuntimeError("ONNX 推理失败")
+        chars, series = _pick(best_scores, meta["tags"], min_score)
+        # 整图没认出角色 → （仅 deep）裁白底圆头像 / 2×2 分块再认
+        if not chars and deep:
+            for box in _avatar_boxes(img):
+                try:
+                    sc = _run(meta, img.crop(box), bgr=False)
+                except Exception:
+                    continue
+                best_scores = _merge(best_scores, sc)
+            chars, series = _pick(best_scores, meta["tags"], min_score)
+        if not chars and deep:
+            w, h = img.size
+            if min(w, h) >= 320:
+                for box in _tiles(w, h):
+                    try:
+                        sc = _run(meta, img.crop(box), bgr=False)
+                    except Exception:
+                        continue
+                    best_scores = _merge(best_scores, sc)
+                chars, series = _pick(best_scores, meta["tags"], min_score)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+        out["ms"] = int((time.time() - t0) * 1000)
+        return out
+    fmt = _format(chars, series)
+    out["characters"] = [{"name": _CHAR_MAP.get(raw, (_pretty(raw), ""))[0],
+                          "raw": raw, "score": round(sc, 3)} for sc, raw in chars]
+    out["series"] = series
+    out["text"] = fmt["text"]
+    out["keywords"] = fmt["keywords"]
+    out["model"] = "wd-vit-tagger-v3"
+    out["ok"] = bool(fmt["text"])
+    if not out["ok"]:
+        out["error"] = ""
+    out["ms"] = int((time.time() - t0) * 1000)
+    with _LOCK:
+        _CACHE[ck] = dict(out)
+        if len(_CACHE) > _CACHE_MAX:
+            for k in list(_CACHE.keys())[:max(1, len(_CACHE) - _CACHE_MAX)]:
+                _CACHE.pop(k, None)
+    return out
+
+
+def release() -> dict:
+    """释放模型会话（急停/卸载时用）。"""
+    with _LOCK:
+        n = len(_MODELS)
+        _MODELS.clear()
+        _CACHE.clear()
+    return {"released": n}

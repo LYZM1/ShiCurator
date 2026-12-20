@@ -661,7 +661,7 @@ dedupe_fuzzy: true
 dedupe_fuzzy_scan: 3000
 # 哈希去重仓（发过的图 / 长文字）：发往目标群前再查一次 N 天内是否发过同款（图片指纹 + 图内 OCR 双闸门）。
 dedupe_store_enabled: true
-dedupe_store_days: 7           # 去重仓保留几天
+dedupe_store_days: 0           # 去重仓保留几天；0 = 永久保留（不自动清）
 dedupe_store_text_min: 50      # 超过多少字的纯文字才进去重仓
 
 # ---------- 查真假发布前闸门 ----------
