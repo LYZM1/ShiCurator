@@ -146,7 +146,7 @@
           <div class="status-list">
             <div class="status-item"><span class="si-name">协议端</span><span class="si-val" id="s-ws">—</span><span class="badge-sm" id="s-ws-b">—</span></div>
             <div class="status-item"><span class="si-name" title="Ollama / LM Studio 里的那个大模型，负责初分、看图和写理由">本地VLM</span><span class="si-val" id="s-lm">—</span><span class="badge-sm" id="s-lm-b">—</span></div>
-            <div class="status-item"><span class="si-name" title="风格模型 + 人形检测 + 双轨器官检测，纯本地判图，0 token">本地鉴图官</span><span class="si-val" id="s-vt">—</span><span class="badge-sm" id="s-vt-b">—</span></div>
+            <div class="status-item"><span class="si-name" title="SigLIP 图库 23 类 + 风格模型 + NSFW，纯本地判图，0 token">本地鉴图官</span><span class="si-val" id="s-vt">—</span><span class="badge-sm" id="s-vt-b">—</span></div>
             <div class="status-item"><span class="si-name" title="云端文本终审的模型 = 「视觉语言 API 池」里第一个探活通畅的。改池子 5 秒内跟着变">云端文本</span><span class="si-val" id="s-cloud-txt">—</span><span class="badge-sm" id="s-cloud-txt-b">—</span></div>
             <div class="status-item"><span class="si-name" title="看图兜底顺序：本地 VLM 在就用本地；本地不在线时落到 API 池里第一个通的。池子状态跟着「探活」按钮更新">看图兜底</span><span class="si-val" id="s-cloud-img">—</span><span class="badge-sm" id="s-cloud-img-b">—</span></div>
             <div class="status-item"><span class="si-name">OCR</span><span class="si-val" id="s-ocr">—</span><span class="badge-sm" id="s-ocr-b">—</span></div>
@@ -161,7 +161,7 @@
         <button class="tab" data-tab="cands">候选队列 <span class="ct" id="cand-count">0</span></button>
         <button class="tab" data-tab="quarantine">隔离区 <span class="ct" id="q-count">0</span></button>
         <button class="tab" data-tab="models">本地模型</button>
-        <button class="tab" data-tab="lex" title="词库决定哪些内容在本地就被挡住；云端提示词决定剩下的怎么分类、打几分">词库与云端AI提示词</button>
+        <button class="tab" data-tab="lex" title="词库决定哪些内容被免费挡住；提示词决定剩下的怎么分类、打几分（本地模型与云端共用一套分类口径)">词库与提示词</button>
         <button class="tab" data-tab="token" title="真正决定花不花钱的那些参数，集中一页：门槛 / 时段 / 上云带图数 / 本地兜底 / 单价 / 每日上限">Token 消耗</button>
         <button class="tab" data-tab="strategy" title="赛博人格：主策略单选 + 副策略多选，一键预配置参数；冲突自动拦截，套用前先看沙盘">赛博人格</button>
         <div class="spacer"></div>

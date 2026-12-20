@@ -1578,7 +1578,11 @@ def _fact_row_info(row) -> dict:
 def _fact_quote_text(fact: dict) -> str:
     """目标群里引用「史消息」时附的那段：真假判定 + 依据/来源。"""
     verdict = str((fact or {}).get("verdict") or "无法判断").strip()
-    lines = [f"【AI 查真假】{verdict}"]
+    if verdict.startswith("未核验"):
+        # 查真假闸门开了但没查出结论：诚实标注，不假装核验过
+        lines = ["【查真假未完成】该条未核验，请自行判断"]
+    else:
+        lines = [f"【AI 查真假】{verdict}"]
     basis = str((fact or {}).get("basis") or "").strip()
     if basis:
         lines.append(f"依据：{basis}")
@@ -4460,7 +4464,7 @@ def _urls_in_text(txt: str) -> list:
 # 2026-12-20：图中含链接不再一刀切转审。链接分三档：
 #   safe    = 常见网站（B站/微博/知乎/抖音/小红书/QQ/微信/淘宝京东……）→ 正常判分；
 #   risky   = 风险特征（电报/Discord 引流域名、短链+风险词、图内文字带博彩/色情/开票等）→ 转审；
-#   unknown = 白名单和特征库都没有的陌生域名 → 由 image_link_gate.unknown_risky 决定（默认放行）。
+#   unknown = 白名单和特征库都没有的陌生域名 → 走链接审查漏斗（本地预筛→云端复核→默认转审）。
 _SAFE_LINK_HOSTS = {
     "bilibili.com", "b23.tv", "bilivideo.com", "weibo.com", "weibo.cn",
     "zhihu.com", "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com",
@@ -4521,6 +4525,352 @@ def _link_risk(urls: list, ocr_text: str = "") -> tuple:
     if unk:
         return "unknown", "陌生域名：" + "、".join(unk[:2])
     return "safe", "常见网站"
+
+
+# ---------------------------------------------------------------- 链接审查漏斗（2026-12-20）
+#  流程：黑名单一票否决 → 白名单豁免链接检查 → 风险特征立即转审 → 短链展开再判 →
+#  陌生链接：本地 VLM 抓页面预筛（0 元）→ 云端复核（可选）→ 兜底 unknown_action（默认转审）。
+#  失败/超时/不确定一律不自动放行——陌生链接可能是血腥/邪教/诈骗站，宁可多看一眼。
+#  抓取由程序自己完成（sc_linkfetch），模型只负责判断内容风险，不要求推理栈支持工具调用。
+
+
+def _lp_cfg() -> dict:
+    d = _cfg.get("link_policy")
+    return d if isinstance(d, dict) else {}
+
+
+def _lp_pool(kind: str) -> tuple:
+    """内置表 + 用户追加项。返回 (host 集合, path 前缀列表)（路径前缀只有黑名单用）。"""
+    import sc_linkfetch as _lf
+    # 黑名单只收用户自己加的（内置引流域域走「风险特征→转审」而非一票否决）
+    base = set(_SAFE_LINK_HOSTS) if kind == "whitelist" else set()
+    hosts, paths = set(base), []
+    raw = _lp_cfg().get(kind) or []
+    if isinstance(raw, str):
+        raw = re.split(r"[,，;；\s]+", raw)
+    for item in raw or []:
+        t = str(item or "").strip().lower()
+        if not t or t.startswith("#"):
+            continue
+        host = _lf.norm_host(t)
+        if not host:
+            continue
+        seg = t.split("/", 1)
+        if len(seg) == 2 and seg[1]:
+            # 「域名/路径前缀」写法：只拦这条路径，不整域否决
+            if kind == "blacklist":
+                paths.append(f"{host}/{seg[1].rstrip('/')}")
+            continue
+        hosts.add(host)
+    return hosts, paths
+
+
+def _parse_risk_json(raw: str) -> tuple:
+    """从模型回复里抠 {"risk"|"verdict", "why"}。容错：带思考前缀/多余文字都能抠到。"""
+    jm = re.search(r"\{[^{}]*\}", str(raw or ""), re.S)
+    jd = {}
+    try:
+        jd = json.loads(jm.group(0)) if jm else {}
+    except Exception:  # noqa: BLE001
+        jd = {}
+    return jd
+
+
+def _link_local_judge(urls: list, body: str = "", ocr: str = "",
+                      lp: dict | None = None) -> dict:
+    """本地 VLM 预筛：抓页面正文给本地模型判内容风险。
+    返回 {"ok": True, "results": {url: (verdict, why)}, "unreached": {url: reason}}
+    或 {"ok": False, "why": "本地模型不可用"}。verdict: high / low / uncertain。"""
+    import sc_linkfetch as _lf
+    import sc_local
+    lp = lp or {}
+    st = sc_local.status_cached(cfg=_cfg)
+    if not st.get("ok"):
+        return {"ok": False, "why": "本地模型不可用"}
+    roles = sc_local.resolve_roles(cfg=_cfg, live=st.get("models") or [])
+    model = str(roles.get("judge") or st.get("text_model") or "").strip()
+    if not model:
+        return {"ok": False, "why": "本地模型未载入"}
+    lm = {"base": st.get("base") or "http://127.0.0.1:11434", "model": model,
+          "backend": st.get("backend") or "auto",
+          "timeout": float(lp.get("fetch_timeout_seconds", 8) or 8) * 2}
+    sys_p = ("你是链接安全审查员。给你一条陌生链接抓回来的网页正文和消息上下文，判断这个链接指向"
+             "的内容是否高风险（血腥暴力、邪教、诈骗引流、赌博、色情、违禁品、钓鱼等）。"
+             '只回一个 JSON：{"risk":"high|low|uncertain","why":"一句话理由"}。'
+             "正文里看不出风险就填 low；拿不准就填 uncertain，不许猜。")
+    results, unreached = {}, {}
+    for u in urls[:2]:  # 最多细看 2 条陌生链接，兜住总时长
+        fr = _lf.fetch(u, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8),
+                       html_max_chars=int(lp.get("html_max_chars", 4000) or 4000))
+        if fr.get("status") != "ok":
+            unreached[u] = f"{fr.get('status')}：{fr.get('reason')}"
+            continue
+        prompt = (f"消息上下文：{(body or ocr or '')[:200] or '（无）'}\n"
+                  f"链接：{u}\n网页正文（截断）：\n{fr.get('content')}")
+        try:
+            raw = sc_local._chat_raw(prompt, lm, system=sys_p, json_mode=False, max_tokens=120)
+            jd = _parse_risk_json(raw)
+            risk = str(jd.get("risk") or "uncertain").lower()
+            if risk not in ("high", "low", "uncertain"):
+                risk = "uncertain"
+            results[u] = (risk, str(jd.get("why") or "")[:120])
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "why": f"本地模型判断失败：{type(exc).__name__}"}
+    return {"ok": True, "results": results, "unreached": unreached}
+
+
+def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0) -> str:
+    """云端文本对话（链接复核 / 查真假兜底共用）：走「视觉语言 API 池」按健康度取前 2 个端点。"""
+    import sc_vlmapi
+    apis = {a["base"]: a for a in sc_vlmapi.parse(_cfg)}
+    order = [b for b in sc_vlmapi.call_order(_cfg) if b in apis][:2]
+    last_err = ""
+    for base in order:
+        api = apis[base]
+        payload = {"model": api["model"], "stream": False, "temperature": 0.1,
+                   "max_tokens": 160,
+                   "messages": [{"role": "system", "content": system},
+                                {"role": "user", "content": prompt}]}
+        headers = {"Content-Type": "application/json"}
+        if api.get("key"):
+            headers["Authorization"] = f"Bearer {api['key']}"
+        try:
+            resp = requests.post(f"{api['base']}/chat/completions", json=payload,
+                                 headers=headers, timeout=timeout)
+            if resp.status_code == 400 and "1210" in (resp.text or ""):
+                # 「始终思考」模型：换 low 思考档重试
+                payload["reasoning_effort"] = "low"
+                resp = requests.post(f"{api['base']}/chat/completions", json=payload,
+                                     headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            ch = (resp.json().get("choices") or [{}])[0]
+            msg = ch.get("message") or {}
+            content = str(msg.get("content") or "").strip()
+            if not content and isinstance(msg.get("reasoning_content"), str):
+                content = msg["reasoning_content"].strip()
+            if content:
+                sc_vlmapi.note_success(api["base"])
+                return content
+            last_err = "返回空"
+        except Exception as exc:  # noqa: BLE001
+            last_err = type(exc).__name__
+            sc_vlmapi.note_failure(api["base"], None)
+    raise RuntimeError(f"云端全部不可用：{last_err}")
+
+
+def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
+    """链接审查漏斗主入口（只判定，不落库不推送）。返回
+    {"action": "pass|review|block|veto", "why": str, "links": [...]}。"""
+    import sc_linkfetch as _lf
+    lp = _lp_cfg()
+    mode = str((_cfg.get("image_link_gate") or {}).get("mode") or "risky").lower()
+    if mode == "off":
+        return {"action": "pass", "why": "链接审查已关闭"}
+    shown = [str(u) for u in (links or [])][:5]
+    if mode == "all":
+        return {"action": "review", "links": shown[:3], "why": "见链接就转审（老行为，mode=all）"}
+    # ① 黑名单：一票否决，整条不投放
+    bl_hosts, bl_paths = _lp_pool("blacklist")
+    for u in shown:
+        h = _lf.norm_host(u)
+        if _lf.host_match(h, bl_hosts) or any(p in str(u).lower() for p in bl_paths):
+            return {"action": "veto", "links": [u], "why": f"黑名单域名 {h}"}
+    # ② 白名单：豁免「链接目标检查」（OCR、判分等照常，不豁免内容本身）
+    wl, _wp = _lp_pool("whitelist")
+    unk = []
+    for u in shown:
+        h = _lf.norm_host(u)
+        if not h or _lf.host_match(h, wl):
+            continue
+        unk.append((u, h))
+    if not unk:
+        return {"action": "pass", "why": "全部是常见/白名单网站，链接检查豁免"}
+    # ③ 风险特征（引流域名 / 正文或图内风险词）：立即转审
+    lvl, why = _link_risk([u for u, _ in unk], ocr_all or body)
+    if lvl == "risky":
+        return {"action": "review", "links": [u for u, _ in unk[:3]], "why": f"风险特征：{why}"}
+    # ④ 短链展开到最终地址，再判一次黑/白/风险特征
+    if lp.get("expand_short_links", True):
+        expanded = []
+        for u, h in unk:
+            if h in _SHORT_LINK_HOSTS:
+                fu, okf = _lf.expand_short(u, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8))
+                if okf and fu:
+                    fh = _lf.norm_host(fu)
+                    if _lf.host_match(fh, wl):
+                        continue
+                    if _lf.host_match(fh, bl_hosts):
+                        return {"action": "veto", "links": [fu], "why": f"短链展开后命中黑名单 {fh}"}
+                    u, h = fu, fh
+            expanded.append((u, h))
+        unk = expanded
+        lvl, why = _link_risk([u for u, _ in unk], ocr_all or body)
+        if lvl == "risky":
+            return {"action": "review", "links": [u for u, _ in unk[:3]],
+                    "why": f"短链展开后出现风险特征：{why}"}
+    # ⑤ 陌生链接漏斗：本地 VLM 预筛 → 云端复核（可选）→ 兜底
+    cleared, suspicious, unreachable = [], [], {}
+    pending = list(unk)
+    if lp.get("local_review_enabled", True):
+        _lj = _link_local_judge([u for u, _ in pending], body=body, ocr=ocr_all, lp=lp)
+        if _lj.get("ok"):
+            unreached = dict(_lj.get("unreached") or {})
+            nxt = []
+            for u, h in pending:
+                if u in unreached:
+                    continue  # 抓取失败，留给兜底
+                verdict, vwhy = (_lj["results"].get(u) or ("uncertain", "没有结论"))
+                if verdict == "high":
+                    suspicious.append(f"{h}（本地预筛判高风险：{vwhy}）")
+                elif verdict == "low":
+                    cleared.append(f"{h}（本地预筛无风险）")
+                else:
+                    nxt.append((u, h))
+            pending = nxt
+        else:
+            log(f"[link] 本地预筛跳过：{_lj.get('why')}")
+    if pending and lp.get("cloud_review_enabled"):
+        sys_p = ("你是链接安全审查员。判断链接指向的内容是否高风险（血腥/邪教/诈骗/赌博/色情/钓鱼）。"
+                 '只回 JSON：{"risk":"high|low|uncertain","why":"一句话"}，拿不准填 uncertain。')
+        for u, h in pending[:2]:
+            fr = _lf.fetch(u, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8),
+                           html_max_chars=int(lp.get("html_max_chars", 4000) or 4000))
+            if fr.get("status") != "ok":
+                unreachable[u] = f"{fr.get('status')}：{fr.get('reason')}"
+                continue
+            try:
+                raw = _link_cloud_chat(f"链接：{u}\n网页正文（截断）：\n{fr.get('content')}",
+                                       sys_p, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8) * 2)
+                jd = _parse_risk_json(raw)
+                risk = str(jd.get("risk") or "uncertain").lower()
+                vwhy = str(jd.get("why") or "")[:120]
+                if risk == "high":
+                    suspicious.append(f"{h}（云端复核判高风险：{vwhy}）")
+                elif risk == "low":
+                    cleared.append(f"{h}（云端复核无风险）")
+            except Exception as exc:  # noqa: BLE001
+                log(f"[link] 云端复核失败：{exc}")
+                break  # 云端全挂，剩下的交给兜底
+    if suspicious:
+        return {"action": "block", "links": [u for u, _ in pending[:3]],
+                "why": "；".join(suspicious[:2])}
+    # ⑥ 兜底：unknown_action（兼容 image_link_gate.unknown_risky 老开关，默认转审）
+    still = [u for u, _ in pending]
+    if not still:
+        return {"action": "pass",
+                "why": "陌生链接经预筛确认无风险（" + "；".join(cleared[:2]) + "）"}
+    act = str(lp.get("unknown_action") or "review").lower()
+    if act not in ("review", "publish"):
+        # 老配置兼容：unknown_risky=True→review，False→publish
+        act = "review" if bool((_cfg.get("image_link_gate") or {}).get("unknown_risky", True)) else "publish"
+    if act == "publish" and unreachable:
+        act = str(lp.get("on_unreachable") or "review").lower()  # 抓不到 ≠ 可信
+    if act == "publish":
+        return {"action": "pass", "why": "陌生链接未复核（预筛不可用），按配置放行"}
+    _whybits = []
+    if unreachable:
+        _whybits.append(f"网页抓取不可达（{list(unreachable.values())[0]}）")
+    else:
+        _whybits.append("本地/云端预筛都没能确认安全")
+    return {"action": "review",
+            "links": still[:3],
+            "why": (f"陌生链接 {'、'.join(_lf.norm_host(u) for u in still[:2])} "
+                    f"{'；'.join(_whybits)} → 转人工复核")}
+
+
+# ---------------------------------------------------------------- 查真假·发布前闸门（2026-12-20）
+#  见闻/知识 过门槛后、发布前：免费搜索链搜证据 → 本地模型交叉比对。
+#  判存疑 → 不投放，转审核群人工复核；判不出 → 照常投放但引用回复标注「未核验+原因」。
+_FACT_SYS = ("你是事实核查员。给你一条群消息的说法和搜索到的网页摘要，判断说法可信度。"
+             '只回 JSON：{"verdict":"trusted|doubtful|uncertain","why":"一句话依据"}。'
+             "搜索结果能支撑说法 → trusted；明显矛盾、张冠李戴、查无此事 → doubtful；"
+             "证据不足不许硬判，回 uncertain 由调用方兜底。")
+
+
+def _fact_judge_with(text: str, results: list) -> dict:
+    """把搜索结果交给本地模型判可信度。返回 {"verdict","why"}；模型不可用返回 unavailable。"""
+    import sc_local
+    st = sc_local.status_cached(cfg=_cfg)
+    if not st.get("ok"):
+        return {"verdict": "unavailable", "why": "本地模型不可用"}
+    roles = sc_local.resolve_roles(cfg=_cfg, live=st.get("models") or [])
+    model = str(roles.get("judge") or st.get("text_model") or "").strip()
+    if not model:
+        return {"verdict": "unavailable", "why": "本地模型未载入"}
+    lm = {"base": st.get("base") or "http://127.0.0.1:11434", "model": model,
+          "backend": st.get("backend") or "auto", "timeout": 30}
+    lines = "\n".join(f"{i + 1}. {r.get('title')}\n   {r.get('snippet')}\n   {r.get('url')}"
+                       for i, r in enumerate(results[:5]))
+    prompt = f"说法：{text[:300]}\n\n搜索结果：\n{lines}\n\n判断这条说法可信吗？"
+    try:
+        raw = sc_local._chat_raw(prompt, lm, system=_FACT_SYS, json_mode=False, max_tokens=140)
+        jd = _parse_risk_json(raw)
+        v = str(jd.get("verdict") or "uncertain").lower()
+        if v not in ("trusted", "doubtful", "uncertain"):
+            v = "uncertain"
+        return {"verdict": v, "why": str(jd.get("why") or "")[:160]}
+    except Exception as exc:  # noqa: BLE001
+        return {"verdict": "unavailable", "why": f"本地模型判断失败：{type(exc).__name__}"}
+
+
+def _fact_gate_run(row) -> dict:
+    """发布前查真假闸门（见闻/知识专属）。
+    返回 {"verdict": "disabled|skip|trusted|doubtful|unavailable", "why": str, "results": int}"""
+    fc = _cfg.get("fact_check")
+    fc = fc if isinstance(fc, dict) else {}
+    if not fc.get("gate_enabled"):
+        return {"verdict": "disabled"}
+    try:
+        cat = str(row["category"] or "")
+    except Exception:  # noqa: BLE001
+        cat = ""
+    cats = fc.get("categories") or ["见闻", "知识"]
+    if isinstance(cats, str):
+        cats = [x.strip() for x in re.split(r"[,，;；\s]+", cats) if x.strip()]
+    if cat not in cats:
+        return {"verdict": "disabled"}
+    text = str(row["content_text"] or "").strip()
+    if len(text) < 12:
+        return {"verdict": "skip", "why": "正文太短没有可核查的说法"}
+    import sc_linkfetch as _lf
+    results = []
+    if fc.get("local_search", True):
+        results = _lf.search_web(text[:80],
+                                 timeout=float(fc.get("search_timeout_seconds", 5) or 5),
+                                 max_results=int(fc.get("max_results", 5) or 5),
+                                 bocha_key=str(fc.get("bocha_api_key") or ""))
+        log(f"[fact] 搜索链返回 {len(results)} 条结果")
+    if results:
+        jd = _fact_judge_with(text, results)
+        if jd.get("verdict") == "unavailable" and fc.get("cloud_fallback"):
+            try:
+                lines = "\n".join(f"{r.get('title')}: {r.get('snippet')}" for r in results[:5])
+                raw = _link_cloud_chat(f"说法：{text[:300]}\n\n搜索结果：\n{lines}",
+                                       _FACT_SYS, timeout=10)
+                d2 = _parse_risk_json(raw)
+                v = str(d2.get("verdict") or "uncertain").lower()
+                jd = {"verdict": v if v in ("trusted", "doubtful", "uncertain") else "uncertain",
+                      "why": str(d2.get("why") or "")[:160]}
+            except Exception as exc:  # noqa: BLE001
+                jd = {"verdict": "unavailable", "why": f"云端兜底失败：{exc}"}
+        if jd.get("verdict") in ("trusted", "doubtful"):
+            jd["results"] = len(results)
+            return jd
+        return {"verdict": "unavailable",
+                "why": f"模型判不出结论（{jd.get('why')}）", "results": len(results)}
+    # 搜索链全挂：云端凭自身知识兜底判一次（可选）
+    if fc.get("cloud_fallback"):
+        try:
+            raw = _link_cloud_chat(
+                f"说法：{text[:300]}\n\n（搜索不可用，凭你自己的知识判断这条说法是否与已知事实矛盾）",
+                _FACT_SYS, timeout=10)
+            d2 = _parse_risk_json(raw)
+            v = str(d2.get("verdict") or "uncertain").lower()
+            if v in ("trusted", "doubtful"):
+                return {"verdict": v, "why": f"云端知识判断：{d2.get('why') or ''}"[:160]}
+        except Exception:  # noqa: BLE001
+            pass
+    return {"verdict": "unavailable", "why": "搜索全部失败且没有可用的判定模型"}
 
 
 def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: str,
@@ -7360,52 +7710,53 @@ def process_source_event(evt: dict) -> None:
     if route["route"] != "api":
         saved += 420                                   # 没调文本打分 = 省下的对话 token
 
-    # ================================================================ 9.-0 第 12 条：图中含链接（兜底转审核群）
-    #   图内 OCR 出网址且这条本来能过门槛/能上云 → 不调云端、不投放，分类「图中含链接」转审核群。
-    #   仅作兜底：本地证据本来就会判拦截/隔离的交给原分类走；本来就低分丢弃（reject_*）的不抢着转审。
-    if route["route"] not in ("reject_low", "reject_dead") and images:
-        _ulinks = _urls_in_text(ocr_all or ocr_text)
+    # ================================================================ 9.-0 第 12 条：链接审查漏斗（2026-12-20）
+    #   链接来自正文 + 图内 OCR。流程：黑名单一票否决 → 白名单豁免链接检查 →
+    #   风险特征（引流域名/风险词）立即转审 → 陌生链接走漏斗：
+    #   本地 VLM 抓页面预筛（0 元）→ 云端复核（可选）→ 兜底 unknown_action（默认转审）。
+    #   失败/超时/不确定一律不自动放行。本地证据本来就会拦/隔离的交给原分类走。
+    if route["route"] not in ("reject_low", "reject_dead"):
+        _ulinks = _urls_in_text((body or "") + "\n" + (ocr_all or ocr_text))
         if _ulinks:
-            # 2026-12-20：不再见链接就转审。risky（风险特征）才进审核群；
-            # safe/unknown 走正常判分流程。mode=all 保留老的一刀切行为，off 彻底关。
-            _ulg = _cfg.get("image_link_gate") or {}
-            _ulmode = str(_ulg.get("mode") or "risky").lower()
-            _ulvl, _ulwhy = _link_risk(_ulinks, ocr_all or ocr_text)
-            _ulgo = (_ulmode == "all"
-                     or (_ulmode == "risky" and (_ulvl == "risky"
-                         or (_ulvl == "unknown" and bool(_ulg.get("unknown_risky"))))))
-            if not _ulgo:
-                if _ulmode != "off":
-                    log(f"[link] {group_name} 图内链接不算风险（{_ulvl}：{_ulwhy}）→ 正常判分，不转审")
+            # 本地证据已经判拦/隔离的，让原分类处理，链接审查不重复介入
+            _ucat0 = _pick_category(local.get("category") or hint)
+            _uvd0 = _verdict(_ucat0, local, sf, body, ocr_text, n_images=len(images))
+            if _uvd0.get("status") in ("blocked", "quarantined") and _uvd0.get("kind"):
+                log(f"[link] {group_name} 本地证据已判 {_uvd0.get('status')}，链接审查不重复介入")
             else:
-                _ucat = _pick_category(local.get("category") or hint)
-                _uvd = _verdict(_ucat, local, sf, body, ocr_text, n_images=len(images))
-                _u_other = bool(_uvd.get("status") in ("blocked", "quarantined") and _uvd.get("kind"))
-                if not _u_other:
-                    _uls = "、".join(_ulinks[:3])
-                    _uwhy = (f"图内文字含风险链接（{_uls}；{_ulvl}：{_ulwhy}）"
-                             f"→ 兜底转审核群，不调云端、不投放")
-                    _ucid = save_candidate(raw_id, group, category="图中含链接", score=_score_of(local),
-                                       reason=_uwhy, roast="", local=local, keywords=keywords,
-                                       ocr_text=ocr_text, route="quarantined", engine="image_link_gate",
-                                       token_saved=saved, status="quarantined",
-                                       defer_reason=_uwhy[:120], story_key=story_key)
-                with db() as conn:
-                    conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?",
-                                 (raw_id,))
-                sc_bus.bump("quarantined")
-                log(f"[隔离] {group_name} #{_ucid} 图中含链接：{_uls[:80]}")
-                _urv = _review_text(None, category="图中含链接", score=_score_of(local),
-                                    reason=_uwhy, group_name=group_name, group=group,
-                                    nickname=nickname, title="图中含链接", cid=_ucid,
-                                    sent_at=_sent_at)
-                if notify_review(_urv, images, bundle=len(images) > 3,
-                                 fwd_text=(forward_text if fwd_seg else ""),
-                                 orig_text=(body if (not fwd_seg and images) else ""),
-                                 orig_segments=(segments if (not fwd_seg and images) else None),
-                                 cid=_ucid):
-                    log(f"[review] {group_name} #{_ucid} 图中含链接已推送到审核群")
-                return
+                _gate = _link_gate_run(_ulinks, body=body, ocr_all=(ocr_all or ocr_text))
+                if _gate.get("action") in ("veto", "block", "review"):
+                    _uls = "、".join(_gate.get("links") or [])
+                    if _gate.get("action") == "veto":
+                        _uwhy = f"链接黑名单命中（{_uls}）→ 一票否决，不投放不进队列"
+                    elif _gate.get("action") == "block":
+                        _uwhy = f"链接审查判高风险：{_gate.get('why')}（{_uls}）→ 不投放"
+                    else:
+                        _uwhy = f"链接审查：{_gate.get('why')}（{_uls}）→ 转审核群人工复核，不自动投放"
+                    _ucid = save_candidate(raw_id, group, category="链接审查", score=_score_of(local),
+                                           reason=_uwhy, roast="", local=local, keywords=keywords,
+                                           ocr_text=ocr_text, route="quarantined", engine="link_policy",
+                                           token_saved=saved, status="quarantined",
+                                           defer_reason=_uwhy[:120], story_key=story_key)
+                    with db() as conn:
+                        conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?",
+                                     (raw_id,))
+                    sc_bus.bump("quarantined")
+                    log(f"[隔离] {group_name} #{_ucid} 链接审查：{_gate.get('why')}")
+                    if _gate.get("action") != "veto":
+                        # 黑名单是自己配的，落库+日志即可；review/block 推审核群让人复核
+                        _urv = _review_text(None, category="链接审查", score=_score_of(local),
+                                            reason=_uwhy, group_name=group_name, group=group,
+                                            nickname=nickname, title="链接审查", cid=_ucid,
+                                            sent_at=_sent_at)
+                        if notify_review(_urv, images, bundle=len(images) > 3,
+                                         fwd_text=(forward_text if fwd_seg else ""),
+                                         orig_text=(body if (not fwd_seg and images) else ""),
+                                         orig_segments=(segments if (not fwd_seg and images) else None),
+                                         cid=_ucid):
+                            log(f"[review] {group_name} #{_ucid} 链接审查已推送到审核群")
+                    return
+                log(f"[link] {group_name} 链接审查通过（{_gate.get('why')}）→ 正常判分")
 
     # 9.0 判死 / 判低分：仍落库，改门槛后 resweep 才能把它们捞回来
     if route["route"] in ("reject_low", "reject_dead"):
@@ -10053,6 +10404,45 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
     if dry:
         log(f"[dry] 会投 #{row['id']}（源 {group_name}，{row['score']}分）→ {names} {preview}")
         return True
+
+    # 查真假闸门（2026-12-20）：见闻/知识发布前判可信度。
+    # 判存疑 → 不投放，转审核群人工复核；判不出 → 照常投放，引用回复标注「未核验+原因」。
+    _fgv = _fact_gate_run(row)
+    if _fgv.get("verdict") == "doubtful":
+        _fwhy = (f"查真假判存疑：{_fgv.get('why') or ''}"
+                 f"（搜索 {_fgv.get('results', 0)} 条结果交叉比对）→ 暂停投放，转人工复核")
+        with db() as conn:
+            conn.execute("UPDATE candidate_pool SET status='fact_doubt', defer_reason=? WHERE id=?",
+                         (_fwhy[:120], row["id"]))
+        sc_bus.bump("quarantined")
+        log(f"[fact] #{row['id']} {_fwhy}")
+        _frv = _review_text(None, category=str(row["category"] or "见闻"), score=row["score"],
+                            reason=_fwhy, group_name=group_name, group=row["source_group"],
+                            nickname="", title="查真假·存疑", cid=row["id"], sent_at="")
+        _fimgs = []
+        try:
+            _fimgs = [x for x in json.loads(row["image_paths"] or "[]") if x]
+        except Exception:  # noqa: BLE001
+            _fimgs = []
+        if not _fimgs and row["image_path"]:
+            _fimgs = [row["image_path"]]
+        notify_review(_frv, _fimgs, cid=row["id"])
+        return False
+    if _fgv.get("verdict") == "unavailable" and (_cfg.get("fact_check") or {}).get("annotate_skip", True):
+        # 判不出 ≠ 核验过。照常投放，但把「未核验+原因」写进旁证：
+        # 投放成功后 _quote_fact_to_target 会在目标群引用回复里明示，不假装核验过。
+        try:
+            _ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
+            if isinstance(_ex, dict) and not _ex.get("fact"):
+                _ex["fact"] = {"verdict": "未核验",
+                               "basis": f"查真假未完成：{_fgv.get('why') or '原因未知'}，该条未核验，请自行判断",
+                               "source": "on_fact_check_unavailable=skip"}
+                with db() as conn:
+                    conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
+                                 (json.dumps(_ex, ensure_ascii=False), row["id"]))
+                log(f"[fact] #{row['id']} 查真假未完成（{_fgv.get('why')}）→ 照常投放，将附「未核验」标注")
+        except Exception:  # noqa: BLE001
+            pass
 
     # 重建合并聊天记录卡片
     fwd_nodes = []
