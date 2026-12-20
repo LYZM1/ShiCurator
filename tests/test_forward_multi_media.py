@@ -4,8 +4,8 @@
 覆盖：
   [1] 小图过滤改为面积/短边口径：455×84 横向文字条保留；90×90 图标、320×18 细条丢弃
   [2] compress_forward 对「只有图片的节点」写 [图片] 占位，合并记录不再只剩最后一句配文
-  [3] 提示词口径：合并记录/多图按整条判（别只按第一张图）；游戏内聊天/招募截图
-      不算游戏界面，不封顶（内置分类规则 + 美图段 + 画面段）
+  [3] 提示词口径：合并记录/多图按整条判（别只按第一张图）；游戏界面封顶只看
+      画面主体是不是游戏UI，聊天记录/帖子/文字等非游戏UI画面不封顶
 """
 import os
 import sys
@@ -60,8 +60,8 @@ def test_forward_placeholders():
 
 def test_prompt_rules():
     assert "合并聊天记录" in S.DEFAULT_IMAGE_BLOCK and "别只按第一张图" in S.DEFAULT_IMAGE_BLOCK
-    assert "游戏内聊天" in S.CATEGORY_RULES["二次元图"] and "不封顶" in S.CATEGORY_RULES["二次元图"]
-    assert "游戏内聊天" in S.DEFAULT_BEAUTY_BLOCK
+    for blk in (S.CATEGORY_RULES["二次元图"], S.DEFAULT_BEAUTY_BLOCK):
+        assert "不封顶" in blk and "不是游戏UI本身" in blk and "聊天记录" in blk, blk
     print("  ok 提示词口径：合并记录整条判 + 游戏聊天截图不算游戏界面")
 
 
