@@ -7964,8 +7964,8 @@ def process_source_event(evt: dict) -> None:
                 f"{vl.get('ms')}ms{'，花了 token' if vl.get('via') else '，0 token'}）")
 
     # 7.4x 二次元角色识别（可选，0 token，纯 CPU）：本地 VLM 常把动漫角色认错
-    # （比如把地图共享位置上的五条悟/宿傩认成「JOJO 头像」）。用 WD14 tagger 直接识
-    # 角色/作品，结果并入画面证据（交给裁判）并给 7.5x 梗图检索当搜索词。
+    # （或干脆略过画面角落/小图里的角色）。用 WD14 tagger 直接识角色/作品，结果并入
+    # 画面证据（交给裁判）并给 7.5x 梗图检索当搜索词。
     # 模型没装 / 关了开关 → sc_anime 直接返回 skipped，不拖慢流程。
     if images and bool((_cfg.get("vision") or {}).get("anime_role_enabled", True)):
         try:

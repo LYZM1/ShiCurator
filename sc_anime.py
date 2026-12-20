@@ -2,15 +2,17 @@
 """sc_anime —— 本地二次元角色/作品识别（WD14 tagger ONNX，0 token，纯 CPU）。
 
 为什么需要它：本地 VLM（Gemma/Qwen 小模型）看得懂「画面里有什么」，但经常认错
-冷门角色——比如把地图共享位置上的五条悟 / 两面宿傩认成「JOJO 头像」，裁判只拿到
-这句错误描述，融合梗就被判成「梗较弱」。WD14 tagger 是在 Danbooru 标签上训练的
-多标签模型，直接输出角色名（如 gojou_satoru / ryoumen_sukuna_(jujutsu_kaisen)）
-和作品标签，只跑 ONNX CPU，不占显存、不花 token。
+或认不出动漫角色——截图角落、拼图里的小图、头像框、贴纸里的角色都可能被描述成
+别的东西或干脆略过，裁判只拿到这句不准确的描述，好梗就被判成「梗较弱」。WD14
+tagger 是在 Danbooru 标签上训练的多标签模型，直接输出角色名
+（如 gojou_satoru / ryoumen_sukuna_(jujutsu_kaisen)）和作品标签，只跑 ONNX CPU，
+不占显存、不花 token。
 
-做法：
+做法（通用，不针对某一种版式）：
   1) 整图先跑一次；
-  2) 整图认不出角色时，找「白底圆形小头像」裁出来放大再认（地图共享位置、聊天
-     截图里的头像框就是这种）；找不到再退 2×2 分块扫一遍；
+  2) 整图认不出角色时，找图里「近方形/圆形的小块区域」裁出来放大再认——亮底框、
+     暗底框两类都找（头像框、贴纸、表情、截图里嵌的小图、图标框都算）；找不到
+     再按 2×2 带重叠分块扫一遍（任何角落、任何版式的小角色都覆盖）；
   3) 置信度够的角色标签映射成「中文名（英文名 / 作品）」拼成一行 `[二次元角色]`，
      交给本地裁判当画面证据，同时把角色名/作品名喂给梗图检索当搜索词。
 
@@ -260,9 +262,10 @@ def _components(mask):
 
 
 def _avatar_boxes(img, limit: int = 4):
-    """找图里「白底、近圆形」的小头像框（地图共享位置 / 聊天截图常见）。
+    """找图里「近方形/圆形」的小块区域（头像框、贴纸、小图、图标框都算）。
 
-    返回原图坐标的裁剪框列表；都是启发式，找不到返回空，不报错。
+    通用启发式：亮底框（像素 >212）和暗底框（像素 <40）两类连通域都扫，
+    按宽高比 + 填充率筛掉文字行/大背景，返回原图坐标裁剪框；找不到返回空，不报错。
     """
     import numpy as np
     from PIL import Image
@@ -276,19 +279,20 @@ def _avatar_boxes(img, limit: int = 4):
         g = g.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BILINEAR)
     sw, sh = g.size
     a = np.asarray(g)
-    mask = a > 212
     cands = []
     min_side = max(14, int(min(sw, sh) * 0.075))
     max_side = int(min(sw, sh) * 0.34)
-    for (x, y, bw, bh, area) in _components(mask):
-        if bw < min_side or bh < min_side or bw > max_side or bh > max_side:
-            continue
-        ar = bw / float(max(1, bh))
-        fill = area / float(max(1, bw * bh))
-        if 0.72 <= ar <= 1.42 and fill >= 0.35:
-            # 边框本身算进裁剪：向四周多留 8%
-            pad_x, pad_y = int(bw * 0.08), int(bh * 0.08)
-            cands.append((area, x, y, bw, bh, pad_x, pad_y))
+    # 亮底框 + 暗底框：深浅两套 UI 都能覆盖（仍按近方形+填充率筛，不会把整块背景当框）
+    for mask in (a > 212, a < 40):
+        for (x, y, bw, bh, area) in _components(mask):
+            if bw < min_side or bh < min_side or bw > max_side or bh > max_side:
+                continue
+            ar = bw / float(max(1, bh))
+            fill = area / float(max(1, bw * bh))
+            if 0.72 <= ar <= 1.42 and fill >= 0.35:
+                # 边框本身算进裁剪：向四周多留 8%
+                pad_x, pad_y = int(bw * 0.08), int(bh * 0.08)
+                cands.append((area, x, y, bw, bh, pad_x, pad_y))
     cands.sort(reverse=True)
     boxes = []
     inv = 1.0 / scale
@@ -412,7 +416,7 @@ def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
     {"ok","characters":[{"name","raw","score"}],"series":[...],"text","keywords",
      "model","ms","error","skipped"}
     ok=False 只表示这一步没结果，调用方当没发生即可。
-    deep=True：整图认不出时再做「白底圆头像裁剪 + 2×2 分块」深扫（每块一次 CPU
+    deep=True：整图认不出时再做「局部小块区域裁剪 + 2×2 分块」深扫（每块一次 CPU
     推理，约 0.3–1 秒）；调用方只在本来就要看图/文字很薄时开，长文截图不用付这个开销。
     """
     cfg = cfg or {}
@@ -468,7 +472,7 @@ def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
         if best_scores is None:
             raise RuntimeError("ONNX 推理失败")
         chars, series = _pick(best_scores, meta["tags"], min_score)
-        # 整图没认出角色 → （仅 deep）裁白底圆头像 / 2×2 分块再认
+        # 整图没认出角色 → （仅 deep）裁图里的局部小块区域 / 2×2 分块再认
         if not chars and deep:
             for box in _avatar_boxes(img):
                 try:

@@ -8,7 +8,7 @@
 
 下载到 <脚本目录>/models/wd-vit-tagger-v3/（sc_anime 会自动找到；也可在配置里把
 vision.anime_role_dir 指到别处）。不装也能跑：这一步会自动跳过，只是少一路
-「画面证据」，融合梗图/二次元头像梗的识别率会低一些。
+「画面证据」，画面里有动漫角色的梗图/拼图/小图识别率会低一些。
 
 用法：
   python tools/fetch_anime_tagger.py            # 默认走 hf-mirror（国内可达），8 线程分片
