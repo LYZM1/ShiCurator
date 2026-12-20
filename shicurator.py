@@ -4897,41 +4897,52 @@ def _link_local_judge(urls: list, body: str = "", ocr: str = "",
 def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0) -> str:
     """云端文本对话（链接复核 / 查真假兜底共用）：走「视觉语言 API 池」按健康度取前 2 个端点。"""
     import sc_vlmapi
-    apis = {a["base"]: a for a in sc_vlmapi.parse(_cfg)}
-    order = [b for b in sc_vlmapi.call_order(_cfg) if b in apis][:2]
+    order = sc_vlmapi.call_order(_cfg)[:2]
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     last_err = ""
-    for base in order:
-        api = apis[base]
-        payload = {"model": api["model"], "stream": False, "temperature": 0.1,
-                   "max_tokens": 160,
-                   "messages": [{"role": "system", "content": system},
-                                {"role": "user", "content": prompt}]}
+    for api in order:
+        base = str(api.get("base") or "").rstrip("/")
+        model = str(api.get("model") or "")
+        if not base:
+            continue
         headers = {"Content-Type": "application/json"}
         if api.get("key"):
             headers["Authorization"] = f"Bearer {api['key']}"
-        try:
-            resp = requests.post(f"{api['base']}/chat/completions", json=payload,
-                                 headers=headers, timeout=timeout)
-            if resp.status_code == 400 and "1210" in (resp.text or ""):
-                # 「始终思考」模型：换 low 思考档重试
-                payload["reasoning_effort"] = "low"
-                resp = requests.post(f"{api['base']}/chat/completions", json=payload,
+        # 和 llm_score 同一套：先关思考（很多模型不关思考就把预算全花在思考上、
+        # 正文只吐半截推理）；遇到「始终思考」模型（智谱 1210）再换低思考档。
+        variants = []
+        if bool((_cfg or {}).get("disable_thinking", True)) and not _always_think_recent(base, model):
+            variants.append(("关思考", {"thinking": {"type": "disabled"}, "max_tokens": 220}))
+        variants.append(("低思考", {"reasoning_effort": "low", "max_tokens": 360}))
+        variants.append(("默认", {"max_tokens": 360}))
+        for label, extra in variants:
+            payload = {"model": model, "messages": msgs, "stream": False, "temperature": 0.1, **extra}
+            try:
+                resp = requests.post(f"{base}/chat/completions", json=payload,
                                      headers=headers, timeout=timeout)
-            resp.raise_for_status()
-            ch = (resp.json().get("choices") or [{}])[0]
-            msg = ch.get("message") or {}
-            content = str(msg.get("content") or "").strip()
-            if not content and isinstance(msg.get("reasoning_content"), str):
-                content = msg["reasoning_content"].strip()
-            if content:
-                sc_vlmapi.note_success(api["base"])
-                return content
-            last_err = "返回空"
-        except Exception as exc:  # noqa: BLE001
-            last_err = type(exc).__name__
-            sc_vlmapi.note_failure(api["base"], None)
+                if resp.status_code == 400:
+                    txt = resp.text or ""
+                    if label == "关思考" and ("1210" in txt or "思考" in txt):
+                        _mark_always_think(base, model)
+                        continue
+                    if label != "默认":
+                        continue
+                    resp.raise_for_status()
+                resp.raise_for_status()
+                ch = (resp.json().get("choices") or [{}])[0]
+                msg = ch.get("message") or {}
+                content = _strip_think(str(msg.get("content") or "")).strip()
+                if not content and isinstance(msg.get("reasoning_content"), str):
+                    content = str(msg["reasoning_content"]).strip()
+                if content:
+                    sc_vlmapi.note_success(base)
+                    return content
+                last_err = "返回空"
+            except Exception as exc:  # noqa: BLE001
+                last_err = type(exc).__name__
+                break
+        sc_vlmapi.note_failure(base, None)
     raise RuntimeError(f"云端全部不可用：{last_err}")
-
 
 def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
     """链接审查漏斗主入口（只判定，不落库不推送）。返回
@@ -8087,7 +8098,7 @@ def process_source_event(evt: dict) -> None:
         # 第 3 条：搬运型连发里没达到门槛的那一条，单独发到审核群——
         # 以前这种低分条只落库，用户只看到「一串史里好几条没转」，无从知道是漏判还是低分。
         # 合并聊天记录卡（同进同退）不走这里；只针对连发的普通消息。
-        if int(agg.get("parts") or 0) > 1 and not fwd_seg:
+        if _under_threshold_push(_cfg, agg, fwd_seg):
             try:
                 _rv = _review_text(None, category=_pick_category(local.get("category") or hint),
                                    score=_score_of(local),
@@ -10570,6 +10581,13 @@ def _hot_status_text() -> str:
     for gid, since in items[:3]:
         parts.append(f"{gid}：{hc['window']}s 内 {_hot_count(gid)} 条，已压 {int(now - since)}s")
     return "热聊避让中 · " + "；".join(parts)
+
+
+def _under_threshold_push(cfg=None, agg=None, fwd_seg=None) -> bool:
+    """连发聚合里未达门槛的单条要不要推审核群。默认关：只落库不刷屏；开关打开才推。"""
+    c = cfg if isinstance(cfg, dict) else _cfg
+    return (bool((c or {}).get("review_under_threshold", False))
+            and int((agg or {}).get("parts") or 0) > 1 and not fwd_seg)
 
 
 def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> bool:
