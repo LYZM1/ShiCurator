@@ -5,6 +5,9 @@
 默认下 SmilingWolf/wd-vit-tagger-v3（ViT-tagger v3，448×448，10861 个 Danbooru 标签）：
   · model.onnx         约 361MB
   · selected_tags.csv  约 300KB（标签名 + 类别；category=4 是角色）
+  · lbpcascade_animeface.xml  约 240KB（可选：动漫人脸级联，给「画面里有没有二次元
+    人物」预检用；从 nagadomi/lbpcascade_animeface 下载，装好后才做「无迹象不深扫」，
+    没有它也能跑，只是预检只剩风格线索一路）
 
 同系列其它 v3 骨干也能下（标签表格式一样，程序直接认，在配置里把 vision.anime_role_dir
 指到对应目录即可）：
@@ -47,6 +50,14 @@ FILES = [
     ("selected_tags.csv", 0),
 ]
 MIN_CSV = 100_000
+# 动漫人脸级联（预检「有没有二次元人物」用）：OpenCV LBP 级联，约 240KB，
+# 不在 HuggingFace 上，单独从 GitHub/jsDelivr 取；失败不影响主模型安装。
+FACE_XML = "lbpcascade_animeface.xml"
+FACE_URLS = (
+    "https://cdn.jsdelivr.net/gh/nagadomi/lbpcascade_animeface@master/lbpcascade_animeface.xml",
+    "https://raw.githubusercontent.com/nagadomi/lbpcascade_animeface/master/lbpcascade_animeface.xml",
+)
+MIN_XML = 100_000
 # --model 选项 → (HuggingFace 仓库, 目录名, model.onnx 精确字节数)
 MODELS = {
     "vit": ("SmilingWolf/wd-vit-tagger-v3", "wd-vit-tagger-v3", 378_536_310),
@@ -92,6 +103,35 @@ def _check_dir(dest: str) -> list:
         elif not want and sz < MIN_CSV:
             bad.append(f"{name} 太小（{sz} 字节）")
     return bad
+
+
+def _ensure_face_xml(dest: str) -> bool:
+    """下载动漫人脸级联（可选，失败不报错）。返回是否就绪。"""
+    final = os.path.join(dest, FACE_XML)
+    if os.path.isfile(final) and os.path.getsize(final) >= MIN_XML:
+        return True
+    for url in FACE_URLS:
+        try:
+            if _need_requests():
+                import requests
+                r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=(15, 40))
+                r.raise_for_status()
+                data = r.content
+            else:
+                import urllib.request
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=40) as resp:
+                    data = resp.read()
+            if len(data) < MIN_XML:
+                continue
+            with open(final + ".part", "wb") as fh:
+                fh.write(data)
+            os.replace(final + ".part", final)
+            print(f"  [完成] {FACE_XML}（{_human(len(data))}）", flush=True)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [跳过] {FACE_XML} 下载失败（{type(exc).__name__}），稍后可重跑本脚本补下", flush=True)
+    return False
 
 
 def _need_requests():
@@ -261,12 +301,14 @@ def main(argv=None) -> int:
     dest = os.path.abspath(args.dest or os.path.join(ROOT, "models", dname))
     bad = _check_dir(dest)
     if args.check:
+        xml_ok = os.path.isfile(os.path.join(dest, FACE_XML)) and os.path.getsize(os.path.join(dest, FACE_XML)) >= MIN_XML
         if not bad:
-            print(f"已装好：{dest}")
+            print(f"已装好：{dest}（动漫脸预检：{'有' if xml_ok else '缺 ' + FACE_XML + '，可选'}）")
             return 0
         print(f"未装好：{dest}（{'; '.join(bad)}）")
         return 1
     if not bad:
+        _ensure_face_xml(dest)
         print(f"已装好：{dest}")
         return 0
     print(f"下载 {REPO} → {dest}")
@@ -277,10 +319,12 @@ def main(argv=None) -> int:
         if not _download(name, want, _file_url(base, name), dest, jobs=args.jobs):
             ok = False
             break
+    xml_ok = _ensure_face_xml(dest) if ok else False
     bad = _check_dir(dest)
     if ok and not bad:
         print(f"\n装好了：{dest}")
         print("  · 程序会自动找到它（或配置 vision.anime_role_dir 指到这里）")
+        print(f"  · 动漫脸预检：{'已装 ' + FACE_XML if xml_ok else '没下到 ' + FACE_XML + '（可选，不影响识别）'}")
         print("  · 需要 onnxruntime + numpy + Pillow：pip install onnxruntime numpy pillow")
         return 0
     print(f"\n失败：{'; '.join(bad) or '下载中断'}。重跑本脚本可续传。")

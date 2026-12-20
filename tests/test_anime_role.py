@@ -5,7 +5,8 @@
   [1] 关开关 / 没装模型 / 图不存在 → skipped=True（调用方当没发生）
   [2] _pick/_format：角色标签 + 作品映射成「[二次元角色] 五条悟（Gojou Satoru）｜作品：咒术回战」
   [3] 推理布局：NHWC 输入形状按 [1,448,448,3] 送、NCHW 按 [1,3,448,448] 送
-  [4] deep=False 不做头像/分块深扫；deep=True 才扫（用假 _run 计数）
+  [4] deep=False 不做头像/分块深扫；有二次元人物迹象 + deep=True 才扫（用假 _run 计数）
+  [4b] 预检门控：动漫脸 / 风格线索任一命中才算有迹象；无迹象不深扫、整图门槛提到 0.55
   [5] sc_meme._role_terms 把角色文本拆成梗图检索搜索词
 """
 import os
@@ -60,42 +61,100 @@ def test_prep_layout():
     print("  ok 预处理：NHWC / NCHW 两种输入布局 + 白底补方")
 
 
+def test_presence_gate(tmp_path):
+    """「有没有二次元人物」预检：动漫脸 / 风格线索，两路都没条件时不拦。"""
+    im = Image.new("RGB", (640, 640), (240, 240, 240))
+    old_faces = sc_anime._anime_faces
+    try:
+        sc_anime._anime_faces = lambda img, d: 0
+        r = sc_anime.presence(im, str(tmp_path), {"label": "anime", "conf": 0.9})
+        assert r["hit"] and r["strong"] and "风格=anime" in r["why"] and r["available"], r
+        # 风格模型判 real（融合梗图常被误判）→ 单靠风格不触发，但不算命中
+        r = sc_anime.presence(im, str(tmp_path), {"label": "real", "conf": 0.99})
+        assert not r["hit"] and not r["strong"] and r["available"] and not r["why"], r
+        # 动漫脸 ≥2 → 强迹象：即使风格判 real 也按正常阈值触发（融合梗图/拼图能覆盖）
+        sc_anime._anime_faces = lambda img, d: 2
+        r = sc_anime.presence(im, str(tmp_path), {"label": "real", "conf": 0.99})
+        assert r["hit"] and r["strong"] and "动漫脸×2" in r["why"] and r["faces"] == 2, r
+        # 只有 1 张动漫脸且风格判 real → 弱迹象：允许深扫但门槛提到 0.55（防真人脸误触发）
+        sc_anime._anime_faces = lambda img, d: 1
+        r = sc_anime.presence(im, str(tmp_path), {"label": "real", "conf": 1.0})
+        assert r["hit"] and not r["strong"] and "动漫脸×1" in r["why"], r
+        # 两路都没条件（没级联文件 + 没风格线索）→ 不能拦，按有/强处理
+        sc_anime._anime_faces = lambda img, d: -1
+        r = sc_anime.presence(im, str(tmp_path), None)
+        assert r["hit"] and r["strong"] and not r["available"], r
+    finally:
+        sc_anime._anime_faces = old_faces
+    print("  ok 预检门控：动漫脸/风格线索证据，两路都缺时按有处理不误关")
+
+
 def test_deep_flag(tmp_path):
     img = tmp_path / "m.png"
     Image.new("RGB", (640, 640), (240, 240, 240)).save(img)
     tags = [("gojou_satoru", 4), ("jujutsu_kaisen", 0)]
     calls = {"n": 0, "boxes": 0}
+    sc = {"v": [0.0, 0.0]}
 
     def fake_run(meta, im, bgr=False):
         calls["n"] += 1
-        return np.array([0.0, 0.0], dtype=np.float32)
+        return np.array(sc["v"], dtype=np.float32)
 
     class Meta(dict):
         pass
 
     meta = Meta(sess=None, input="input", size=448, tags=tags, nhwc=True)
-    old = (sc_anime._load, sc_anime._run, sc_anime._avatar_boxes, sc_anime._tiles, sc_anime._CACHE)
+    old = (sc_anime._load, sc_anime._run, sc_anime._avatar_boxes, sc_anime._tiles,
+           sc_anime._CACHE, sc_anime._anime_faces)
     sc_anime._CACHE = {}
     sc_anime._load = lambda d: meta
     sc_anime._run = fake_run
+    sc_anime._anime_faces = lambda im, d: 0
     sc_anime._avatar_boxes = lambda im, limit=4: (calls.__setitem__("boxes", calls["boxes"] + 1) or [])
     sc_anime._tiles = lambda w, h: []
     cfg = {"vision": {"anime_role_dir": str(tmp_path), "anime_role_min_score": 0.35}}
     (tmp_path / "model.onnx").write_bytes(b"x")
     (tmp_path / "selected_tags.csv").write_text("tag_id,name,category\n", encoding="utf-8")
+    hit = {"label": "anime", "conf": 0.99}
+    miss = {"label": "real", "conf": 0.99}
     try:
         sc_anime._CACHE.clear()
-        sc_anime.identify(str(img), cfg, deep=False)
+        sc_anime.identify(str(img), cfg, deep=False, style_hint=hit)
         assert calls["boxes"] == 0, "deep=False 不该做头像裁剪深扫"
         assert calls["n"] == 2, f"整图只该试 RGB/BGR 两次，实际 {calls['n']}"
         sc_anime._CACHE.clear()
         calls["boxes"] = 0
-        sc_anime.identify(str(img), cfg, deep=True)
-        assert calls["boxes"] == 1, "deep=True 应进入头像裁剪深扫"
+        r = sc_anime.identify(str(img), cfg, deep=True, style_hint=hit)
+        assert calls["boxes"] == 1, "有二次元迹象 + deep=True 应进入头像裁剪深扫"
+        assert r["presence"]["hit"], r
+        # 没有二次元迹象：deep=True 也不深扫；整图只认高置信（0.55），0.45 的弱命中不要
+        sc_anime._CACHE.clear()
+        calls["boxes"] = 0
+        calls["n"] = 0
+        sc["v"] = [0.45, 0.0]
+        r = sc_anime.identify(str(img), cfg, deep=True, style_hint=miss)
+        assert calls["boxes"] == 0, "无二次元人物迹象不该深扫"
+        assert not r["ok"] and r["characters"] == [], r
+        # 非常高置信的角色标签（≥0.55）即使在无迹象图里也保留（网页小缩略图等）
+        sc_anime._CACHE.clear()
+        sc["v"] = [0.60, 0.0]
+        r = sc_anime.identify(str(img), cfg, deep=True, style_hint=miss)
+        assert r["ok"] and r["characters"] and r["characters"][0]["raw"] == "gojou_satoru", r
+        assert calls["boxes"] == 0
+        # 弱迹象（单张动漫脸 + 风格 real）：不深扫，仍按 0.55 门槛——0.408 这种弱命中不要
+        sc_anime._CACHE.clear()
+        sc_anime._anime_faces = lambda im, d: 1
+        calls["boxes"] = 0
+        sc["v"] = [0.408, 0.0]
+        r = sc_anime.identify(str(img), cfg, deep=True, style_hint=miss)
+        assert r["presence"]["hit"] and not r["presence"]["strong"], r
+        assert calls["boxes"] == 0, "弱迹象不该深扫（真人脸误触发，白跑 CPU）"
+        assert not r["ok"] and r["characters"] == [], r
+        sc_anime._anime_faces = lambda im, d: 0
     finally:
         (sc_anime._load, sc_anime._run, sc_anime._avatar_boxes,
-         sc_anime._tiles, sc_anime._CACHE) = old
-    print("  ok deep 开关：整图没认出才深扫，且只在 deep=True 时扫")
+         sc_anime._tiles, sc_anime._CACHE, sc_anime._anime_faces) = old
+    print("  ok deep 开关 + 预检门控：强迹象才深扫；弱/无迹象不深扫、门槛 0.55")
 
 
 def test_meme_role_terms():
@@ -130,7 +189,8 @@ def test_variant_dirs_and_tool():
                      "tools", "fetch_anime_tagger.py")
     src = open(p, encoding="utf-8").read()
     assert "wd-swinv2-tagger-v3" in src and "wd-eva02-large-tagger-v3" in src
-    print("  ok 同系列变体目录可识别 + 下载脚本支持 --model")
+    assert "lbpcascade_animeface.xml" in src, "下载脚本要一并取动漫人脸级联（预检用）"
+    print("  ok 同系列变体目录可识别 + 下载脚本支持 --model / 动漫脸级联")
 
 
 def main():
@@ -146,6 +206,9 @@ def main():
             test_skip_cases()
     test_pick_format()
     test_prep_layout()
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as d2:
+        test_presence_gate(Path(d2))
     test_meme_role_terms()
     test_cloud_extra_has_role()
     test_variant_dirs_and_tool()

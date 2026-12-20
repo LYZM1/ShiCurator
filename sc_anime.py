@@ -9,10 +9,14 @@ tagger 是在 Danbooru 标签上训练的多标签模型，直接输出角色名
 不占显存、不花 token。
 
 做法（通用，不针对某一种版式）：
+  0) 先做「画面里有没有二次元人物」预检（0 token、几十毫秒）：动漫人脸检测 +
+     调用方给的风格线索（风格只当加分项，对融合梗图/截图并不可靠，不单独否决）；
   1) 整图先跑一次；
-  2) 整图认不出角色时，找图里「近方形/圆形的小块区域」裁出来放大再认——亮底框、
-     暗底框两类都找（头像框、贴纸、表情、截图里嵌的小图、图标框都算）；找不到
-     再按 2×2 带重叠分块扫一遍（任何角落、任何版式的小角色都覆盖）；
+  2) 有二次元人物迹象、且整图认不出角色时，找图里「近方形/圆形的小块区域」裁出来
+     放大再认——亮底框、暗底框两类都找（头像框、贴纸、表情、截图里嵌的小图、图标框
+     都算）；找不到再按 2×2 带重叠分块扫一遍（任何角落、任何版式的小角色都覆盖）；
+     没有迹象的图不做深扫，整图也只认高置信角色（≥0.55）——三次元人物图、无人物图
+     不会乱认，也省掉多块裁剪推理；
   3) 置信度够的角色标签映射成「中文名（英文名 / 作品）」拼成一行 `[二次元角色]`，
      交给本地裁判当画面证据，同时把角色名/作品名喂给梗图检索当搜索词。
 
@@ -42,6 +46,22 @@ _CACHE_MAX = 64
 _DIR_NAMES = ("wd-vit-tagger-v3", "wd14-tagger-v3", "wd14", "wd14-tagger",
               "wd-swinv2-tagger-v3", "wd-convnext-tagger-v3",
               "wd-vit-large-tagger-v3", "wd-eva02-large-tagger-v3")
+
+# 二次元人物存在性预检用的动漫人脸级联（lbpcascade_animeface.xml，约 240KB，OpenCV 跑）。
+# 它只回答「画面里有没有二次元脸」——看的是脸部结构（大眼、小嘴、线稿），和整体画风/
+# 背景无关，所以「动漫人物 + 三次元截图/实景」的融合梗图也能认；没装 cv2 或没这个文件
+# 就退回风格线索；两路都没条件时按「有」处理，不让缺模型把这一步关掉。
+_FACE_XML = "lbpcascade_animeface.xml"
+_FACE_SCALE = 1.05
+_FACE_NEIGHBORS = 2
+_FACE_MIN = 12
+_FACE_MAX_SIDE = 900
+_GATE_STYLE_CONF = 0.6
+# 预检没有二次元人物迹象时整图只认这么高置信的角色标签：
+# 实测三次元/无人图偶尔会冒出 0.35–0.45 的误报（直播截图被认成 Chris Redfield 0.408），
+# 0.55 能把这类压掉，同时保留网页列表小缩略图那种「确实有但很弱」的命中（0.56–0.58）。
+_GATE_MISS_MIN = 0.55
+_CASCADE: dict = {}
 
 # 常用角色 → (中文名, 作品中文)。没收录的角色会退成英文原名（去下划线首字母大写），
 # 本地裁判与搜索引擎大多也认得；这里只补最常被转成梗图、中文名更直观的一批。
@@ -149,6 +169,100 @@ def available(cfg: dict | None = None) -> dict:
         return {"ok": False, "why": f"缺依赖：{type(exc).__name__}（需要 onnxruntime + numpy）",
                 "dir": d}
     return {"ok": True, "why": "", "dir": d}
+
+
+def _face_xml(d: str) -> str:
+    """找动漫人脸级联文件：优先模型目录，其次 third_party / models。找不到返回空。"""
+    for p in (os.path.join(d or "", _FACE_XML),
+              os.path.join(ROOT, "third_party", _FACE_XML),
+              os.path.join(ROOT, "models", _FACE_XML)):
+        if p and os.path.isfile(p):
+            return p
+    return ""
+
+
+def _cascade(xml: str):
+    key = os.path.abspath(xml)
+    with _LOCK:
+        if key in _CASCADE:
+            return _CASCADE[key]
+        try:
+            import cv2
+            c = cv2.CascadeClassifier(xml)
+            if c.empty():
+                c = None
+        except Exception:  # noqa: BLE001
+            c = None
+        _CASCADE[key] = c
+        return c
+
+
+def _anime_faces(img, d: str) -> int:
+    """检测画面里的二次元人脸个数；没装 cv2 / 没有级联文件 → -1（表示没做预检）。"""
+    xml = _face_xml(d)
+    if not xml:
+        return -1
+    c = _cascade(xml)
+    if c is None:
+        return -1
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+        g = img.convert("L")
+        w, h = g.size
+        if max(w, h) > _FACE_MAX_SIDE:
+            s = _FACE_MAX_SIDE / float(max(w, h))
+            g = g.resize((max(1, int(w * s)), max(1, int(h * s))), Image.BILINEAR)
+        a = cv2.equalizeHist(np.ascontiguousarray(np.asarray(g)))
+        faces = c.detectMultiScale(a, scaleFactor=_FACE_SCALE,
+                                   minNeighbors=_FACE_NEIGHBORS,
+                                   minSize=(_FACE_MIN, _FACE_MIN))
+        return int(len(faces))
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def presence(img, d: str, style_hint: dict | None = None) -> dict:
+    """「画面里有没有二次元人物」预检（0 token，几十毫秒）。
+
+    两路信号，命中任一即算有（宁松勿严：误触只是多跑一次识别，漏掉才是真损失）：
+      · 动漫人脸检测（lbpcascade_animeface.xml）：专门认二次元脸，和整体画风/背景无关，
+        「动漫人物 + 三次元截图/实景/拼贴」的融合梗图也能认出来；
+      · 风格线索（调用方从本地鉴图漏斗拿到的 style）：anime/rendered 且置信度 ≥0.6。
+        注意风格模型对融合梗图并不准（实测大量二次元图/截图被判 real），只当加分项，
+        不能单独拿来否决——否则融合梗图会被整批跳过。
+    返回 {hit, strong, why, faces, available}：
+      · hit：有二次元人物迹象；
+      · strong：迹象够强（风格像动漫，或动漫脸 ≥2 张）——按正常阈值 0.35 认角色，允许深扫；
+        只有 1 张动漫脸且风格判 real 算「弱迹象」（级联对真人脸偶尔也会误触发，如直播
+        截图/真人照）：不深扫（实测白跑 6–11 秒），角色标签门槛提到 0.55；
+        无迹象则同样不深扫、门槛 0.55。
+      · available=False 表示两路都没条件做（没装 cv2、没有级联文件、调用方也没给风格
+        线索），此时 hit=True/strong=True，调用方按原来的方式照常识别。
+    """
+    why = []
+    faces = _anime_faces(img, d)
+    style_ok = isinstance(style_hint, dict)
+    strong = False
+    if faces > 0:
+        why.append(f"动漫脸×{faces}")
+        if faces >= 2:
+            strong = True
+    if style_ok:
+        lab = str(style_hint.get("label") or "")
+        try:
+            cf = float(style_hint.get("conf") or 0)
+        except (TypeError, ValueError):
+            cf = 0.0
+        if lab in ("anime", "rendered") and cf >= _GATE_STYLE_CONF:
+            why.append(f"风格={lab}({cf:.2f})")
+            strong = True
+    available = faces >= 0 or style_ok
+    if not available:
+        strong = True
+    return {"hit": bool(why) or not available, "strong": strong, "why": "、".join(why),
+            "faces": max(0, faces), "available": available}
 
 
 def _load(d: str):
@@ -416,17 +530,21 @@ def _format(chars, series) -> dict:
     return {"text": "[二次元角色] " + text, "keywords": kws[:5]}
 
 
-def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
+def identify(path: str, cfg: dict | None = None, deep: bool = False,
+             style_hint: dict | None = None) -> dict:
     """识别图片里的二次元角色/作品。返回：
     {"ok","characters":[{"name","raw","score"}],"series":[...],"text","keywords",
-     "model","ms","error","skipped"}
+     "model","ms","error","skipped","presence":{"hit","why","faces"}}
     ok=False 只表示这一步没结果，调用方当没发生即可。
-    deep=True：整图认不出时再做「局部小块区域裁剪 + 2×2 分块」深扫（每块一次 CPU
-    推理，约 0.3–1 秒）；调用方只在本来就要看图/文字很薄时开，长文截图不用付这个开销。
+    deep=True：有二次元人物迹象、且整图认不出时，再做「局部小块区域裁剪 + 2×2 分块」
+    深扫（每块一次 CPU 推理，约 0.3–1 秒）；调用方只在本来就要看图/文字很薄时开。
+    style_hint：调用方从本地鉴图漏斗拿到的该图风格 {"label","conf"}（可空），只用来当
+    预检加分项；没有二次元人物迹象的图不做深扫，整图也只用更高的阈值（0.55）认角色。
     """
     cfg = cfg or {}
     out = {"ok": False, "characters": [], "series": [], "text": "", "keywords": [],
-           "model": "", "ms": 0, "error": "", "skipped": False}
+           "model": "", "ms": 0, "error": "", "skipped": False,
+           "presence": {"hit": True, "strong": True, "why": "", "faces": 0}}
     t0 = time.time()
     if not enabled(cfg):
         out.update({"skipped": True, "error": "二次元角色识别已关闭"})
@@ -450,7 +568,9 @@ def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
     except Exception as exc:  # noqa: BLE001
         out.update({"skipped": True, "error": f"角色标签模型加载失败：{type(exc).__name__}: {str(exc)[:80]}"})
         return out
-    ck = (os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size))
+    ck = (os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size), bool(deep),
+          f"{str((style_hint or {}).get('label') or '')}:{float((style_hint or {}).get('conf') or 0):.2f}"
+          if isinstance(style_hint, dict) else "")
     with _LOCK:
         hit = _CACHE.get(ck)
         if hit:
@@ -461,6 +581,14 @@ def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
         min_score = float(_v(cfg).get("anime_role_min_score", 0.35) or 0.35)
         with Image.open(path) as im:
             img = im.convert("RGB")
+        # 二次元人物预检：有动漫脸 / 风格像动漫（且置信够）才做深扫；否则整图只认高置信角色
+        _pre = presence(img, d, style_hint)
+        _hit = bool(_pre.get("hit"))
+        _strong = bool(_pre.get("strong"))
+        _eff_min = min_score if _strong else max(min_score, _GATE_MISS_MIN)
+        out["presence"] = {"hit": _hit, "strong": _strong,
+                           "why": str(_pre.get("why") or ""),
+                           "faces": int(_pre.get("faces") or 0)}
         # 模型输入是 RGB 还是 BGR：用同一张图两种都试，选有角色/标签更多的那种——
         # 对普通图两者差不多；对细线头像，训练时的通道顺序差别很明显（多数 WD14 导出是 RGB）。
         best_scores = None
@@ -469,24 +597,24 @@ def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
                 sc = _run(meta, img, bgr=bgr)
             except Exception:
                 continue
-            chars, series = _pick(sc, meta["tags"], min_score)
+            chars, series = _pick(sc, meta["tags"], _eff_min)
             if best_scores is None or len(chars) > 0:
                 best_scores = sc
             if chars:
                 break
         if best_scores is None:
             raise RuntimeError("ONNX 推理失败")
-        chars, series = _pick(best_scores, meta["tags"], min_score)
-        # 整图没认出角色 → （仅 deep）裁图里的局部小块区域 / 2×2 分块再认
-        if not chars and deep:
+        chars, series = _pick(best_scores, meta["tags"], _eff_min)
+        # 整图没认出角色 → （强二次元人物迹象 + deep）裁图里的局部小块区域 / 2×2 分块再认
+        if not chars and deep and _strong:
             for box in _avatar_boxes(img):
                 try:
                     sc = _run(meta, img.crop(box), bgr=False)
                 except Exception:
                     continue
                 best_scores = _merge(best_scores, sc)
-            chars, series = _pick(best_scores, meta["tags"], min_score)
-        if not chars and deep:
+            chars, series = _pick(best_scores, meta["tags"], _eff_min)
+        if not chars and deep and _strong:
             w, h = img.size
             if min(w, h) >= 320:
                 for box in _tiles(w, h):
@@ -495,7 +623,7 @@ def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
                     except Exception:
                         continue
                     best_scores = _merge(best_scores, sc)
-                chars, series = _pick(best_scores, meta["tags"], min_score)
+                chars, series = _pick(best_scores, meta["tags"], _eff_min)
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
         out["ms"] = int((time.time() - t0) * 1000)

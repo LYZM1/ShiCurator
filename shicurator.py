@@ -7977,11 +7977,24 @@ def process_source_event(evt: dict) -> None:
     # 7.4x 二次元角色识别（可选，0 token，纯 CPU）：本地 VLM 常把动漫角色认错
     # （或干脆略过画面角落/小图里的角色）。用 WD14 tagger 直接识角色/作品，结果并入
     # 画面证据（交给裁判）并给 7.5x 梗图检索当搜索词。
+    # 先做「画面里有没有二次元人物」预检（sc_anime.presence：动漫脸 + 这图在 7.35 鉴图
+    # 漏斗里拿到的风格线索；风格模型对融合梗图并不可靠，所以只当加分项不能单独否决）：
+    #   · 有迹象 → 整图识别 + 文字很薄时深扫（裁局部小块 / 2×2 分块）；
+    #   · 没迹象 → 不做深扫，整图也只用高阈值（0.55）认角色，三次元人物图/无人物图不乱认。
     # 模型没装 / 关了开关 → sc_anime 直接返回 skipped，不拖慢流程。
     if images and bool((_cfg.get("vision") or {}).get("anime_role_enabled", True)):
         try:
             import sc_anime
-            _ar = sc_anime.identify(images[0], _cfg, deep=bool(_want_vl))
+            _st_hint = None
+            for _vi in (vt.get("images") or []):
+                if _vi.get("path") == images[0]:
+                    _st = _vi.get("style") or {}
+                    if _st.get("ok"):
+                        _st_hint = {"label": _st.get("label") or "",
+                                    "conf": float(_st.get("conf") or 0)}
+                    break
+            _ar = sc_anime.identify(images[0], _cfg, deep=bool(_want_vl),
+                                    style_hint=_st_hint)
             if _ar.get("ok") and _ar.get("text"):
                 anime_ref = _ar["text"]
                 ocr_text = (ocr_text + "\n" + anime_ref).strip()
@@ -7993,6 +8006,9 @@ def process_source_event(evt: dict) -> None:
                     f"（{_ar.get('ms')}ms，0 token）")
             elif _ar.get("error") and not _ar.get("skipped"):
                 log(f"[anime] {group_name} 角色识别跳过：{str(_ar['error'])[:80]}")
+            elif _want_vl and not (_ar.get("presence") or {}).get("hit"):
+                log(f"[anime] {group_name} 无二次元人物迹象（动漫脸0/风格不像），"
+                    f"跳过深扫、整图只认高置信角色（{_ar.get('ms')}ms，0 token）")
         except Exception as exc:  # noqa: BLE001
             log(f"[anime] {group_name} 角色识别失败（忽略）：{type(exc).__name__}: {str(exc)[:80]}")
 

@@ -907,23 +907,31 @@ SECTIONS = [
               "默认开。8G 卡单跑 gemma4unc 时这一步复用已载入的模型、不多占显存，只多几秒描述；"
               "嫌慢或发热可关掉（关了只影响短图，长截图不受影响）。"),
             F("vision.anime_role_enabled", "二次元角色识别（WD14 标签模型，0 token）", "bool", True,
-              "本地 VLM 常认错或认不出画面里的动漫角色；这一步用\n"
+              "本地 VLM 常认错或认不出画面里的动漫角色；这一步先用\n"
               "WD14 tagger（Danbooru 标签训练的 ONNX 小模型，纯 CPU、不占显存、0 token）\n"
-              "直接识出角色名与作品（如 gojou_satoru / ryoumen_sukuna_(jujutsu_kaisen)）。\n"
-              "整图认不出时会自动裁出图里的局部小块区域放大再认（头像框、贴纸、表情、截图里嵌的小图等），\n"
-              "再退 2×2 分块扫描兜底；结果作为「[二次元角色] …」并入画面证据——本地裁判和云端定稿的\n"
-              "侦察兵战报里都能看到，并给梗图检索当搜索词。\n"
-              "模型没安装时这一步自动跳过（0 开销）；下载见 tools/fetch_anime_tagger.py。",
+              "识出角色名与作品（如 gojou_satoru / ryoumen_sukuna_(jujutsu_kaisen)）。\n"
+              "先做「画面里有没有二次元人物」预检：动漫人脸检测 + 本地鉴图漏斗的风格线索\n"
+              "（风格模型对融合梗图不可靠，只当加分项）。迹象够强（风格像动漫，或动漫脸 ≥2 张）、\n"
+              "整图又认不出时，才裁图里的局部小块区域（头像框、贴纸、表情、截图里嵌的小图等）\n"
+              "放大再认，再退 2×2 分块兜底；只有单张动漫脸且风格判 real（弱迹象）或无迹象时\n"
+              "不做深扫，整图也只认高置信角色（≥0.55），避免真人脸误触发把三次元图认成动漫角色。\n"
+              "结果作为「[二次元角色] …」并入画面证据——本地裁判和云端定稿的侦察兵战报里都能\n"
+              "看到，并给梗图检索当搜索词。模型没安装时这一步自动跳过（0 开销）；\n"
+              "下载见 tools/fetch_anime_tagger.py。",
               "建议开启并装好模型：画面里有动漫角色时就多一份角色/作品证据（整图、截图局部、拼图、表情包都适用），\n"
               "减少 VLM 认错角色导致的误判。\n"
-              "不想多占几百 MB 磁盘或 CPU 几秒，可关掉，只靠本地 VLM 描述。"),
+              "融合梗图/聊天截图里的动漫头像靠预检也能识别；纯三次元人物图/无人物图只做一次整图轻扫，\n"
+              "不深扫、不乱认。不想多占几百 MB 磁盘或 CPU 几秒，可关掉，只靠本地 VLM 描述。"),
             F("vision.anime_role_dir", "角色标签模型目录", "str", "",
               "放 model.onnx + selected_tags.csv 的目录；留空自动找：\n"
               "<本地模型目录>/wd-vit-tagger-v3、<脚本目录>/models/wd-vit-tagger-v3、\n"
               "<脚本目录>/data/models/wd-vit-tagger-v3。\n"
               "同系列其它 WD14 v3 骨干（wd-swinv2-tagger-v3 / wd-convnext-tagger-v3 /\n"
-              "wd-vit-large-tagger-v3 / wd-eva02-large-tagger-v3）标签表格式一样，指到对应目录即可直接跑。",
-              "一般留空，用 tools/fetch_anime_tagger.py 下载到 models/wd-vit-tagger-v3 即可；\n"
+              "wd-vit-large-tagger-v3 / wd-eva02-large-tagger-v3）标签表格式一样，指到对应目录即可直接跑。\n"
+              "目录里再放一个 lbpcascade_animeface.xml（约 240KB，fetch 脚本会顺带下载）：\n"
+              "它是「有没有二次元人物」预检用的动漫人脸级联；缺它时预检只剩风格线索一路\n"
+              "（风格模型对融合梗图并不可靠，可能漏掉聊天截图/实景拼贴里的动漫人物）。",
+              "一般留空，用 tools/fetch_anime_tagger.py 下载到 models/wd-vit-tagger-v3 即可（会顺带下动漫脸级联）；\n"
               "想要更高准确率可换 swinv2 / convnext（同量级）或 vit-large / eva02-large（约 1.2GB，CPU 更慢）。"),
             F("vision.anime_role_min_score", "角色标签最低置信度", "float", 0.35,
               "WD14 每个角色标签输出 0–1 概率，低于这条线的不要（防乱认角色，宁缺毋滥）。\n"
