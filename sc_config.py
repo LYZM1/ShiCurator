@@ -880,6 +880,24 @@ SECTIONS = [
             F("vision.use_local_vl", "本地视觉兜底（三档链路）", "bool", True,
               "链路：本地 OCR → 本地视觉模型 → 云端视觉。前两档都不花钱，只有它们都看不懂才轮到云端。",
               "强烈建议开启。本地 VL 描述画面足够判断「这是不是纯擦边图 / 有没有剧情」。"),
+            # 注：原 vision.defer_to_offpeak 已删除。它和 offpeak.defer_to_offpeak 同名，
+            # 面板上出现过两个一模一样的开关，而代码只读 offpeak 那个 —— 改 vision 的完全没效果。
+            # "峰时把需要看图的攒到谷时"这件事，统一由 offpeak.defer_to_offpeak 管。
+            F("vision.token_estimate", "单图 token 估算", "int", 600,
+              "只用于面板上「省下多少 token」的估算。",
+              "DeepSeek 视觉一般 500–800 token/图，按你的实际账单微调。", min=100, max=2000, step=50),
+        ],
+    },
+    # -------------------------------------------------------------- 融合梗图
+    {
+        "id": "meme",
+        "title": "融合梗图",
+        "desc": "融合/拼接梗图与动漫角色梗专门用的一组参数：先让本地认角色（0 token），"
+                "文字太薄时再看一眼画面，然后拿画面描述 / 角色名 / 配文去免费搜梗考据，"
+                "把结果当「画面证据」交给裁判。\n"
+                "不装 WD14 角色模型也能用，只是少一路角色证据；关掉任何一项都只影响有图的短内容，不影响搬运。"
+                "提示词口径（「融合梗图单独看」那段）在右侧「词库与提示词」页改。",
+        "fields": [
             F("vision.vl_when_short_text", "文字太薄时本地看图补描述（图文结合型）", "bool", True,
               "OCR 读得出字、但文字很薄（图内文字 <60 字且配文 <80 字）的梗图/短配文图，"
               "本地裁判收到的只是文本提示词（正文 + OCR + 关键词），图片本身不会直接进裁判，"
@@ -925,12 +943,6 @@ SECTIONS = [
               "打开：如果「查真假」里已经配了搜索 API（博查 / Tavily / Serper / Brave / Bing / SearXNG），"
               "梗图检索也先用它们搜（按次计费），搜不到再退回免费链。",
               "默认关就行。免费链偶尔抽风（返回空 / 答非所问），遇到搜不到又想认梗、且已经配了搜索 API 时再打开。"),
-            # 注：原 vision.defer_to_offpeak 已删除。它和 offpeak.defer_to_offpeak 同名，
-            # 面板上出现过两个一模一样的开关，而代码只读 offpeak 那个 —— 改 vision 的完全没效果。
-            # "峰时把需要看图的攒到谷时"这件事，统一由 offpeak.defer_to_offpeak 管。
-            F("vision.token_estimate", "单图 token 估算", "int", 600,
-              "只用于面板上「省下多少 token」的估算。",
-              "DeepSeek 视觉一般 500–800 token/图，按你的实际账单微调。", min=100, max=2000, step=50),
         ],
     },
     # ------------------------------------------------------------------ 关键词
@@ -2057,6 +2069,7 @@ _PLAN = [
     # 用户改个词得在左右两处来回找，还以为是两套配置。
     ("lex", None, None, ["lex"], False),
     ("ocr", None, None, ["ocr"], True),
+    ("meme", None, None, ["meme"], True),
     ("textonly", None, None, ["textonly"], True),
     ("aggregate", None, None, ["aggregate"], True),
     ("rhythm", "节奏、限额与投放",
