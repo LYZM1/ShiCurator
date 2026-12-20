@@ -29,6 +29,7 @@ import argparse
 import base64
 import contextlib
 import hashlib
+import html
 import json
 import os
 import queue
@@ -604,7 +605,8 @@ CREATE TABLE IF NOT EXISTS image_hashes (
 CREATE TABLE IF NOT EXISTS target_index (
   hash TEXT, target TEXT DEFAULT '', kind TEXT, preview TEXT, msg_id INTEGER,
   dhash TEXT, created_at TEXT, dh16 TEXT DEFAULT '', dh16s TEXT DEFAULT '',
-  md5 TEXT DEFAULT '', ocr_text TEXT, PRIMARY KEY (hash, target));
+  md5 TEXT DEFAULT '', ocr_text TEXT, category TEXT DEFAULT '', body_text TEXT,
+  PRIMARY KEY (hash, target));
 CREATE TABLE IF NOT EXISTS review_msg_map (
   msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT);
 """
@@ -710,6 +712,7 @@ def init_db() -> None:
               hash TEXT NOT NULL, kind TEXT, dh TEXT,
               b0 TEXT, b1 TEXT, b2 TEXT, b3 TEXT,
               target TEXT DEFAULT '' NOT NULL, preview TEXT, created_at TEXT,
+              category TEXT DEFAULT '', body_text TEXT,
               PRIMARY KEY (hash, target));
             CREATE INDEX IF NOT EXISTS idx_ds_created ON dedupe_store(created_at);
             CREATE INDEX IF NOT EXISTS idx_ds_kind ON dedupe_store(kind, created_at);
@@ -728,6 +731,7 @@ def init_db() -> None:
                   hash TEXT NOT NULL, kind TEXT, dh TEXT,
                   b0 TEXT, b1 TEXT, b2 TEXT, b3 TEXT,
                   target TEXT DEFAULT '' NOT NULL, preview TEXT, created_at TEXT,
+                  category TEXT DEFAULT '', body_text TEXT,
                   PRIMARY KEY (hash, target));
                 INSERT OR IGNORE INTO dedupe_store
                   (hash,kind,dh,b0,b1,b2,b3,target,preview,created_at)
@@ -745,9 +749,17 @@ def init_db() -> None:
         # 老行这些列是空/NULL，命中时自动退回旧的 8x8 口径。
         _ds_have = {r["name"] for r in conn.execute("PRAGMA table_info(dedupe_store)")}
         for _c, _def in (("md5", "TEXT DEFAULT ''"), ("dh16", "TEXT DEFAULT ''"),
-                         ("dh16s", "TEXT DEFAULT ''"), ("ocr_text", "TEXT")):
+                         ("dh16s", "TEXT DEFAULT ''"), ("ocr_text", "TEXT"),
+                         # 2026-12-20 分类去重：记分类（默认二次元图严格、其余任一相似即去重）
+                         # + 完整正文（预览只留 60 字，宽松文字相似比对需要全文）。
+                         ("category", "TEXT DEFAULT ''"), ("body_text", "TEXT")):
             if _c not in _ds_have:
                 conn.execute(f"ALTER TABLE dedupe_store ADD COLUMN {_c} {_def}")
+        for _tbl in ("target_index", "image_hashes"):
+            _have = {r["name"] for r in conn.execute(f"PRAGMA table_info({_tbl})")}
+            for _c, _def in (("category", "TEXT DEFAULT ''"), ("body_text", "TEXT")):
+                if _c not in _have:
+                    conn.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_c} {_def}")
         # ---- v4：分数保留一位小数 ----
         # 以前本地链是 int(round())：4.5 被银行家舍入成 4，正好卡在门槛上（floor=4.5）
         # 却判不过；4.4 变成 4，面板写「差 1.0 分」而实际只差 0.6。
@@ -1136,20 +1148,58 @@ def first_image(segments):
     return None
 
 
+def _xml_forward_info(seg) -> dict | None:
+    """识别 QQ NT 把「合并记录里再套的聊天记录」塞成 XML 预览卡的情况。
+
+    实测 2026-12-20（SnowLuma）：外层合并记录的某个节点里，内嵌聊天记录不是
+    type=forward + id，而是 type=xml、serviceID="35"、action="viewMultiMsg"、
+    brief="[聊天记录]" 的卡片：XML 里只有标题/tSum/几行预览，m_resid 为空，
+    m_fileName 是 UUID；拿 m_fileName / m_resid 去 get_forward_msg 都报
+    "download forward message payload is empty"，协议端根本取不回内层内容。
+    返回 None 表示不是这种卡片；否则返回解析出的标题/条数/预览/资源字段。"""
+    if not isinstance(seg, dict) or seg.get("type") != "xml":
+        return None
+    data = seg.get("data") or {}
+    xml = str(data.get("data") or "")
+    if not xml:
+        return None
+    head = xml[:1200]
+    if not ("viewMultiMsg" in head or 'serviceID="35"' in head
+            or 'brief="[聊天记录]"' in head or ('tSum="' in head and "聊天记录" in head)):
+        return None
+
+    def _attr(name):
+        m = re.search(r'\b%s="([^"]*)"' % re.escape(name), head)
+        return html.unescape(m.group(1)) if m else ""
+
+    titles = []
+    for t in re.findall(r"<title\b[^>]*>(.*?)</title>", xml, flags=re.S):
+        t = html.unescape(re.sub(r"<[^>]+>", "", t)).strip()
+        if t:
+            titles.append(t)
+    title = titles[0] if titles else (_attr("brief") or "聊天记录")
+    return {"title": title, "preview": titles[1:8], "count": _attr("tSum"),
+            "m_resid": _attr("m_resid"), "m_fileName": _attr("m_fileName"),
+            "brief": _attr("brief")}
+
+
 def first_forward(segments):
     for seg in segments or []:
         data = seg.get("data") or {}
-        if seg.get("type") in ("forward", "node") or data.get("forward_id"):
+        if (seg.get("type") in ("forward", "node") or data.get("forward_id")
+                or _xml_forward_info(seg)):
             return seg
     return None
 
 
 def all_forward_segs(segments) -> list:
-    """一条消息里可能挂着好几张合并聊天记录，以前只认第一张，剩下的当没看见。"""
+    """一条消息里可能挂着好几张合并聊天记录，以前只认第一张，剩下的当没看见。
+    内嵌聊天记录被协议端发成 XML 预览卡时也算一张（虽然只能取到标题/预览）。"""
     out = []
     for seg in segments or []:
         data = seg.get("data") or {}
-        if seg.get("type") in ("forward", "node") or data.get("forward_id"):
+        if (seg.get("type") in ("forward", "node") or data.get("forward_id")
+                or _xml_forward_info(seg)):
             out.append(seg)
     return out
 
@@ -1805,7 +1855,7 @@ def _card_from_local(cid: int, targets: list) -> dict:
                      "defer_reason='' WHERE id=?", (now_str(), int(cid)))
         for label in (f"{t.get('kind')}:{t['id']}" for t in targets):
             index_one(conn, row["content_text"] or "", paths[0] if paths else "",
-                      None, "sent", label, ocr_text=_row_ocr_text(row))
+                      None, "sent", label, ocr_text=_row_ocr_text(row), category=row["category"] or "")
             dedupe_store_remember_cid(conn, cid, target=label)
     log(f"[staging] #{cid} 没有中转记录，用本地内容拼了一张卡发出去")
     for label, mid in sent_mids.items():
@@ -2208,7 +2258,7 @@ def forward_staged(cids: list, dry: bool = False, only=None) -> dict:
                 for label in (row_labels.get(int(r["id"]))
                               or [f"{t.get('kind')}:{t['id']}" for t in targets]):
                     index_one(conn, r["content_text"] or "", paths[0] if paths else "",
-                              None, "sent", label, ocr_text=_row_ocr_text(r))
+                              None, "sent", label, ocr_text=_row_ocr_text(r), category=r["category"] or "")
                     dedupe_store_remember_cid(conn, r["id"], target=label)
             conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
                          "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
@@ -2804,6 +2854,22 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
     max_depth = max(1, int(fo.get("max_depth", 2) or 2))
     if budget is None:
         budget = [max(1, int(fo.get("max_calls", 8) or 8))]
+    # 嵌套聊天记录被协议端塞成 XML 预览卡：没有可展开的 id，只能保留标题/预览，
+    # 并记进 stats 让上层决定转审核群（默认）还是带着预览照常发。
+    _xf = _xml_forward_info(seg)
+    if _xf:
+        if stats is not None:
+            stats["xml_forwards"] = int(stats.get("xml_forwards") or 0) + 1
+            stats["incomplete"] = True
+            stats.setdefault("xml_titles", []).append(
+                _xf["title"] + (f"（{_xf['count']} 条）" if _xf.get("count") else ""))
+        _head = (f"〔聊天记录·未展开〕{_xf['title']}"
+                 + (f"（共 {_xf['count']} 条）" if _xf.get("count") else "")
+                 + "〔协议端只给了 XML 预览卡，取不回内层消息〕")
+        _lines = [_head] + [f"  {x}" for x in (_xf.get("preview") or [])]
+        log(f"[fwd] 嵌套聊天记录是 XML 预览卡（{_xf['title']}，共 {_xf.get('count') or '?'} 条），"
+            f"协议端没给可展开的 id → 保留标题/预览并标记 incomplete")
+        return "\n".join(_lines), [], [], []
     fid = data.get("id") or data.get("forward_id")
     if not fid:
         raw = data.get("content")
@@ -7181,6 +7247,29 @@ def process_source_event(evt: dict) -> None:
             fwd_vid_segs.extend(v_)
             fwd_nodes.extend(n_)
         forward_text = "\n".join(x for x in fwd_texts if x)
+        # 嵌套聊天记录是 XML 预览卡（协议端取不回内层）：默认整条转审人工处理，
+        # 不能只发第一层还装作完整；配置 preview 时才带标题预览照常走。
+        _xml_n = int(fwd_stats.get("xml_forwards") or 0)
+        if _xml_n > 0:
+            _xact = str(_fo.get("nested_xml_action") or "review")
+            if _xact != "preview":
+                _xtitles = list(fwd_stats.get("xml_titles") or [])[:5]
+                _xmsg = (
+                    f"【🧩 合并记录里有无法展开的嵌套聊天记录】\n"
+                    f"来源群：{group_name} ({group})\n"
+                    f"发送者：{nickname}\n"
+                    f"时间：{datetime.now().strftime('%H:%M:%S')}\n"
+                    f"嵌套：{'、'.join(_xtitles) or f'{_xml_n} 张聊天记录卡'}\n"
+                    f"原因：协议端把内层聊天记录发成了 XML 预览卡，没有可展开的转发 id，"
+                    f"自动搬运只能拿到第一层，继续发会缺内容。\n"
+                    f"【已跳过自动搬运】，请前往源群手动转发完整卡片。"
+                )
+                log(f"[人工介入] {group_name} 合并记录含 {_xml_n} 个无法展开的嵌套聊天记录 → 转审核群")
+                if not notify_review(_xmsg):
+                    notify_admin(_xmsg)
+                sc_bus.bump("skipped")
+                return
+            log(f"[fwd] 嵌套聊天记录按 preview 策略继续（只发第一层 + 标题预览）")
         _fwd_over_imgs = (_fwd_thr > 0 and int(fwd_stats.get("images") or 0) > _fwd_thr)
         if fwd_img_segs:
             _room = max(0, budget - len(images))
@@ -7780,9 +7869,16 @@ def process_source_event(evt: dict) -> None:
     # 「读不出字」要按内容算：只捞到「THE END」「+86」这种水印/控件文字，
     # OCR 会说 ok，但图里的东西一个字都没读到。这时候不补一次视觉，
     # 本地裁判就只能拿这行水印去判分类——二次元插画被判成「见闻」就是这么来的。
+    # 2026-12-20 图文结合按需看图：文字很薄（图内 OCR <60 字且配文 <80 字）的
+    # 梗图/纯图/短配文图，只给文本裁判看 OCR 判不准画面值不值得转，也补一次描述；
+    # 长文截图/新闻长图 OCR 已经够判，不花这次视觉开销（由 vision.vl_when_short_text 控制）。
     vl = {"ok": False, "text": "", "keywords": [], "ms": 0}
     recon_chars = len(str(recon.get("text") or "").strip())
-    if (images and (not recon.get("ok") or recon_chars < 12)
+    _thin_text = (len(str(ocr_text or "").strip()) < 60
+                  and len(str(body or "").strip()) < 80)
+    _want_vl = ((not recon.get("ok") or recon_chars < 12)
+                or (bool((_cfg.get("vision") or {}).get("vl_when_short_text", True)) and _thin_text))
+    if (images and _want_vl
             and (_cfg.get("vision") or {}).get("use_local_vl", True)):
         vl = sc_local.describe_image(images[0], _cfg)
         _va = sc_vlmapi.opts(_cfg)
@@ -9026,33 +9122,125 @@ def _jaccard_hit(a: set, b: frozenset, thr: float = 0.8) -> bool:
     return inter / (la + lb - inter) >= thr
 
 
+def _dedupe_any_settings() -> tuple:
+    """非严格分类的宽松去重口径：严格分类列表 + 宽松文字相似的最小字数。
+    严格分类沿用老口径（图片相似且文字相似才去重，保护漫画分镜换台词这类）；
+    其他分类是「图片相似 或 文字相似」任一命中即去重。"""
+    try:
+        sc = _cfg.get("dedupe_strict_categories", ["二次元图"])
+        if isinstance(sc, str):
+            sc = [x.strip() for x in re.split(r"[,，;；\s]+", sc) if x.strip()]
+        strict = {str(x).strip() for x in (sc or []) if str(x).strip()}
+        tmin = max(4, int(_cfg.get("dedupe_any_text_min", 20) or 20))
+    except Exception:  # noqa: BLE001
+        strict, tmin = {"二次元图"}, 20
+    return strict, tmin
+
+
+def _dedupe_strict_mode(category="", stored_category="") -> bool:
+    """这次比对走严格口径吗？新条目或历史条目任意一边属于严格分类就算严格。
+    历史分类未知（旧数据 / 别人发的）按非严格处理，避免把宽松模式废掉。"""
+    strict, _ = _dedupe_any_settings()
+    return (str(category or "") in strict) or (str(stored_category or "") in strict)
+
+
+def _text_similar_loose(a, b, min_chars=None) -> bool:
+    """宽松文字相似（非严格分类 OR 用）：规范化后相等 / 3-gram Jaccard≥0.8 /
+    包含度≥0.7（短文本大部分内容出现在长文本里，比如长截图里嵌着同一段推文）/
+    序列相似≥0.85。两边都至少 min_chars 个有效字，短配文不参与，避免「哈哈哈」误杀。"""
+    if min_chars is None:
+        min_chars = _dedupe_any_settings()[1]
+    na, nb = _ocr_norm_text(a), _ocr_norm_text(b)
+    la, lb = len(na), len(nb)
+    if la < min_chars or lb < min_chars:
+        return False
+    if na == nb:
+        return True
+    lo, hi = (la, lb) if la <= lb else (lb, la)
+    if hi and lo / hi < 0.45:
+        return False
+    sa, sb = _shingles(na), _shingles(nb)
+    if not sa or not sb:
+        return False
+    inter = len(sa & sb)
+    if inter / (len(sa) + len(sb) - inter) >= 0.8:
+        return True
+    if inter / min(len(sa), len(sb)) >= 0.7:
+        return True
+    try:
+        import difflib
+        return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.85
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: str = "",
-                   ocr: str = "", ocr_known: bool | None = None) -> bool:
+                   ocr: str = "", ocr_known: bool | None = None,
+                   category: str = "") -> bool:
     """某个具体目标里是否已有同样内容（归一化 hash + 近似 n-gram + 图片指纹）。
 
-    2026-12-20 口径（图片升级为 16x16 dHash + 透明双底 + md5 + 图内 OCR 文字）：
-      · 图里没字：图片相似（md5 相同 / 16x16 dHash 汉明 ≤14）→ 去重；
-      · 图里有字：必须图片相似 **且** 图内文字相似才去重：
-          图像字不像 → 不去重（同模板改字）；图不像字像 → 不去重（不同图配同句话）。
-      · 纯文字消息才按文本相似度去重。
+    2026-12-20 分类口径（dedupe_strict_categories，默认 ["二次元图"]）：
+      · 严格分类（二次元图）：图片相似（md5 相同或 16x16 dHash 汉明 ≤14）且
+        图内文字相似才去重；图里没字只看图片。图不像但字像 / 图像但字不像都不去重，
+        保护漫画分镜画面没变、台词变了这类。
+      · 其他分类：图片相似 或 文字相似（正文 / 图内文字，宽松包含也算）任一命中即去重。
+      · 纯文字消息仍按文本相似度去重，另可命中历史图内文字（同一段话被截图发过）。
     老数据（只有 8x8 dhash、没有 ocr_text）命中时退回旧的 8x8 口径。
     """
     if not _cfg.get("dedupe_target", True):
         return False
     if ocr_known is None:
         ocr_known = _ocr_enabled()
+    strict_cats, tmin = _dedupe_any_settings()
+    strict_new = _dedupe_strict_mode(category, "")
     fp = image_fingerprints(image_path) if (image_path and os.path.exists(image_path)) else {}
     if dh and not fp.get("dh8"):
         fp["dh8"] = dh
     if fp.get("dh16s") or fp.get("dh8"):
-        q = ("SELECT dhash,dh16,dh16s,md5,ocr_text FROM target_index "
+        q = ("SELECT dhash,dh16,dh16s,md5,ocr_text,category FROM target_index "
              "WHERE ((dhash IS NOT NULL AND dhash!='') OR (dh16 IS NOT NULL AND dh16!='') "
              "OR (dh16s IS NOT NULL AND dh16s!=''))")
         args = []
         if target:
             q += " AND target=?"
             args.append(target)
-        return _ImgIndex(conn.execute(q, args)).hit(fp, ocr, ocr_known)
+        rows = conn.execute(q, args).fetchall()
+        # 严格口径（所有分类都先按老口径查一遍）：图片相似且文字相似
+        if _ImgIndex(rows).hit(fp, ocr, ocr_known):
+            return True
+        if strict_new:
+            return False
+        # 非严格分类：图片相似就够（历史行本身是二次元图的不算）
+        for r in rows:
+            if _dedupe_strict_mode(category, _row_val(r, "category") or ""):
+                continue
+            if _img_fp_similar(fp, str(_row_val(r, "md5") or ""),
+                               str(_row_val(r, "dh16") or ""), _row_val(r, "dh16s"),
+                               str(_row_val(r, "dhash") or _row_val(r, "dh") or "")):
+                return True
+        # 非严格分类：文字相似也够（图片完全不同也行；正文/图内文字都参与）
+        cand_texts = [t for t in (text, ocr) if len(_ocr_norm_text(t)) >= tmin]
+        if cand_texts:
+            lim = max(50, int(_cfg.get("dedupe_fuzzy_scan", 3000) or 3000))
+            if target:
+                rs2 = conn.execute(
+                    "SELECT category, body_text, ocr_text, preview FROM target_index "
+                    "WHERE target=? ORDER BY created_at DESC LIMIT ?", (target, lim)).fetchall()
+            else:
+                rs2 = conn.execute(
+                    "SELECT category, body_text, ocr_text, preview FROM target_index "
+                    "ORDER BY created_at DESC LIMIT ?", (lim,)).fetchall()
+            for r in rs2:
+                if _dedupe_strict_mode(category, _row_val(r, "category") or ""):
+                    continue
+                for st in (_row_val(r, "body_text"), _row_val(r, "ocr_text"),
+                           _row_val(r, "preview")):
+                    if not st:
+                        continue
+                    for ct in cand_texts:
+                        if _text_similar_loose(ct, st, tmin):
+                            return True
+        return False
     th = norm_hash(text)
     if th:
         q, args = "SELECT 1 FROM target_index WHERE hash=?", [th]
@@ -9077,9 +9265,25 @@ def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: 
                 pv = row["preview"]
                 if pv and _jaccard_hit(base, _shingles_frozen(pv)):
                     return True
+        # 非严格分类的纯文字：也跟历史图片的图内文字比一比（同一段话被截图发过）
+        if not strict_new and len(_ocr_norm_text(text)) >= tmin:
+            lim = max(50, int(_cfg.get("dedupe_fuzzy_scan", 3000) or 3000))
+            if target:
+                rs = conn.execute(
+                    "SELECT category, ocr_text FROM target_index "
+                    "WHERE target=? AND ocr_text IS NOT NULL AND ocr_text!='' "
+                    "ORDER BY created_at DESC LIMIT ?", (target, lim)).fetchall()
+            else:
+                rs = conn.execute(
+                    "SELECT category, ocr_text FROM target_index "
+                    "WHERE ocr_text IS NOT NULL AND ocr_text!='' "
+                    "ORDER BY created_at DESC LIMIT ?", (lim,)).fetchall()
+            for r in rs:
+                if _dedupe_strict_mode(category, _row_val(r, "category") or ""):
+                    continue
+                if _text_similar_loose(text, _row_val(r, "ocr_text") or "", tmin):
+                    return True
     return False
-
-
 
 def _row_ocr_text(row) -> str | None:
     """从行里取图内 OCR 文字；None=不知道（没跑过 OCR，存 NULL，不冒充「无字」）。"""
@@ -9095,7 +9299,8 @@ def _row_ocr_text(row) -> str | None:
 
 
 def index_one(conn, text: str, image_path: str = "", msg_id: int | None = None,
-              kind: str = "sent", target: str = "", ocr_text: str | None = None) -> None:
+              kind: str = "sent", target: str = "", ocr_text: str | None = None,
+              category: str = "") -> None:
     th = norm_hash(text) or f"img:{uuid.uuid4().hex}"
     fp = image_fingerprints(image_path) if (image_path and os.path.exists(image_path)) else {}
     dh8 = fp.get("dh8", "")
@@ -9106,10 +9311,11 @@ def index_one(conn, text: str, image_path: str = "", msg_id: int | None = None,
     if ocr_text is not None and _ocr_enabled():
         ocr_val = _ocr_norm_text(ocr_text)
     conn.execute("INSERT OR REPLACE INTO target_index "
-                 "(hash,target,kind,preview,msg_id,dhash,created_at,dh16,dh16s,md5,ocr_text) "
-                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 "(hash,target,kind,preview,msg_id,dhash,created_at,dh16,dh16s,md5,ocr_text,"
+                 "category,body_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                  (th, target, kind, (text or "")[:60], msg_id, dh8, now_str(),
-                  dh16, dh16s, md5, ocr_val))
+                  dh16, dh16s, md5, ocr_val, str(category or ""),
+                  str(text or "").strip()[:2000] or None))
 
 
 # ---------------------------------------------------------------- 去重哈希仓（第 8 条）
@@ -9152,22 +9358,24 @@ def _dedupe_mix_hash(text: str, ocr_norm: str, fps: list) -> str:
 
 
 def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
-                     target: str = "", ocr_known: bool | None = None) -> str:
+                     target: str = "", ocr_known: bool | None = None,
+                     category: str = "") -> str:
     """命中目标群去重仓（N 天内发过同款）→ 返回人话原因；没命中返回空串。
 
-    2026-12-20 口径（在 12-19 口径上补"图里有字"的双闸门）：
-      · 图里没字：图片相似（md5 相同或 16x16 dHash 汉明 ≤14）→ 去重；
-      · 图里有字：图片相似 **且** 图内文字相似才去重；
-          图不像字像 → 不去重（不同图配同一句话）；
-          图像字不像 → 不去重（同一模板改字的梗图）；
-      · 纯文字消息（无图）才按文本哈希去重；
-      · target 给了就只查这个目标群（交叉群时：A 群发过不影响 B 群要不要发）。
+    2026-12-20 分类口径（dedupe_strict_categories，默认 ["二次元图"]）：
+      · 严格分类（二次元图）：图里没字时图片相似 → 去重；图里有字时图片相似
+        **且** 图内文字相似才去重（图不像字像 / 图像字不像都不去重）；
+      · 其他分类：图片相似 或 文字相似（正文 / 图内文字，宽松包含也算）任一命中即去重；
+      · 纯文字消息按文本相似度去重，另可与去重仓里的正文/图内文字宽松比对；
+      · target 给了就只查这个目标群。
     """
     enabled, days, tmin = _ds_opts()
     if not enabled:
         return ""
     if ocr_known is None:
         ocr_known = _ocr_enabled()
+    strict_cats, any_min = _dedupe_any_settings()
+    strict_new = _dedupe_strict_mode(category, "")
     since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     _paths = [p for p in (image_paths or []) if p]
     if _paths:
@@ -9185,7 +9393,7 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
         if conn.execute(qm, am).fetchone():
             return f"同款图文 {days} 天内发过"
         # ② 图片/图文细分判定（按目标 + N 天窗口取候选）
-        q = ("SELECT hash,kind,dh,dh16,dh16s,md5,ocr_text FROM dedupe_store "
+        q = ("SELECT hash,kind,dh,dh16,dh16s,md5,ocr_text,category,body_text FROM dedupe_store "
              "WHERE kind='img' AND created_at>=?")
         args = [since]
         if target:
@@ -9198,12 +9406,57 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
             for i in _idx.possible(fp):
                 rr = _idx.rows[i]
                 stored_known = rr["ocr_text"] is not None
-                if _img_dup_against(fp, cand_ocr, ocr_known,
-                                    rr["md5"] or "", rr["dh16"] or "", rr["dh16s"],
-                                    rr["dh"] or "", rr["ocr_text"], stored_known):
-                    if stored_known and _ocr_has_text(cand_ocr or "") and _ocr_has_text(rr["ocr_text"] or ""):
-                        return f"图文相似（图片+图内文字）{days} 天内发过"
-                    return f"同款图片 {days} 天内发过"
+                stored_cat = _row_val(rr, "category") or ""
+                if _dedupe_strict_mode(category, stored_cat):
+                    if _img_dup_against(fp, cand_ocr, ocr_known,
+                                        rr["md5"] or "", rr["dh16"] or "", rr["dh16s"],
+                                        rr["dh"] or "", rr["ocr_text"], stored_known):
+                        if stored_known and _ocr_has_text(cand_ocr or "") and _ocr_has_text(rr["ocr_text"] or ""):
+                            return f"图文相似（图片+图内文字）{days} 天内发过"
+                        return f"同款图片 {days} 天内发过"
+                else:
+                    # 非严格分类：图片相似就够，不再要求图内文字也像
+                    if _img_fp_similar(fp, rr["md5"] or "", rr["dh16"] or "",
+                                       rr["dh16s"], rr["dh"] or ""):
+                        return f"同款图片 {days} 天内发过"
+        if not strict_new:
+            # ③ 非严格分类：文字相似也够（图片完全不同也行）
+            cand_texts = [t for t in (text, cand_ocr) if len(_ocr_norm_text(t)) >= any_min]
+            if cand_texts:
+                # 精确文字 / 图内文字 hash 快路径
+                th = norm_hash(str(text).strip()) if text and len(str(text).strip()) >= tmin else ""
+                oh = _ds_ocr_hash(cand_ocr) if cand_ocr and len(_ocr_norm_text(cand_ocr)) >= any_min else ""
+                for h, kinds in ((("t:" + th) if th else "", ("txt",)),
+                                 (("t:" + oh) if oh else "", ("imgtxt",))):
+                    if not h:
+                        continue
+                    qq, aa = ("SELECT category, preview FROM dedupe_store WHERE hash=? AND created_at>=? "
+                              "AND kind IN (%s)" % ",".join("?" for _ in kinds)), [h, since] + list(kinds)
+                    if target:
+                        qq += " AND target=?"
+                        aa.append(target)
+                    hitr = conn.execute(qq + " LIMIT 1", aa).fetchone()
+                    if hitr and not _dedupe_strict_mode(category, _row_val(hitr, "category") or ""):
+                        return (f"同款文字 {days} 天内发过（{str(_row_val(hitr, 'preview') or '')[:18]}…）"
+                                if kinds == ("txt",) else
+                                f"同款图内文字 {days} 天内发过（{str(_row_val(hitr, 'preview') or '')[:18]}…）")
+                # 宽松模糊比对：候选正文/图内文字 vs 去重仓里的图内文字、完整正文
+                q2 = ("SELECT category, ocr_text, body_text FROM dedupe_store "
+                      "WHERE created_at>=? AND (kind='img' OR body_text IS NOT NULL)")
+                a2 = [since]
+                if target:
+                    q2 += " AND target=?"
+                    a2.append(target)
+                q2 += " LIMIT 5000"
+                for rr in conn.execute(q2, a2).fetchall():
+                    if _dedupe_strict_mode(category, _row_val(rr, "category") or ""):
+                        continue
+                    for st in (_row_val(rr, "ocr_text"), _row_val(rr, "body_text")):
+                        if not st:
+                            continue
+                        for ct in cand_texts:
+                            if _text_similar_loose(ct, st, any_min):
+                                return f"图文任一相似（正文/图内文字相近）{days} 天内发过"
         return ""
     # 纯文字消息：按文本相似度正常去重
     th = _ds_text_hash(text, tmin)
@@ -9215,8 +9468,21 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
         r = conn.execute(q, args).fetchone()
         if r:
             return f"同款文字 {days} 天内发过（{str(r['preview'] or '')[:18]}…）"
+    if not strict_new and len(_ocr_norm_text(text)) >= any_min:
+        q2 = ("SELECT category, ocr_text, body_text FROM dedupe_store "
+              "WHERE created_at>=? AND kind IN ('img','mix','txt')")
+        a2 = [since]
+        if target:
+            q2 += " AND target=?"
+            a2.append(target)
+        q2 += " LIMIT 5000"
+        for rr in conn.execute(q2, a2).fetchall():
+            if _dedupe_strict_mode(category, _row_val(rr, "category") or ""):
+                continue
+            for st in (_row_val(rr, "ocr_text"), _row_val(rr, "body_text")):
+                if st and _text_similar_loose(text, st, any_min):
+                    return f"同款文字（相近）{days} 天内发过"
     return ""
-
 
 def _dedupe_targets_for_row(conn, row, targets: list) -> tuple:
     """按目标逐个查重（target_index 实时/历史索引 + 去重仓）。
@@ -9243,13 +9509,17 @@ def _dedupe_targets_for_row(conn, row, targets: list) -> tuple:
     except Exception:  # noqa: BLE001
         ocr = ""
     okd = _ocr_enabled()
+    try:
+        cat = (row["category"] if "category" in keys else "") or ""
+    except Exception:  # noqa: BLE001
+        cat = ""
     todo, why = [], []
     for t in targets:
         lbl = f"{t.get('kind') or 'group'}:{t.get('id')}"
-        if target_has_dup(conn, text, first, lbl, dh, ocr=ocr, ocr_known=okd):
+        if target_has_dup(conn, text, first, lbl, dh, ocr=ocr, ocr_known=okd, category=cat):
             why.append(f"{lbl} 历史里已有同款")
             continue
-        ds = dedupe_store_hit(conn, text, paths, [ocr], target=lbl, ocr_known=okd)
+        ds = dedupe_store_hit(conn, text, paths, [ocr], target=lbl, ocr_known=okd, category=cat)
         if ds:
             why.append(f"{lbl} 去重仓：{ds}")
             continue
@@ -9258,7 +9528,8 @@ def _dedupe_targets_for_row(conn, row, targets: list) -> tuple:
 
 
 def dedupe_store_add(conn, text: str = "", image_paths=None, ocr_texts=None,
-                     target: str = "", ocr_known: bool | None = None) -> int:
+                     target: str = "", ocr_known: bool | None = None,
+                     category: str = "") -> int:
     """Append hashes of one published item into dedupe_store. Returns row count.
 
     2026-12-20: image rows store md5 + 16x16 dHash (white/black bg for alpha) +
@@ -9270,16 +9541,18 @@ def dedupe_store_add(conn, text: str = "", image_paths=None, ocr_texts=None,
     if ocr_known is None:
         ocr_known = _ocr_enabled()
     now = now_str()
+    cat = str(category or "")
+    body = str(text or "").strip()[:2000] or None
     rows = []
     th = _ds_text_hash(text, tmin)
     if th:
         rows.append(("t:" + th, "txt", "", "", "", "", "", "", "", "", None,
-                     target, str(text).strip()[:60], now))
+                     target, str(text).strip()[:60], now, cat, body))
     for ocr in (ocr_texts or []):
         oh = _ds_ocr_hash(ocr)
         if oh:
             rows.append(("t:" + oh, "imgtxt", "", "", "", "", "", "", "", "", None,
-                         target, str(ocr).strip()[:60], now))
+                         target, str(ocr).strip()[:60], now, cat, None))
     stored_ocr = _ocr_norm_text(" ".join(str(x or "") for x in (ocr_texts or []))) if ocr_known else None
     fp_list = []
     for p in (image_paths or []):
@@ -9295,15 +9568,15 @@ def dedupe_store_add(conn, text: str = "", image_paths=None, ocr_texts=None,
         rows.append((key, "img", dh, b[0], b[1], b[2], b[3],
                      fp.get("md5") or "", fp.get("dh16") or "",
                      json.dumps(fp.get("dh16s") or [], ensure_ascii=False) if fp.get("dh16s") else "",
-                     stored_ocr, target, os.path.basename(p)[:60], now))
+                     stored_ocr, target, os.path.basename(p)[:60], now, cat, body))
     if fp_list:
         mix = _dedupe_mix_hash(text, stored_ocr or "", fp_list)
         rows.append(("m:" + mix, "mix", "", "", "", "", "", "", "", "", stored_ocr,
-                     target, str(text).strip()[:60], now))
+                     target, str(text).strip()[:60], now, cat, body))
     for r in rows:
         conn.execute("INSERT OR REPLACE INTO dedupe_store "
-                     "(hash,kind,dh,b0,b1,b2,b3,md5,dh16,dh16s,ocr_text,target,preview,created_at) "
-                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", r)
+                     "(hash,kind,dh,b0,b1,b2,b3,md5,dh16,dh16s,ocr_text,target,preview,created_at,"
+                     "category,body_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", r)
     return len(rows)
 
 
@@ -9311,7 +9584,7 @@ def dedupe_store_remember_cid(conn, cid, target: str = "") -> None:
     """Record a candidate by id into dedupe_store before local images are removed."""
     try:
         r = conn.execute(
-            "SELECT p.ocr_text AS ocr, r.content_text AS ct, r.image_paths AS ip, "
+            "SELECT p.ocr_text AS ocr, p.category AS cat, r.content_text AS ct, r.image_paths AS ip, "
             "r.image_path AS i1 FROM candidate_pool p "
             "LEFT JOIN raw_messages r ON r.id = p.raw_message_id WHERE p.id=?",
             (int(cid),)).fetchone()
@@ -9321,7 +9594,8 @@ def dedupe_store_remember_cid(conn, cid, target: str = "") -> None:
         if not paths and r["i1"]:
             paths = [r["i1"]]
         dedupe_store_add(conn, r["ct"] or "", paths, [r["ocr"] or ""],
-                         target=target, ocr_known=_ocr_enabled())
+                         target=target, ocr_known=_ocr_enabled(),
+                         category=(r["cat"] or ""))
     except Exception as exc:  # noqa: BLE001
         log(f"[dedupe] dedupe_store record failed #{cid}: {exc}")
 
@@ -10805,7 +11079,8 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             _cand_paths = list(_cand_imgs) or ([cand["image_path"]] if cand["image_path"] else [])
             if not targets and bool(_cfg.get("dedupe_store_enabled", True)):
                 # 没配目标（dry 统计等）时沿用旧的全仓检查
-                _ds_hit = dedupe_store_hit(conn, cand["content_text"] or "", _cand_paths, [_cand_ocr])
+                _ds_hit = dedupe_store_hit(conn, cand["content_text"] or "", _cand_paths, [_cand_ocr],
+                                           category=cand["category"] or "")
                 if _ds_hit:
                     conn.execute("UPDATE candidate_pool SET status='dup_store', defer_reason=? WHERE id=?",
                                  (f"去重仓：{_ds_hit}", cand["id"]))
@@ -10829,10 +11104,10 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             todo, _why_dup = [], ""
             for t in targets:
                 _lbl = f"{t['kind']}:{t['id']}"
-                if target_has_dup(conn, cand["content_text"] or "", cand["image_path"] or "", _lbl, dh, ocr=_cand_ocr, ocr_known=_ocr_enabled()):
+                if target_has_dup(conn, cand["content_text"] or "", cand["image_path"] or "", _lbl, dh, ocr=_cand_ocr, ocr_known=_ocr_enabled(), category=cand["category"] or ""):
                     _why_dup = _why_dup or f"{_lbl} 群历史里已有同款"
                     continue
-                _dsh = dedupe_store_hit(conn, cand["content_text"] or "", _cand_paths, [_cand_ocr], target=_lbl, ocr_known=_ocr_enabled())
+                _dsh = dedupe_store_hit(conn, cand["content_text"] or "", _cand_paths, [_cand_ocr], target=_lbl, ocr_known=_ocr_enabled(), category=cand["category"] or "")
                 if _dsh:
                     _why_dup = _why_dup or f"{_lbl} 去重仓：{_dsh}"
                     continue
@@ -10994,7 +11269,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                     # 下一条同款就查不到，表现为「一会去重一会不能」）。
                     _img0 = imgs[0] if imgs else ""
                     for _lbl in done:
-                        index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row))
+                        index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row), category=row["category"] or "")
                         dedupe_store_remember_cid(conn, row["id"], target=_lbl)
                 log(f"[pub] 已投 #{row['id']}（直转原卡片）→ {', '.join(done)}")
                 for _lbl in done:
@@ -11046,7 +11321,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                              "updated_at=excluded.updated_at", (row["source_group"], now_str()))
                 _img0 = imgs[0] if imgs else ""
                 for _lbl in ok:
-                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row))
+                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row), category=row["category"] or "")
                     dedupe_store_remember_cid(conn, row["id"], target=_lbl)
             log(f"[pub] 已投 #{row['id']}（重建合并转发，{len(fwd_nodes)} 节点）→ {', '.join(ok)}")
             for _lbl in ok:
@@ -11112,7 +11387,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                 _img0 = imgs[0] if imgs else ""
                 for _t in pending_targets:
                     _lbl = f"{_t.get('kind') or 'group'}:{_t['id']}"
-                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row))
+                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row), category=row["category"] or "")
                     dedupe_store_remember_cid(conn, row["id"], target=_lbl)
             if _cfg.get("delete_images_after_send", True):
                 for pth in imgs:
@@ -11192,7 +11467,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                      "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
                      "updated_at=excluded.updated_at", (row["source_group"], now_str()))
         for label, mid in sent_pairs:
-            index_one(conn, row["content_text"] or "", row["image_path"] or "", mid, "sent", label, ocr_text=_row_ocr_text(row))
+            index_one(conn, row["content_text"] or "", row["image_path"] or "", mid, "sent", label, ocr_text=_row_ocr_text(row), category=row["category"] or "")
             dedupe_store_remember_cid(conn, row["id"], target=label)
             
     log(f"[pub] 已投放 #{row['id']}（源 {group_name}，{row['score']}分）{preview} → "
@@ -11271,10 +11546,10 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
         todo, _why_dup = [], ""
         for t in targets:
             _lbl = f"{t['kind']}:{t['id']}"
-            if target_has_dup(conn, row["content_text"] or "", row["image_path"] or "", _lbl, dh, ocr=_r_ocr, ocr_known=_ocr_enabled()):
+            if target_has_dup(conn, row["content_text"] or "", row["image_path"] or "", _lbl, dh, ocr=_r_ocr, ocr_known=_ocr_enabled(), category=row["category"] or ""):
                 _why_dup = _why_dup or f"{_lbl} 历史里已有同款"
                 continue
-            _ds_r = dedupe_store_hit(conn, row["content_text"] or "", imgs, [_r_ocr], target=_lbl, ocr_known=_ocr_enabled())
+            _ds_r = dedupe_store_hit(conn, row["content_text"] or "", imgs, [_r_ocr], target=_lbl, ocr_known=_ocr_enabled(), category=row["category"] or "")
             if _ds_r:
                 _why_dup = _why_dup or f"{_lbl} 去重仓：{_ds_r}"
                 continue
@@ -11417,7 +11692,7 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
                      "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
                      "updated_at=excluded.updated_at", (row["source_group"], now_str()))
         for label in done:
-            index_one(conn, row["content_text"] or "", row["image_path"] or "", None, "sent", label, ocr_text=_row_ocr_text(row))
+            index_one(conn, row["content_text"] or "", row["image_path"] or "", None, "sent", label, ocr_text=_row_ocr_text(row), category=row["category"] or "")
             dedupe_store_remember_cid(conn, row["id"], target=label)
     log(f"[release] #{row['id']} 已放行 → {', '.join(done)}")
     for label in done:
@@ -12834,7 +13109,7 @@ def _mark_published(rows, ids: list, cards: int, row_ids: dict | None = None,
                 paths = []
             for label in (f"{t.get('kind')}:{t['id']}" for t in (_cfg.get("targets") or [])):
                 index_one(conn, r["content_text"] or "", paths[0] if paths else "",
-                          None, "sent", label, ocr_text=_row_ocr_text(r))
+                          None, "sent", label, ocr_text=_row_ocr_text(r), category=r["category"] or "")
                 dedupe_store_remember_cid(conn, r["id"], target=label)
         conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
                      "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
@@ -13113,7 +13388,7 @@ def digest_tick() -> bool:
                 except Exception:  # noqa: BLE001
                     paths = []
                 index_one(conn, r["content_text"] or "", paths[0] if paths else "",
-                          None, "sent", label, ocr_text=_row_ocr_text(r))
+                          None, "sent", label, ocr_text=_row_ocr_text(r), category=r["category"] or "")
         conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
                      "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
                      "updated_at=excluded.updated_at",

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""第 4 / 13 条：图文只看图片相似度 + 纯文字按文字去重 + 按目标群交叉去重。"""
+"""第 4 / 13 条：图文去重按分类分口径 + 纯文字按文字去重 + 按目标群交叉去重。
+严格分类（二次元图）保持「图片+文字都像才去重」；其他分类图片或文字任一相似即去重。"""
 import os
 import sys
 import tempfile
@@ -44,24 +45,30 @@ def main():
         long_txt = "这是一段足够长的纯文字消息，用来看按文字去重是不是正常工作，一二三四五六七八九十。"
 
         with S.db() as conn:
-            # 1) 图文：发到 A 的图（带同段文字）→ A 命中；B 不命中（交叉群）
-            S.dedupe_store_add(conn, long_txt, [p1], [long_txt], target=A)
-            assert S.dedupe_store_hit(conn, long_txt, [p1], [long_txt], target=A)
-            assert not S.dedupe_store_hit(conn, long_txt, [p1], [long_txt], target=B)
-            # 2) 图不同但文字一模一样 → 不去重
-            assert not S.dedupe_store_hit(conn, long_txt, [p2], [long_txt], target=A)
+            # 1) 图文（严格分类 二次元图）：发到 A 的图（带同段文字）→ A 命中；B 不命中（交叉群）
+            S.dedupe_store_add(conn, long_txt, [p1], [long_txt], target=A, category="二次元图")
+            assert S.dedupe_store_hit(conn, long_txt, [p1], [long_txt], target=A, category="二次元图")
+            assert not S.dedupe_store_hit(conn, long_txt, [p1], [long_txt], target=B, category="二次元图")
+            # 2) 严格分类：图不同但文字一模一样 → 不去重（保护二次元同图换台词/不同图同配文）
+            assert not S.dedupe_store_hit(conn, long_txt, [p2], [long_txt], target=A, category="二次元图")
+            # 2b) 非严格分类（历史也是见闻）：图不同但文字相似 → 去重（宽松包含）
+            C = "group:333"
+            S.dedupe_store_add(conn, long_txt, [p1], [long_txt], target=C, category="见闻")
+            assert S.dedupe_store_hit(conn, long_txt, [p2], [long_txt], target=C, category="搞笑")
+            assert not S.dedupe_store_hit(conn, long_txt, [p2], [long_txt], target=C, category="二次元图"), \
+                "严格分类（新条目二次元图）仍要求图片也相似"
             # 3) 纯文字：按文字去重（按目标）
             S.dedupe_store_add(conn, long_txt, [], [], target=A)
             assert S.dedupe_store_hit(conn, long_txt, [], [], target=A)
             assert not S.dedupe_store_hit(conn, long_txt, [], [], target=B)
-            # 4) target_has_dup：有图只看图；纯文字才看文字
-            conn.execute("INSERT OR REPLACE INTO target_index (hash,target,kind,preview,msg_id,dhash,created_at) "
-                         "VALUES (?,?,?,?,?,?,datetime('now','localtime'))",
-                         ("h_text", A, "sent", long_txt[:60], 1, h1))
-            assert S.target_has_dup(conn, long_txt, p1, A, h1) is True
-            assert S.target_has_dup(conn, long_txt, p2, A, h2) is False, "图不同即使文字相同也不该算重复"
-            assert S.target_has_dup(conn, long_txt, p1, B, h1) is False, "按目标群分开判"
-            assert S.target_has_dup(conn, long_txt, "", A) is True, "纯文字仍按文字相似度去重"
+            # 4) target_has_dup：严格分类有图只看图；纯文字才看文字
+            conn.execute("INSERT OR REPLACE INTO target_index (hash,target,kind,preview,msg_id,dhash,created_at,category,body_text) "
+                         "VALUES (?,?,?,?,?,?,datetime('now','localtime'),?,?)",
+                         ("h_text", A, "sent", long_txt[:60], 1, h1, "二次元图", long_txt))
+            assert S.target_has_dup(conn, long_txt, p1, A, h1, category="二次元图") is True
+            assert S.target_has_dup(conn, long_txt, p2, A, h2, category="二次元图") is False, "严格分类图不同即使文字相同也不该算重复"
+            assert S.target_has_dup(conn, long_txt, p1, B, h1, category="二次元图") is False, "按目标群分开判"
+            assert S.target_has_dup(conn, long_txt, "", A, category="见闻") is True, "纯文字仍按文字相似度去重"
         print("全部通过")
     S._cfg = old
 
