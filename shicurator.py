@@ -6329,7 +6329,9 @@ def _evidence(agg: dict | None, ss: dict | None, tflag: dict | None,
         d["local"] = {"share": local.get("share"), "score": local.get("score"),
                       "kind": local.get("score_kind"), "engine": local.get("engine") or "",
                       "ms": local.get("ms") or 0, "category": local.get("category") or "",
-                      "fail": local.get("fail") or ""}
+                      "fail": local.get("fail") or "",
+                      # 模型回退说明：单独字段，不进 engine（engine 会显示在分数仪表盘标题上）
+                      "engine_note": local.get("engine_note") or ""}
     if route_why:
         d["route_why"] = str(route_why)[:160]
     if vt_no_review:

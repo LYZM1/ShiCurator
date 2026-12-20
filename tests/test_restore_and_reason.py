@@ -75,18 +75,19 @@ def case_engine_wording():
         sc_local._judge_candidates = lambda st, want, base="": ["A", "B"]
         sc_local._chat_raw = fake_chat
         out = sc_local.judge("测试正文甲乙丙丁", "", [], "搞笑", cfg)
-        assert out["engine"].startswith("local:B"), out["engine"]
-        assert "A 太慢或报错，已改用 B" in out["engine"], out["engine"]
-        print("  ok 切换成功：写明失败的 A 并「已改用 B」")
+        assert out["engine"] == "local:B", out["engine"]
+        note = out.get("engine_note") or ""
+        assert "A 太慢或报错，已改用 B" in note, note
+        print("  ok 切换成功：engine 保持干净 local:B，说明单独放 engine_note（写明失败的是 A）")
         # 同名重试：候选都是 A（第一次超时，第二次成功）→ 不写「已改用 A」
         sc_local._RUNTIME_JUDGE.clear()
         sc_local._CACHE.clear()
         seen.clear()
         sc_local._judge_candidates = lambda st, want, base="": ["A", "A"]
         out = sc_local.judge("测试正文戊己庚辛壬", "", [], "搞笑", cfg)
-        assert out["engine"].startswith("local:A"), out["engine"]
-        assert "已改用" not in out["engine"], out["engine"]
-        print("  ok 同名重试成功：不再出现「已改用自己」")
+        assert out["engine"] == "local:A", out["engine"]
+        assert "已改用" not in (out["engine"] or "") + (out.get("engine_note") or ""), out
+        print("  ok 同名重试成功：不再出现「已改用自己」，engine 字段也不再带长说明")
     finally:
         sc_local.detect, sc_local._judge_candidates, sc_local._chat_raw = old_detect, old_cands, old_chat
         sc_local._RUNTIME_JUDGE.clear()

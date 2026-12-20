@@ -1476,7 +1476,13 @@ function renderGauge(c) {
   $("g-needle").setAttribute("transform", `rotate(${-90 + frac * 180} 84 88)`);
   $("g-val").innerHTML = `${share.toFixed(1)}<small>/10</small>`;
   const cat = c.category || "—";
-  $("g-cap").textContent = cat + " · " + (c.engine || "").split("(")[0];
+  // 仪表盘标题只放「分类 · 引擎名」：引擎列历史上可能被拼过回退说明（全角括号）、
+  // heuristic(...) 用半角括号，这里统一在第一个括号前截断；完整文案进 title 悬停。
+  const engFull = String(c.engine || "");
+  const engShort = engFull.split(/[（(]/)[0].trim();
+  $("g-cap").textContent = cat + (engShort ? " · " + engShort : "");
+  $("g-cap").title = cat + (engFull ? " · " + engFull : "")
+    + ((c.local && c.local.engine_note) ? "\n" + c.local.engine_note : "");
 
   const floor = effFloor(c.category);
   const margin = share - floor;
@@ -1942,7 +1948,8 @@ function candCard(c) {
     ? ` · 初筛${localShare.toFixed(1)}→${score}` : "";
   const routeTip = c.route_why
     || `route=${c.route || ""} · engine=${c.engine || ""}`
-       + (localInfo.engine ? ` · 本地裁判=${localInfo.engine}` : "");
+       + (localInfo.engine ? ` · 本地裁判=${localInfo.engine}` : "")
+       + (localInfo.engine_note ? ` · ${localInfo.engine_note}` : "");
   const kws = (c.keywords || []).slice(0, 5);
   // 本地安全预筛命中过 → 单独一个红标，别让它混在正文里
   const sfBadge = c.safety

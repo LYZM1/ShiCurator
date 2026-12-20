@@ -1389,15 +1389,16 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "engine": f"local:{model}",
             }
             if mi and failed_models:
-                # 要写真正失败的那个候选，不能写 judge_model：以前写的是「配置里指定
-                # 的裁判」，回退成功时它恰好就是成功的那个，于是出现
-                # 「Qwen2.5-VL-7B 太慢或报错，已改用 Qwen2.5-VL-7B」这种自我改用的鬼话。
-                # 只有确实换了另一个模型时才写「已改用」；同名不写。
+                # 失败的是谁就写谁（以前写配置指派的裁判，回退成功时它恰好是成功的
+                # 那个，出现「Qwen2.5-VL-7B 太慢或报错，已改用 Qwen2.5-VL-7B」的鬼话）。
+                # 而且这段说明不能拼进 engine：engine 是「分类 · 引擎」标题/落库列，
+                # 会被面板直接显示在分数仪表盘标题里（2026-12-20 用户截图：整段长文
+                # 挤在 5.0 分数上）。说明单独放 engine_note，只进旁证/悬停提示。
                 if model not in failed_models:
-                    out["engine"] += (f"（{'、'.join(failed_models)} 太慢或报错，"
-                                      f"已改用 {model}）")
+                    out["engine_note"] = (f"{'、'.join(failed_models)} 太慢或报错，"
+                                          f"已改用 {model}")
                 elif len(set(failed_models)) > 1:
-                    out["engine"] += f"（{'、'.join(failed_models)} 曾超时/报错，已重试成功）"
+                    out["engine_note"] = f"{'、'.join(failed_models)} 曾超时/报错，已重试成功"
             _RUNTIME_JUDGE[str(base or "")] = model      # 下次直接用这个，不再先等一次超时
             with _LOCK:
                 if len(_CACHE) > 500:
