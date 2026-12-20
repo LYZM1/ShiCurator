@@ -82,7 +82,7 @@ MAIN = [
     {
         "id": "cloud_lover",
         "kind": "main",
-        "name": "我是云端模型享受者！",
+        "name": "云端享受者 · 云端模型全时待命",
         "slogan": "本地模型？那是什么，能吃吗？云端 API 池直连，显卡风扇表示今天不上班。",
         "detail": (
             "本地 VLM 直接放假，判断图片交给云端：每次都会看图、最多带 2 张；"
@@ -115,7 +115,7 @@ MAIN = [
         "cats": {},
         "guards": [
             {"path": "offpeak.cloud_policy", "bad": ["offpeak_only"],
-             "why": "主策略「我是云端模型享受者！」说好随时让云端待命，你却改回只在谷时——云端池听了都想请假。"},
+             "why": "主策略「云端享受者 · 云端模型全时待命」说好随时让云端待命，你却改回只在谷时——云端池听了都想请假。"},
             {"path": "offpeak.defer_to_offpeak", "bad": [True],
              "why": "主策略说随时烧 Token，你却让峰时内容挂起等谷时——云端享受者当场破功。"},
         ],
@@ -123,10 +123,10 @@ MAIN = [
     {
         "id": "taihu",
         "kind": "main",
-        "name": "我，神威太湖之光使用者参上！",
-        "slogan": "本地 OCR、风格、器官检测全开，懒加载用完就卸，峰谷调度拉满，谷时才让云端出血。",
+        "name": "神威太湖之光 · 本地模型拉满",
+        "slogan": "本地 OCR、SigLIP、器官检测全开，懒加载用完就卸，峰谷调度拉满，谷时才让云端出血。",
         "detail": (
-            "本地模型全量接管：OCR / 风格 / 人形 / 器官检测全开，本地定稿、"
+            "本地模型全量接管：OCR / 风格 / 图库 / 人形 / 器官检测全开，本地定稿、"
             "能本地判就不上云；峰时门槛抬到 9 分、谷时 7.5 分，AI 吐槽与查真假关掉省输出；"
             "本地模型懒加载，空闲 2 分钟就下班。"
         ),
@@ -148,6 +148,8 @@ MAIN = [
             "vision_triage.publish_checked_only": True,
             "vision_triage.style_enabled": True,
             "vision_triage.person_enabled": True,
+            "vision_triage.gallery_enabled": True,
+            "vision_triage.gallery_on_real": True,
             "vision_triage.organ_enabled": True,
             "vision_triage.fold_same_series": True,
             "vision_triage.fold_min": 10,
@@ -177,7 +179,7 @@ MAIN = [
     {
         "id": "balanced",
         "kind": "main",
-        "name": "赛博端水大师·均衡白嫖",
+        "name": "赛博端水大师 · 均衡白嫖",
         "slogan": "本地也沾点，云端也摸点；峰时攒批装死，谷时偷偷花钱。不极端不痛快，像自助餐只拿两片生菜。",
         "detail": (
             "出厂基准：本地定稿、云端只在谷时出手，峰时门槛 7.5 / 谷时 5；"
@@ -196,7 +198,7 @@ MAIN = [
     {
         "id": "risk_hater",
         "kind": "main",
-        "name": "这种风险我是碰都不碰的",
+        "name": "风险绝缘体 · 安全优先",
         "badge": "★ 出厂默认推荐",
         "slogan": "器官检测、安全预筛、规则引擎全开，敏感一律送审核群，擦线宁可多看一遍。审核群滴滴滴，人工变成赛博流水线质检员。",
         "detail": (
@@ -232,7 +234,7 @@ SUBS = [
     {
         "id": "offpeak_saver",
         "kind": "sub",
-        "name": "谷时省钱强化",
+        "name": "谷时省钱强化 · 半夜才花钱",
         "slogan": "太阳下山了，我才开始搬屎；白天装死，半夜诈尸打工，云端只在谷时出血。",
         "detail": (
             "只在谷时送云端、峰时高门槛 9 分，够格的挂起攒到谷时，最长等 24 小时；"
@@ -260,11 +262,11 @@ SUBS = [
     {
         "id": "local_deep_vision",
         "kind": "sub",
-        "name": "本地深度鉴图",
+        "name": "本地深度鉴图 · 显存燃烧",
         "slogan": "图图必查，显存嗷嗷叫，电脑变成赛博火炉。",
         "detail": (
-            "每张图都不采样、逐张过本地鉴图：风格、人形、双轨器官检测全开，"
-            "一张都不放过，每条最多看 6 张。"
+            "每张图都不采样、逐张过本地鉴图：风格、人形、23 类图库、双轨器官检测全开，"
+            "真人图也过分类模型，每条最多看 6 张。"
         ),
         "suits": (
             "显卡闲置到发慌、显存多到不知道干嘛的硬件富哥；"
@@ -277,6 +279,8 @@ SUBS = [
             "vision_triage.publish_checked_only": True,
             "vision_triage.style_enabled": True,
             "vision_triage.person_enabled": True,
+            "vision_triage.gallery_enabled": True,
+            "vision_triage.gallery_on_real": True,
             "vision_triage.organ_enabled": True,
             "vision_triage.max_images": 6,
         },
@@ -289,11 +293,11 @@ SUBS = [
     {
         "id": "minimal_resource",
         "kind": "sub",
-        "name": "极简省资源·风扇静音",
+        "name": "极简省资源 · 风扇静音",
         "slogan": "电脑是拿来用的，不是拿来烤红薯的；能少跑一个模型，风扇就少嚎一声。",
         "detail": (
             "本地鉴图改成抽样看 3 张、同套图折叠只精读一张、人形/器官检测线程各降到 1、"
-            "空闲 30 秒退进程；本地模型懒加载。"
+            "空闲 30 秒退进程；真人图不跑图库模型，本地模型懒加载。"
         ),
         "suits": (
             "核显 / 轻薄本 / 老伙计，风扇一转整个宿舍都知道你在干嘛的苦主；"
@@ -308,6 +312,7 @@ SUBS = [
             "vision_triage.person_threads": 1,
             "vision_triage.organ_threads": 1,
             "vision_triage.idle_release_s": 30.0,
+            "vision_triage.gallery_on_real": False,
             "local_model.lazy": True,
         },
         "cats": {},
@@ -319,7 +324,7 @@ SUBS = [
     {
         "id": "loose_pass",
         "kind": "sub",
-        "name": "宽松放行·差不多得了",
+        "name": "宽松放行 · 差不多得了",
         "slogan": "差不多得了，能发就发，主打一个松弛感；分低一点怎么了，过日子嘛。",
         "detail": (
             "及格线降到 4 分、搞笑乐分下限降到 1.5、擦线复核带清零；"
@@ -342,7 +347,7 @@ SUBS = [
     {
         "id": "strict_review",
         "kind": "sub",
-        "name": "严格审核·赛博锦衣卫",
+        "name": "严格审核 · 赛博锦衣卫",
         "slogan": "宁可错杀一千，不可放过一条；审核群就是我的赛博法庭，群友陪审团速来。",
         "detail": (
             "执法档位隔离，色情/毒品/赌博/血腥直接拦死，直投白名单清零，必拦规则全开，"
@@ -369,7 +374,7 @@ SUBS = [
     {
         "id": "agg_aggressive",
         "kind": "sub",
-        "name": "连发激进聚合",
+        "name": "连发激进聚合 · 攒一拨再判",
         "slogan": "你发的是一套，我懂，别装了。",
         "detail": (
             "同一个人连着发的内容尽量合成一组判：自带完整内容也不拆，配文 30 字才独立，"
@@ -398,7 +403,7 @@ SUBS = [
     {
         "id": "agg_conservative",
         "kind": "sub",
-        "name": "宁拆不合·逐条清点",
+        "name": "宁拆不合 · 逐条清点",
         "slogan": "拆开看，一条一条数清楚，谁也别想蒙混过关。",
         "detail": (
             "遇到自带完整内容的消息就拆条、不再硬凑一组；配文 12 字以上就独立，"
@@ -427,7 +432,7 @@ SUBS = [
     {
         "id": "image_first",
         "kind": "sub",
-        "name": "纯图偏爱·图图是命",
+        "name": "纯图偏爱 · 图图是命",
         "slogan": "图图是命，字字是配菜；图不好看，说啥都白搭。",
         "detail": (
             "每次都让云端看图、最多带 2 张，图文混排以画面为准；纯文字段子识别关掉，"
@@ -461,7 +466,7 @@ SUBS = [
     {
         "id": "text_first",
         "kind": "sub",
-        "name": "文本段子优先·字字珠玑",
+        "name": "文本段子优先 · 字字珠玑",
         "slogan": "字才是灵魂，图只是配菜；段子不响，图再大也是白搭。",
         "detail": (
             "开启文本段子识别（只收文本段子、最低 30 字、纯文字上云门槛 4 分），表情包直接丢；"
@@ -494,7 +499,7 @@ SUBS = [
     {
         "id": "ai_mouth",
         "kind": "sub",
-        "name": "AI 嘴替·吐槽+查真假",
+        "name": "AI 嘴替 · 吐槽+查真假",
         "slogan": "搬屎配解说，赛博嘴替在线锐评；顺便帮你查查这瓜保不保真。",
         "detail": (
             "云端写吐槽文案开着，见闻/知识达门槛额外查一次真假；"
@@ -520,7 +525,7 @@ SUBS = [
     {
         "id": "mute_mode",
         "kind": "sub",
-        "name": "静音省钱·闭嘴模式",
+        "name": "静音省钱 · 闭嘴模式",
         "slogan": "闭嘴是最好的省钱；少说两句，Token 都省下来了。",
         "detail": "云端吐槽关掉、查真假关掉、多图挑图关掉；只发内容不带嘴，输出长度砍一大截。",
         "suits": (
@@ -548,16 +553,16 @@ SUBS = [
 # --------------------------------------------------------------------------
 _CONFLICTS = [
     ("cloud_lover", "offpeak_saver",
-     "「我是云端模型享受者！」要随时让云端待命，又选了「谷时省钱强化」让它只在半夜上班——"
+     "「云端享受者 · 云端模型全时待命」要随时让云端待命，又选了「谷时省钱强化 · 半夜才花钱」让它只在半夜上班——"
      "云端池听了都想请假。一个要随时烧钱、一个要谷时才出血，留一个吧。"),
     ("cloud_lover", "minimal_resource",
      "你都已经把本地模型放假了，还来选「极简省资源」——省了个寂寞。"
      "风扇表示：我本来就没转，你搁这儿静音谁呢？"),
     ("taihu", "minimal_resource",
-     "左手「神威太湖之光」全开本地模型、右手喊「风扇静音省资源」——"
+     "左手「神威太湖之光 · 本地模型拉满」全开本地模型、右手喊「极简省资源 · 风扇静音」——"
      "左手踩油门右手拉手刹，机箱建议你俩先打一架。"),
     ("taihu", "ai_mouth",
-     "太湖之光讲究本地全包、一分 Token 不出；「AI 嘴替」却要云端开口锐评查真假——"
+     "「神威太湖之光 · 本地模型拉满」讲究本地全包、一分 Token 不出；「AI 嘴替 · 吐槽+查真假」却要云端开口锐评查真假——"
      "一个要闭嘴省钱、一个要开口烧钱，先留一个。"),
     ("local_deep_vision", "minimal_resource",
      "一个说「图图必查、每张都看」，一个说「抽样三张、线程降到一、能省则省」——"

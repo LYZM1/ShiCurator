@@ -248,8 +248,8 @@ function renderPills() {
   if ($("pill-local")) {
     $("pill-local").title = lm.ok
       ? `本地视觉语言模型（Ollama/LM Studio）：${lm.note || (lmBusy ? "服务在线，试跑没答上来（模型可能正忙）" : "服务在线")}。`
-        + "它负责初分、看图兜底；和「本地鉴图」不是一回事"
-      : `本地视觉语言模型没连上：${lm.error || "没启动"}。本地鉴图（风格 + 人形 + 器官检测）可能照常在跑`;
+        + "它负责初分、看图兜底；和「本地图片分类」不是一回事"
+      : `本地视觉语言模型没连上：${lm.error || "没启动"}。图片分类（图片分类模型/NSFW）可能照常在跑`;
   }
   setPill("pill-ocr", (ocr.usable || []).length ? "ok" : "bad",
     (ocr.usable || []).length ? `OCR ${ocr.loaded || ocr.usable[0]}` : "OCR 未安装");
@@ -269,13 +269,13 @@ function renderPills() {
   $("s-lm-b").className = "badge-sm " + (lm.ok ? "ok" : "warn");
   $("s-lm-b").textContent = lm.ok ? "可用" : "降级";
 
-  // 本地鉴图：风格 + 人形 + 器官检测。它和对话模型是两套东西，
-  // 常年「VLM 离线、本地鉴图在跑」，所以必须分开显示。
+  // 本地图片分类：SigLIP 图片分类模型 + 风格 + 器官检测。它和对话模型是两套东西，
+  // 常年「VLM 离线、图片分类在跑」，所以必须分开显示。
   const vt = st.vision || {};
   const vtOrgan = !!(vt.organ && vt.organ.enabled);
-  const vtOn = !!vt.enabled && (vt.style || vtOrgan);
+  const vtOn = !!vt.enabled && (vt.style || vt.gallery || vtOrgan);
   const vtParts = [
-    vt.style ? "风格" : "", vtOrgan ? "器官检测" : "",
+    vt.style ? "风格" : "", vt.gallery ? "图片分类模型23类" : "", vtOrgan ? "器官检测" : "",
   ].filter(Boolean);
   if ($("s-vt")) {
     $("s-vt").textContent = vtOn
@@ -1558,6 +1558,8 @@ function renderKPIs() {
   // 这个状态以前面板上完全看不出来，人只会觉得「一条都没发出去」。
   const stageNote = (S.cfg.stage_first || S.cfg.staging_only)
     ? ` · 只进中转（等人工放行）` : "";
+  // 热聊避让：目标群消息速率超阈值时内容会被压住，状态条上说一句，别让人以为卡死了。
+  const hotNote = S.status?.hot_chat ? ` · ${S.status.hot_chat}` : "";
   const _today = st.today || {};
   const _pubSplit = `投放细分：图片 ${fmtInt(_today.pub_images)} 张 / 文字 ${fmtInt(_today.pub_texts)} 条`
     + ` · 云端分析：图 ${fmtInt(_today.cloud_images)} 张 / 文字 ${fmtInt(_today.cloud_texts)} 字`
@@ -1565,7 +1567,7 @@ function renderKPIs() {
   $("k-pub-sub").textContent = `上限 ${fmtInt(S.cfg.max_publish_per_day)} 条 · 待投 ${fmtInt(st.pending)} 条`
     + (_batch ? ` · 攒批 ${fmtInt(_batch)} 条` : "")
     + (_pendBad ? `（另有 ${fmtInt(_pendBad)} 条未达标）` : "")
-    + stageNote + gateNote;
+    + stageNote + gateNote + hotNote;
   const _kps = $("k-pub-split");
   if (_kps) _kps.textContent = _pubSplit;
   const avg = today.avg_share;
@@ -2000,8 +2002,8 @@ function candCard(c) {
         "这一票是规则估的，不是模型判的。"
         + `本地视觉语言模型（VLM，Ollama/LM Studio）：${c.engine || localInfo.engine || ""}`
         + (guessWhy ? "｜" + guessWhy : "")
-        + "。注意：本地鉴图（风格 / 人形 / 器官检测）是另一套模型，它可能已经判过图，"
-        + "看 reason 里的「本地鉴图」徽标。")}">规则初筛</span>`
+        + "。注意：本地图片分类（图片分类模型 23 类 / 风格 / NSFW）是另一套模型，它可能已经判过图，"
+        + "看 reason 里的「本地鉴图」和「图片分类」徽标。")}">规则初筛</span>`
     : "";
   card.innerHTML = `
     <label class="cand-check" title="勾选后可批量删除"><input type="checkbox" data-cid="${esc(c.id)}"></label>
@@ -2129,7 +2131,7 @@ async function releaseOne(cid) {
    ① 云端提示词是什么、为什么它比词库重要；
    ② 我能不能改、改坏了怎么回去；
    ③ 每张词表里到底有哪些词、我想加一个 / 删一个怎么弄。
-   提示词是判据（决定分类和分数），词库是本地的前置筛子（命中就不花 token）——
+   提示词是判据（决定分类和分数），词库是免费的前置筛子（命中就不花 token）——
    这句话必须写在最上面，否则人只会去调词表，永远想不到错判的根在提示词。 */
 const LEX = {
   status: {},
@@ -2214,7 +2216,7 @@ function lexIntro() {
   card.innerHTML = `
     <div class="lexhead"><b>词库是干嘛的</b><span class="chip">不花钱，本地跑</span></div>
     <div class="lexhint prompt-why">
-      下面这些词表是<b>判定前的本地筛子</b>：文字和图里的字先在这里过一遍，
+      下面这些词表是<b>判定前的免费筛子</b>：文字和图里的字先在这里过一遍，
       命中就按表里写的规则处理——<b>丢掉</b>、<b>加分</b>、或者<b>直接封顶</b>。
       全程本地正则，不调模型、不花一分钱，也决定了哪些内容根本轮不到云端。
     </div>
@@ -2849,7 +2851,7 @@ function promptCard() {
       <span class="chip">过线后才会用到</span>
     </div>
     <div class="lexhint prompt-why">
-      内容先过本地几道筛子（广告词 → OCR → 关键词 → 本地模型），
+      内容先过本地几道免费筛子（广告词 → OCR → 关键词 → 本地模型），
       <b>只有本地报「拿不准」的那几条才会带着这段提示词发给云端</b>。模型读它来决定：
       这条该归到哪个分类、给几分、理由怎么写。所以它<b>不是装饰，是尺子</b>——
       你觉得「明明是日常却被判成二次元图」，那种错判改这里最有效，改词库没用。
@@ -3581,7 +3583,7 @@ function renderModels(host) {
     host.appendChild(box);
   }
 
-  // 本地鉴图漏斗：和对话模型是两套完全不同的东西（风格/器官检测），
+  // 本地鉴图漏斗：和对话模型是两套完全不同的东西（风格/图片分类模型/NSFW），
   // 但用户只会来这一页找「本地到底能干什么」，所以状态也放这里。
   const vt = MODELS_CACHE.vision || {};
   if (vt.enabled !== false) {
@@ -3590,11 +3592,12 @@ function renderModels(host) {
     vb.innerHTML = `<b>本地判图漏斗（0 token）</b>　
       <div style="color:var(--yellow);margin:6px 0 8px;line-height:1.6">⚠ 鉴黄不是保险箱：本地模型会漏（远景、半身、被手挡住），云端也会漏（模糊、画风、审核口径）。<b>要绝对稳妥，就把投放只留在中转群和审核群</b>，别直接发目标群——器官检测判干净不等于真的干净。</div>
       ${tick(!!S.cfg["shop.enabled"], "⓪ 界面闸门", "商品页 / 配置单 / 硬件清单 / 行情 / 票务 / 小说阅读页，先按 OCR 文字拦掉，模型一个都不用起。判据在参数页「界面截图拦截」")}
-      ${tick(vt.style, "① 风格 anime/rendered/real", "EfficientNetV2-S，约 60ms；只回答这是画的还是拍的，决定器官检测走哪条轨、要不要按真人图转审核，不判内容")}
+      ${tick(vt.style, "① 风格 anime/rendered/real", "EfficientNetV2-S，约 60ms；只决定后面采信哪些图片分类模型标签，不判内容")}
+      ${tick(vt.gallery, "② 图片分类模型 SigLIP 23 类", "你自己训练的模型（22 个栏目 + 不符合审美）：不符合审美/语录刷屏直接丢；内容派·壁纸、其余二次元栏目按 7.0 抬分；<b>趣图 / 短篇_单图 / 思维视野</b> 这三类实测判不准，不抬分、直接交云端。真人照片也过这一层，但只采信跨风格结论，阈值高 5 个点")}
       ${(() => {
         const og = vt.organ || {};
         if (!og.enabled) {
-          return `<span title="关着：真人/二次元裸露检测整段不跑，日志会写明「未启用」">○ ② 双轨器官检测（关）</span>`;
+          return `<span title="关着：真人/二次元裸露检测整段不跑，日志会写明「未启用」">○ ③ 双轨器官检测（关）</span>`;
         }
         const ms = og.models || {};
         const rn = S.cfg["vision_triage.organ_real_model"] || "nudenet320";
@@ -3602,7 +3605,7 @@ function renderModels(host) {
         const r = ms[rn] || {}, a = ms[an] || {};
         const miss = [r.exists === false ? rn : "", a.exists === false ? an : ""].filter(Boolean);
         return `<span title="真人实拍走 NudeNet / hotscreen 真人版；插画、3D 走 anime_censor / hotscreen 二次元版。它输出部位框（胸/生殖器/臀），不判「整图像不像色情」；「没露点的性行为」交给本地 VLM 的安全预筛">`
-          + `${miss.length ? "✗" : "✓"} ② 器官检测 · 真人 ${esc(rn)} ${r.exists ? "✓" : "✗"} · 二次元 ${esc(an)} ${a.exists ? "✓" : "✗"}`
+          + `${miss.length ? "✗" : "✓"} ③ 器官检测 · 真人 ${esc(rn)} ${r.exists ? "✓" : "✗"} · 二次元 ${esc(an)} ${a.exists ? "✓" : "✗"}`
           + (miss.length
             ? `<br><span style="color:var(--red)">缺模型：${esc(miss.join("、"))}　下载：<code>python tools/fetch_organ_models.py --only ${esc(miss.join(","))}</code></span>`
             : "")
@@ -3617,14 +3620,14 @@ function renderModels(host) {
         }
         const at = Number(vt.last_used || 0);
         const when = at ? new Date(at * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "";
-        return `<span style="color:var(--muted)">视觉进程未启动${at ? `（上次用到 ${esc(when)}，空闲已退出，属于正常）` : "（第一次遇到图会起进程并载入模型）"}</span>`;
+        return `<span style="color:var(--muted)">视觉进程未启动${at ? `（上次用到 ${esc(when)}，空闲已退出，属于正常）` : "（第一次遇到图会起进程并载入，约 20 秒）"}</span>`;
       })()}
       <br><span style="color:var(--muted)">视觉兜底 / 安全预筛用的多模态模型不自动拉起：先在这里点「载入」（LM Studio 就先 Load），否则这一步直接跳过。</span>`;
     const rel = mkBtn("释放鉴图内存", "", async () => {
       await api("/api/action", { method: "POST", body: JSON.stringify({ action: "vision_release" }) });
       openModelsTab(false, true);
     });
-    rel.title = "直接退出视觉子进程，占用的内存整块还给系统；下次遇到图会重新起进程";
+    rel.title = "直接退出视觉子进程，SigLIP 占的 2G 多内存整块还给系统；下次遇到图会重新起进程";
     vb.appendChild(rel);
     // 自检：子进程秒退、日志只写「进程提前退出」时，点这里一次问清是环境还是 worker 自己的问题
     const st = mkBtn("鉴图自检", "", () => runAction("vision_selftest"));
@@ -3926,7 +3929,7 @@ function tokenKpisHtml() {
   const mode = (S.status || {}).mode || {};
   const modeText = {
     cloud_only: "只有云端能干活 —— 每条都在花钱",
-    cloud_heavy: "本地 VLM 没连上，图片靠本地鉴图、文字靠规则 + 云端",
+    cloud_heavy: "本地 VLM 没连上，图片靠图片分类、文字靠规则 + 云端",
     local_first: "本地先判，云端只定稿",
     local_only: "纯本地，云端没配",
   }[mode.key] || "";
@@ -3984,8 +3987,8 @@ function renderTokenPage() {
    用 sessionStorage 记：刷新页面不重复弹，重开面板（新会话）会再提醒一次。 */
 function maybeWarnCloudOnly() {
   const mode = (S.status || {}).mode || {};
-  // cloud_heavy 也提醒：本地鉴图在跑，但文字没有本地 VLM 兜底，
-  // 结果是「图片不花钱、文字条条上云」——花费比 cloud_only 少，方向一样。
+  // cloud_heavy 也提醒：本地图片分类在跑，但文字没有本地 VLM 兜底，
+  // 结果是「图片免费、文字条条上云」——花费比 cloud_only 少，方向一样。
   if (mode.key !== "cloud_only" && mode.key !== "cloud_heavy") return;
   if (sessionStorage.getItem("tk_warned") === "1") return;
   // 截图 / 分享某个页签时用 ?nowarn=1 关掉这个弹窗，否则它总挡在正中间。
@@ -4007,8 +4010,8 @@ function maybeWarnCloudOnly() {
   body.innerHTML = `
     <div class="callout warn">
       ${mode.key === "cloud_only"
-        ? "<b>本地视觉语言模型（VLM）</b>没连上，<b>本地鉴图</b>也没配好。现在每条够线的内容都要送云端，按 token 计费。"
-        : "<b>本地鉴图</b>在跑（判图 0 token），但<b>本地视觉语言模型（VLM）</b>没连上：文字初分只能靠规则，够线的仍要送云端。"}
+        ? "<b>本地视觉语言模型（VLM）</b>没连上，<b>本地图片分类</b>也没配好。现在每条够线的内容都要送云端，按 token 计费。"
+        : "<b>本地图片分类</b>在跑（判图 0 token），但<b>本地视觉语言模型（VLM）</b>没连上：文字初分只能靠规则，够线的仍要送云端。"}
     </div>
     <p>${esc(mode.why || "")}</p>
     <table class="tktab">
@@ -4483,7 +4486,9 @@ function renderGuide() {
       <div class="guide-chk">协议端：${line(ck.ws)}</div>
       <div class="guide-chk">云端 API：${line(ck.api)}</div>
       <p class="guide-note">${wsOk ? "协议端通了，可以开始干活；没通的项可以关掉窗口后去对应页面改完再测。"
-        : "协议端没通：先确认 SnowLuma 在跑、端口 / 令牌对，再去「连接与群号」页重连。"}</p>`;
+        : "协议端没通：先确认 SnowLuma 在跑、端口 / 令牌对，再去「连接与群号」页重连。"}</p>
+      <div class="callout">最后一步（可选）：去左栏的 <b>「赛博人格」</b> 页挑一个一键预设
+        （主策略单选 + 副策略多选），几十项参数自动配好、冲突自动拦截，套用后每一项仍可单独微调。</div>`;
   } else {
     body.innerHTML = `<p>核对一下要写入的内容（空着的项保持默认值）：</p>
       <ul class="guide-sum">
@@ -4538,7 +4543,8 @@ function renderGuide() {
       <button class="btn ghost" id="guide-prev">← 上一步</button>
       <button class="btn primary" id="guide-finish">快速启用</button>`;
   } else {
-    foot.innerHTML = `<span style="flex:1"></span><button class="btn primary" id="guide-done">完成</button>`;
+    foot.innerHTML = `<button class="btn ghost" id="guide-strategy">去挑赛博人格 →</button>
+      <span style="flex:1"></span><button class="btn primary" id="guide-done">完成</button>`;
   }
   const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
   on("guide-next", () => { st.step = Math.min(N - 1, st.step + 1); renderGuide(); });
@@ -4546,6 +4552,7 @@ function renderGuide() {
   on("guide-skip", () => guideSubmit("skip"));
   on("guide-default", () => guideSubmit("defaults"));
   on("guide-finish", () => guideSubmit("finish"));
+  on("guide-strategy", () => { closeGuide(); switchTabTo("strategy"); });
   on("guide-done", () => { closeGuide(); });
 }
 
@@ -4566,7 +4573,7 @@ async function guideSubmit(action) {
       await loadOnboard();
       await refreshCfgQuiet();
       toast(action === "skip" ? "已跳过引导，按默认配置运行" : "已按默认配置开始", "ok",
-        "之后可随时点顶栏「配置引导」回来补全", 5000);
+        "想省事可以去左栏「赛博人格」一键套预设；之后可随时点顶栏「配置引导」回来补全", 6000);
     }
   } catch (e) { toast("提交失败", "err", e.message); }
 }
@@ -5395,8 +5402,9 @@ function stratSandbox(cfg) {
     load += 1;
     if (on("vision_triage.scan_all")) load += 1;
     const heavy = ["vision_triage.style_enabled", "vision_triage.person_enabled",
-      "vision_triage.organ_enabled"].filter((p) => on(p)).length;
+      "vision_triage.gallery_enabled", "vision_triage.organ_enabled"].filter((p) => on(p)).length;
     if (heavy >= 3) load += 1;
+    if (on("vision_triage.gallery_enabled") && on("vision_triage.gallery_on_real")) load += 1;
     if (n(cfg["vision_triage.person_threads"], 2) + n(cfg["vision_triage.organ_threads"], 2) >= 5) load += 1;
     if (n(cfg["vision_triage.idle_release_s"], 300) <= 60) load -= 0.5;
   }

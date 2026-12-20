@@ -540,12 +540,31 @@ def db():
     """
     conn = sqlite3.connect(_cfg["db_path"], timeout=20)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        # journal_mode 已是 WAL 就不要再设一遍：切换模式需要短暂独占，
+        # 别的连接正写着时会直接报 locked（2026-12-20 database is locked 修复之一）。
+        if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=20000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:  # noqa: BLE001
+        pass
     try:
         yield conn
-        conn.commit()
+        # 提交带退避重试：并发写偶发 locked 时自己缓一下，别直接把业务炸了
+        for _i in range(4):
+            try:
+                conn.commit()
+                break
+            except sqlite3.OperationalError as _exc:
+                if "locked" not in str(_exc).lower() or _i == 3:
+                    raise
+                time.sleep(0.4 * (_i + 1))
     except BaseException:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
         raise
     finally:
         conn.close()
@@ -578,10 +597,12 @@ CREATE TABLE IF NOT EXISTS api_logs (
 CREATE TABLE IF NOT EXISTS seen_messages (
   msg_hash TEXT PRIMARY KEY, created_at TEXT);
 CREATE TABLE IF NOT EXISTS image_hashes (
-  dhash TEXT PRIMARY KEY, created_at TEXT);
+  dhash TEXT PRIMARY KEY, created_at TEXT, dh16 TEXT DEFAULT '', dh16s TEXT DEFAULT '',
+  md5 TEXT DEFAULT '', ocr_text TEXT);
 CREATE TABLE IF NOT EXISTS target_index (
   hash TEXT, target TEXT DEFAULT '', kind TEXT, preview TEXT, msg_id INTEGER,
-  dhash TEXT, created_at TEXT, PRIMARY KEY (hash, target));
+  dhash TEXT, created_at TEXT, dh16 TEXT DEFAULT '', dh16s TEXT DEFAULT '',
+  md5 TEXT DEFAULT '', ocr_text TEXT, PRIMARY KEY (hash, target));
 CREATE TABLE IF NOT EXISTS review_msg_map (
   msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT);
 """
@@ -718,6 +739,13 @@ def init_db() -> None:
                 CREATE INDEX IF NOT EXISTS idx_ds_b2 ON dedupe_store(b2);
                 CREATE INDEX IF NOT EXISTS idx_ds_b3 ON dedupe_store(b3);
             """)
+        # 2026-12-20：去重仓加 16x16 dHash / 透明双底 / md5 / 图内文字（OCR）列；
+        # 老行这些列是空/NULL，命中时自动退回旧的 8x8 口径。
+        _ds_have = {r["name"] for r in conn.execute("PRAGMA table_info(dedupe_store)")}
+        for _c, _def in (("md5", "TEXT DEFAULT ''"), ("dh16", "TEXT DEFAULT ''"),
+                         ("dh16s", "TEXT DEFAULT ''"), ("ocr_text", "TEXT")):
+            if _c not in _ds_have:
+                conn.execute(f"ALTER TABLE dedupe_store ADD COLUMN {_c} {_def}")
         # ---- v4：分数保留一位小数 ----
         # 以前本地链是 int(round())：4.5 被银行家舍入成 4，正好卡在门槛上（floor=4.5）
         # 却判不过；4.4 变成 4，面板写「差 1.0 分」而实际只差 0.6。
@@ -763,6 +791,16 @@ def init_db() -> None:
                 DROP TABLE target_index_old;
             """)
             log("[db] target_index 已升级为按目标分表")
+        # 2026-12-20：图片去重升级为 16x16 dHash + 透明双底 + md5 + 图内文字（OCR）
+        for _tbl, _cols in (
+                ("target_index", (("dh16", "TEXT DEFAULT ''"), ("dh16s", "TEXT DEFAULT ''"),
+                                  ("md5", "TEXT DEFAULT ''"), ("ocr_text", "TEXT"))),
+                ("image_hashes", (("dh16", "TEXT DEFAULT ''"), ("dh16s", "TEXT DEFAULT ''"),
+                                  ("md5", "TEXT DEFAULT ''"), ("ocr_text", "TEXT")))):
+            _have = {r["name"] for r in conn.execute(f"PRAGMA table_info({_tbl})")}
+            for _c, _def in _cols:
+                if _c not in _have:
+                    conn.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_c} {_def}")
         # 2026-12-17 第 6 条：每日拦截计数落盘（史报「今日拦截」四项），
         # 重启后还在；内存 metrics 一重启就归零，算不了整天的数。
         conn.execute("CREATE TABLE IF NOT EXISTS day_counters ("
@@ -1128,11 +1166,222 @@ def dhash(path: str) -> str:
         return ""
 
 
+def _dh16_of_image(im) -> str:
+    """16x16 dHash（256 bit，64 位 hex）：区分度比 8x8 高得多，白底表情不容易互撞。"""
+    from PIL import Image as _PILImage
+    g = im.convert("L").resize((17, 16), _PILImage.LANCZOS)
+    px = list(g.tobytes())
+    bits = 0
+    for row in range(16):
+        base = row * 17
+        for col in range(16):
+            bits = (bits << 1) | (1 if px[base + col] > px[base + col + 1] else 0)
+    return f"{bits:064x}"
+
+
+def dhash16(path: str) -> str:
+    """16x16 dHash 主指纹；透明图取白底版（兼容旧接口，详细看 image_fingerprints）。"""
+    try:
+        with Image.open(path) as im:
+            if _has_alpha(im):
+                im = _on_bg(im, (255, 255, 255, 255))
+            return _dh16_of_image(im)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _has_alpha(im) -> bool:
+    return im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+
+
+def _on_bg(im, color):
+    """透明图铺到纯色底上：QQ 转存时可能压成白底、也可能压成黑底，
+    只存一种会认不出另一版（透明图白/黑底 dHash 可能差上百位）。"""
+    from PIL import Image as _PILImage
+    rgba = im.convert("RGBA")
+    bg = _PILImage.new("RGBA", rgba.size, color)
+    bg.alpha_composite(rgba)
+    return bg
+
+
+def image_fingerprints(path: str) -> dict:
+    """一张图的全部去重指纹：md5（精确同文件快路径）+ dh8（兼容旧数据）+ dh16s。
+
+    dh16s 通常是 1 个哈希；带透明通道的图会有白底/黑底两版（去重时任一版相近都算同图）。
+    """
+    out = {"md5": "", "dh8": "", "dh16": "", "dh16s": []}
+    if not path or not os.path.exists(path):
+        return out
+    try:
+        with open(path, "rb") as f:
+            out["md5"] = hashlib.md5(f.read()).hexdigest()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with Image.open(path) as im:
+            try:
+                g8 = im.convert("L").resize((9, 8), Image.LANCZOS)
+                px = list(g8.tobytes())
+                bits = 0
+                for row in range(8):
+                    for col in range(8):
+                        bits = (bits << 1) | (1 if px[row * 9 + col] > px[row * 9 + col + 1] else 0)
+                out["dh8"] = f"{bits:016x}"
+            except Exception:  # noqa: BLE001
+                pass
+            hs = []
+            if _has_alpha(im):
+                for color in ((255, 255, 255, 255), (0, 0, 0, 255)):
+                    h = _dh16_of_image(_on_bg(im, color))
+                    if h and h not in hs:
+                        hs.append(h)
+            else:
+                h = _dh16_of_image(im)
+                if h:
+                    hs.append(h)
+            out["dh16s"] = hs
+            out["dh16"] = hs[0] if hs else ""
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def hamming_hex(a: str, b: str) -> int:
+    try:
+        if not a or not b or len(a) != len(b):
+            return 999
+        return bin(int(a, 16) ^ int(b, 16)).count("1")
+    except Exception:  # noqa: BLE001
+        return 999
+
+
 def hamming(a: str, b: str) -> int:
     try:
         return bin(int(a, 16) ^ int(b, 16)).count("1")
     except Exception:  # noqa: BLE001
         return 99
+
+
+# 16x16 dHash 同图阈值（256 bit 中差 ≤14 位）：同图重压缩一般 0~3 位，不同图实测最近 >16 位。
+# 沿用 8x8 时代的 5 位阈值相当于 5/64，16x16 下是 14/256，两侧都留余量。
+DH16_MAX = 14
+
+
+def _ocr_norm_text(ocr: str) -> str:
+    """图内文字归一化：小写、去空白、去常见标点。"""
+    t = str(ocr or "").lower()
+    t = re.sub(r"[\s\u3000]+", "", t)
+    t = re.sub(r"[，。！？、,.!?~～\-—_…·:：;；\"'“”‘’()（）\[\]【】|/\\]", "", t)
+    return t
+
+
+def _ocr_has_text(ocr: str, min_chars: int = 4) -> bool:
+    return len(_ocr_norm_text(ocr)) >= min_chars
+
+
+def _ocr_similar(a: str, b: str) -> bool:
+    """两段图内文字算不算「文字相似度高」：规范化后相等，或 3-gram Jaccard ≥0.8 / 序列相似 ≥0.85。
+    OCR 对同一张图可能有个别字识别抖动（压缩后），所以不能只比 hash。"""
+    na, nb = _ocr_norm_text(a), _ocr_norm_text(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if _jaccard(_shingles(na), _shingles(nb)) >= 0.8:
+        return True
+    try:
+        import difflib
+        return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.85
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _img_text_gate(cand_ocr: str, cand_known: bool, stored_ocr, stored_known: bool) -> bool:
+    """图片相似之后，文字这一关放不放行（2026-12-20 用户口径）：
+
+      · 图里没字（两边都没读出字）→ 图片相似就去重；
+      · 图里有字时 → 必须图片相似 **且** 文字相似才去重：
+          图片相似 + 文字不同 → 不去重（同模板改字的梗图）；
+          图片不同 + 文字相同 → 不去重（不同图配同一句话）。
+    stored_known=False 表示旧数据/OCR 没跑，不知道有没有字：有字候选碰到它保守不去重。"""
+    ct = _ocr_norm_text(cand_ocr) if cand_known else ""
+    st = _ocr_norm_text(stored_ocr) if stored_known else ""
+    chas = _ocr_has_text(ct)
+    shas = _ocr_has_text(st)
+    if chas or shas:
+        return bool(chas and shas and _ocr_similar(ct, st))
+    return True
+
+
+def _parse_dh16s(dh16s_raw, dh16: str = "") -> list:
+    if dh16s_raw:
+        try:
+            v = json.loads(dh16s_raw) if isinstance(dh16s_raw, str) else dh16s_raw
+            if isinstance(v, list):
+                out = [str(x) for x in v if x]
+                if out:
+                    return out
+            if isinstance(v, str) and v:
+                return [v]
+        except Exception:  # noqa: BLE001
+            pass
+    return [str(dh16)] if dh16 else []
+
+
+def _img_fp_similar(cand_fp: dict, stored_md5: str, stored_dh16: str,
+                    stored_dh16s_raw, stored_dh8: str, *, thr16: int = DH16_MAX) -> bool:
+    """两张图像不像：同文件 md5 直接算同图；否则任一对 16x16 dHash 汉明 ≤14。
+    老数据只有 8x8 dHash 时退回 ≤5（兼容迁移前的行）。"""
+    cm = str(cand_fp.get("md5") or "")
+    if cm and stored_md5 and cm == stored_md5:
+        return True
+    chs = list(cand_fp.get("dh16s") or [])
+    shs = _parse_dh16s(stored_dh16s_raw, stored_dh16 or "")
+    if chs and shs:
+        for a in chs:
+            for b in shs:
+                if hamming_hex(a, b) <= thr16:
+                    return True
+        return False
+    cd8 = str(cand_fp.get("dh8") or "")
+    if cd8 and stored_dh8 and not shs:
+        return hamming(cd8, stored_dh8) <= 5
+    return False
+
+
+def _img_dup_against(cand_fp: dict, cand_ocr: str, cand_known: bool,
+                     stored_md5: str, stored_dh16: str, stored_dh16s_raw,
+                     stored_dh8: str, stored_ocr, stored_known: bool) -> bool:
+    """完整判定：图片相似 + 文字闸门。"""
+    if not _img_fp_similar(cand_fp, stored_md5 or "", stored_dh16 or "",
+                           stored_dh16s_raw, stored_dh8 or ""):
+        return False
+    # 同文件 md5 精确命中：字节完全一样，图内文字必然一样，直接算同图（快路径）
+    if cand_fp.get("md5") and stored_md5 and cand_fp.get("md5") == stored_md5:
+        return True
+    return _img_text_gate(cand_ocr, cand_known, stored_ocr, stored_known)
+
+
+def _ocr_enabled() -> bool:
+    try:
+        return bool((_cfg.get("ocr") or {}).get("enabled", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _ocr_for_image(path: str) -> tuple:
+    """对一张图跑一次 OCR，返回 (known, 归一化文字)。
+    known=False = OCR 没开/引擎不可用，没法判断图里有没有字（存 NULL，不冒充「无字」）。"""
+    if not path or not _ocr_enabled():
+        return False, ""
+    try:
+        r = sc_ocr.recon(path, _cfg) or {}
+        txt = _ocr_norm_text(r.get("text") or "")
+        if r.get("ok") or str(r.get("error") or "") in ("无文字", "识别质量不足"):
+            return True, txt
+        return False, txt
+    except Exception:  # noqa: BLE001
+        return False, ""
 
 
 def _image_payload(path: str) -> tuple[str, str]:
@@ -1383,11 +1632,21 @@ def _send_card_nodes(nodes, targets, tag: str = "card", out_ids: dict | None = N
     for t in targets:
         label = f"{t.get('kind')}:{t['id']}"
         base = {"group_id": t["id"]} if t.get("kind") == "group" else {"user_id": t["id"]}
+        if str(t.get("kind") or "group") == "group":
+            # 热聊避让：目标群消息速率超阈值就先不发这一家（人工 /直发 同样受约束，
+            # 超过 max_delay_seconds 会强制放行，不会永远发不出去）。
+            _okh, _hwhy = _hot_gate(t["id"], label)
+            if not _okh:
+                errs.append(f"{label}：{_hwhy}")
+                log(f"[{tag}] [hot-chat] {label} 暂缓发送（{_hwhy}）")
+                continue
         try:
             d = OB.call("send_forward_msg", {**base, "messages": nodes}, timeout=180) or {}
             ok.append(label)
-            if out_ids is not None and isinstance(d, dict) and d.get("message_id"):
-                out_ids.setdefault(label, []).append(d["message_id"])
+            if isinstance(d, dict) and d.get("message_id"):
+                _hot_note_self(d.get("message_id"))
+                if out_ids is not None:
+                    out_ids.setdefault(label, []).append(d["message_id"])
             time.sleep(0.6)
         except Exception as exc:  # noqa: BLE001
             errs.append(f"{label}：{str(exc)[:60]}")
@@ -1464,7 +1723,7 @@ def _card_from_local(cid: int, targets: list) -> dict:
                      "defer_reason='' WHERE id=?", (now_str(), int(cid)))
         for label in (f"{t.get('kind')}:{t['id']}" for t in targets):
             index_one(conn, row["content_text"] or "", paths[0] if paths else "",
-                      None, "sent", label)
+                      None, "sent", label, ocr_text=_row_ocr_text(row))
             dedupe_store_remember_cid(conn, cid, target=label)
     log(f"[staging] #{cid} 没有中转记录，用本地内容拼了一张卡发出去")
     for label, mid in sent_mids.items():
@@ -1867,7 +2126,7 @@ def forward_staged(cids: list, dry: bool = False, only=None) -> dict:
                 for label in (row_labels.get(int(r["id"]))
                               or [f"{t.get('kind')}:{t['id']}" for t in targets]):
                     index_one(conn, r["content_text"] or "", paths[0] if paths else "",
-                              None, "sent", label)
+                              None, "sent", label, ocr_text=_row_ocr_text(r))
                     dedupe_store_remember_cid(conn, r["id"], target=label)
             conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
                          "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
@@ -3591,6 +3850,36 @@ def is_low_quality(result: dict) -> bool:
     return not any(x in SHARE_REASON_SUBSTANTIVE for x in (r.get("why_share") or []))
 
 
+# ---------------------------------------------------------------- 始终思考模型适配
+# 智谱 glm-5.x 这类「始终思考」模型会 400 拒绝 thinking={"type":"disabled"}
+# （code 1210：「该模型始终思考，不支持关闭思考；请使用 low、high 或 max」）。
+# 2026-12-20：遇到就自动改用 reasoning_effort="low" 重试，并把该模型记 1 小时，
+# 下次直接跳过关思考变体，不再每次都白吃一个 400。
+_ALWAYS_THINK: dict = {}  # (base, model) -> 上次命中时间戳
+
+
+def _is_think_disabled_reject(status_code: int, text: str) -> bool:
+    """400 且报错点名「不支持关闭思考 / 始终思考」（智谱 code 1210）。"""
+    if status_code != 400:
+        return False
+    low = str(text or "").lower()
+    return ("1210" in low) or ("不支持关闭思考" in low) or ("始终思考" in low)
+
+
+def _always_think_recent(base: str, model: str) -> bool:
+    hit = _ALWAYS_THINK.get((str(base), str(model)))
+    return bool(hit) and (time.time() - hit) < 3600
+
+
+def _mark_always_think(base: str, model: str) -> None:
+    _ALWAYS_THINK[(str(base), str(model))] = time.time()
+    # 防止无限膨胀
+    if len(_ALWAYS_THINK) > 200:
+        cutoff = time.time() - 3700
+        for k in [k for k, v in _ALWAYS_THINK.items() if v < cutoff]:
+            _ALWAYS_THINK.pop(k, None)
+
+
 def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
               has_images: bool | None = None) -> dict:
     """
@@ -3683,7 +3972,8 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
         short_tokens = 400 if want_roast else 280
 
         variants = []
-        if _cfg.get("disable_thinking", True):
+        _no_think_ok = not _always_think_recent(api.get("base") or "", _model)
+        if _cfg.get("disable_thinking", True) and _no_think_ok:
             variants.append(("关思考", {**base, "thinking": {"type": "disabled"}, "max_tokens": short_tokens}))
         variants.append(("默认", {**base, "max_tokens": 900 if want_roast else 500}))
 
@@ -3694,10 +3984,18 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
                                      json=payload, timeout=60)
             
                 if resp.status_code != 200:
+                    # 「始终思考」模型（智谱 code 1210）：不判死、不打吓人日志，
+                    # 记住它 1 小时，插入 reasoning_effort="low" 变体接着试；再不行退默认变体。
+                    if _is_think_disabled_reject(resp.status_code, resp.text):
+                        _mark_always_think(api.get("base") or "", _model)
+                        log(f"[llm] {api.get('name')}/{_model} 是「始终思考」模型（不支持关思考）"
+                            f"→ 自动改用低思考档（reasoning_effort=low）重试")
+                        variants.insert(idx, ("低思考", {**base, "reasoning_effort": "low",
+                                                        "max_tokens": 900 if want_roast else 500}))
+                        continue
                     log(f"[llm] API 报错 ({resp.status_code}): {resp.text}")
-                    # 第 1 个变体带「关思考」：有的模型（如智谱 glm-5.3-flash code 1210
-                    # 「该模型始终思考，不支持关闭思考」）会 400 拒绝；这时不能把整家/整模型
-                    # 判死，退回第 2 个默认变体再试一次同一个模型，成功了照常返回。
+                    # 第 1 个变体带「关思考」：有的模型不接受 disabled；这时不能把整家/整模型
+                    # 判死，退回下一个变体再试一次同一个模型，成功了照常返回。
                     if idx == 1 and len(variants) > 1 and resp.status_code == 400:
                         log(f"[llm] {api.get('name')}/{_model} 不接受关思考，改用默认变体重试")
                         continue
@@ -4011,7 +4309,7 @@ def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
             f"来源：{group_name}（{group}）\n发送者：{nickname}\n")
     if sent_at:
         body += f"发送时间：{sent_at}\n"
-    body += f"理由：{(reason or '')[:220]}"
+    body += f"理由：{(reason or '')}"
     if cid:
         # 2026-12-19 第 2 条：审核群推送瘦身——分类已由【待审】后的标题说明，不再单列「分类：」；
         # 去掉「编号」这类冗余提示；目标群名单直接写在理由下面，引用回复时直接按序号选群。
@@ -4021,9 +4319,8 @@ def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
         except Exception:  # noqa: BLE001
             _ts = []
         if _ts:
-            _names = [f"{t['idx']}.{t['name']}" for t in _ts[:12]]
-            _more = f" 等 {len(_ts)} 个" if len(_ts) > 12 else ""
-            body += "\n目标群：" + "、".join(_names) + _more
+            _names = [f"{t['idx']}.{t['name']}" for t in _ts]
+            body += "\n目标群：" + "、".join(_names)
         body += "\n" + _review_cmd_lines(cid)
     return body
 
@@ -4061,7 +4358,7 @@ def _review_card_nodes(texts: list, images: list) -> list:
             continue
         nodes.append({"type": "node", "data": {
             "name": "群友", "uin": "0",
-            "content": [{"type": "text", "data": {"text": t[:800]}}]}})
+            "content": [{"type": "text", "data": {"text": t}}]}})
     for p in images or []:
         if not p or not os.path.exists(p):
             continue
@@ -4100,7 +4397,7 @@ def _nodes_from_fwd_nodes(fwd_nodes: list, images: list) -> list:
             if tp == "text":
                 t = str((sg.get("data") or {}).get("text") or "").strip()
                 if t:
-                    content.append({"type": "text", "data": {"text": t[:1500]}})
+                    content.append({"type": "text", "data": {"text": t}})
             elif tp == "image":
                 p = paths.pop(0) if paths else ""
                 b64 = _img_b64(p)
@@ -4125,7 +4422,7 @@ def _nodes_from_single(segments: list, images: list, name: str = "群友") -> li
         if tp == "text":
             t = str((sg.get("data") or {}).get("text") or "").strip()
             if t:
-                content.append({"type": "text", "data": {"text": t[:1500]}})
+                content.append({"type": "text", "data": {"text": t}})
         elif tp == "image":
             p = paths.pop(0) if paths else ""
             b64 = _img_b64(p)
@@ -4159,6 +4456,73 @@ def _urls_in_text(txt: str) -> list:
     return out
 
 
+# ---------------------------------------------------------------- 链接风险分级
+# 2026-12-20：图中含链接不再一刀切转审。链接分三档：
+#   safe    = 常见网站（B站/微博/知乎/抖音/小红书/QQ/微信/淘宝京东……）→ 正常判分；
+#   risky   = 风险特征（电报/Discord 引流域名、短链+风险词、图内文字带博彩/色情/开票等）→ 转审；
+#   unknown = 白名单和特征库都没有的陌生域名 → 由 image_link_gate.unknown_risky 决定（默认放行）。
+_SAFE_LINK_HOSTS = {
+    "bilibili.com", "b23.tv", "bilivideo.com", "weibo.com", "weibo.cn",
+    "zhihu.com", "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com",
+    "qq.com", "weixin.qq.com", "tenpay.com", "baidu.com", "bdstatic.com",
+    "163.com", "126.net", "youku.com", "iqiyi.com", "v.qq.com",
+    "taobao.com", "tmall.com", "jd.com", "pinduoduo.com", "yangkeduo.com",
+    "github.com", "stackoverflow.com", "steampowered.com", "steamcommunity.com",
+    "kuaishou.com", "gifshow.com", "acfun.cn", "douban.com", "maoyan.com",
+    "csdn.net", "juejin.cn", "jianshu.com", "36kr.com", "sina.com.cn",
+    "sohu.com", "kugou.com", "kuwo.cn", "qm.qq.com", "jq.qq.com",
+}
+_RISKY_LINK_HOSTS = {
+    "t.me", "telegram.me", "telegram.dog", "telegram.org", "tx.me",
+    "discord.gg", "discord.com", "wa.me", "whatsapp.com", "signal.org",
+}
+_SHORT_LINK_HOSTS = {
+    "t.cn", "url.cn", "dwz.cn", "tb.cn", "bit.ly", "tinyurl.com",
+    "is.gd", "cutt.ly", "rb.gy", "mrw.so",
+}
+_RISKY_LINK_WORDS = (
+    "赌", "博彩", "六合彩", "棋牌", "现金网", "上分", "威尼斯", "葡京", "澳门",
+    "刷单", "兼职", "返利", "代充", "外挂", "翻墙", "梯子", "机场", "节点",
+    "vpn", "电报群", "飞机群", "开票", "代开", "发票", "约炮", "援交", "裸聊",
+    "casino", "onlyfans", "porn",
+)
+
+
+def _link_host(u: str) -> str:
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(u if "://" in u else "http://" + str(u)).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _host_match(host: str, pool: set) -> bool:
+    return host in pool or any(host.endswith("." + x) for x in pool)
+
+
+def _link_risk(urls: list, ocr_text: str = "") -> tuple:
+    """(level, why)：safe / risky / unknown。risky 优先级最高。"""
+    low_text = str(ocr_text or "").lower()
+    words = [w for w in _RISKY_LINK_WORDS
+             if w in low_text or any(w in str(u).lower() for u in (urls or []))]
+    for u in urls or []:
+        h = _link_host(u)
+        if _host_match(h, _RISKY_LINK_HOSTS):
+            return "risky", f"引流域名 {h}"
+    if words:
+        return "risky", "图内文字带风险词：" + "、".join(words[:3])
+    unk = []
+    for u in urls or []:
+        h = _link_host(u)
+        if h and not _host_match(h, _SAFE_LINK_HOSTS) and not _host_match(h, _RISKY_LINK_HOSTS):
+            if h not in unk:
+                unk.append(h)
+    if unk:
+        return "unknown", "陌生域名：" + "、".join(unk[:2])
+    return "safe", "常见网站"
+
+
 def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: str,
                               sender: int, nickname: str, sent_at: str, gate: dict,
                               segments: list, fwd_nodes: list, images: list,
@@ -4174,7 +4538,7 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
         title = "合并记录超图"
         what = "合并聊天记录" + (f"（嵌套 {_depth} 层）" if _depth > 1 else "")
         why = (f"{what}共 {_n_msg} 条消息、{_n_img} 张图片，超过阈值 {_thr} 张 → "
-               f"不调云端/本地模型，只下载前 {_shown} 张图连同文字打包成卡，直接转审核群")
+               f"不调云端/本地模型，全部 {_shown} 张图连同文字完整打包成卡，直接转审核群")
         if gate.get("incomplete"):
             why += "（解析达到层数/次数上限，统计可能不全）"
     else:
@@ -4182,7 +4546,7 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
         title = "单条多图超图"
         what = "单条图文混排" if any(isinstance(x, dict) and x.get("type") == "text" for x in (segments or [])) else "单条多图"
         why = (f"{what}共 1 条消息、{_n_img} 张图片，超过阈值 {_thr} 张 → "
-               f"不调云端/本地模型，整条不拆散、只下载前 {_shown} 张图打包成合并聊天记录卡，直接转审核群")
+               f"不调云端/本地模型，整条不拆散、{_shown} 张图全部打包成合并聊天记录卡，直接转审核群")
     cat = "多图转审"
     cid = save_candidate(raw_id, group, category=cat, score=0, reason=why, roast="",
                          local={}, keywords=[], ocr_text="", route="quarantined",
@@ -4208,8 +4572,8 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
 #   实测 24 张动图里，风格模型把 10 张二次元/卡通/像素画判成 real（置信度 0.84–1.0，3 帧全 real），
 #   单靠单帧/多帧投票救不回来。
 #   · 先取中段 3 帧各判一次：至少 need 帧（3 帧→2）判 real、且没有一帧有把握地判成 non-real，才进下一步；
-#   · 再拿「6 帧联系表」整张给风格模型再看一次（原图库 23 栏模型对真人照片也会误判，
-#     已弃用；现在只用风格模型本身的判定）；
+#   · 再拿「6 帧联系表」整张给风格模型再看一次（图库 23 栏分类模型是动漫收藏夹栏目，对真人照片
+#     也会给出 0.7–0.94 的高分，不能拿来否决，实测会误伤真猫/真动物动图）；
 #     联系表这一眼能把被逐帧误判的动画/像素画翻回 anime/rendered（实测 10 张误判救回 6 张，
 #     7 张本来判对的三次元一张没被误伤）。联系表也判 real 才按三次元转审核群。
 _GIF_STYLE_FRAMES = 3
@@ -4353,10 +4717,13 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     cid：这条推送对应的隔离条目号。带 cid 时把每条发出去的消息 id 都记进
     review_msg_map → 群友引用那条消息回 /发 /撤 /丢 就能直接处理（不用打编号）。
 
-    图片完整显示（2026-12-16 第 2 条）：
-      · bundle=True 或图片超过 3 张 / 显式给了 nodes → 整包拼成一张合并转发卡
-        （一张不少，不再用 [:3] 截断）；发送失败才退回逐张补发（最多 9 张）。
-      · 普通 1~3 张仍按原样逐张发。
+    2026-12-20 第 3 条：转入审核群一律完整、不省略、不刷屏：
+      · 摘要文字全文发送（不再截断理由 / 目标群名单）；
+      · 只要带图（连发聚合 / 合并聊天记录卡 / 单条多图 / 图文混排 / 单图）或有显式
+        节点，一律拼成一张合并聊天记录卡发出：原文全文 + 全部图片，一张不少；
+        单条消息按 orig_segments 保留图文原始顺序；
+      · 合并卡发送失败才退回逐张补发全部图片（不再限 3/9 张）；
+      · bundle 参数保留兼容，不再影响是否打包。
     """
     sens = _cfg.get("sensitive") or {}
     gid = int(_cfg.get("review_group") or 0)
@@ -4366,17 +4733,22 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     want_private = chan in ("both", "private") and uid
     if not want_group and not want_private:
         return False
-    text = str(text)[:1500]
+    text = str(text)
     pics = [p for p in (images or []) if p and os.path.exists(p)]
     card_nodes = list(nodes) if nodes else []
     if not card_nodes and sens.get("review_images", True):
-        if fwd_text:
-            # 合并聊天记录：整条按合并记录卡推（文字全文 + 图片），不再只丢几张图
-            card_nodes = _review_card_nodes([fwd_text], pics)
-        elif (bundle or len(pics) > 3) and not orig_segments:
-            _texts = list(texts or [])
-            if orig_text and orig_text not in _texts:
-                _texts.insert(0, orig_text)
+        _texts = [str(x or "").strip() for x in (texts or []) if str(x or "").strip()]
+        if orig_text and orig_text.strip() and orig_text.strip() not in _texts:
+            _texts.insert(0, orig_text.strip())
+        if orig_segments and pics:
+            # 单条多图 / 图文混排：按原始段顺序整条装进一个节点
+            card_nodes = _nodes_from_single(orig_segments, pics)
+        if not card_nodes and fwd_text:
+            # 合并聊天记录：全文 + 全部图
+            _ft = [fwd_text] + [t for t in _texts if t != fwd_text]
+            card_nodes = _review_card_nodes(_ft, pics)
+        if not card_nodes and pics:
+            # 普通带图消息（1 张或多张）：正文 + 全部图打包成卡
             card_nodes = _review_card_nodes(_texts, pics)
     sent_any = False
 
@@ -4390,7 +4762,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
             return False
 
     def _send_images(act: str, base: dict, target_desc: str) -> None:
-        for p in pics[:9]:
+        for p in pics:
             try:
                 with open(p, "rb") as f:
                     b64 = base64.b64encode(f.read()).decode()
@@ -4414,32 +4786,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         if card_nodes:
             if _send_card(act, base, target_desc):
                 sent_any = True
-            elif sens.get("review_images", True):
-                _send_images(act, base, target_desc)
-        elif orig_segments and pics and sens.get("review_images", True):
-            # 单条消息（多图 / 图文混排）：按原消息整条发（文字+图片同一条，不拆散）
-            _segs, _paths = [], list(pics)
-            for _sg in orig_segments or []:
-                if not isinstance(_sg, dict):
-                    continue
-                if _sg.get("type") == "text":
-                    _t = str((_sg.get("data") or {}).get("text") or "").strip()
-                    if _t:
-                        _segs.append({"type": "text", "data": {"text": _t[:2000]}})
-                elif _sg.get("type") == "image":
-                    _p = _paths.pop(0) if _paths else ""
-                    _b = _img_b64(_p)
-                    if _b:
-                        _segs.append({"type": "image", "data": {"file": "base64://" + _b}})
-            if _segs:
-                try:
-                    _sent = OB.call(act, {**base, "message": _segs}, timeout=90)
-                    _review_map_note(_sent, cid)
-                    sent_any = True
-                except Exception as exc:  # noqa: BLE001
-                    log(f"[review] {target_desc} 原格式整条发送失败: {exc}")
-                    _send_images(act, base, target_desc)
-            else:
+            elif sens.get("review_images", True) and pics:
                 _send_images(act, base, target_desc)
         elif pics and sens.get("review_images", True):
             _send_images(act, base, target_desc)
@@ -4455,7 +4802,7 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
     """把整包合并卡 + 摘要发到审核群和/或私聊自己（第 13 条集中搬运闸用）。
 
     和 notify_review 的区别：这里发的是**整包合并卡**（nodes），不是最多 3 张图；
-    没有 nodes 时才退回最多 3 张图。失败只记日志，不影响主流程。
+    没有 nodes 时才退回补发全部图片（不截断）。失败只记日志，不影响主流程。
     cid：整包留痕的条目号，发出去的摘要和合并卡都记 msg_id→cid，群里引用任意一条即可下指令。
     """
     sens = _cfg.get("sensitive") or {}
@@ -4475,7 +4822,7 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
         act = "send_group_msg" if group else "send_private_msg"
         base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
         try:
-            _sent = OB.call(act, {**base, "message": [{"type": "text", "data": {"text": str(text)[:1500]}}]},
+            _sent = OB.call(act, {**base, "message": [{"type": "text", "data": {"text": str(text)}}]},
                             timeout=30)
             _review_map_note(_sent, cid)
             sent_any = True
@@ -4488,7 +4835,7 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
                 sent_any = True
             except Exception as exc:  # noqa: BLE001
                 log(f"[flood] 整包合并卡发送失败（退回图片）: {str(exc)[:80]}")
-                for p in list(images or [])[:3]:
+                for p in list(images or []):
                     try:
                         if not p or not os.path.exists(p):
                             continue
@@ -4501,7 +4848,7 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
                     except Exception as exc2:  # noqa: BLE001
                         log(f"[flood] 退回图片发送失败: {exc2}")
         else:
-            for p in list(images or [])[:3]:
+            for p in list(images or []):
                 try:
                     if not p or not os.path.exists(p):
                         continue
@@ -4653,7 +5000,7 @@ def _notify_quarantined(cid: int, note: str = "") -> bool:
     return ok
 
 
-def _bundle_review_nodes(evt: dict, budget: int = 50) -> list:
+def _bundle_review_nodes(evt: dict, budget: int = 200) -> list:
     """把一条连发聚合事件的整包（每条文字 + 每张图，按消息顺序）拼成卡片节点。
 
     只在「连发里有一条被隔离」时才下载整包图片，平时零开销。
@@ -4679,7 +5026,7 @@ def _bundle_review_nodes(evt: dict, budget: int = 50) -> list:
         if t_all:
             nodes.append({"type": "node", "data": {"name": "群友", "uin": "0",
                                                     "content": [{"type": "text",
-                                                                 "data": {"text": t_all[:800]}}]}})
+                                                                 "data": {"text": t_all}}]}})
         for p in img_paths:
             try:
                 with open(p, "rb") as f:
@@ -4937,6 +5284,13 @@ def handle_event(evt: dict) -> None:
     sender = int(evt.get("user_id") or 0)
     if sender == int(evt.get("self_id") or 0):
         return
+    # 热聊避让：所有群消息进滑动窗口（按群分桶；机器人自己发的在上面就被过滤，
+    # 我们主动发出去的消息 id 也另册管理，exclude_self_messages 开着时不计入）。
+    if mtype == "group" and group:
+        try:
+            _hot_note_event(group, sender, evt.get("message_id"))
+        except Exception:  # noqa: BLE001
+            pass
     # QQ 控制台（/help 分级目录 / 查找 / 改参数）：只在管理员私聊与中转群生效。
     # 放在黑名单和各类「不采集」之前，否则中转群消息会被提前 return 吃掉。
     try:
@@ -5131,14 +5485,14 @@ def _route_why(route: dict, local: dict, score: float) -> str:
     except (TypeError, ValueError):
         lscore = 0.0
     rough = str(local.get("engine") or "").startswith("heuristic")
-    # 「规则初筛」四个字太含糊：用户看不出是「本地 VLM 没开」还是「本地鉴图也没跑」。
-    # 面板上默认只知道「本地模型离线」，而鉴图模型明明可能在判图。这里把主体点出来。
+    # 「规则初筛」四个字太含糊：用户看不出是「本地 VLM 没开」还是「本地图片分类也没跑」。
+    # 面板上默认只知道「本地模型离线」，而图片分类模型明明可能在判图。这里把主体点出来。
     lead = (f"规则初筛（本地 VLM 未连） {lscore:.1f} 分" if rough
             else f"本地裁判（VLM） {lscore:.1f} 分")
-    if "本地鉴图" in why:
-        # 分数是规则给的，但分类是本地鉴图给的——不说这一句，卡片上会像
+    if "本地图片分类" in why:
+        # 分数是规则给的，但分类是图片分类给的——不说这一句，卡片上会像
         # 「规则瞎猜了一个分类」，用户就不敢信那 7 分。
-        lead = lead.replace(" 分", " 分（分类来自本地鉴图）", 1)
+        lead = lead.replace(" 分", " 分（分类来自本地图片分类）", 1)
     if route.get("route") == "api":
         lead += f" → 云端定稿 {score:g} 分"
     return f"{lead}｜{why}" if why else lead
@@ -5234,7 +5588,7 @@ def _evidence(agg: dict | None, ss: dict | None, tflag: dict | None,
     if route_why:
         d["route_why"] = str(route_why)[:160]
     if vt_no_review:
-        # 鉴图模型判「趣图/短篇单图/思维视野」本该交云端复核，没配 key 就退回本地分。
+        # 图片分类模型判「趣图/短篇单图/思维视野」本该交云端复核，没配 key 就退回本地分。
         # 这行只是提醒，不动分数：面板得能区分「本地判它不好笑」和「根本没人复核」。
         d["vt_no_review"] = str(vt_no_review)[:200]
     if agg and (agg.get("parts", 0) > 1 or agg.get("split")):
@@ -5558,7 +5912,7 @@ def _funny_delight_cap(local: dict, cfg: dict, group_name: str = "") -> bool:
 
     为什么要有这一刀：heuristic 的「增（信息量）」对满屏文字的图天然高——
     商品页 增 6.8、乐 1.7，_blend 仍给 5.9，再叠「图文成套 +0.8」就过了搞笑线。
-    鉴图模型那条路只贡献了零星几条，这才是误发的大头。
+    图片分类模型那条路只贡献了零星几条，这才是误发的大头。
 
     只在规则初筛（heuristic）给了乐分时生效：模型分支没有 delight 这个分项，
     不能拿 0 当「不好笑」。放在关键词直通之前，用户点名要的仍然可以覆盖这一刀。
@@ -5587,7 +5941,7 @@ def _funny_delight_cap(local: dict, cfg: dict, group_name: str = "") -> bool:
     return True
 
 
-# 鉴图模型在这些栏上判不准：要么实测 top-1 是商品页/票务/币价/直播界面
+# 图片分类模型在这些栏上判不准：要么实测 top-1 是商品页/票务/币价/直播界面
 # （趣图/短篇_单图/思维视野），要么栏目本身跟「值不值得发」无关（壁纸/女仆/
 # 修女/无色之色/神椿/撩人心弦）。一律不抬分、采纳分类后交云端看一眼。
 # 参数也从面板删了，不再给用户「调低了就直通」的口子。
@@ -5595,18 +5949,18 @@ VT_CLOUD_ACTIONS = ("pass_funny", "pass_single", "pass_knowledge", "pass_cloud")
 
 
 def _vt_known_local(vt: dict) -> bool:
-    """鉴图模型是不是真的认出了这一栏（内容派 / 其余二次元）。"""
+    """图片分类模型是不是真的认出了这一栏（内容派 / 其余二次元）。"""
     return (vt or {}).get("action") in ("pass_content", "figure")
 
 
 def _vt_can_finalize(vt: dict, local: dict) -> bool:
-    """「本地鉴图认得 + 分数不是猜的」才允许本地定稿。
+    """「图片分类认得 + 分数不是猜的」才允许本地定稿。
 
-    【已弃用路径】原图库 23 类分类模型（SigLIP）只回答「像哪一栏」，不回答「好不好笑、
-    值不值得发」；分发版已整层移除，此函数恒返回 False（vt 里不再有 category）。
+    分类模型（SigLIP）只回答「像哪一栏」，不回答「好不好笑、值不值得发」；
+    抬分下限早就不保送了，它最多把分抬到 floor_min（出厂 5.0）。
     本地 VLM 没连时分数是拿配文猜的（score_kind=heuristic），拿它定稿的后果
     不是「判得严」，是「一包多图共用一个瞎猜分」：2026-12-13 16:44 的 #544，
-    四张互不相干的图 + 一句配文并成一包，本地鉴图判「二次元图」→ 本地定稿 5.9 分
+    四张互不相干的图 + 一句配文并成一包，图片分类判「二次元图」→ 本地定稿 5.9 分
     整包判死；同一梭子里单图的几条都走了云端，其中一条拿到 7 分。
     """
     if not _vt_known_local(vt):
@@ -5619,7 +5973,7 @@ def _vt_can_finalize(vt: dict, local: dict) -> bool:
 def _all_to_cloud_mode(cfg: dict, local: dict, vt: dict | None = None) -> bool:
     """本地 VLM 没连时，是否把这一条的判定押到云端。纯逻辑，方便单测。
 
-    以前这里给「鉴图模型认得的两类」开后门：原图库分类（SigLIP，分发版已弃用）跟 VLM 在不在线无关，
+    以前这里给「图片分类模型认得的两类」开后门：分类（SigLIP）跟 VLM 在不在线无关，
     押过去是白花一次调用。但**分类可信 ≠ 分数可信**——后门留着，多图包就会拿
     一套规则瞎猜的分统一定稿（#544 就是这么死的）。
     猫眼（分类）可以借，秤（分数）不能借：本地没秤，就把秤交给云端。
@@ -5637,7 +5991,7 @@ def _all_to_cloud_mode(cfg: dict, local: dict, vt: dict | None = None) -> bool:
 
 
 def _vt_cloud_promote(route: dict, vt_cloud: bool, kw_hit: bool, cfg: dict) -> dict:
-    """鉴图模型判「本地判不准的那几栏」→ 交云端看一眼。纯逻辑，方便单测。
+    """图片分类模型判「本地判不准的那几栏」→ 交云端看一眼。纯逻辑，方便单测。
 
     包含：趣图/短篇_单图/思维视野（实测 top-1 是商品页/票务/直播），
     以及 2026-12-13 补进来的壁纸/女仆/修女/无色之色/神椿/撩人心弦
@@ -5657,7 +6011,7 @@ def _vt_cloud_promote(route: dict, vt_cloud: bool, kw_hit: bool, cfg: dict) -> d
     if not sc_vlmapi.primary(cfg):
         return dict(route, _vt_no_key=True)
     return dict(route, route="api",
-                reason="鉴图模型判的这栏本地判不准（趣图/短篇单图/思维视野/壁纸女仆等），交云端看一眼")
+                reason="图片分类模型判的这栏本地判不准（趣图/短篇单图/思维视野/壁纸女仆等），交云端看一眼")
 
 
 def _only_offpeak_gate(route: dict, cfg: dict, now=None) -> tuple:
@@ -5688,7 +6042,7 @@ def _local_decide_route(route: dict, local: dict, cfg: dict, *, vt_cloud: bool =
     unsure_conf 时才改送云端复核。auto = 老逻辑（峰谷门槛说了算），这里不动。
 
     三个例外不该被这个开关翻掉：
-      · vt_cloud：鉴图模型判「趣图/短篇单图/思维视野」，这三类必须上云（9.-2c 定了）；
+      · vt_cloud：图片分类模型判「趣图/短篇单图/思维视野」，这三类必须上云（9.-2c 定了）；
       · kw_hit：关键词命中，用户明确要它，不花 token；
       · 影视截图按开关不送云端。
     """
@@ -5743,10 +6097,9 @@ def _floor_cap(cfg: dict) -> float:
 
 def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
                     group_name: str = "") -> bool:
-    """鉴图模型结论落地：能定的抬分，判不准的交云端。就地改 local，返回「要不要上云」。
+    """图片分类模型结论落地：能定的抬分，判不准的交云端。就地改 local，返回「要不要上云」。
 
-    【已弃用路径】原图库 23 类分类模型（SigLIP）的结论落地：分发版已整层移除，
-    此函数保留只为兼容旧配置/旧数据（vt.get("category") 恒空，不会命中任何分支）。
+    图片分类模型那 23 类是二次元栏目名，「命中」只说明这张图像某一栏，不说明它值得发。
     所以只有两类真给下限（内容派/百合、其余二次元栏目）：
     这两栏的判定实测可靠，抬到位就能按本地分走。
 
@@ -5780,15 +6133,16 @@ def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
             local["score_kind"] = "floor"
             lifted = f"本地 {old:.1f} → 抬到下限 {floor:g}"
             if group_name:
-                log(f"[vt] {group_name} 鉴图模型判「{vt.get('category') or '二次元图'}」"
+                log(f"[vt] {group_name} 图片分类模型判「{vt.get('category') or '二次元图'}」"
                     f"，{lifted}")
         if vt.get("category"):
-            # 2026-12-16：原图库 23 栏只是「像哪一栏」，不是最终分类（分发版已弃用）。本地模型已经判成
-            # 纯美图（二次元美图/三次元美图）时保留它——否则攒批分类永远进不去。
+            # 2026-12-16：图库 23 栏只是「像哪一栏」，不是最终分类。本地模型已经判成
+            # 纯美图（二次元美图/三次元美图）时保留它——否则攒批分类永远进不去，
+            # 精心画的插画全被图库按老栏目名硬改回 二次元图、单张就发出去了。
             _lc = str(local.get("category") or "")
             if not (_lc in ("二次元美图", "三次元美图") and vt["category"] in ("二次元图", "三次元图")):
                 local["category"] = vt["category"]
-        local["comment"] = ("鉴图模型判「" + (vt.get("category") or "二次元图") + "」"
+        local["comment"] = ("图片分类模型判「" + (vt.get("category") or "二次元图") + "」"
                             + ("（" + lifted + "）" if lifted else "")
                             + "｜" + (local.get("comment") or "")).strip("｜")
         if action == "pass_cloud":
@@ -5798,7 +6152,7 @@ def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
             local["comment"] = (local["comment"]
                                 + "｜这一类本地判不准，交云端复判").strip("｜")
             if group_name:
-                log(f"[vt] {group_name} 鉴图模型判「{vt.get('category') or '二次元图'}」"
+                log(f"[vt] {group_name} 图片分类模型判「{vt.get('category') or '二次元图'}」"
                     f"（{vt.get('why') or ''}）→ 本地判不准，交云端")
             return True
         return False
@@ -5810,10 +6164,10 @@ def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
         why = {"pass_funny": "趣图", "pass_single": "短篇_单图",
                "pass_knowledge": "思维视野",
                "pass_cloud": "撩人心弦/壁纸/女仆/修女/无色之色/神椿"}[action]
-        local["comment"] = (f"鉴图模型判「{why}」但这类判不准，交云端｜"
+        local["comment"] = (f"图片分类模型判「{why}」但这类判不准，交云端｜"
                             + (local.get("comment") or "")).strip("｜")
         if group_name:
-            log(f"[vt] {group_name} 鉴图模型判「{why}」（{vt.get('why') or ''}）"
+            log(f"[vt] {group_name} 图片分类模型判「{why}」（{vt.get('why') or ''}）"
                 f" → 这类不做本地定论，改送云端")
         return True
     return False
@@ -6041,7 +6395,7 @@ def process_source_event(evt: dict) -> None:
     _top_img_n = len(all_image_segs(segments))
     # 单条消息图片数超阈值：只下载前 N 张用于打包转审，不跑模型
     _single_over_imgs = ((not _has_fwd_seg) and _fwd_thr > 0 and _top_img_n > _fwd_thr)
-    images = download_images(segments, min(budget, _fwd_thr) if _single_over_imgs else budget)
+    images = download_images(segments, _top_img_n if _single_over_imgs else budget)
     # 顶层图下载了几张（不含后面追加的合并记录图），用来校验图文顺序映射是否可靠
     top_imgs = len(images)
     videos = video_urls_of(segments)
@@ -6067,7 +6421,8 @@ def process_source_event(evt: dict) -> None:
         if fwd_img_segs:
             _room = max(0, budget - len(images))
             if _fwd_over_imgs:
-                _room = min(_room, _fwd_thr)
+                # 转入审核群不省略：合并记录超阈值时把整包的图全部下载打包
+                _room = max(0, int(fwd_stats.get("images") or 0) - 0)
             images += download_images(fwd_img_segs, _room)
         _fv = video_urls_of(fwd_vid_segs)
         inner_videos = len(_fv)
@@ -6298,38 +6653,59 @@ def process_source_event(evt: dict) -> None:
     # 现在先把本条这几张的指纹算完、去重，再统一查库、统一插入。
     mine: list = []
     for img in images:
-        h = dhash(img)
-        if not h:
+        fp = image_fingerprints(img)
+        if not (fp.get("dh16s") or fp.get("dh8")):
             continue
-        if any(hamming(h, x) <= 2 for x in mine):
+        _known, _otxt = _ocr_for_image(img)
+        _dupsame = False
+        for _pv in mine:
+            _pf = _pv["fp"]
+            if _img_dup_against(fp, _otxt, _known,
+                                _pf.get("md5") or "", _pf.get("dh16") or "",
+                                json.dumps(_pf.get("dh16s") or [], ensure_ascii=False),
+                                _pf.get("dh8") or "", _pv["ocr"], _pv["known"]):
+                _dupsame = True
+                break
+        if _dupsame:
             log(f"[img] {group_name} 同一条消息里有重复图，合并成一张")
             continue
-        mine.append(h)
+        mine.append({"fp": fp, "known": _known, "ocr": _otxt})
     hit = None
     with db() as conn:
-        for h in mine:
-            for row in conn.execute("SELECT dhash,created_at FROM image_hashes").fetchall():
-                d = hamming(h, row["dhash"])
-                if d <= 2:
-                    hit = (h, row["dhash"], row["created_at"], d)
+        rows_img = conn.execute(
+            "SELECT dhash,dh16,dh16s,md5,ocr_text,created_at FROM image_hashes").fetchall()
+        for it in mine:
+            for row in rows_img:
+                if _img_dup_against(it["fp"], it["ocr"], it["known"],
+                                    row["md5"] or "", row["dh16"] or "", row["dh16s"],
+                                    row["dhash"] or "", row["ocr_text"],
+                                    row["ocr_text"] is not None):
+                    hit = (row["dhash"], row["created_at"], 0, row["ocr_text"] is not None)
                     break
             if hit:
                 break
         if hit:
-            # 说清楚「跟谁撞的、差几位、什么时候登记的」——不然用户只看到
-            # 一句「图片近似重复」，没法判断是真重发还是被误杀。
-            _drop_note(group_name, "图片近似重复",
-                       f"图片近似重复（与 {hit[2]} 登记的那张差 {hit[3]} 位）→ 整条跳过；"
-                       f"确认是新内容的话，删掉 image_hashes 里那条再让它进来")
+            _drop_note(group_name, "图片相似重复",
+                       f"图片相似重复（与 {hit[1]} 登记的那张 16x16 dHash 相近"
+                       + ("，图内文字也相似" if hit[3] else "，无文字/文字未知")
+                       + "）→ 整条跳过；确认是新内容的话，删掉 image_hashes 里那条再让它进来")
             # 这条在 raw_messages 里已经落了一行，标成「重复跳过」而不是留着 new：
             # 否则面板上看不到、库里却有一条永远不动的新记录，越积越多。
             with db() as conn:
                 conn.execute("UPDATE raw_messages SET status='skipped_dup' WHERE id=?", (raw_id,))
             sc_bus.bump("skipped")
             return
-        for h in mine:
-            conn.execute("INSERT OR IGNORE INTO image_hashes (dhash,created_at) VALUES (?,?)",
-                         (h, now_str()))
+        for it in mine:
+            fp = it["fp"]
+            dh16 = fp.get("dh16") or fp.get("dh8") or ""
+            _k = dh16 + ":" + hashlib.sha1(
+                (it["ocr"] if it["known"] else "u").encode("utf-8")).hexdigest()[:8]
+            conn.execute(
+                "INSERT OR IGNORE INTO image_hashes "
+                "(dhash,created_at,dh16,dh16s,md5,ocr_text) VALUES (?,?,?,?,?,?)",
+                (_k, now_str(), dh16,
+                 json.dumps(fp.get("dh16s") or [], ensure_ascii=False),
+                 fp.get("md5") or "", it["ocr"] if it["known"] else None))
 
     # ================================================================ 7. 侦察兵（0 token）
     ocr_cfg = _cfg.get("ocr") or {}
@@ -6492,8 +6868,8 @@ def process_source_event(evt: dict) -> None:
                 f" → {ss['why']}")
 
     # 7.34b 电商商品页截图：群里聊装机、砍价、抢券时甩出来的商品页，转发出去没有任何价值。
-    #   必须放在鉴图之前，原因是画面模型对这类图只会硬塞一个「有内容」（softmax 没有「都不是」），
-    #   一旦过线就可能被抬分、直接过搞笑门槛——2026-12-05 连发 4 条商品页就是这么来的。
+    #   必须放在鉴图之前，原因是图片分类模型 23 类对它只会硬塞一个「趣图」（softmax 没有「都不是」），
+    #   一旦过线就会被抬到 7 分、直接过 6.0 的搞笑门槛——2026-12-05 连发 4 条商品页就是这么来的。
     #   判据全在 OCR 文字里（控件词成片出现 + 带价格），0 token。
     sp = sc_shop.screen_many(recon, images, _cfg) if images else {"hit": False}
     if sp.get("hit"):
@@ -6515,8 +6891,9 @@ def process_source_event(evt: dict) -> None:
         if not images:
             return
 
-    # 7.35 本地鉴图漏斗（0 token）：风格 → 人形检测 → 器官检测
-    #   放在本地视觉兜底（7.4）之前：这几步都是毫秒~秒级、不花 token。
+    # 7.35 本地鉴图漏斗（0 token）：风格 → 图片分类模型 → 器官检测
+    #   放在本地视觉兜底（7.4）之前：这三步都是毫秒~秒级、不花 token，而且
+    #   「不符合审美 / 语录刷屏」这类图根本不该让 VLM 再描述一遍。
     #   任何一步缺模型都只是跳过，不影响后面的流程。
     vt = {"action": "none", "category": "", "drop": False, "block": False,
           "hits": [], "why": "", "ok": False}
@@ -6525,13 +6902,13 @@ def process_source_event(evt: dict) -> None:
             vt = sc_vision.triage(images, _cfg, ocr_text, text=text)
         except Exception as exc:  # noqa: BLE001
             vt["error"] = f"{type(exc).__name__}: {str(exc)[:80]}"
-            log(f"[vt] {group_name} 本地鉴图出错，已跳过：{vt['error']}")
+            log(f"[vt] {group_name} 本地图片分类出错，已跳过：{vt['error']}")
         if vt.get("action") not in ("none", "", None):
-            log(f"[vt] {group_name} 本地鉴图 {vt['action']}"
+            log(f"[vt] {group_name} 本地图片分类 {vt['action']}"
                 f"{('·' + vt['category']) if vt.get('category') else ''}"
                 f"（{vt.get('why') or '无理由'}，{vt.get('ms') or 0}ms，0 token）")
         elif (vt.get("plan") or {}).get("why"):
-            log(f"[vt] {group_name} 本地鉴图无结论（{(vt.get('plan') or {}).get('why')}，"
+            log(f"[vt] {group_name} 本地图片分类无结论（{(vt.get('plan') or {}).get('why')}，"
                 f"{vt.get('ms') or 0}ms，0 token）")
         # 器官检测判「疑似」的图：本地不定罪，但这条必须交云端连图带文字看一眼。
         # 以前这一档直接进隔离区，实测三条里两条是误报（黑枣、红色果实），
@@ -6541,6 +6918,11 @@ def process_source_event(evt: dict) -> None:
         if vt.get("nude_hints"):
             log(f"[vt] {group_name} 器官检测疑似（{vt['nude_hints'][0]}）"
                 f"→ 本地不定罪，交云端连图带文字判")
+        # 图片分类模型跑了但没给出可采信结论时，把原因说出来：要么置信度不够、
+        # 要么真人图命中了二次元栏目、要么图片分类模型根本没跑。三种情况的修法完全不同，
+        # 只写「无结论」等于让用户自己猜。
+        for note in (vt.get("gallery_notes") or [])[:2]:
+            log(f"[vt] {group_name} {note}")
         # hints 是 i3 时代「翻转不复现」的留痕，现在没有来源了。
         # 这里保留判断只是兼容旧数据（面板还在读这个键），正常情况下恒为空。
         if vt.get("hints"):
@@ -6614,8 +6996,8 @@ def process_source_event(evt: dict) -> None:
         vl = sc_local.describe_image(images[0], _cfg)
         _va = sc_vlmapi.opts(_cfg)
         if not vl.get("ok") and _va["enabled"] and _va["auto_fallback"]:
-            # 本地 VLM 没连上：池里还有可用的视觉 API 就补一次描述。
-            # 为什么放在这里而不是更早：它可能计费、又慢（3 秒级），只有「OCR 一个字
+            # 本地 VLM 没连上：池里还有免费的视觉模型就补一次描述。
+            # 为什么放在这里而不是更早：它花钱、又慢（3 秒级），只有「OCR 一个字
             # 都没读出来」这种本地真没辙的情况才值得动用。
             av = sc_vlmapi.describe_image(images[0], _cfg)
             if av.get("ok"):
@@ -6723,7 +7105,7 @@ def process_source_event(evt: dict) -> None:
         if not images:
             guesses = [g for g in guesses if g not in image_only_cats()]
         hint = guesses[0] if guesses else ""
-    # 本地鉴图已经给出了确定分类（趣图/内容派/二次元图…），它比关键词猜的更可靠：
+    # 本地图片分类已经给出了确定分类（趣图/内容派/二次元图…），它比关键词猜的更可靠：
     # 关键词只看到字，鉴图看到的是画面本身。
     if vt.get("category"):
         hint = vt["category"]
@@ -6735,7 +7117,7 @@ def process_source_event(evt: dict) -> None:
     if not keywords:
         keywords = list(local.get("keywords") or [])[:sc_ocr.kw_opts(_cfg)["top"]]
 
-    # 8.05 鉴图模型结论落地：内容派/其余二次元图给抬分下限；
+    # 8.05 图片分类模型结论落地：内容派/其余二次元图给抬分下限；
     #   趣图 / 短篇_单图 / 思维视野 这三类不抬分，只采纳分类，然后标 vt.cloud
     #   交给云端判（这三栏的 top-1 实测是商品页/票务/直播界面，本地说了不算）。
     vt_cloud = _apply_vt_floor(local, vt, ocr_text, _cfg, group_name)
@@ -6788,7 +7170,7 @@ def process_source_event(evt: dict) -> None:
 
     # 8.3 搞笑只收「好笑的」：乐分不够就压到线以下。
     #   heuristic 的「增（信息量）」对满屏文字的图天然高：商品页 增 6.8、乐 1.7，
-    #   _blend 仍给 5.9，再叠「图文成套 +0.8」就过 6.0——鉴图模型那条路只贡献了 3 条，
+    #   _blend 仍给 5.9，再叠「图文成套 +0.8」就过 6.0——图片分类模型那条路只贡献了 3 条，
     #   这才是 17 条误发里的大头。2026-12-02~05 已发「搞笑」20 条里，乐 < 2 的 6 条
     #   （#403/#404/#405/#419/#420/#424）全部是商品页/购物车，0 条真梗图。
     #   只在 heuristic 给了乐分时生效：模型分支没有这个分项，不能拿 0 当「不好笑」。
@@ -6813,7 +7195,7 @@ def process_source_event(evt: dict) -> None:
     # 「本地没判出来 + 只在谷时上云」：这时分是规则猜的，不能拿它判死——
     # 用户要的是「没本地模型就把判定全攒到谷时交云端」，不是「规则分低就直接扔」。
     # 跳过 decide() 的三档划分，只按当前时段决定「送」还是「等」。
-    # 鉴图模型认出内容派/其余二次元的那几条除外：见 _all_to_cloud_mode。
+    # 图片分类模型认出内容派/其余二次元的那几条除外：见 _all_to_cloud_mode。
     _all_to_cloud = _all_to_cloud_mode(_cfg, local, vt)
     _prov = sc_vlmapi.provider_key(_cfg)
     if _all_to_cloud:
@@ -6880,17 +7262,17 @@ def process_source_event(evt: dict) -> None:
             log(f"[route] {group_name} 连发 {_n_img} 张图 + 本地 VLM 没连（分是规则猜的）"
                 f" → 整包交云端按最值得发的一张判")
 
-    # 9.-2b 鉴图模型确实认得出的那两类（内容派/其余二次元），且本地分**不是猜的**
+    # 9.-2b 图片分类模型确实认得出的那两类（内容派/其余二次元），且本地分**不是猜的**
     #   → 不必再花云端。本地 VLM 在线（score_kind=model）时，分类和分数都是当地判的，
     #   云端再看一遍只是重复；本地 VLM 没连时分数是启发式拿配文猜的，
     #   这种分不能定稿——上面 9.-2 刚把它升级成 api，这里就是不许再翻回来。
     if _vt_can_finalize(vt, local) and route["route"] == "api":
         route = {"route": "local",
-                 "reason": f"鉴图模型已认定「{vt.get('category') or '二次元图'}」"
+                 "reason": f"图片分类模型已认定「{vt.get('category') or '二次元图'}」"
                            f"（{vt.get('why') or vt.get('action')}），本地分可信，不花云端"}
         force_vision = False
 
-    # 9.-2c 鉴图模型判「趣图 / 短篇_单图 / 思维视野」→ 这三类本地说了不算，交云端。
+    # 9.-2c 图片分类模型判「趣图 / 短篇_单图 / 思维视野」→ 这三类本地说了不算，交云端。
     #   它们不做本地定论（8.05 里已经不给下限），所以不管峰谷怎么算，
     #   只要配了 key 就送一次；没配 key 就退回本地分，至少还能发出去。
     #   关键词命中的不在此列：上面刚把它的路由钉成 local（用户点名要的），
@@ -6905,7 +7287,7 @@ def process_source_event(evt: dict) -> None:
             log(f"[route] {group_name} 器官检测疑似（{vt['nude_hints'][0]}），"
                 f"本该交云端连图带文字判；没配 key → 本地不定罪、也没人复核")
         else:
-            log(f"[route] {group_name} 鉴图模型判「{vt.get('category') or '趣图'}」，这一类本地判不准，"
+            log(f"[route] {group_name} 图片分类模型判「{vt.get('category') or '趣图'}」，这一类本地判不准，"
                 f"本该交云端复核；没配 key → 这个分是本地单方面结论，没人推翻它")
     if vt.get("nude_hints") and kw_hit:
         # 关键词是用户点名要的，9.-5 也让过它；这里只把「没送云端」这件事留痕，
@@ -6952,7 +7334,7 @@ def process_source_event(evt: dict) -> None:
 
     # 9.-6 只在谷时花云端：走到这里还挂着 api 的，峰时就改成「先存着」。
     #   不看分数、不看分类——该不该上云前面已经定了，这里只决定「什么时候」。
-    #   覆盖 9.-2c（鉴图模型三类）、9.-5（本地拿不准）、以及本地离线那几条。
+    #   覆盖 9.-2c（图片分类模型三类）、9.-5（本地拿不准）、以及本地离线那几条。
     route, _held = _only_offpeak_gate(route, _cfg)
     if _held:
         force_vision = False
@@ -6984,13 +7366,26 @@ def process_source_event(evt: dict) -> None:
     if route["route"] not in ("reject_low", "reject_dead") and images:
         _ulinks = _urls_in_text(ocr_all or ocr_text)
         if _ulinks:
-            _ucat = _pick_category(local.get("category") or hint)
-            _uvd = _verdict(_ucat, local, sf, body, ocr_text, n_images=len(images))
-            _u_other = bool(_uvd.get("status") in ("blocked", "quarantined") and _uvd.get("kind"))
-            if not _u_other:
-                _uls = "、".join(_ulinks[:3])
-                _uwhy = f"图内文字含链接（{_uls}）→ 兜底转审核群，不调云端、不投放"
-                _ucid = save_candidate(raw_id, group, category="图中含链接", score=_score_of(local),
+            # 2026-12-20：不再见链接就转审。risky（风险特征）才进审核群；
+            # safe/unknown 走正常判分流程。mode=all 保留老的一刀切行为，off 彻底关。
+            _ulg = _cfg.get("image_link_gate") or {}
+            _ulmode = str(_ulg.get("mode") or "risky").lower()
+            _ulvl, _ulwhy = _link_risk(_ulinks, ocr_all or ocr_text)
+            _ulgo = (_ulmode == "all"
+                     or (_ulmode == "risky" and (_ulvl == "risky"
+                         or (_ulvl == "unknown" and bool(_ulg.get("unknown_risky"))))))
+            if not _ulgo:
+                if _ulmode != "off":
+                    log(f"[link] {group_name} 图内链接不算风险（{_ulvl}：{_ulwhy}）→ 正常判分，不转审")
+            else:
+                _ucat = _pick_category(local.get("category") or hint)
+                _uvd = _verdict(_ucat, local, sf, body, ocr_text, n_images=len(images))
+                _u_other = bool(_uvd.get("status") in ("blocked", "quarantined") and _uvd.get("kind"))
+                if not _u_other:
+                    _uls = "、".join(_ulinks[:3])
+                    _uwhy = (f"图内文字含风险链接（{_uls}；{_ulvl}：{_ulwhy}）"
+                             f"→ 兜底转审核群，不调云端、不投放")
+                    _ucid = save_candidate(raw_id, group, category="图中含链接", score=_score_of(local),
                                        reason=_uwhy, roast="", local=local, keywords=keywords,
                                        ocr_text=ocr_text, route="quarantined", engine="image_link_gate",
                                        token_saved=saved, status="quarantined",
@@ -7334,7 +7729,7 @@ def process_source_event(evt: dict) -> None:
                          f"本该交云端连图带文字复核；没配 DeepSeek key，"
                          f"所以这个 {score} 分和「疑似」都没人复核过"
                          if vt.get("nude_hints") else
-                         f"鉴图模型判「{vt.get('category') or '趣图'}」，"
+                         f"图片分类模型判「{vt.get('category') or '趣图'}」，"
                          f"这一类本地判不准、本该交云端复核；没配 DeepSeek key，"
                          f"所以这个 {score} 分是本地单方面结论，没有任何一方推翻过它")
                         if _vt_no_key else ""))
@@ -7384,7 +7779,7 @@ def process_source_event(evt: dict) -> None:
         sc_bus.bump("tokens_saved", saved)
 
     # 这行就是以前黑窗口里那句「6分 三次元图 coser颜值高，配文小故事有趣」的替代品：
-    # 云端理由只在真调云端时才有，图内关键词则在本地筛，不花 token。
+    # 云端理由只在真调云端时才有，图内关键词则永远免费。
     detail = _kw_text(keywords) or reason[:24]
     agg_tag = ("｜" + sc_aggregate.agg_brief(agg)) if agg.get("parts", 0) > 1 else ""
     # 本地裁判那一票也要写进来：只写「云端精修·cloud」，出了「为什么上云」的问题
@@ -7685,7 +8080,7 @@ def flush_deferred(limit: int | None = None) -> int:
     """谷时（或挂太久）批量补处理挂起项。
 
     只补云端那一步：OCR 文本、本地分、关键词、图片路径都是峰时就算好存进去的，
-    这里不重跑本地流程（本地鉴图一次要几秒，谷时要是重跑一遍才是真的资源猛增）。
+    这里不重跑本地流程（图库分类一次 3–20 秒，谷时要是重跑一遍才是真的资源猛增）。
     """
     ov = _cfg.get("offpeak") or {}
     if not ov.get("enabled", True):
@@ -7770,28 +8165,37 @@ def _jaccard(a: set, b: set) -> float:
     return len(a & b) / len(a | b)
 
 
-def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: str = "") -> bool:
-    """某个具体目标里是否已有同样内容（归一化 hash + 近似 n-gram + 图片 dHash）。
+def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: str = "",
+                   ocr: str = "", ocr_known: bool | None = None) -> bool:
+    """某个具体目标里是否已有同样内容（归一化 hash + 近似 n-gram + 图片指纹）。
 
-    为什么加近似：别人发的时候可能带了个表情、少一个标点、多一句「笑死」，
-    hash 就完全不同，可人眼一看就是同一条。只比 hash 等于没查。
+    2026-12-20 口径（图片升级为 16x16 dHash + 透明双底 + md5 + 图内 OCR 文字）：
+      · 图里没字：图片相似（md5 相同 / 16x16 dHash 汉明 ≤14）→ 去重；
+      · 图里有字：必须图片相似 **且** 图内文字相似才去重：
+          图像字不像 → 不去重（同模板改字）；图不像字像 → 不去重（不同图配同句话）。
+      · 纯文字消息才按文本相似度去重。
+    老数据（只有 8x8 dhash、没有 ocr_text）命中时退回旧的 8x8 口径。
     """
     if not _cfg.get("dedupe_target", True):
         return False
-    # 2026-12-19 第 4 条（用户口径）：图中有文字的图文消息只看「图片相似度」——
-    # 图相似度高 → 去重；图相似度低时即使文字一模一样也不去重（图不一样就是新图）。
-    # 纯文字消息才按文本相似度正常去重。
-    if not dh and image_path and os.path.exists(image_path):
-        dh = dhash(image_path)
-    if dh:
-        q, args = "SELECT dhash FROM target_index WHERE dhash IS NOT NULL AND dhash!=''", []
+    if ocr_known is None:
+        ocr_known = _ocr_enabled()
+    fp = image_fingerprints(image_path) if (image_path and os.path.exists(image_path)) else {}
+    if dh and not fp.get("dh8"):
+        fp["dh8"] = dh
+    if fp.get("dh16s") or fp.get("dh8"):
+        q = ("SELECT dhash,dh16,dh16s,md5,ocr_text FROM target_index "
+             "WHERE ((dhash IS NOT NULL AND dhash!='') OR (dh16 IS NOT NULL AND dh16!='') "
+             "OR (dh16s IS NOT NULL AND dh16s!=''))")
+        args = []
         if target:
             q += " AND target=?"
             args.append(target)
         for row in conn.execute(q, args):
-            # 实测（data/images 抽样 125 对不同图）：任取两张不同图汉明距离最小 19；
-            # 同图经缩放+JPEG55 重压后 p95=2、最大 8。取 ≤5 作「同图」阈值，离两侧都远。
-            if hamming(dh, row["dhash"]) <= 5:
+            if _img_dup_against(fp, ocr, ocr_known,
+                                row["md5"] or "", row["dh16"] or "", row["dh16s"],
+                                row["dhash"] or "", row["ocr_text"],
+                                row["ocr_text"] is not None):
                 return True
         return False
     th = norm_hash(text)
@@ -7820,13 +8224,35 @@ def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: 
 
 
 
+def _row_ocr_text(row) -> str | None:
+    """从行里取图内 OCR 文字；None=不知道（没跑过 OCR，存 NULL，不冒充「无字」）。"""
+    try:
+        if hasattr(row, "keys"):
+            keys = row.keys()
+            if "ocr_text" in keys:
+                v = row["ocr_text"]
+                return None if v is None else str(v)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def index_one(conn, text: str, image_path: str = "", msg_id: int | None = None,
-              kind: str = "sent", target: str = "") -> None:
+              kind: str = "sent", target: str = "", ocr_text: str | None = None) -> None:
     th = norm_hash(text) or f"img:{uuid.uuid4().hex}"
-    dh = dhash(image_path) if (image_path and os.path.exists(image_path)) else ""
-    conn.execute("INSERT OR REPLACE INTO target_index (hash,target,kind,preview,msg_id,dhash,created_at) "
-                 "VALUES (?,?,?,?,?,?,?)",
-                 (th, target, kind, (text or "")[:60], msg_id, dh, now_str()))
+    fp = image_fingerprints(image_path) if (image_path and os.path.exists(image_path)) else {}
+    dh8 = fp.get("dh8", "")
+    dh16 = fp.get("dh16", "")
+    dh16s = json.dumps(fp.get("dh16s") or [], ensure_ascii=False) if fp.get("dh16s") else ""
+    md5 = fp.get("md5", "")
+    ocr_val = None
+    if ocr_text is not None and _ocr_enabled():
+        ocr_val = _ocr_norm_text(ocr_text)
+    conn.execute("INSERT OR REPLACE INTO target_index "
+                 "(hash,target,kind,preview,msg_id,dhash,created_at,dh16,dh16s,md5,ocr_text) "
+                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 (th, target, kind, (text or "")[:60], msg_id, dh8, now_str(),
+                  dh16, dh16s, md5, ocr_val))
 
 
 # ---------------------------------------------------------------- 去重哈希仓（第 8 条）
@@ -7859,46 +8285,65 @@ def _ds_ocr_hash(ocr: str) -> str:
     return norm_hash(t) if len(t) >= 8 else ""
 
 
+def _dedupe_mix_hash(text: str, ocr_norm: str, fps: list) -> str:
+    """组合内容 key：正文 hash + 图片指纹 + 图内文字一起算一个 sha1。
+    主判重先用它做精确快路径；单键（图片/文字）再按下面规则细分兜底。"""
+    parts = [norm_hash(text) or "", ocr_norm or ""]
+    for fp in fps or []:
+        parts.append(str(fp.get("dh16") or fp.get("md5") or fp.get("dh8") or ""))
+    return hashlib.sha1("|".join(sorted(parts)).encode("utf-8")).hexdigest()
+
+
 def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
-                     target: str = "") -> str:
+                     target: str = "", ocr_known: bool | None = None) -> str:
     """命中目标群去重仓（N 天内发过同款）→ 返回人话原因；没命中返回空串。
 
-    2026-12-19 第 4 / 13 条口径：
-      · 带图的消息（图文）只看图片相似度（dHash 完全相同或近似），图不像就不去重——
-        哪怕图里 OCR 文字/配文一模一样。也不再拿 OCR 文字哈希去跨图判重。
-      · 纯文字消息（无图）才按文本哈希去重。
+    2026-12-20 口径（在 12-19 口径上补"图里有字"的双闸门）：
+      · 图里没字：图片相似（md5 相同或 16x16 dHash 汉明 ≤14）→ 去重；
+      · 图里有字：图片相似 **且** 图内文字相似才去重；
+          图不像字像 → 不去重（不同图配同一句话）；
+          图像字不像 → 不去重（同一模板改字的梗图）；
+      · 纯文字消息（无图）才按文本哈希去重；
       · target 给了就只查这个目标群（交叉群时：A 群发过不影响 B 群要不要发）。
     """
     enabled, days, tmin = _ds_opts()
     if not enabled:
         return ""
+    if ocr_known is None:
+        ocr_known = _ocr_enabled()
     since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     _paths = [p for p in (image_paths or []) if p]
     if _paths:
-        for p in _paths:
-            dh = dhash(p) if os.path.exists(p) else ""
-            if not dh:
-                continue
-            q, args = "SELECT 1 FROM dedupe_store WHERE hash=? AND created_at>=?", ["i:" + dh, since]
-            if target:
-                q += " AND target=?"
-                args.append(target)
-            r = conn.execute(q, args).fetchone()
-            if r:
-                return f"同款图片 {days} 天内发过"
-            b0, b1, b2, b3 = _ds_bands(dh)
-            q2 = ("SELECT dh FROM dedupe_store WHERE kind='img' AND created_at>=? "
-                  "AND (b0=? OR b1=? OR b2=? OR b3=?)")
-            args2 = [since, b0, b1, b2, b3]
-            if target:
-                q2 += " AND target=?"
-                args2.append(target)
-            q2 += " LIMIT 500"
-            cand = conn.execute(q2, args2).fetchall()
-            for rr in cand:
-                if hamming(dh, rr["dh"] or "") <= 5:
-                    return f"近似图片（dHash 距离≤5）{days} 天内发过"
-        # 有图：图不像就不去重（第 4 条：图相似度低，文字再像也不去重）
+        cand_ocr = "\n".join(str(x or "") for x in (ocr_texts or []))
+        fps = [image_fingerprints(p) for p in _paths if os.path.exists(p)]
+        fps = [fp for fp in fps if fp.get("dh16s") or fp.get("dh8") or fp.get("md5")]
+        if not fps:
+            return ""
+        # ① 组合内容 key 精确快路径（正文 + 图片 + 图内文字全一致）
+        mh = _dedupe_mix_hash(text, _ocr_norm_text(cand_ocr) if ocr_known else "", fps)
+        qm, am = "SELECT 1 FROM dedupe_store WHERE hash=? AND created_at>=?", ["m:" + mh, since]
+        if target:
+            qm += " AND target=?"
+            am.append(target)
+        if conn.execute(qm, am).fetchone():
+            return f"同款图文 {days} 天内发过"
+        # ② 图片/图文细分判定（按目标 + N 天窗口取候选）
+        q = ("SELECT hash,kind,dh,dh16,dh16s,md5,ocr_text FROM dedupe_store "
+             "WHERE kind='img' AND created_at>=?")
+        args = [since]
+        if target:
+            q += " AND target=?"
+            args.append(target)
+        q += " LIMIT 5000"
+        for rr in conn.execute(q, args):
+            stored_known = rr["ocr_text"] is not None
+            for fp in fps:
+                if _img_dup_against(fp, cand_ocr, ocr_known,
+                                    rr["md5"] or "", rr["dh16"] or "", rr["dh16s"],
+                                    rr["dh"] or "", rr["ocr_text"], stored_known):
+                    if stored_known and _ocr_has_text(cand_ocr or "") and _ocr_has_text(rr["ocr_text"] or ""):
+                        return f"图文相似（图片+图内文字）{days} 天内发过"
+                    return f"同款图片 {days} 天内发过"
         return ""
     # 纯文字消息：按文本相似度正常去重
     th = _ds_text_hash(text, tmin)
@@ -7937,13 +8382,14 @@ def _dedupe_targets_for_row(conn, row, targets: list) -> tuple:
         ocr = (row["ocr_text"] if "ocr_text" in keys else "") or ""
     except Exception:  # noqa: BLE001
         ocr = ""
+    okd = _ocr_enabled()
     todo, why = [], []
     for t in targets:
         lbl = f"{t.get('kind') or 'group'}:{t.get('id')}"
-        if target_has_dup(conn, text, first, lbl, dh):
+        if target_has_dup(conn, text, first, lbl, dh, ocr=ocr, ocr_known=okd):
             why.append(f"{lbl} 历史里已有同款")
             continue
-        ds = dedupe_store_hit(conn, text, paths, [ocr], target=lbl)
+        ds = dedupe_store_hit(conn, text, paths, [ocr], target=lbl, ocr_known=okd)
         if ds:
             why.append(f"{lbl} 去重仓：{ds}")
             continue
@@ -7952,36 +8398,57 @@ def _dedupe_targets_for_row(conn, row, targets: list) -> tuple:
 
 
 def dedupe_store_add(conn, text: str = "", image_paths=None, ocr_texts=None,
-                     target: str = "") -> int:
-    """把一条已发到目标群的内容写进去重仓。返回写入的行数。"""
+                     target: str = "", ocr_known: bool | None = None) -> int:
+    """Append hashes of one published item into dedupe_store. Returns row count.
+
+    2026-12-20: image rows store md5 + 16x16 dHash (white/black bg for alpha) +
+    OCR text; a kind='mix' combined key is stored too. ocr_text NULL = unknown.
+    """
     enabled, days, tmin = _ds_opts()
     if not enabled:
         return 0
+    if ocr_known is None:
+        ocr_known = _ocr_enabled()
     now = now_str()
     rows = []
     th = _ds_text_hash(text, tmin)
     if th:
-        rows.append(("t:" + th, "txt", "", "", "", "", "", target, str(text).strip()[:60], now))
+        rows.append(("t:" + th, "txt", "", "", "", "", "", "", "", "", None,
+                     target, str(text).strip()[:60], now))
     for ocr in (ocr_texts or []):
         oh = _ds_ocr_hash(ocr)
         if oh:
-            rows.append(("t:" + oh, "imgtxt", "", "", "", "", "", target, str(ocr).strip()[:60], now))
+            rows.append(("t:" + oh, "imgtxt", "", "", "", "", "", "", "", "", None,
+                         target, str(ocr).strip()[:60], now))
+    stored_ocr = _ocr_norm_text(" ".join(str(x or "") for x in (ocr_texts or []))) if ocr_known else None
+    fp_list = []
     for p in (image_paths or []):
-        dh = dhash(p) if (p and os.path.exists(p)) else ""
-        if not dh:
+        if not p or not os.path.exists(p):
             continue
+        fp = image_fingerprints(p)
+        if not (fp.get("dh16s") or fp.get("dh8")):
+            continue
+        fp_list.append(fp)
+        dh = fp.get("dh8") or ""
         b = _ds_bands(dh)
-        rows.append(("i:" + dh, "img", dh, b[0], b[1], b[2], b[3], target, os.path.basename(p)[:60], now))
+        key = "i:" + (fp.get("dh16") or dh)
+        rows.append((key, "img", dh, b[0], b[1], b[2], b[3],
+                     fp.get("md5") or "", fp.get("dh16") or "",
+                     json.dumps(fp.get("dh16s") or [], ensure_ascii=False) if fp.get("dh16s") else "",
+                     stored_ocr, target, os.path.basename(p)[:60], now))
+    if fp_list:
+        mix = _dedupe_mix_hash(text, stored_ocr or "", fp_list)
+        rows.append(("m:" + mix, "mix", "", "", "", "", "", "", "", "", stored_ocr,
+                     target, str(text).strip()[:60], now))
     for r in rows:
         conn.execute("INSERT OR REPLACE INTO dedupe_store "
-                     "(hash,kind,dh,b0,b1,b2,b3,target,preview,created_at) "
-                     "VALUES (?,?,?,?,?,?,?,?,?,?)", r)
+                     "(hash,kind,dh,b0,b1,b2,b3,md5,dh16,dh16s,ocr_text,target,preview,created_at) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", r)
     return len(rows)
 
 
 def dedupe_store_remember_cid(conn, cid, target: str = "") -> None:
-    """按候选 id 把它发出去的内容记进去重仓（图片删本地前调用）。
-    target 写目标标签（group:ID/private:ID），交叉群去重时按目标分开记。"""
+    """Record a candidate by id into dedupe_store before local images are removed."""
     try:
         r = conn.execute(
             "SELECT p.ocr_text AS ocr, r.content_text AS ct, r.image_paths AS ip, "
@@ -7993,9 +8460,10 @@ def dedupe_store_remember_cid(conn, cid, target: str = "") -> None:
         paths = _split_json_list(r["ip"])
         if not paths and r["i1"]:
             paths = [r["i1"]]
-        dedupe_store_add(conn, r["ct"] or "", paths, [r["ocr"] or ""], target=target)
+        dedupe_store_add(conn, r["ct"] or "", paths, [r["ocr"] or ""],
+                         target=target, ocr_known=_ocr_enabled())
     except Exception as exc:  # noqa: BLE001
-        log(f"[dedupe] 去重仓记账失败 #{cid}: {exc}")
+        log(f"[dedupe] dedupe_store record failed #{cid}: {exc}")
 
 
 def dedupe_store_cleanup(conn) -> int:
@@ -8348,52 +8816,81 @@ def _refresh_target_index(count: int | None = None, max_pages: int | None = None
             break
         scanned += len(msgs)
         new_here, oldest = 0, None
+        # 图片索引行整批载入内存（只读一次）；查重在下面的短事务里对着内存列表做
         with db() as conn:
-            for m in msgs:
-                mid = m.get("message_id")
-                sv = m.get("message_seq") or m.get("real_seq") or mid
-                if sv is not None:
-                    oldest = sv
-                if mid in known:
-                    continue
-                segs = m.get("message") or []
-                if isinstance(segs, str):
-                    text, img = CQ_RE.sub("", segs), ""
-                else:
-                    text = seg_text(segs)
-                    img = ""
-                    img_seg = first_image(segs)
-                    if img_seg and img_budget > 0:
-                        img_budget -= 1
-                        img = _fetch_tmp_image(img_seg)
+            _img_rows = [dict(r) for r in conn.execute(
+                "SELECT dhash,dh16,dh16s,md5,ocr_text FROM target_index "
+                "WHERE (dhash!='' OR dh16!='' OR dh16s!='') AND target=?", (label,))]
+        # —— 无事务段：逐条做重活（下载图 / 指纹 / OCR）。
+        #    以前这些网络+OCR 秒级操作全在写事务里做，一条 200 条的页能把库锁住
+        #    一分多钟，worker 和投放补刷全部报 database is locked（2026-12-20 修复）。
+        heavy = []
+        for m in msgs:
+            mid = m.get("message_id")
+            sv = m.get("message_seq") or m.get("real_seq") or mid
+            if sv is not None:
+                oldest = sv
+            if mid in known:
+                continue
+            segs = m.get("message") or []
+            if isinstance(segs, str):
+                text, img = CQ_RE.sub("", segs), ""
+            else:
+                text = seg_text(segs)
+                img = ""
+                img_seg = first_image(segs)
+                if img_seg and img_budget > 0:
+                    img_budget -= 1
+                    img = _fetch_tmp_image(img_seg)
+            try:
                 th = norm_hash(text)
                 if not th and not img:
                     if mid is not None:
                         known.add(mid)
                     continue
-                dh = dhash(img) if img else ""
-                dup = bool(th) and conn.execute(
-                    "SELECT 1 FROM target_index WHERE hash=? AND target=?", (th, label)).fetchone()
-                if not dup and dh:
-                    for row in conn.execute(
-                            "SELECT dhash FROM target_index WHERE dhash!='' AND target=?", (label,)):
-                        if hamming(dh, row["dhash"]) <= 5:
-                            dup = True
-                            break
-                if not dup:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO target_index (hash,target,kind,preview,msg_id,dhash,created_at) "
-                        "VALUES (?,?,?,?,?,?,?)",
-                        (th or f"img:{uuid.uuid4().hex}", label, "history", text[:60], mid, dh, now_str()))
-                    added += 1
-                    new_here += 1
-                if mid is not None:
-                    known.add(mid)
+                fp = image_fingerprints(img) if img else {}
+                _known, _otxt = _ocr_for_image(img) if img else (False, "")
+                heavy.append({
+                    "mid": mid, "th": th, "preview": text[:60],
+                    "fp": fp, "known": _known, "ocr": _otxt,
+                })
+            finally:
                 if img:
                     try:
                         os.remove(img)
                     except OSError:
                         pass
+        # —— 短事务段：查重 + 写入，毫秒级。
+        with db() as conn:
+            for it in heavy:
+                mid, th = it["mid"], it["th"]
+                fp, _known, _otxt = it["fp"], it["known"], it["ocr"]
+                dh = fp.get("dh8") or ""
+                dh16 = fp.get("dh16") or ""
+                dh16s = json.dumps(fp.get("dh16s") or [], ensure_ascii=False) if fp.get("dh16s") else ""
+                md5 = fp.get("md5") or ""
+                ocr_val = _otxt if _known else None
+                dup = bool(th) and conn.execute(
+                    "SELECT 1 FROM target_index WHERE hash=? AND target=?", (th, label)).fetchone()
+                if not dup and (dh16 or dh or md5):
+                    for row in _img_rows:
+                        if _img_dup_against(fp or {"dh8": ""}, _otxt, _known,
+                                            row["md5"] or "", row["dh16"] or "", row["dh16s"],
+                                            row["dhash"] or "", row["ocr_text"],
+                                            row["ocr_text"] is not None):
+                            dup = True
+                            break
+                if not dup:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO target_index "
+                        "(hash,target,kind,preview,msg_id,dhash,created_at,dh16,dh16s,md5,ocr_text) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (th or f"img:{uuid.uuid4().hex}", label, "history", it["preview"], mid, dh,
+                         now_str(), dh16, dh16s, md5, ocr_val))
+                    added += 1
+                    new_here += 1
+                if mid is not None:
+                    known.add(mid)
         if new_here == 0 and p > 0:
             break
         if oldest is None or oldest == seq:
@@ -9275,6 +9772,120 @@ def _text_already_published(conn, text: str) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- 热聊避让（目标群延迟投放）
+# 2026-12-20：目标群正聊得热火朝天时插一张卡容易被当刷屏。复用现有调度轮，
+# 不另起检测循环：协议端事件流里按目标群维护滑动窗口消息计数，「准备投放」时查一眼；
+# 热聊中就留在原队列（等待计时继续累积，类间轮转公平性不受影响），
+# 超过 max_delay_seconds 强制放行，避免永远发不出去。按 target_id 分桶统计，私聊不适用。
+_HOT_CHAT_WIN: dict = {}          # 群 id -> [(ts, sender, msg_id), ...]
+_HOT_SELF_IDS: dict = {}          # 我们发出去的 message_id -> ts（exclude_self 用）
+_HOT_BLOCKED_SINCE: dict = {}     # 群 id -> 首次因热聊被压的时间
+_HOT_BLOCKED_N: dict = {}         # 群 id -> 热聊期间累计被压条数
+_HOT_LOCK = threading.Lock()
+
+
+def _hot_cfg() -> dict:
+    hc = _cfg.get("hot_chat_deferral") or {}
+
+    def _i(k, d):
+        try:
+            return int(float(hc.get(k, d)))
+        except (TypeError, ValueError):
+            return d
+    return {"enabled": bool(hc.get("enabled", False)),
+            "window": max(10, _i("window_seconds", 120)),
+            "min_msgs": max(1, _i("min_messages", 8)),
+            "max_delay": max(30, _i("max_delay_seconds", 600)),
+            "exclude_self": bool(hc.get("exclude_self_messages", True))}
+
+
+def _hot_note_event(group_id: int, sender: int, msg_id) -> None:
+    """协议端每条群消息都记一笔（3 秒调度轮之外零成本，只在内存里滑窗）。"""
+    hc = _hot_cfg()
+    now = time.time()
+    with _HOT_LOCK:
+        if hc["exclude_self"] and msg_id is not None:
+            try:
+                if int(msg_id) in _HOT_SELF_IDS:
+                    return
+            except (TypeError, ValueError):
+                pass
+        dq = _HOT_CHAT_WIN.setdefault(int(group_id or 0), [])
+        dq.append((now, int(sender or 0), msg_id))
+        cutoff = now - max(hc["window"], 60) * 4
+        while dq and dq[0][0] < cutoff:
+            dq.pop(0)
+
+
+def _hot_note_self(msg_id) -> None:
+    if msg_id is None:
+        return
+    with _HOT_LOCK:
+        try:
+            _HOT_SELF_IDS[int(msg_id)] = time.time()
+        except (TypeError, ValueError):
+            return
+        if len(_HOT_SELF_IDS) > 4000:
+            cutoff = time.time() - 1800
+            for k in [k for k, v in _HOT_SELF_IDS.items() if v < cutoff]:
+                _HOT_SELF_IDS.pop(k, None)
+
+
+def _hot_count(group_id: int) -> int:
+    hc = _hot_cfg()
+    now = time.time()
+    with _HOT_LOCK:
+        dq = _HOT_CHAT_WIN.get(int(group_id or 0)) or []
+        return sum(1 for ts, _s, _m in dq if now - ts <= hc["window"])
+
+
+def _hot_gate(target_id, label: str = "") -> tuple:
+    """(allow, why)。allow=False = 这个目标群正在热聊，这条先别发。
+
+    max_delay 兜底：同一群连续被压超过上限就强制放行，并把计数清零重新观察。"""
+    hc = _hot_cfg()
+    if not hc["enabled"]:
+        return True, ""
+    gid = int(target_id or 0)
+    if not gid:
+        return True, ""
+    n = _hot_count(gid)
+    if n < hc["min_msgs"]:
+        with _HOT_LOCK:
+            _HOT_BLOCKED_SINCE.pop(gid, None)
+            _HOT_BLOCKED_N.pop(gid, None)
+        return True, ""
+    now = time.time()
+    with _HOT_LOCK:
+        since = _HOT_BLOCKED_SINCE.setdefault(gid, now)
+        waited = now - since
+        if waited >= hc["max_delay"]:
+            _HOT_BLOCKED_SINCE.pop(gid, None)
+            _HOT_BLOCKED_N.pop(gid, None)
+        else:
+            _HOT_BLOCKED_N[gid] = int(_HOT_BLOCKED_N.get(gid, 0)) + 1
+    if waited >= hc["max_delay"]:
+        log(f"[hot-chat] {label or gid} 已压 {int(waited)}s ≥ 上限 {hc['max_delay']}s → 强制放行")
+        return True, ""
+    return False, (f"{label or gid} 热聊避让：{hc['window']}s 内 {n} 条（≥{hc['min_msgs']}），"
+                   f"已等 {int(waited)}/{hc['max_delay']}s")
+
+
+def _hot_status_text() -> str:
+    hc = _hot_cfg()
+    if not hc["enabled"]:
+        return ""
+    with _HOT_LOCK:
+        items = list(_HOT_BLOCKED_SINCE.items())
+    if not items:
+        return ""
+    now = time.time()
+    parts = []
+    for gid, since in items[:3]:
+        parts.append(f"{gid}：{hc['window']}s 内 {_hot_count(gid)} 条，已压 {int(now - since)}s")
+    return "热聊避让中 · " + "；".join(parts)
+
+
 def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> bool:
     # 保险丝：没在面板里确认过免责声明之前，绝不自动往外发。
     # 这条是给「刚 clone 下来、配置还没看就双击」的场景兜底的。
@@ -9306,6 +9917,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
         for _t in targets:
             ensure_target_index(f"{_t['kind']}:{_t['id']}")
 
+    _hot_deferred = False
     with db() as conn:
         if not force and published_today(conn) >= _cfg["max_publish_per_day"]:
             log("[pub] 今日总额度已满")
@@ -9353,11 +9965,10 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             todo, _why_dup = [], ""
             for t in targets:
                 _lbl = f"{t['kind']}:{t['id']}"
-                if target_has_dup(conn, cand["content_text"] or "", cand["image_path"] or "", _lbl, dh):
+                if target_has_dup(conn, cand["content_text"] or "", cand["image_path"] or "", _lbl, dh, ocr=_cand_ocr, ocr_known=_ocr_enabled()):
                     _why_dup = _why_dup or f"{_lbl} 群历史里已有同款"
                     continue
-                _dsh = dedupe_store_hit(conn, cand["content_text"] or "", _cand_paths, [_cand_ocr],
-                                        target=_lbl)
+                _dsh = dedupe_store_hit(conn, cand["content_text"] or "", _cand_paths, [_cand_ocr], target=_lbl, ocr_known=_ocr_enabled())
                 if _dsh:
                     _why_dup = _why_dup or f"{_lbl} 去重仓：{_dsh}"
                     continue
@@ -9368,8 +9979,22 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                 log(f"[pub] #{cand['id']} 所有目标都已有同款（{_why_dup}），跳过")
                 sc_bus.bump("skipped")
                 continue
-            row, pending_targets = cand, todo
+            # 热聊避让：任一目标群正在热聊 → 整条留在待投（不丢目标、等待计时继续累积）
+            _cool, _hotwhy = [], ""
+            for _t in todo:
+                _okh, _hwhy = _hot_gate(_t["id"], f"{_t['kind']}:{_t['id']}")
+                if _okh:
+                    _cool.append(_t)
+                else:
+                    _hotwhy = _hwhy
+            if _cool and len(_cool) == len(todo):
+                row, pending_targets = cand, todo
+                break
+            _hot_deferred = True
+            log(f"[hot-chat] #{cand['id']} 目标群正热聊，整条先留在待投（{_hotwhy}）")
             break
+        if _hot_deferred:
+            return False
         if not row:
             if not quiet:
                 log("[pub] 没有达标候选")
@@ -9466,7 +10091,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                     # 下一条同款就查不到，表现为「一会去重一会不能」）。
                     _img0 = imgs[0] if imgs else ""
                     for _lbl in done:
-                        index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl)
+                        index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row))
                         dedupe_store_remember_cid(conn, row["id"], target=_lbl)
                 log(f"[pub] 已投 #{row['id']}（直转原卡片）→ {', '.join(done)}")
                 for _lbl in done:
@@ -9518,7 +10143,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                              "updated_at=excluded.updated_at", (row["source_group"], now_str()))
                 _img0 = imgs[0] if imgs else ""
                 for _lbl in ok:
-                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl)
+                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row))
                     dedupe_store_remember_cid(conn, row["id"], target=_lbl)
             log(f"[pub] 已投 #{row['id']}（重建合并转发，{len(fwd_nodes)} 节点）→ {', '.join(ok)}")
             for _lbl in ok:
@@ -9584,7 +10209,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                 _img0 = imgs[0] if imgs else ""
                 for _t in pending_targets:
                     _lbl = f"{_t.get('kind') or 'group'}:{_t['id']}"
-                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl)
+                    index_one(conn, row["content_text"] or "", _img0, None, "sent", _lbl, ocr_text=_row_ocr_text(row))
                     dedupe_store_remember_cid(conn, row["id"], target=_lbl)
             if _cfg.get("delete_images_after_send", True):
                 for pth in imgs:
@@ -9664,7 +10289,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                      "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
                      "updated_at=excluded.updated_at", (row["source_group"], now_str()))
         for label, mid in sent_pairs:
-            index_one(conn, row["content_text"] or "", row["image_path"] or "", mid, "sent", label)
+            index_one(conn, row["content_text"] or "", row["image_path"] or "", mid, "sent", label, ocr_text=_row_ocr_text(row))
             dedupe_store_remember_cid(conn, row["id"], target=label)
             
     log(f"[pub] 已投放 #{row['id']}（源 {group_name}，{row['score']}分）{preview} → "
@@ -9743,10 +10368,10 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
         todo, _why_dup = [], ""
         for t in targets:
             _lbl = f"{t['kind']}:{t['id']}"
-            if target_has_dup(conn, row["content_text"] or "", row["image_path"] or "", _lbl, dh):
+            if target_has_dup(conn, row["content_text"] or "", row["image_path"] or "", _lbl, dh, ocr=_r_ocr, ocr_known=_ocr_enabled()):
                 _why_dup = _why_dup or f"{_lbl} 历史里已有同款"
                 continue
-            _ds_r = dedupe_store_hit(conn, row["content_text"] or "", imgs, [_r_ocr], target=_lbl)
+            _ds_r = dedupe_store_hit(conn, row["content_text"] or "", imgs, [_r_ocr], target=_lbl, ocr_known=_ocr_enabled())
             if _ds_r:
                 _why_dup = _why_dup or f"{_lbl} 去重仓：{_ds_r}"
                 continue
@@ -9889,7 +10514,7 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
                      "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
                      "updated_at=excluded.updated_at", (row["source_group"], now_str()))
         for label in done:
-            index_one(conn, row["content_text"] or "", row["image_path"] or "", None, "sent", label)
+            index_one(conn, row["content_text"] or "", row["image_path"] or "", None, "sent", label, ocr_text=_row_ocr_text(row))
             dedupe_store_remember_cid(conn, row["id"], target=label)
     log(f"[release] #{row['id']} 已放行 → {', '.join(done)}")
     for label in done:
@@ -10368,24 +10993,35 @@ def _index_target_msg(evt: dict, gid: int) -> None:
             img = _fetch_tmp_image(img_seg)
         try:
             th = norm_hash(text)
-            dh = dhash(img) if img else ""
-            if not th and not dh:
+            fp = image_fingerprints(img) if img else {}
+            dh = fp.get("dh8") or ""
+            dh16 = fp.get("dh16") or ""
+            dh16s = json.dumps(fp.get("dh16s") or [], ensure_ascii=False) if fp.get("dh16s") else ""
+            md5 = fp.get("md5") or ""
+            if not th and not (dh16 or dh or md5):
                 return
+            _known, _otxt = _ocr_for_image(img) if img else (False, "")
+            ocr_val = _otxt if _known else None
             label = f"group:{int(gid)}"
             with db() as conn:
                 if th and conn.execute("SELECT 1 FROM target_index WHERE hash=? AND target=?",
                                        (th, label)).fetchone():
                     return
-                if dh:
+                if dh16 or dh or md5:
                     for row in conn.execute(
-                            "SELECT dhash FROM target_index WHERE dhash!='' AND target=?", (label,)):
-                        if hamming(dh, row["dhash"]) <= 5:
+                            "SELECT dhash,dh16,dh16s,md5,ocr_text FROM target_index "
+                            "WHERE (dhash!='' OR dh16!='' OR dh16s!='') AND target=?", (label,)):
+                        if _img_dup_against(fp, _otxt, _known,
+                                            row["md5"] or "", row["dh16"] or "", row["dh16s"],
+                                            row["dhash"] or "", row["ocr_text"],
+                                            row["ocr_text"] is not None):
                             return
                 conn.execute(
                     "INSERT OR IGNORE INTO target_index "
-                    "(hash,target,kind,preview,msg_id,dhash,created_at) VALUES (?,?,?,?,?,?,?)",
+                    "(hash,target,kind,preview,msg_id,dhash,created_at,dh16,dh16s,md5,ocr_text) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (th or f"img:{uuid.uuid4().hex}", label, "seen", (text or "")[:60],
-                     evt.get("message_id"), dh, now_str()))
+                     evt.get("message_id"), dh, now_str(), dh16, dh16s, md5, ocr_val))
         finally:
             if img:
                 try:
@@ -11296,7 +11932,7 @@ def _mark_published(rows, ids: list, cards: int, row_ids: dict | None = None,
                 paths = []
             for label in (f"{t.get('kind')}:{t['id']}" for t in (_cfg.get("targets") or [])):
                 index_one(conn, r["content_text"] or "", paths[0] if paths else "",
-                          None, "sent", label)
+                          None, "sent", label, ocr_text=_row_ocr_text(r))
                 dedupe_store_remember_cid(conn, r["id"], target=label)
         conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
                      "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
@@ -11575,7 +12211,7 @@ def digest_tick() -> bool:
                 except Exception:  # noqa: BLE001
                     paths = []
                 index_one(conn, r["content_text"] or "", paths[0] if paths else "",
-                          None, "sent", label)
+                          None, "sent", label, ocr_text=_row_ocr_text(r))
         conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,?,?) "
                      "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+?, "
                      "updated_at=excluded.updated_at",
@@ -11602,11 +12238,22 @@ _SCHED = {"last": 0.0, "last_why": ""}
 
 _RANGE_RE = re.compile(r"^\s*(\d{1,2}:\d{2})\s*[-~—到]\s*(\d{1,2}:\d{2})\s*$")
 
+# 全角标点 → 半角（只用于时间窗这类**结构化**输入；正文/词库不该动）。
+_STRUCT_PUNCT = str.maketrans({
+    "：": ":", "，": ",", "；": ";", "－": "-", "–": "-", "—": "-", "～": "~", "　": " ",
+})
+
+
+def _norm_struct(s) -> str:
+    return str(s or "").translate(_STRUCT_PUNCT).strip()
+
 
 def _parse_ranges(lines) -> list:
-    """['12:00-13:30'] → [('12:00','13:30')]。写错的整行忽略，不抛。"""
+    """['12:00-13:30'] → [('12:00','13:30')]。写错的整行忽略，不抛。
+    2026-12-20：全角冒号/横线自动转半角；24:00 当作当天结束（= 覆盖到 23:59）。"""
     out = []
     for ln in lines or []:
+        ln = _norm_struct(ln)
         m = _RANGE_RE.match(str(ln or ""))
         if not m:
             continue
@@ -11622,8 +12269,8 @@ def _parse_ranges(lines) -> list:
 
 def _bad_range_lines(lines) -> list:
     """哪些行根本没解析出来。写错了不能悄悄当成「没有限制」。"""
-    return [str(x).strip() for x in (lines or [])
-            if str(x).strip() and not _RANGE_RE.match(str(x))]
+    return [_norm_struct(x) for x in (lines or [])
+            if _norm_struct(x) and not _RANGE_RE.match(_norm_struct(x))]
 
 
 def _in_ranges(hhmm: str, ranges: list) -> bool:
@@ -12209,6 +12856,7 @@ def panel_heartbeat() -> dict:
         # 投放闸门（时间是「现在能不能发」），面板状态条直接显示 why。
         # 时间窗写错时 why 会明说「实际按全天在发」，不然用户以为限了时段。
         "gate": _gate_brief(),
+        "hot_chat": _hot_status_text(),
     }
 
 
@@ -12467,7 +13115,7 @@ def _emergency_stop(reason: str = "控制台紧急停止指令") -> None:
     _write_pause_flag(reason)
     log(f"[stop] 急停（{reason}）：业务已暂停（不采集/不判分/不投放），"
         f"QQ 协议连接保持在线；/恢复 继续，/重启 重启搬屎")
-    # 本地占资源的进程/模型立即释放：视觉子进程（风格+器官+人形）、OCR 引擎、
+    # 本地占资源的进程/模型立即释放：视觉子进程（风格+图库+器官+人形）、OCR 引擎、
     # 由本进程拉起的本地 VLM 服务（LM Studio / Ollama）。释放后下次用到会自动重新加载，
     # /恢复 或 /重启 都不受影响。放后台线程做：杀进程/停服务可能要等几秒，
     # 别把 WS 线程（还要收 /恢复 /重启）卡住。
@@ -13307,14 +13955,23 @@ def panel_action(name: str, payload: dict) -> dict:
         key = api["key"]
         t0 = time.time()
         try:
+            _pl = {"model": api["model"],
+                   "messages": [{"role": "user", "content": "只回复两个字：在的"}],
+                   "max_tokens": 24, "temperature": 0,
+                   **({"thinking": {"type": "disabled"}} if _cfg.get("disable_thinking", True) else {})}
             resp = requests.post(
                 f"{api['base']}/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model": api["model"],
-                      "messages": [{"role": "user", "content": "只回复两个字：在的"}],
-                      "max_tokens": 24, "temperature": 0,
-                      **({"thinking": {"type": "disabled"}} if _cfg.get("disable_thinking", True) else {})},
-                timeout=25)
+                json=_pl, timeout=25)
+            # 「始终思考」模型（智谱 code 1210）：关思考被拒 → 自动降级低思考档再试
+            if resp.status_code == 400 and _is_think_disabled_reject(resp.status_code, resp.text):
+                _mark_always_think(api.get("base") or "", api.get("model") or "")
+                _pl.pop("thinking", None)
+                _pl["reasoning_effort"] = "low"
+                resp = requests.post(
+                    f"{api['base']}/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json=_pl, timeout=25)
             ms = int((time.time() - t0) * 1000)
             if resp.status_code != 200:
                 _SESSION["api_ok"] = False
@@ -13624,7 +14281,7 @@ def main() -> None:
     # 那条路有看门狗，attach 到 Ollama / LM Studio 时没有——这条补的就是那个空档。
     try:
         sc_guard.start(lambda: _cfg, targets=[
-            ("视觉鉴图（风格子进程）", 10, sc_vision.release_all),
+            ("视觉鉴图（SigLIP 子进程）", 10, sc_vision.release_all),
             ("器官/人体检测", 20,
              lambda: (sc_organ.release(), sc_person.release())),
             ("本地 VLM（从搬屎卸载）", 30,
