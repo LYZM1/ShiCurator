@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""sc_strategy —— 赛博人格：把参数一键预配置成某个「人设」的策略包
+"""sc_strategy —— 个性化配置策略：把参数一键预配置成某套「玩法」的策略包
 
 这**不是新的配置项**：每一次套用只是把一组参数值写进面板草稿，
 用户仍然点底部「保存」热更新，之后每一项都能在左栏单独再改。
 所以策略定义里只有 path -> value / 分类权重，不新增 config 字段。
 
 构成：
-  · 主策略（单选，4 个）：定「钱和资源」的基调（云端富哥 / 太湖之光 / 端水大师 / 风险过敏）
-  · 副策略（多选，11 个）：省钱、鉴图、省资源、宽松、严格、聚合、偏爱、嘴替……
+  · 主策略（单选，4 个）：定「钱和资源」的基调（云端富哥 / 太湖之光 / 端水大师 / 风险绝缘体）
+  · 副策略（多选，14 个）：省钱、鉴图、省资源、宽松、严格、聚合、偏爱、嘴替、
+    梗图考据、链接洁癖、查真假闸门……
   · 冲突矩阵：互斥的两项不能同时选；文案要具体、带点抽象幽默，不是一句「冲突」
   · 守卫（guards）：套用后如果用户手改出与策略承诺相反的值，
     前端会在左栏字段旁和策略页同时标出冲突，并引导「恢复策略值 / 保留手改（风险确认）」
@@ -53,6 +54,18 @@ _BALANCED_BASE = {
     "funny.min_delight": 2.0,
     "share.border_band": 0.0,
     "dedupe_target": True,
+    # 最新版新增：梗图联网考据 / 链接审查漏斗 / 查真假闸门 / 连发未达门槛是否刷审核群
+    "vision.meme_search": True,
+    "link_policy.expand_short_links": True,
+    "link_policy.local_review_enabled": True,
+    "link_policy.cloud_review_enabled": False,
+    "link_policy.unknown_action": "review",
+    "link_policy.on_unreachable": "review",
+    "fact_check.gate_enabled": False,
+    "fact_check.local_search": True,
+    "fact_check.cloud_fallback": False,
+    "fact_check.annotate_skip": True,
+    "review_under_threshold": False,
 }
 
 _STRICT_CORE = {
@@ -86,8 +99,9 @@ MAIN = [
         "slogan": "本地模型？那是什么，能吃吗？云端 API 池直连，显卡风扇表示今天不上班。",
         "detail": (
             "本地 VLM 直接放假，判断图片交给云端：每次都会看图、最多带 2 张；"
-            "「什么时候送云端」改成随时，峰谷挂起关掉；AI 吐槽拉满。"
-            "本地鉴图与安全预筛保留，不拿安全换速度。"
+            "「什么时候送云端」改成随时，峰谷挂起关掉；AI 吐槽拉满；"
+            "梗图联网检索也一起关（本地不出描述，云端自己看图认）。"
+            "本地鉴图（风格 / 人形 / 器官检测）照常跑，只是不占本地显存。"
         ),
         "suits": (
             "电脑还要打 3A、显卡忙着渲染游戏场景的富哥富姐；"
@@ -97,6 +111,7 @@ MAIN = [
         "values": {
             "local_model.enabled": False,
             "vision.use_local_vl": False,
+            "vision.meme_search": False,
             "offpeak.enabled": True,
             "offpeak.cloud_policy": "anytime",
             "offpeak.peak_api_min_share": 2.0,
@@ -126,8 +141,9 @@ MAIN = [
         "name": "神威太湖之光 · 本地模型拉满",
         "slogan": "本地 OCR、SigLIP、器官检测全开，懒加载用完就卸，峰谷调度拉满，谷时才让云端出血。",
         "detail": (
-            "本地模型全量接管：OCR / 风格 / 图库 / 人形 / 器官检测全开，本地定稿、"
-            "能本地判就不上云；峰时门槛抬到 9 分、谷时 7.5 分，AI 吐槽与查真假关掉省输出；"
+            "本地模型全量接管：风格 / 人形 / 双轨器官检测全开，梗图先本地描述再走免费搜索考据，"
+            "本地定稿、能本地判就不上云；峰时门槛抬到 9 分、谷时 7.5 分，"
+            "AI 吐槽与查真假关掉省输出，陌生链接云端复核关掉省 Token；"
             "本地模型懒加载，空闲 2 分钟就下班。"
         ),
         "suits": (
@@ -148,10 +164,11 @@ MAIN = [
             "vision_triage.publish_checked_only": True,
             "vision_triage.style_enabled": True,
             "vision_triage.person_enabled": True,
-            "vision_triage.gallery_enabled": True,
-            "vision_triage.gallery_on_real": True,
             "vision_triage.organ_enabled": True,
             "vision_triage.fold_same_series": True,
+            "vision.meme_search": True,
+            "vision.meme_search_use_api": False,
+            "link_policy.cloud_review_enabled": False,
             "vision_triage.fold_min": 10,
             "vision_triage.fold_similar": 10,
             "vision_triage.max_images": 6,
@@ -203,7 +220,8 @@ MAIN = [
         "slogan": "器官检测、安全预筛、规则引擎全开，敏感一律送审核群，擦线宁可多看一遍。审核群滴滴滴，人工变成赛博流水线质检员。",
         "detail": (
             "成本走均衡档，但敏感全部上锁：执法档位隔离、色情/毒品/赌博/血腥直接拦死、"
-            "直投白名单清空、必拦规则全开、涉未成年与国内负面一律隔离；"
+            "直投白名单清空、必拦规则全开、图内链接见一条转审一条、陌生链接没结论或抓不到一律转审、"
+            "云端链接复核开着；涉未成年与国内负面一律隔离；"
             "审核群带原图带视频、真人成批 2 张就送；隐私默认脱敏、原始聊天文本不落盘。"
         ),
         "suits": (
@@ -221,6 +239,11 @@ MAIN = [
             "privacy.anonymize_sender": True,
             "privacy.strip_qq_number": True,
             "privacy.keep_raw_source_text": False,
+            "link_policy.cloud_review_enabled": True,
+            "link_policy.unknown_action": "review",
+            "link_policy.on_unreachable": "review",
+            "image_link_gate.mode": "all",
+            "image_link_gate.unknown_risky": True,
         },
         "cats": {},
         "guards": [
@@ -265,8 +288,8 @@ SUBS = [
         "name": "本地深度鉴图 · 显存燃烧",
         "slogan": "图图必查，显存嗷嗷叫，电脑变成赛博火炉。",
         "detail": (
-            "每张图都不采样、逐张过本地鉴图：风格、人形、23 类图库、双轨器官检测全开，"
-            "真人图也过分类模型，每条最多看 6 张。"
+            "每张图都不采样、逐张过本地鉴图：风格、人形、双轨器官检测全开，"
+            "梗图识别也开着（本地描述 + 免费搜索考据），每条最多看 6 张。"
         ),
         "suits": (
             "显卡闲置到发慌、显存多到不知道干嘛的硬件富哥；"
@@ -279,10 +302,9 @@ SUBS = [
             "vision_triage.publish_checked_only": True,
             "vision_triage.style_enabled": True,
             "vision_triage.person_enabled": True,
-            "vision_triage.gallery_enabled": True,
-            "vision_triage.gallery_on_real": True,
             "vision_triage.organ_enabled": True,
             "vision_triage.max_images": 6,
+            "vision.meme_search": True,
         },
         "cats": {},
         "guards": [
@@ -297,7 +319,7 @@ SUBS = [
         "slogan": "电脑是拿来用的，不是拿来烤红薯的；能少跑一个模型，风扇就少嚎一声。",
         "detail": (
             "本地鉴图改成抽样看 3 张、同套图折叠只精读一张、人形/器官检测线程各降到 1、"
-            "空闲 30 秒退进程；真人图不跑图库模型，本地模型懒加载。"
+            "空闲 30 秒退进程；梗图联网检索关掉（少一次搜索等待），本地模型懒加载。"
         ),
         "suits": (
             "核显 / 轻薄本 / 老伙计，风扇一转整个宿舍都知道你在干嘛的苦主；"
@@ -312,7 +334,7 @@ SUBS = [
             "vision_triage.person_threads": 1,
             "vision_triage.organ_threads": 1,
             "vision_triage.idle_release_s": 30.0,
-            "vision_triage.gallery_on_real": False,
+            "vision.meme_search": False,
             "local_model.lazy": True,
         },
         "cats": {},
@@ -502,7 +524,7 @@ SUBS = [
         "name": "AI 嘴替 · 吐槽+查真假",
         "slogan": "搬屎配解说，赛博嘴替在线锐评；顺便帮你查查这瓜保不保真。",
         "detail": (
-            "云端写吐槽文案开着，见闻/知识达门槛额外查一次真假；"
+            "云端写吐槽文案开着，见闻/知识达门槛额外查一次真假（默认走免费搜索链，0 元）；"
             "结果不影响发不发，只附判断和证据；多花一点输出 token，换一条自带弹幕效果的史。"
         ),
         "suits": (
@@ -513,6 +535,9 @@ SUBS = [
         "values": {
             "llm.roast_enabled": True,
             "llm.fact_check": True,
+            "fact_check.gate_enabled": False,
+            "fact_check.local_search": True,
+            "fact_check.cloud_fallback": False,
         },
         "cats": {},
         "guards": [
@@ -537,6 +562,9 @@ SUBS = [
             "llm.roast_enabled": False,
             "llm.fact_check": False,
             "llm.keep_images": False,
+            "fact_check.gate_enabled": False,
+            "fact_check.local_search": False,
+            "fact_check.cloud_fallback": False,
         },
         "cats": {},
         "guards": [
@@ -544,6 +572,95 @@ SUBS = [
              "why": "「静音省钱·闭嘴模式」要求闭嘴，你却把吐槽又打开了。"},
             {"path": "llm.fact_check", "bad": [True],
              "why": "「静音省钱」要求少说两句，查真假一开又得多花 Token。"},
+        ],
+    },
+    {
+        "id": "meme_scholar",
+        "kind": "sub",
+        "name": "梗图考据 · 本地描述+免费搜索",
+        "slogan": "梗图看不懂？先让本地视觉报一下画面，再免费联网搜一搜出处，最后才让裁判下笔。",
+        "detail": (
+            "开梗图识别：本地视觉模型描述画面（图里文字很短时补一次描述），用描述+短配文"
+            "抽词走免费搜索链（360 → cn.bing → 百度，0 元、不要 API Key）搜人物/作品/出处，"
+            "把前几条标题摘要作为「梗图检索参考」交回本地裁判再判。"
+            "不花 Token、不发图片；搜不到就当没搜过。"
+        ),
+        "suits": (
+            "群里天天刷融合梗图、本地判官却一脸懵的梗图搬运工；"
+            "不想为认个梗再开付费搜索 API、又嫌纯本地模型见识少的省钱党；"
+            "适合「认得出就认，认不出别硬编」的赛博考据派。"
+        ),
+        "values": {
+            "vision.meme_search": True,
+            "vision.meme_search_max_results": 3,
+            "vision.meme_search_use_api": False,
+        },
+        "cats": {},
+        "guards": [
+            {"path": "vision.meme_search", "bad": [False],
+             "why": "「梗图考据」靠的就是本地描述→免费搜索→再判，你把梗图识别关了，考据直接停摆。"},
+        ],
+    },
+    {
+        "id": "link_paranoid",
+        "kind": "sub",
+        "name": "链接洁癖 · 陌生链接一律转审",
+        "slogan": "链接点开之前谁知道是天堂还是劝退；宁可审核群多看一眼，也不让陌生链接裸奔进群。",
+        "detail": (
+            "图中链接只要出现就转审、陌生链接开云端复核、抓不到网页或没结论一律转审（不放行）；"
+            "短链先展开再判、本地 VLM 预筛照常开；黑名单一票否决不变。"
+        ),
+        "suits": (
+            "群里什么链接都有人点、三天两头冒可疑短链的群主；"
+            "宁可审核群多一条提醒，也不想哪天一条钓鱼/引流链挂在群里的谨慎派；"
+            "适合「链接=薛定谔的猫」信徒：先开箱验证，再谈放行。"
+        ),
+        "values": {
+            "link_policy.unknown_action": "review",
+            "link_policy.on_unreachable": "review",
+            "link_policy.cloud_review_enabled": True,
+            "link_policy.expand_short_links": True,
+            "link_policy.local_review_enabled": True,
+            "image_link_gate.mode": "all",
+            "image_link_gate.unknown_risky": True,
+        },
+        "cats": {},
+        "guards": [
+            {"path": "link_policy.unknown_action", "bad": ["publish"],
+             "why": "「链接洁癖」要求没结论的陌生链接一律转审，你改成直接放行——洁癖当场破功。"},
+            {"path": "link_policy.on_unreachable", "bad": ["publish"],
+             "why": "「链接洁癖」要求抓不到网页也转审，你改成放行——打不开的网页才最可疑。"},
+        ],
+    },
+    {
+        "id": "fact_gate",
+        "kind": "sub",
+        "name": "存疑不搬 · 查真假闸门",
+        "slogan": "见闻知识先查一遍：说得通才搬，经不起查的存疑内容先关小黑屋，别帮谣言搬家。",
+        "detail": (
+            "见闻/知识过门槛后自动查一次真假（默认免费搜索链，0 元；本地判不了不强行上云）；"
+            "判存疑的条目不投放、转审核群等人工确认，查不出结果时标注「未核验」；"
+            "搞笑/离谱/美图永不触发。"
+        ),
+        "suits": (
+            "群里多半是「据说/网传」资讯、搬出去第二天就被打脸的考据型搬运工；"
+            "宁可不发也不想当谣言二传手、愿意收审核群提醒的较真派；"
+            "适合「吃瓜先求真」的赛博鉴谣官，怕审核群刷屏的慎选。"
+        ),
+        "values": {
+            "llm.fact_check": True,
+            "fact_check.gate_enabled": True,
+            "fact_check.categories": ["见闻", "知识"],
+            "fact_check.local_search": True,
+            "fact_check.cloud_fallback": False,
+            "fact_check.annotate_skip": True,
+        },
+        "cats": {},
+        "guards": [
+            {"path": "fact_check.gate_enabled", "bad": [False],
+             "why": "「存疑不搬」的闸门被你关掉了，查真假只剩提醒，存疑照样往外发。"},
+            {"path": "llm.fact_check", "bad": [False],
+             "why": "「存疑不搬」靠的就是查真假，把查真假关了，存疑从哪儿来？"},
         ],
     },
 ]
@@ -581,6 +698,18 @@ _CONFLICTS = [
     ("risk_hater", "loose_pass",
      "嘴上说着「这种风险我是碰都不碰的」，反手选了「宽松放行·差不多得了」——"
      "这波属于赛博精神分裂，系统已拒绝套用。"),
+    ("cloud_lover", "meme_scholar",
+     "「云端享受者」把本地 VLM 直接放假、梗图识别也关了，却又要「梗图考据」靠本地描述去搜——"
+     "巧妇难为无米之炊；要么让本地模型回岗，要么别指望它认梗。"),
+    ("meme_scholar", "minimal_resource",
+     "一个要梗图识别开着联网搜梗、一个要极简省资源把梗图检索关掉省时间——"
+     "要考据还是要安静，挑一个吧。"),
+    ("ai_mouth", "fact_gate",
+     "「AI 嘴替」说查真假只当参考、发不发照旧，「存疑不搬」却要存疑就拦下转审——"
+     "同一份查真假结果，一个不当回事一个当圣旨，口径打架。"),
+    ("mute_mode", "fact_gate",
+     "「静音省钱」把查真假关得干干净净，「存疑不搬」偏偏全靠查真假拦谣言——"
+     "一个要闭嘴一个要查证，留一个吧。"),
 ]
 
 _CONFLICT_MAP: dict = {}

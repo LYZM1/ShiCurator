@@ -6,6 +6,8 @@
 
 这不是 Aurabot 插件本体，而是一个**旁路脚本**：它通过你自己部署的 QQ 协议端（SnowLuma / OneBot v11）读消息，按你定的规则筛选、打分、转发。不碰 Aurabot，不改协议端。
 
+支持与 Aurabot 姬器人共用同一个 QQ 号：Aurabot 专心在群里聊天水群，ShiCurator 专心在后台筛选搬史，两边互不干扰、各司其职——一个负责赛博社交，一个负责赛博排污
+
 <p align="center">
   <img src="docs/screenshots/赛博诗人修图.jpeg" width="380" alt="赛博诗人修图">
 </p>

@@ -7768,6 +7768,42 @@ def process_source_event(evt: dict) -> None:
             log(f"[safety] {group_name} 本地器官检测判出暴露（{vt.get('why')}）→ 按裸露处理")
             _day_bump("organ")
 
+    # 7.5x 梗图识别（可选，0 元）：本地描述 → 免费搜索 → 交回裁判再判。
+    #   只把「画面描述文字」拿去搜，不发图、不走付费 API、不花 token；搜不到/超时就当没发生。
+    #   触发面收窄：已有本地视觉描述（OCR 读不出字那条路），或图里文字很短（典型梗图）才补描述去搜；
+    #   长文截图不搜。本地裁判没启用时不搜（搜了也没人看）。
+    meme_ref = ""
+    _vcfg = _cfg.get("vision") or {}
+    if (images and bool(_vcfg.get("meme_search", True))
+            and bool((_cfg.get("local_model") or {}).get("enabled", True))):
+        try:
+            import sc_meme
+            _ocr_short = (ocr_text or "").strip()
+            _desc = str(vl.get("text") or "")
+            if not _desc and 6 <= len(_ocr_short) < 60 and len((body or "").strip()) < 80:
+                _d2 = sc_local.describe_image(images[0], _cfg)
+                if _d2.get("ok"):
+                    _desc = _d2.get("text") or ""
+            if _desc or 6 <= len(_ocr_short) < 60:
+                _use_api = bool(_vcfg.get("meme_search_use_api", False))
+                _apis = []
+                if _use_api:
+                    try:
+                        _apis = sc_linkfetch.parse_search_apis(
+                            list((_cfg.get("fact_check") or {}).get("search_apis") or []))
+                    except Exception:  # noqa: BLE001
+                        _apis = []
+                _mk = sc_meme.lookup(_desc, caption=(body or ""), ocr_text=_ocr_short,
+                                     max_results=int(_vcfg.get("meme_search_max_results", 3) or 3),
+                                     use_api=_use_api, apis=_apis)
+                if _mk.get("ok"):
+                    meme_ref = _mk["text"]
+                    log(f"[meme] {group_name} 梗图检索「{_mk['query'][:24]}」命中 {len(_mk['hits'])} 条")
+                elif _mk.get("why"):
+                    log(f"[meme] {group_name} 梗图检索跳过：{_mk['why']}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[meme] {group_name} 梗图检索失败（忽略）：{type(exc).__name__}: {str(exc)[:80]}")
+
     # ================================================================ 8. 本地打分裁判
     kw_judge = sc_ocr.kw_opts(_cfg)["to_judge"]
     hint = ""
@@ -7786,7 +7822,7 @@ def process_source_event(evt: dict) -> None:
     # 否则会出现「规则里有一条，候选里没有」这种两边打架的情况。
     cats_now = prompt_categories(has_images=bool(images))
     local = sc_local.judge(body, ocr_text, keywords if kw_judge else [], hint, _cfg, recent_pool,
-                           rules=cat_rules_map(cats_now), cats=cats_now)
+                           rules=cat_rules_map(cats_now), cats=cats_now, meme_ref=meme_ref)
     if not keywords:
         keywords = list(local.get("keywords") or [])[:sc_ocr.kw_opts(_cfg)["top"]]
 

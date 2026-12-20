@@ -508,7 +508,9 @@ def resolve_roles(cfg: dict | None = None, live: list | None = None,
 VISION_PROMPT = (
     "用两三句中文客观描述这张图：1) 画面主体是什么 2) 画面里有没有文字（有就摘出来）"
     " 3) 属于哪类：真人自拍/写真、动漫插画、聊天截图、表情包、其他"
-    " 4) 有没有明显的笑点/事故/剧情。只描述，不要评价美丑。"
+    " 4) 有没有明显的笑点/事故/剧情"
+    " 5) 如果认得图里的角色/人物/作品/标志/品牌，写出名字；认不出就描述最显眼的外形特征"
+    "（发色、服装、道具、标志性元素），别硬猜名字。只描述，不要评价美丑。"
 )
 
 # 安全预筛：只问"有没有"，不问"好不好"。宁少报不多报，误报会把正常内容关进隔离区。
@@ -1260,7 +1262,8 @@ def _judge_candidates(st: dict, want: str, base: str = "") -> list:
 
 def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
           cfg: dict | None = None, recent=None, use_model: bool = True,
-          rules: dict | None = None, cats: list | None = None) -> dict:
+          rules: dict | None = None, cats: list | None = None,
+          meme_ref: str = "") -> dict:
     """
     返回 {share, score, score_kind, keywords, comment, category, why, engine, ms}
     share 与 score 同值（0-10），保留 share 这个键是为了不动下游的库表与排序。
@@ -1281,7 +1284,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     # 缓存键要带上分类规则：改了「某分类 score<=2」这种口径，旧分立刻作废。
     # 不带的话，用户改完规则还得等 30 分钟 TTL 才生效，会以为改了没用。
     rule_sig = _sha(json.dumps(rules or {}, sort_keys=True, ensure_ascii=False))[:10]
-    cache_key = _sha(text, ocr_text, lm.get("model"), lm.get("base"), rule_sig)
+    cache_key = _sha(text, ocr_text, lm.get("model"), lm.get("base"), rule_sig, meme_ref)
     ttl = float(lm.get("cache_ttl_minutes", 30)) * 60
     with _LOCK:
         hit = _CACHE.get(cache_key)
@@ -1322,7 +1325,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
         f"【图片里识别到的文字】{(ocr_text or '（无）')[:max_chars]}\n"
         f"【本地OCR关键词】{('、'.join(keywords) or '（无）')}\n"
         f"【疑似分类】{category_hint or '未知'}\n"
-        "先定分类，再按这个分类的尺子打分。先写 why，最后写 score。"
+        + (f"【梗图检索参考】{(meme_ref or '')[:600]}\n" if meme_ref else "")
+        + "先定分类，再按这个分类的尺子打分。先写 why，最后写 score。"
     )
     # 只把「开着」的分类交给本地模型：关掉的分类给出去了，模型就会按它判、
     # 按它的上限压分，最后落库挂一个投不出去的名义（见 shicurator.prompt_categories）。

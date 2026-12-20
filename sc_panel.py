@@ -484,7 +484,7 @@ def bootstrap() -> dict:
         "cfg_hash": _cfg_hash(),
         # 「Token 消耗」页：只发字段元数据，值复用上面 config 那份。
         "token_groups": sc_config.token_schema(),
-        # 赛博人格（个性化配置策略）：只是预设参数包，不新增配置项
+        # 个性化配置策略（个性化配置策略）：只是预设参数包，不新增配置项
         "strategies": sc_strategy.catalog(),
         "categories": cfg.get("categories") or {},
         "legal": cfg.get("legal") or {},

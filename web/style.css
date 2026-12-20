@@ -471,7 +471,7 @@ input::placeholder { color: #4e5b6d; }
 /* ------------------------------------------------------------------ 日志/候选 */
 .tabs { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 .tab {
-  height: 28px; padding: 0 12px; border-radius: 7px 7px 0 0;
+  height: 28px; padding: 0 9px; border-radius: 7px 7px 0 0; white-space: nowrap;
   border: 1px solid transparent; border-bottom: 0;
   background: transparent; color: var(--muted); font-family: inherit; font-size: 12px; cursor: pointer;
   display: flex; align-items: center; gap: 6px;
@@ -1109,7 +1109,7 @@ input::placeholder { color: #4e5b6d; }
 .guide-sum li { margin: 4px 0; }
 
 /* ==========================================================================
-   赛博人格（个性化配置策略）
+   个性化配置策略（个性化配置策略）
    ========================================================================== */
 .strat-page { gap: 12px; }
 .strat-intro, .strat-status-host, .strat-pending, .strat-sec-head, .strat-actionbar { flex: 0 0 auto; }

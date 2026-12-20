@@ -29,7 +29,7 @@ const S = {
   spark: [],
   savedCfg: {},
   savedCats: {},
-  strat: null,          // 赛博人格策略目录（/api/bootstrap 的 strategies）
+  strat: null,          // 个性化配置策略策略目录（/api/bootstrap 的 strategies）
   stratPick: null,      // 当前勾选：{main, subs:[]}（未必已套用）
   stratState: null,     // 持久化状态：{pick, applied, ack}
   stratDev: [],         // 套用后被手动改掉的项
@@ -4486,7 +4486,7 @@ function renderGuide() {
       <div class="guide-chk">云端 API：${line(ck.api)}</div>
       <p class="guide-note">${wsOk ? "协议端通了，可以开始干活；没通的项可以关掉窗口后去对应页面改完再测。"
         : "协议端没通：先确认 SnowLuma 在跑、端口 / 令牌对，再去「连接与群号」页重连。"}</p>
-      <div class="callout">最后一步（可选）：去左栏的 <b>「赛博人格」</b> 页挑一个一键预设
+      <div class="callout">最后一步（可选）：去左栏的 <b>「个性化配置策略」</b> 页挑一个一键预设
         （主策略单选 + 副策略多选），几十项参数自动配好、冲突自动拦截，套用后每一项仍可单独微调。</div>`;
   } else {
     body.innerHTML = `<p>核对一下要写入的内容（空着的项保持默认值）：</p>
@@ -4542,7 +4542,7 @@ function renderGuide() {
       <button class="btn ghost" id="guide-prev">← 上一步</button>
       <button class="btn primary" id="guide-finish">快速启用</button>`;
   } else {
-    foot.innerHTML = `<button class="btn ghost" id="guide-strategy">去挑赛博人格 →</button>
+    foot.innerHTML = `<button class="btn ghost" id="guide-strategy">去挑个性化配置策略 →</button>
       <span style="flex:1"></span><button class="btn primary" id="guide-done">完成</button>`;
   }
   const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
@@ -4572,7 +4572,7 @@ async function guideSubmit(action) {
       await loadOnboard();
       await refreshCfgQuiet();
       toast(action === "skip" ? "已跳过引导，按默认配置运行" : "已按默认配置开始", "ok",
-        "想省事可以去左栏「赛博人格」一键套预设；之后可随时点顶栏「配置引导」回来补全", 6000);
+        "想省事可以去左栏「个性化配置策略」一键套预设；之后可随时点顶栏「配置引导」回来补全", 6000);
     }
   } catch (e) { toast("提交失败", "err", e.message); }
 }
@@ -4771,7 +4771,7 @@ function mdRender(md) {
   return html;
 }
 
-/* ------------------------------------------------------------------ 赛博人格（策略预设）
+/* ------------------------------------------------------------------ 个性化配置策略（策略预设）
    只是一组参数预设包：套用后写进当前草稿（S.cfg / S.cats），仍然走底部「保存」热更新，
    之后左栏每一项都能照常单独改。主策略单选、副策略多选，冲突项实时拦截并给出解决出口；
    套用前弹沙盘（资源/Token/审核群/合规 + 逐项旧值→新值，敏感项红字二次确认）；
@@ -4938,7 +4938,7 @@ function stratPaintFieldConflicts() {
       top.appendChild(tag);
     }
     const tag = row.querySelector(".strat-tag");
-    if (tag) tag.title = c.why || "与已套用的赛博人格策略冲突，点击回策略页处理";
+    if (tag) tag.title = c.why || "与已套用的个性化配置策略策略冲突，点击回策略页处理";
   });
 }
 
@@ -5240,7 +5240,7 @@ function renderStratStatusPanel(box) {
   box.innerHTML = "";
   if (!app) {
     box.appendChild(el("div", "strat-empty-status",
-      "还没套用任何赛博人格。下面挑一个主策略（单选）+ 若干副策略（多选），点「沙盘预览并套用」；套用后每一项仍可在左栏单独改。"));
+      "还没套用任何个性化配置策略。下面挑一个主策略（单选）+ 若干副策略（多选），点「沙盘预览并套用」；套用后每一项仍可在左栏单独改。"));
     return;
   }
   const d = S.stratDev || [];
@@ -5311,7 +5311,7 @@ function renderStrategyPage() {
   host.innerHTML = "";
 
   const intro = el("div", "strat-intro");
-  intro.innerHTML = `<h3>赛博人格 <span class="badge-sm">主策略单选 · 副策略多选</span></h3>
+  intro.innerHTML = `<h3>个性化配置策略 <span class="badge-sm">主策略单选 · 副策略多选</span></h3>
     <p>选一套人设，把参数快速预配置到当前草稿：<b>主策略单选</b>（定钱和资源的基调），
     <b>副策略可多选</b>（前提是不冲突，冲突项会自动拦下来并告诉你怎么解决）。</p>
     <p class="strat-hint">套用前会弹「沙盘」列出每一项的旧值 → 新值，并粗估本地资源、Token、审核群负载与合规风险；
