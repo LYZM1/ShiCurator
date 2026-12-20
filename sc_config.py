@@ -911,7 +911,8 @@ SECTIONS = [
               "WD14 tagger（Danbooru 标签训练的 ONNX 小模型，纯 CPU、不占显存、0 token）\n"
               "直接识出角色名与作品（如 gojou_satoru / ryoumen_sukuna_(jujutsu_kaisen)）。\n"
               "整图认不出时会自动裁出图里的局部小块区域放大再认（头像框、贴纸、表情、截图里嵌的小图等），\n"
-              "再退 2×2 分块扫描兜底；结果作为「[二次元角色] …」并入画面证据交给裁判，并给梗图检索当搜索词。\n"
+              "再退 2×2 分块扫描兜底；结果作为「[二次元角色] …」并入画面证据——本地裁判和云端定稿的\n"
+              "侦察兵战报里都能看到，并给梗图检索当搜索词。\n"
               "模型没安装时这一步自动跳过（0 开销）；下载见 tools/fetch_anime_tagger.py。",
               "建议开启并装好模型：画面里有动漫角色时就多一份角色/作品证据（整图、截图局部、拼图、表情包都适用），\n"
               "减少 VLM 认错角色导致的误判。\n"
@@ -919,8 +920,11 @@ SECTIONS = [
             F("vision.anime_role_dir", "角色标签模型目录", "str", "",
               "放 model.onnx + selected_tags.csv 的目录；留空自动找：\n"
               "<本地模型目录>/wd-vit-tagger-v3、<脚本目录>/models/wd-vit-tagger-v3、\n"
-              "<脚本目录>/data/models/wd-vit-tagger-v3。",
-              "一般留空，用 tools/fetch_anime_tagger.py 下载到 models/wd-vit-tagger-v3 即可。"),
+              "<脚本目录>/data/models/wd-vit-tagger-v3。\n"
+              "同系列其它 WD14 v3 骨干（wd-swinv2-tagger-v3 / wd-convnext-tagger-v3 /\n"
+              "wd-vit-large-tagger-v3 / wd-eva02-large-tagger-v3）标签表格式一样，指到对应目录即可直接跑。",
+              "一般留空，用 tools/fetch_anime_tagger.py 下载到 models/wd-vit-tagger-v3 即可；\n"
+              "想要更高准确率可换 swinv2 / convnext（同量级）或 vit-large / eva02-large（约 1.2GB，CPU 更慢）。"),
             F("vision.anime_role_min_score", "角色标签最低置信度", "float", 0.35,
               "WD14 每个角色标签输出 0–1 概率，低于这条线的不要（防乱认角色，宁缺毋滥）。\n"
               "角色占画面小、偏黑白/简笔画风时通常分数偏低。",

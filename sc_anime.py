@@ -21,6 +21,9 @@ tagger 是在 Danbooru 标签上训练的多标签模型，直接输出角色名
   <models_root>/wd-vit-tagger-v3、<脚本目录>/models/wd-vit-tagger-v3、
   <脚本目录>/data/models/wd-vit-tagger-v3
 目录里放 model.onnx + selected_tags.csv（下载见 tools/fetch_anime_tagger.py）。
+同系列其它 WD v3 骨干（wd-swinv2-tagger-v3 / wd-convnext-tagger-v3 /
+wd-vit-large-tagger-v3 / wd-eva02-large-tagger-v3）标签表格式一样，换目录即可直接跑，
+输入尺寸/通道排布按 ONNX 输入形状自适应（在视觉「角色标签模型目录」里指过去就行）。
 配置：vision.anime_role_enabled / anime_role_dir / anime_role_min_score。
 """
 from __future__ import annotations
@@ -36,7 +39,9 @@ _LOCK = threading.RLock()
 _MODELS: dict = {}
 _CACHE: dict = {}
 _CACHE_MAX = 64
-_DIR_NAMES = ("wd-vit-tagger-v3", "wd14-tagger-v3", "wd14", "wd14-tagger")
+_DIR_NAMES = ("wd-vit-tagger-v3", "wd14-tagger-v3", "wd14", "wd14-tagger",
+              "wd-swinv2-tagger-v3", "wd-convnext-tagger-v3",
+              "wd-vit-large-tagger-v3", "wd-eva02-large-tagger-v3")
 
 # 常用角色 → (中文名, 作品中文)。没收录的角色会退成英文原名（去下划线首字母大写），
 # 本地裁判与搜索引擎大多也认得；这里只补最常被转成梗图、中文名更直观的一批。
@@ -501,7 +506,7 @@ def identify(path: str, cfg: dict | None = None, deep: bool = False) -> dict:
     out["series"] = series
     out["text"] = fmt["text"]
     out["keywords"] = fmt["keywords"]
-    out["model"] = "wd-vit-tagger-v3"
+    out["model"] = os.path.basename(os.path.normpath(d)) or "wd-vit-tagger-v3"
     out["ok"] = bool(fmt["text"])
     if not out["ok"]:
         out["error"] = ""

@@ -2,16 +2,25 @@
 # -*- coding: utf-8 -*-
 """下载「二次元角色识别」用的 WD14 tagger 模型（可选，0 token、纯 CPU）。
 
-小模型文件名：SmilingWolf/wd-vit-tagger-v3（ViT-tagger v3，448×448，10861 个 Danbooru 标签）
+默认下 SmilingWolf/wd-vit-tagger-v3（ViT-tagger v3，448×448，10861 个 Danbooru 标签）：
   · model.onnx         约 361MB
   · selected_tags.csv  约 300KB（标签名 + 类别；category=4 是角色）
 
-下载到 <脚本目录>/models/wd-vit-tagger-v3/（sc_anime 会自动找到；也可在配置里把
+同系列其它 v3 骨干也能下（标签表格式一样，程序直接认，在配置里把 vision.anime_role_dir
+指到对应目录即可）：
+  --model vit          wd-vit-tagger-v3       361MB  默认，速度/体积/精度平衡
+  --model swinv2       wd-swinv2-tagger-v3    446MB  同量级，官方验证 F1 略高
+  --model convnext     wd-convnext-tagger-v3  377MB  同量级，纯卷积
+  --model vit-large    wd-vit-large-tagger-v3 1.2GB  更大更准，CPU 推理慢几倍
+  --model eva02-large  wd-eva02-large-tagger-v3 1.2GB 同系列精度最高，CPU 最慢
+
+下载到 <脚本目录>/models/<模型名>/（sc_anime 会自动找到；也可在配置里把
 vision.anime_role_dir 指到别处）。不装也能跑：这一步会自动跳过，只是少一路
 「画面证据」，画面里有动漫角色的梗图/拼图/小图识别率会低一些。
 
 用法：
   python tools/fetch_anime_tagger.py            # 默认走 hf-mirror（国内可达），8 线程分片
+  python tools/fetch_anime_tagger.py --model swinv2
   python tools/fetch_anime_tagger.py --jobs 4   # 限速/限连接
   python tools/fetch_anime_tagger.py --source hf  # 直连 huggingface.co
   python tools/fetch_anime_tagger.py --dest D:/Ai/Models/wd-vit-tagger-v3
@@ -38,6 +47,23 @@ FILES = [
     ("selected_tags.csv", 0),
 ]
 MIN_CSV = 100_000
+# --model 选项 → (HuggingFace 仓库, 目录名, model.onnx 精确字节数)
+MODELS = {
+    "vit": ("SmilingWolf/wd-vit-tagger-v3", "wd-vit-tagger-v3", 378_536_310),
+    "swinv2": ("SmilingWolf/wd-swinv2-tagger-v3", "wd-swinv2-tagger-v3", 467_460_978),
+    "convnext": ("SmilingWolf/wd-convnext-tagger-v3", "wd-convnext-tagger-v3", 394_990_732),
+    "vit-large": ("SmilingWolf/wd-vit-large-tagger-v3", "wd-vit-large-tagger-v3", 1_260_645_673),
+    "eva02-large": ("SmilingWolf/wd-eva02-large-tagger-v3", "wd-eva02-large-tagger-v3", 1_260_435_999),
+}
+
+
+def _select_model(name: str) -> str:
+    """切换要下载的模型（改模块级 REPO / FILES），返回默认安装目录名。"""
+    global REPO, FILES
+    repo, dname, onnx_size = MODELS[name]
+    REPO = repo
+    FILES = [("model.onnx", onnx_size), ("selected_tags.csv", 0)]
+    return dname
 
 
 def _human(n: int) -> str:
@@ -221,15 +247,18 @@ def _download(name: str, want: int, url: str, dest: str, jobs: int = 8) -> bool:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="下载 WD14 二次元角色标签模型（可选）")
-    ap.add_argument("--dest", default=os.path.join(ROOT, "models", "wd-vit-tagger-v3"),
-                    help="安装目录（默认 <脚本目录>/models/wd-vit-tagger-v3）")
+    ap.add_argument("--model", choices=tuple(MODELS), default="vit",
+                    help="WD14 v3 骨干：vit（默认）/ swinv2 / convnext / vit-large / eva02-large")
+    ap.add_argument("--dest", default=None,
+                    help="安装目录（默认 <脚本目录>/models/<模型名>）")
     ap.add_argument("--source", choices=("mirror", "hf"), default="mirror",
                     help="下载源：mirror=hf-mirror.com（默认，国内可达）；hf=huggingface.co")
     ap.add_argument("--jobs", type=int, default=8, help="分片线程数（默认 8，范围 1–16）")
     ap.add_argument("--check", action="store_true", help="只检查是否已装好，不下载")
     args = ap.parse_args(argv)
 
-    dest = os.path.abspath(args.dest)
+    dname = _select_model(args.model)
+    dest = os.path.abspath(args.dest or os.path.join(ROOT, "models", dname))
     bad = _check_dir(dest)
     if args.check:
         if not bad:

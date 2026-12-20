@@ -108,6 +108,31 @@ def test_meme_role_terms():
     print("  ok 梗图检索搜索词：角色名/作品名优先，长度受限", len(q))
 
 
+def test_cloud_extra_has_role():
+    """角色识别结果也要进云端战报（不只本地裁判能看到）。"""
+    import shicurator as S
+    t = "[二次元角色] 五条悟（Gojou Satoru）｜作品：咒术回战"
+    a = S._extra_brief({"text": "群主：招募"}, [], {}, role_text=t)
+    assert "二次元角色" in a and "五条悟" in a and "咒术回战" in a, a
+    assert "[二次元角色]" not in a.split("二次元角色", 2)[1][:10], a
+    b = S._extra_brief({"text": "群主：招募"}, [], {})
+    assert "二次元角色" not in b, b
+    # 提示词里要告诉云端怎么用这一行
+    assert "二次元角色：" in S.DEFAULT_IMAGE_BLOCK and "本地标签模型" in S.DEFAULT_IMAGE_BLOCK
+    print("  ok 云端战报带角色识别行（role_text）+ 提示词口径")
+
+
+def test_variant_dirs_and_tool():
+    for n in ("wd-swinv2-tagger-v3", "wd-convnext-tagger-v3",
+              "wd-vit-large-tagger-v3", "wd-eva02-large-tagger-v3"):
+        assert n in sc_anime._DIR_NAMES, n
+    p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "tools", "fetch_anime_tagger.py")
+    src = open(p, encoding="utf-8").read()
+    assert "wd-swinv2-tagger-v3" in src and "wd-eva02-large-tagger-v3" in src
+    print("  ok 同系列变体目录可识别 + 下载脚本支持 --model")
+
+
 def main():
     import tempfile
     from pathlib import Path
@@ -122,6 +147,8 @@ def main():
     test_pick_format()
     test_prep_layout()
     test_meme_role_terms()
+    test_cloud_extra_has_role()
+    test_variant_dirs_and_tool()
     print("全部通过")
 
 
