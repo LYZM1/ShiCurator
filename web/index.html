@@ -51,7 +51,7 @@
         </div>
         <div class="search" id="search-wrap">
           <span class="icon">⌕</span>
-          <input id="search" type="text" placeholder="搜索参数，例如：峰时 / OCR / 阈值">
+          <input id="search" type="text" placeholder="搜索参数：峰时 / OCR / 阈值…" title="搜索参数：支持参数名、说明、路径，例如：峰时 / OCR / 阈值 / target_policy">
           <span class="clr" id="search-clr">✕</span>
         </div>
         <div class="config-tools">
@@ -178,7 +178,7 @@
             <button data-level="warn">拦截</button>
             <button data-level="error">错误</button>
           </div>
-          <input id="log-search" type="text" placeholder="在日志里搜…（群名 / 关键词 / 分数）">
+          <input id="log-search" type="text" placeholder="搜索日志…" title="在日志里搜索：群名 / 关键词 / 分类 / 分数 / 拦截原因">
           <button class="btn sm ghost" id="btn-pause" title="暂停自动滚动">暂停</button>
           <button class="btn sm ghost" id="btn-clear">清屏</button>
           <span class="cnt" id="log-cnt">0 行</span>
@@ -196,8 +196,8 @@
             <span id="cbar-desc">正在加载…</span>
           </div>
           <input id="cand-search" class="cand-search" type="search"
-                 placeholder="搜索全部候选：关键词 / 分类 / 理由 / 原文 / 编号…"
-                 title="搜全部候选队列（不只是已加载的）">
+                 placeholder="搜索候选：关键词/分类/编号…"
+                 title="搜索全部候选：关键词 / 分类 / 理由 / 原文 / 编号（搜整个候选队列，不只是已加载的）">
           <div class="spacer"></div>
           <span class="cnt" id="csel-count">未选</span>
           <button class="btn sm ghost" id="c-selectall">全选</button>

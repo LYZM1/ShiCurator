@@ -465,6 +465,25 @@ function foldAllSections(closed) {
         closed ? "只留分节标题，点哪段开哪段" : "19 段都摊开了，滚动会变长", 2600);
 }
 
+// 长说明默认折叠成两行，点「展开说明」再看全文；短说明直出
+function foldNote(cls, html, plain, limit) {
+  const txt = String(plain || "").replace(/\s+/g, "");
+  const lines = String(plain || "").split("\n").length;
+  const lim = limit || 110;
+  if (txt.length <= lim && lines <= 2) return el("div", cls, html);
+  const box = el("div", cls + " note-fold");
+  box.appendChild(el("div", "note-body", html));
+  const btn = el("button", "note-toggle", "展开说明 ▾");
+  btn.type = "button";
+  btn.onclick = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const open = box.classList.toggle("open");
+    btn.textContent = open ? "收起 ▴" : "展开说明 ▾";
+  };
+  box.appendChild(btn);
+  return box;
+}
+
 function renderSections() {
   const host = $("sections");
   host.innerHTML = "";
@@ -491,7 +510,7 @@ function renderSections() {
       syncTip();
     };
     wrap.appendChild(head);
-    if (sec.desc) wrap.appendChild(el("div", "section-desc", esc(sec.desc).replace(/\n/g, "<br>")));
+    if (sec.desc) wrap.appendChild(foldNote("section-desc", esc(sec.desc).replace(/\n/g, "<br>"), sec.desc, 140));
     const fields = el("div", "fields");
     // 合并后的段里还有小组（比如「日常截图」分界面/影视）：插一行小标题，
     // 用户才知道哪几个参数是一伙的，改的时候不用来回找。
@@ -501,6 +520,11 @@ function renderSections() {
       sec.fields.filter((f) => !f.hidden && f.group).map((f) => f.group));
     let curGroup = null;
     sec.fields.forEach((f) => {
+      // target_policy 不再渲染成原始 YAML 文本框：直接在原位置放可视化策略卡片
+      if (f.path === "target_policy") {
+        fields.appendChild(targetPolicyCard());
+        return;
+      }
       if (f.group && f.group !== curGroup && visGroup.has(f.group)) {
         fields.appendChild(el("div", "group-title", esc(f.group)));
       }
@@ -514,7 +538,6 @@ function renderSections() {
     // 用户 2026-12-13 17:58 就是在这段里找不到（截图问「哪里有探活按钮」）。
     if (sec.id === "model") wrap.appendChild(cloudProbeCard());
     if (sec.id === "rhythm") syncBatchDim(wrap);
-    if ((sec.fields || []).some((f) => f.path === "target_policy")) wrap.appendChild(targetPolicyCard());
 
     // 顶栏目录用短标题：括号里那句是解释，放进 chip 只会把整行撑爆
     const chip = el("button", "chip", esc(String(sec.title).split("（")[0]));
@@ -741,8 +764,8 @@ function renderField(f) {
     top.style.marginTop = "5px";
   }
 
-  if (f.hint) main.appendChild(el("div", "hint", esc(f.hint).replace(/\n/g, "<br>")));
-  if (f.advice) main.appendChild(el("div", "advice", `<b>建议</b> · ${esc(f.advice).replace(/\n/g, "<br>")}`));
+  if (f.hint) main.appendChild(foldNote("hint", esc(f.hint).replace(/\n/g, "<br>"), f.hint, 110));
+  if (f.advice) main.appendChild(foldNote("advice", `<b>建议</b> · ${esc(f.advice).replace(/\n/g, "<br>")}`, f.advice, 90));
 
   row.appendChild(main);
   if (typeof applyConflicts === "function") applyConflicts(row);
@@ -4391,7 +4414,7 @@ function targetPolicyCard() {
     }
     const doc = tpDoc();
     const head = el("div", "tp-head");
-    head.innerHTML = `<h4>目标群策略卡片 <span class="badge-sm">${Object.keys(doc).length} 个目标已配策略</span></h4>`;
+    head.innerHTML = `<h4>目标群策略 <span class="badge-sm">${Object.keys(doc).length} 个目标已配策略</span></h4>`;
     const seg = el("div", "seg tp-seg");
     [["card", "卡片模式（推荐）"], ["source", "高级源码"]].forEach(([m, l]) => {
       const b = el("button", m === mode ? "on" : "", l); b.type = "button";
@@ -4410,7 +4433,7 @@ function targetPolicyCard() {
     });
     head.appendChild(seg); wrap.appendChild(head);
     const warn = el("div", "tp-safety");
-    warn.innerHTML = "⚠ 允许类字段只做<b>偏好加分 / 软放行</b>：<b>prefer_words、soft_allow_words（旧 allow_words 同义）</b>不能覆盖全局安全——涉政、色情、毒品、赌博、血腥、邪教、未成年、器官检测/NSFW 拦截与审核群强审项照样拦；填违法敏感词不会生效。";
+    warn.innerHTML = "⚠ 偏好词 / 软放行词只在<b>全局安全放行后</b>加分或软放行，<b>不能绕过</b>敏感、器官检测/NSFW 拦截与审核群强审项；填违法敏感词不会生效。";
     wrap.appendChild(warn);
     if (mode === "source") {
       const box = el("div", "tp-source");
@@ -5232,7 +5255,7 @@ async function showUsage() {
 function _renderUsage(box, md) {
   box.innerHTML = `<div class="usage-wrap">
     <aside class="usage-nav">
-      <input class="usage-search" id="usage-search" type="search" placeholder="搜索标题或正文…" autocomplete="off">
+      <input class="usage-search" id="usage-search" type="search" placeholder="搜索标题或正文…" title="搜索使用说明：章节标题 / 正文关键词" autocomplete="off">
       <div class="usage-toc" id="usage-toc"></div>
     </aside>
     <div class="usage-doc" id="usage-doc">${mdRender(md)}</div>

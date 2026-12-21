@@ -1361,25 +1361,73 @@ input::placeholder { color: #4e5b6d; }
 html { scrollbar-color: #3b4d68 rgba(255,255,255,.04); scrollbar-width: auto; }
 * { scrollbar-color: #3b4d68 rgba(255,255,255,.04); }
 
-/* 顶栏自适应：按钮多、状态 pill 多时不再裁切；窄屏换行/收紧间距 */
-.topbar { height: auto; min-height: 58px; flex: 0 0 auto; flex-wrap: wrap; row-gap: 6px; padding: 6px 14px; }
-.brand { min-width: 0; flex: 0 0 auto; }
-.pills { flex-wrap: wrap; overflow: visible; row-gap: 4px; }
-.top-actions { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
+/* 顶栏：宽屏一行（品牌 + 状态 + 操作）；窄屏分两行，状态/操作右对齐带分隔线 */
+.topbar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "brand pills actions";
+  align-items: center;
+  gap: 6px 14px;
+  height: auto; min-height: 56px; flex: 0 0 auto;
+  padding: 8px 16px;
+}
+.brand { grid-area: brand; min-width: 0; }
+.pills {
+  grid-area: pills; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+  padding: 2px 0; justify-content: flex-start; scrollbar-width: none;
+}
+.pills::-webkit-scrollbar { display: none; }
+.topbar > .spacer { display: none; }
+.top-actions { grid-area: actions; flex-wrap: nowrap; justify-content: flex-end; gap: 7px; }
 .top-actions .btn { white-space: nowrap; }
+@media (max-width: 1760px) {
+  .topbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "brand pills" "actions actions";
+    row-gap: 7px;
+  }
+  .pills { justify-content: flex-end; }
+  .top-actions {
+    justify-content: flex-end;
+    padding-top: 7px;
+    border-top: 1px solid rgba(255,255,255,.06);
+  }
+  .top-actions .btn.sm { height: 27px; padding: 0 9px; font-size: 11.5px; }
+}
 @media (max-width: 1500px) {
   .brand-sub { display: none; }
-  .topbar { gap: 8px; padding: 6px 10px; }
+  .topbar { padding: 7px 12px; gap: 6px 10px; }
   .top-actions { gap: 6px; }
-  .top-actions .btn.sm { padding: 4px 7px; font-size: 11.5px; }
   .pills { gap: 5px; }
   .pill { font-size: 11px; padding: 3px 7px; }
 }
 @media (max-width: 1100px) {
-  .top-actions .btn.sm { padding: 3px 6px; }
+  .top-actions { flex-wrap: wrap; row-gap: 5px; }
+  .top-actions .btn.sm { padding: 0 7px; }
   .tab { padding: 6px 8px; font-size: 11.5px; }
 }
 .tabs { flex-wrap: wrap; row-gap: 4px; height: auto; min-height: 38px; }
+
+/* 长说明默认折叠：两行 + 展开说明按钮 */
+.note-fold .note-body {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.note-fold.open .note-body { display: block; -webkit-line-clamp: unset; overflow: visible; }
+.note-fold .note-toggle {
+  margin-top: 3px; padding: 0; border: 0; background: none;
+  color: #86b7ea; font: inherit; font-size: 11px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 3px;
+}
+.note-fold .note-toggle:hover { color: #b7d6f5; text-decoration: underline; }
+.section-desc.note-fold .note-toggle { margin-left: -2px; }
+.advice.note-fold .note-body { color: #d8b46a; }
+.hint.note-fold .note-body { color: var(--muted); }
+
+/* 目标群策略卡片嵌在「投放目标」后面 */
+.fields > .tp-card { margin: 0; }
+.tp-card { border-color: rgba(255,255,255,.12); background: rgba(255,255,255,.018); }
+.tp-head h4 { letter-spacing: .2px; }
 
 /* 候选卡：候选序号徽标 + 悬停提示 */
 .cand .cid { background: #2a3a52; color: #cfe0f5; font-variant-numeric: tabular-nums; }
@@ -1401,7 +1449,7 @@ html { scrollbar-color: #3b4d68 rgba(255,255,255,.04); scrollbar-width: auto; }
 .bad-t { color: #ff6b6b; } .warn-t { color: #f0b429; } .ok-t { color: #3ecfb2; }
 
 /* 目标群策略卡片 */
-.tp-card { margin: 10px 16px 14px; padding: 12px 14px; border: 1px solid rgba(255,255,255,.1); border-radius: 10px; background: rgba(255,255,255,.025); }
+.tp-card { margin: 0; padding: 12px 14px; border: 1px solid rgba(255,255,255,.1); border-radius: 10px; background: rgba(255,255,255,.025); }
 .tp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .tp-head h4 { margin: 0; font-size: 13.5px; }
 .tp-seg { flex: 0 0 auto; }

@@ -237,5 +237,19 @@ chk("Token消耗配置项汇总" in page, "前端：Token 页标题为「Token�
 chk("targetPolicyCard" in page and "validate_target_policy" in page, "前端：目标群策略卡片与源码校验已接线")
 chk("Object.assign({}, prev || {}, d, { key })" in page, "前端：SSE 候选合并保留图片等字段")
 
+# ---- 8. UI 二次修正：策略卡原位渲染 / 长说明折叠 / 搜索框悬浮全文 / 顶栏网格
+css = open(os.path.join(ROOT, "web", "style.css"), encoding="utf-8").read()
+html = open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8").read()
+chk('if (f.path === "target_policy")' in page and 'fields.appendChild(targetPolicyCard())' in page,
+    "策略字段：target_policy 不再渲染成原始 YAML 文本框，原位放策略卡片")
+chk('function foldNote' in page and '.note-fold .note-body' in css and '展开说明' in page,
+    "长说明：默认折叠两行 + 点击展开说明")
+chk('grid-template-areas: "brand pills actions"' in css and '"brand pills" "actions actions"' in css,
+    "顶栏：宽屏一行、窄屏状态/操作右对齐两行")
+chk('placeholder="搜索候选：关键词/分类/编号…"' in html and 'title="搜索全部候选：' in html,
+    "候选搜索框：占位缩短 + 悬浮显示完整说明")
+chk('F("target_policy", "按目标群定制投放策略"' in open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read(),
+    "策略字段说明已改短且不再罗列字段表")
+
 print("\n%s（%d 项）" % ("全部通过" if not fail else "有失败：" + "；".join(fail), ok))
 sys.exit(1 if fail else 0)
