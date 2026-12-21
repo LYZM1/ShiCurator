@@ -302,8 +302,11 @@ def apply_config(new_cfg: dict) -> dict:
     # 任何入口（QQ 控制台 / 面板 / 热重载）改完配置都推一条，web 面板收到后重读这份新配置，
     # 不让页面上留着旧数据（第 10 条）。放在原地 clear+update 之后，保证别人拿到的是新值。
     try:
+        _tp_doc, _tp_err = sc_config.parse_target_policy(new_cfg.get("target_policy") or "")
         sc_bus.emit("config", {"changed": _changed or [], "restart": sorted(restart),
-                               "config": _flat, "categories": _cats})
+                               "config": _flat, "categories": _cats,
+                               "target_policies": _tp_doc,
+                               "target_policy_errors": _tp_err})
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -6949,6 +6952,22 @@ def _pick_category(hint: str, fallback: str = "见闻") -> str:
     return sc_config.canonical_cat(hint) or fallback
 
 
+def _score_evt_meta(sender, nickname, msg_id, text) -> dict:
+    """SSE 打分事件顺带带上发送者/消息号/原文。
+
+    以前实时冒出来的候选只带分数和理由：页面不刷新的话，新条目永远缺
+    「发送者 / 消息 xxx / 查看原文」，跟刷新后从 /api/candidates 读到的同一张卡
+    长得不一样（用户 2026-12-22 00:49 截图问「这两条怎么没有显示发送者」）。
+    """
+    return {
+        "sender_name": str(nickname or "")[:40],
+        "sender_uin": _mask_uin(sender) if sender else "",
+        "msg_id": int(msg_id or 0) or 0,
+        "text": str(text or "")[:1200],
+        "created_at": now_str()[5:16],
+    }
+
+
 def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
                     text: str, hits: list, codes=None, code_words=None,
                     status: str = "blocked", note: str = "", story_key: str = "") -> int:
@@ -7023,7 +7042,7 @@ def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
                           "route": ("blocked" if status == "blocked" else "quarantined"),
                           "engine": "keyword", "block_reason": (codes[0] if codes else ""),
                           "disposition": ("敏感已拦截" if status == "blocked" else "敏感已隔离"),
-                          "created_at": now_str()})
+                          **_score_evt_meta(sender, nickname, 0, "")})
     return cid
 
 
@@ -8706,7 +8725,7 @@ def process_source_event(evt: dict) -> None:
                               "safety_hits": sf.get("hits") or [],
                               "disposition": disposition_of(rej_status, local.get("share", 0),
                                                             _pick_category(local.get("category") or hint)),
-                              "created_at": now_str()})
+                              **_score_evt_meta(sender, nickname, _mid, body)})
         return
 
     # 9.1 攒到谷时
@@ -8795,7 +8814,7 @@ def process_source_event(evt: dict) -> None:
                               "safety": sf.get("risk") if sf.get("hits") else "",
                               "safety_hits": sf.get("hits") or [],
                               "disposition": "等谷时精修",
-                              "created_at": now_str()})
+                              **_score_evt_meta(sender, nickname, _mid, body)})
         return
 
     # 9.2 云端精修 / 本地定稿
@@ -9129,7 +9148,7 @@ def process_source_event(evt: dict) -> None:
                                         if tflag else {}),
                           "disposition": disposition_of(sens_status, score, category, route_tag,
                                                         engine=engine, extra=_ev),
-                          "created_at": now_str()})
+                          **_score_evt_meta(sender, nickname, _mid, body)})
 
 
 def rescore_deferred(row) -> bool:
@@ -9243,7 +9262,8 @@ def rescore_deferred(row) -> bool:
                               "sensitive_kind": vd["kind"], "safety_role": vd["role"],
                               "block_reason": vd["code"],
                               "disposition": disposition_of(sens_status, result["score"], final_cat),
-                              "created_at": now_str()})
+                              **_score_evt_meta(row["raw_sender_uin"], row["raw_sender_name"],
+                                                row["source_msg_id"], row["content_text"])})
         return True
     except Exception as exc:  # noqa: BLE001
         log(f"[谷时补处理] #{row['id']} 失败：{exc}")
@@ -9402,7 +9422,9 @@ def flush_deferred(limit: int | None = None) -> int:
     limit = int(limit or ov.get("defer_batch_per_tick", 4) or 4)
     with db() as conn:
         rows = conn.execute(
-            "SELECT p.*, r.content_text AS content_text, r.image_paths AS image_paths "
+            "SELECT p.*, r.content_text AS content_text, r.image_paths AS image_paths, "
+            "r.sender_name AS raw_sender_name, r.sender_uin AS raw_sender_uin, "
+            "r.source_msg_id AS source_msg_id "
             "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
             "WHERE p.status='deferred' ORDER BY p.share DESC, p.id ASC LIMIT 60").fetchall()
     done = 0

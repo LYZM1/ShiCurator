@@ -47,6 +47,16 @@ CHAT_SIGNALS = (
 # 口语人称：文本段子里出现「我/你」的频率远低于聊天
 CHAT_PRONOUNS = ("我觉得", "我感觉", "我要", "我在", "我在想", "你在", "你要", "你们")
 
+# 短文本（不到 min_chars）想靠「书面词」破格入选时，只认这些本身就代表「在讲一段」的词。
+# 2026-12-22 实测：群友一句 29 字的日常吐槽「……下次注意标明出处」只因为命中「出处」
+# 就被当成 copypasta 送进本地裁判，白花 3 秒本地推理还落了一条 5 分候选。
+# 出处/来源/注意/建议这种在聊天里也天天见，单独一个不算数；两个以上才放行。
+SHORT_STRONG_SIGNALS = (
+    "据说", "事实上", "科普", "冷知识", "小知识", "转自", "转载",
+    "摘自", "研究表明", "数据显示", "你知道吗", "你可能不知道", "科普一下",
+    "顺便科普", "据报道", "记者从", "据悉", "消息称", "通报", "公告", "官方回应", "发布会",
+)
+
 # 结构标记：编号、书名号、引号、有序列表
 RE_NUMBERED = re.compile(r"(^|\n)\s*(?:\d{1,2}[.、)]|[①②③④⑤⑥⑦⑧⑨⑩]|第[一二三四五六七八九十]+[条点步])")
 RE_QUOTE_BOOK = re.compile(r"《[^》]{2,30}》")
@@ -132,8 +142,11 @@ def classify(text: str, cfg: dict | None = None) -> dict:
             if RE_QUOTE_BOOK.search(text):
                 strong.append("有书名号")
             sig_hits, _ = _count_hits(text, COPY_SIGNALS)
-            if sig_hits:
-                strong.append("书面词：" + "、".join(sig_hits[:2]))
+            # 短文本：只有「强信号」才算破格理由。出处/注意/来源/建议这类词聊天里也天天见，
+            # 哪怕同时出现两个（「下次注意标明出处」）也不代表是一段完整内容。
+            strong_sig = [w for w in sig_hits if w in SHORT_STRONG_SIGNALS]
+            if strong_sig:
+                strong.append("书面词：" + "、".join(strong_sig[:2]))
             narr = _narrative(text)
             if narr:
                 strong.append("在讲一件事（" + narr + "）")

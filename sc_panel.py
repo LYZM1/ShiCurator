@@ -1087,7 +1087,10 @@ class Handler(BaseHTTPRequestHandler):
         """保存配置 + 热更新。send=False 时只返回结果不写回 HTTP（/api/onboard 要再拼字段）。"""
         new = sc_config.normalize(new)
         old = _cfg()
-        changed = sc_config.diff_paths(old, new)
+        # 引擎内存里的 _cfg 是绝对路径（_abs_paths 展开过），磁盘配置是相对路径。
+        # 不先统一口径，每次面板保存都会把 db_path/image_dir/log_file 算成「3 项变更」，
+        # 加上真正改的那一项就是日志里莫名其妙的「4 项变更」（2026-12-22 顺手修正）。
+        changed = sc_config.diff_paths(sc_config._relativize(old), new)
         sc_config.save(new)
         result = {"changed": changed, "restart": [], "applied": True, "reason": reason}
         if HOOKS.get("apply_cfg"):

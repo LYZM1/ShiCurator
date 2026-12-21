@@ -244,12 +244,80 @@ chk('if (f.path === "target_policy")' in page and 'fields.appendChild(targetPoli
     "策略字段：target_policy 不再渲染成原始 YAML 文本框，原位放策略卡片")
 chk('function foldNote' in page and '.note-fold .note-body' in css and '展开说明' in page,
     "长说明：默认折叠两行 + 点击展开说明")
-chk('grid-template-areas: "brand pills actions"' in css and '"brand pills" "actions actions"' in css,
-    "顶栏：宽屏一行、窄屏状态/操作右对齐两行")
+chk('"brand brand" "pills actions"' in css and 'border-top' not in css.split('grid-template-areas: "brand brand"')[1][:900],
+    "顶栏：品牌独占第一行，状态与操作同行，两行间无分隔线")
 chk('placeholder="搜索候选：关键词/分类/编号…"' in html and 'title="搜索全部候选：' in html,
     "候选搜索框：占位缩短 + 悬浮显示完整说明")
 chk('F("target_policy", "按目标群定制投放策略"' in open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read(),
     "策略字段说明已改短且不再罗列字段表")
+
+# ---- 9. 2026-12-22 第二批：配置回环 / 目标群策略保存 / 探活卡折叠 / 候选原文与发送者 / 短文本过滤
+import tempfile
+import sc_text
+
+# 9.1 多行字符串（target_policy / system_prompt）保存-读取回环不能折叠换行
+cfg0 = sc_config.load()
+NL = chr(10)
+tp_raw = '"923902308":' + NL + '  deny_categories: ["色情"]' + NL + '  semantic_rules:' + NL + '    - text: 二游互喷' + NL + '      action: review' + NL + '      allow_if_independent: true'
+cfg0["target_policy"] = tp_raw
+cfg0.setdefault("llm", {})["system_prompt"] = "第一行" + NL + "  缩进行" + NL + NL + "末行" + NL
+p_tmp = os.path.join(tempfile.gettempdir(), "sc_rt_%d.yaml" % os.getpid())
+try:
+    sc_config.save(sc_config.normalize(cfg0), p_tmp)
+    back = sc_config.load(p_tmp)
+    chk(back.get("target_policy") == tp_raw, "配置回环：target_policy 多行原样保存/读回")
+    chk(back.get("llm", {}).get("system_prompt") == cfg0["llm"]["system_prompt"],
+        "配置回环：system_prompt 多行原样保存/读回")
+    doc_rt, err_rt = sc_config.parse_target_policy(back.get("target_policy"))
+    chk(not err_rt and doc_rt.get("923902308", {}).get("deny_categories") == ["色情"],
+        "配置回环：读回后的 target_policy 可正常解析")
+finally:
+    try:
+        os.remove(p_tmp)
+    except OSError:
+        pass
+chk("_emit_kv" in open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read()
+    and "chomp" in open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read(),
+    "配置保存：多行字符串用 YAML 字面块而不是双引号折叠")
+
+# 9.2 短文本吐槽不再因单个弱书面词（出处）混进判定流程
+res_chat = sc_text.classify("今天好像是哪个什么至冬，这不是原神的国家吗，下次注意标明出处", {"text_only": {"enabled": True, "min_chars": 50, "mode": "copypasta_only", "chat_block": True}})
+chk(res_chat.get("kind") == "chat", "纯文字门槛：29 字吐槽只含「出处」→ 判闲聊不进流程")
+chk(sc_text.should_drop(res_chat, {"text_only": {"enabled": True, "chat_block": True}})[0],
+    "纯文字门槛：上述闲聊直接丢弃（0 token）")
+res_copy = sc_text.classify("1. 先把水烧开 2. 下面条 3. 捞出来", {"text_only": {"enabled": True, "min_chars": 50}})
+chk(res_copy.get("kind") == "copypasta", "纯文字门槛：短但有编号结构仍按文本段子放行")
+res_strong = sc_text.classify("冷知识：蜂蜜放三千年也能吃", {"text_only": {"enabled": True, "min_chars": 50}})
+chk(res_strong.get("kind") == "copypasta", "纯文字门槛：短但命中强信号「冷知识」仍放行")
+
+# 9.3 SSE 打分事件带上发送者 / 消息号 / 原文（实时新卡不缺发送者）
+sh2 = open(os.path.join(ROOT, "shicurator.py"), encoding="utf-8").read()
+chk("def _score_evt_meta" in sh2 and '"sender_name": str(nickname' in sh2,
+    "SSE 打分事件：新增发送者/消息号/原文元数据")
+chk(sh2.count("**_score_evt_meta(") >= 5, "SSE 打分事件：各打分出口统一补发送者与原文")
+chk("target_policies" in sh2 and "target_policy_errors" in sh2 and '"target_policies": _tp_doc' in sh2,
+    "配置事件：apply_config 同时推送解析后的目标群策略与错误")
+
+# 9.4 前端：策略说明/错误提示、探活卡折叠、候选原文、顶栏简介
+chk('el("details", "tp-help")' in page and "生效顺序" in page and "怎么操作" in page and "出错了怎么办" in page,
+    "前端：目标群策略卡片新增条理清晰的详细使用说明")
+chk('el("div", "tp-errbox")' in page and "S.tpErrors" in page and "解析不了" in page,
+    "前端：策略解析失败时卡片明确提示原因与修法，不再静默显示未配置")
+chk("S.tpErrors = r.target_policy_errors" in page and "S.tpErrors = b.target_policy_errors" in page,
+    "前端：保存/刷新/事件同步 target_policy 错误与解析结果")
+chk("probe-collapsed" in page and 'probe-fold' in page and "收起 ▴" in page and "展开 ▾" in page,
+    "前端：探活卡可收起/展开且状态常驻标题行")
+chk("#cloud-probe .probe-head" in css and ".probe-fold" in css,
+    "样式：探活卡折叠按钮与标题行")
+chk("cand-orig-btn" in page and "查看原文（" in page and "收起原文" in page,
+    "前端：候选卡文字消息可展开/收起原文")
+chk("cand-orig" in css and "tp-help-body" in css and "tp-errbox" in css,
+    "样式：候选原文、策略说明与错误提示")
+chk("群聊搬史工具：本地初筛" in html and "群聊搬史工具：本地初筛" in page or "群聊搬史工具：本地初筛" in html,
+    "前端：顶栏品牌简介改为搬史项目简要介绍")
+chk("pills" in html and '"brand brand" "pills actions"' in css,
+    "前端：状态 pills 移到第二行与操作按钮同行")
+chk("S.cloudProbeOpen" in page and 'sc_cloudProbeOpen' in page, "前端：探活卡折叠状态持久化")
 
 print("\n%s（%d 项）" % ("全部通过" if not fail else "有失败：" + "；".join(fail), ok))
 sys.exit(1 if fail else 0)

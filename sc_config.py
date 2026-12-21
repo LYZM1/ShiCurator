@@ -3006,8 +3006,34 @@ def _fmt(value) -> str:
 def _q(v) -> str:
     # 反斜杠必须先转义：Windows 路径写进双引号后，`\A` 在 YAML 里是非法转义，
     # 整个 config.yaml 会读不回来（以前 models_root 一保存就炸，报 unknown escape character）。
-    s = str(v).replace("\\", "\\\\").replace('"', '\\"')
+    # 换行/回车/制表符也必须写成 \n \r \t 转义：以前直接把真换行塞进双引号，
+    # YAML 读回时会把换行折叠成空格（target_policy 保存后被“吃掉”换行、解析失败就是这么来的）。
+    s = (str(v).replace("\\", "\\\\").replace('"', '\\"')
+         .replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t"))
     return f'"{s}"'
+
+
+def _emit_kv(lines: list, pad: str, name: str, value) -> None:
+    """写一行 `name: value`。多行字符串用 YAML 字面块（|- / | / |+ + 缩进指示符）。
+
+    为什么不能直接走 _fmt：双引号标量里的真换行会被 YAML 折叠成空格，
+    保存再读出来就变成一行、解析全错。字面块能原样保留换行、缩进和空行；
+    带显式缩进指示符（|2-），首行以空格开头也不会被误当成缩进。
+    """
+    if isinstance(value, str) and ("\n" in value or "\r" in value):
+        s = value.replace("\r\n", "\n").replace("\r", "\n")
+        if s.endswith("\n\n"):
+            chomp, body = "|+", s[:-1]
+        elif s.endswith("\n"):
+            chomp, body = "|", s[:-1]
+        else:
+            chomp, body = "|-", s
+        lines.append(f"{pad}{name}: {chomp}2")
+        inner = pad + "  "
+        for ln in body.split("\n"):
+            lines.append((inner + ln) if ln != "" else "")
+        return
+    lines.append(f"{pad}{name}: {_fmt(value)}")
 
 
 def _relativize(cfg: dict) -> dict:
@@ -3075,7 +3101,7 @@ def _emit_fields(lines: list, node: dict, prefix: str, depth: int, cfg: dict) ->
         for seg in path.split("."):
             cur = cur.get(seg) if isinstance(cur, dict) else None
         val = f["default"] if cur is None else cur
-        lines.append(f"{pad}{name}: {_fmt(val)}")
+        _emit_kv(lines, pad, name, val)
 
 
 def save(cfg: dict, path: str | None = None) -> str:
@@ -3115,7 +3141,7 @@ def save(cfg: dict, path: str | None = None) -> str:
                 adv = str(f["advice"])
                 adv = adv[2:] if adv.startswith("建议") else adv
                 lines.extend(_cmt(f"建议：{adv}", prefix="  "))
-            lines.append(f"{top}: {_fmt(cfg.get(top, f['default']))}")
+            _emit_kv(lines, "", top, cfg.get(top, f["default"]))
             written.add(top)
         # 嵌套块：本 section 里第一个出现的顶层键，按 schema 路径逐层展开写出。
         # 以前这里拿 path 的第二段当键名，只有「两层」是对的：

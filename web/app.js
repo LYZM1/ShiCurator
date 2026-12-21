@@ -8,8 +8,10 @@ const S = {
   schema: null,
   tokenGroups: [],
   targetPolicies: {},   // 服务端解析好的 target_policy（目标群策略卡片用）
+  tpErrors: [],         // target_policy 解析错误（卡片上直接显示，别默默当「没配」）
   tpDoc: null,
   tpMode: "card",
+  cloudProbeOpen: (() => { try { return localStorage.getItem("sc_cloudProbeOpen") !== "0"; } catch (e) { return true; } })(),
   cfg: {},
   cats: {},
   catOrder: [],
@@ -100,6 +102,7 @@ async function boot() {
     S.conflicts = b.conflicts || [];
     S.tokenGroups = b.token_groups || [];
     S.targetPolicies = b.target_policies || {};
+    S.tpErrors = b.target_policy_errors || [];
     S.strat = b.strategies || null;
     stratBoot();
     S.cfg = b.config || {};
@@ -606,19 +609,31 @@ function paintCloudProbe(box) {
     : (rows.length ? `${good}/${rows.length} 行通`
                    : (items.length ? `${items.length} 行未探活` : "一行都没填"));
   const list = (rows.length ? rows : items.map((it) => ({ name: it.name, model: it.model, ok: it.ok })));
-  box.innerHTML = `<b>探活</b>　<span style="color:var(--muted)">${esc(head)}</span>`
-    + (list.length
-      ? `<div style="margin-top:6px">` + list.map((r) => {
-          const mark = r.ok === true ? "✓" : (r.ok === false ? "✗" : "·");
-          const color = r.ok === true ? "var(--muted)" : (r.ok === false ? "var(--red)" : "var(--muted)");
-          const tail = r.ok === false ? `　${esc(r.error || "不通")}`
-            : (r.ok === true && r.ms ? `　${r.ms}ms` : "");
-          return `<div><span style="color:${color}">${mark}</span> ${esc(r.name || "（没名字）")}`
-            + ` <code>${esc(r.model || "自动挑")}</code><span style="color:${color}">${tail}</span></div>`;
-        }).join("") + `</div>`
-      : "")
-    + `<div style="color:var(--muted);margin-top:6px">填好上面「视觉语言 API 池」一行再点：`
-    + `每个地址并发打一遍 /models，404 的补一次最小对话（约几个 token）。</div>`;
+  const open = S.cloudProbeOpen !== false;
+  // 2026-12-22：整张探活卡可折叠。以前它一直摊在左栏，点完探活/没填行时也收不起来，
+  // 占着「云端模型」下面一大块；现在标题行常驻显示状态（几行通/未探活），其余可收起。
+  box.classList.toggle("probe-collapsed", !open);
+  const listHtml = list.length
+    ? `<div style="margin-top:6px">` + list.map((r) => {
+        const mark = r.ok === true ? "✓" : (r.ok === false ? "✗" : "·");
+        const color = r.ok === true ? "var(--muted)" : (r.ok === false ? "var(--red)" : "var(--muted)");
+        const tail = r.ok === false ? `　${esc(r.error || "不通")}`
+          : (r.ok === true && r.ms ? `　${r.ms}ms` : "");
+        return `<div><span style="color:${color}">${mark}</span> ${esc(r.name || "（没名字）")}`
+          + ` <code>${esc(r.model || "自动挑")}</code><span style="color:${color}">${tail}</span></div>`;
+      }).join("") + `</div>`
+    : "";
+  box.innerHTML = `<div class="probe-head"><b>探活</b>　<span class="probe-state">${esc(head)}</span>`
+    + `<button type="button" class="btn xs ghost probe-fold" title="${open ? "收起探活卡（状态仍在这一行显示，再点展开）" : "展开探活卡与探活按钮"}">${open ? "收起 ▴" : "展开 ▾"}</button></div>`
+    + (open ? `<div class="probe-body">` + listHtml
+        + `<div class="probe-hint">填好上面「视觉语言 API 池」一行再点：每个地址并发打一遍 /models，404 的补一次最小对话（约几个 token）。</div></div>` : "");
+  box.querySelector(".probe-fold").onclick = () => {
+    S.cloudProbeOpen = !open;
+    try { localStorage.setItem("sc_cloudProbeOpen", S.cloudProbeOpen ? "1" : "0"); } catch (e) { /* 隐私模式忽略 */ }
+    paintCloudProbe(box);
+    if (S.cloudProbeOpen) refreshStats();   // 展开时顺手拉最新探活缓存
+  };
+  if (!open) return;
   const b = mkBtn("探活（3 秒/个）", "primary", async () => {
     b.disabled = true;
     b.textContent = "探活中…";
@@ -629,10 +644,12 @@ function paintCloudProbe(box) {
     } catch (e) {
       toast("探活失败", "err", e.message, 7000);
     }
-    paintCloudProbe(box);
+    // 请求期间卡片可能被重画（refreshStats 每 5 秒一次）：按 id 找回当前节点再重画，
+    // 别对着已经脱离 DOM 的旧 box 写，否则按钮就永远停在「探活中…」收不起来。
+    paintCloudProbe(document.getElementById("cloud-probe") || box);
   });
   b.title = "并发打一遍每个地址的 /models；返回 404 的再补一个最小对话请求，约花几个 token";
-  box.appendChild(b);
+  box.querySelector(".probe-body").appendChild(b);
 }
 
 /* 定时攒批关着的时候，攒批那几个数暂时不起作用。
@@ -1474,8 +1491,12 @@ async function _saveNow() {
   }
   try {
     const r = await api("/api/config", { method: "POST", body: JSON.stringify(body) });
-    if (r.target_policies) S.targetPolicies = r.target_policies;
-    if (r.target_policies) S.tpDoc = JSON.parse(JSON.stringify(r.target_policies));
+    if (r.target_policies !== undefined) {
+      S.targetPolicies = r.target_policies || {};
+      S.tpDoc = JSON.parse(JSON.stringify(S.targetPolicies));
+    }
+    S.tpErrors = r.target_policy_errors || [];
+    if (r.cfg_hash) S.cfgHash = r.cfg_hash;
     S.dirty = {}; S.catDirty = {};
     document.querySelectorAll(".field.dirty").forEach((f) => f.classList.remove("dirty"));
     if (r.config) S.cfg = r.config;
@@ -1543,6 +1564,7 @@ async function _saveNow() {
     _cfgPendingEvt = null;
     const pe = (e.data && e.data.policy_errors) || [];
     if (pe.length) {
+      S.tpErrors = pe;
       toast("目标群策略格式有误，未保存", "err", pe.slice(0, 8).join("\n"), 10000);
       const card = document.getElementById("tp-card");
       if (card && S._tpRedraw) { S.tpMode = "source"; S._tpRedraw(); }
@@ -1634,10 +1656,14 @@ async function refreshStats() {
         S.schema = b.schema || S.schema;
         S.conflicts = b.conflicts || S.conflicts;
         S.tokenGroups = b.token_groups || S.tokenGroups;
-        if (b.target_policies) S.targetPolicies = b.target_policies;
+        S.targetPolicies = b.target_policies || {};
+        S.tpErrors = b.target_policy_errors || [];
+        S.tpDoc = JSON.parse(JSON.stringify(S.targetPolicies));
         if (b.strategies) S.strat = b.strategies;
         S.cfg = b.config || S.cfg;
+        S.savedCfg = JSON.parse(JSON.stringify(S.cfg || {}));
         S.cats = b.categories || S.cats;
+        S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
         S.catMeta = (b.schema && b.schema.category_meta) || S.catMeta;
         S.cfgHash = b.cfg_hash || S.cfgHash;
         renderSections();
@@ -1925,6 +1951,13 @@ function syncConfigFromServer(d) {
     Object.keys(S.dirty || {}).forEach((p) => { merged[p] = S.cfg[p]; });
     S.savedCfg = JSON.parse(JSON.stringify(incoming));
     S.cfg = merged;
+    if (d.target_policies !== undefined) {
+      S.targetPolicies = d.target_policies || {};
+      S.tpErrors = d.target_policy_errors || [];
+      if (!Object.prototype.hasOwnProperty.call(S.dirty || {}, "target_policy")) {
+        S.tpDoc = JSON.parse(JSON.stringify(S.targetPolicies));
+      }
+    }
     if (d.categories) {
       const cats = Object.assign({}, d.categories);
       Object.keys(S.catDirty || {}).forEach((name) => { cats[name] = S.cats[name]; });
@@ -1939,6 +1972,11 @@ function syncConfigFromServer(d) {
   }
   S.cfg = d.config || {};
   if (d.categories) S.cats = d.categories;
+  if (d.target_policies !== undefined) {
+    S.targetPolicies = d.target_policies || {};
+    S.tpErrors = d.target_policy_errors || [];
+    S.tpDoc = JSON.parse(JSON.stringify(S.targetPolicies));
+  }
   S.savedCfg = JSON.parse(JSON.stringify(S.cfg));
   S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
   try { renderSections(); renderCats(); syncSaveBar(); } catch (e) { /* 面板还没画先跳过 */ }
@@ -2286,6 +2324,12 @@ function candCard(c) {
   }
   const reasonTxt = c.reason || c.roast || "（无理由）";
   const kwAll = (c.keywords || []).join("、");
+  // 2026-12-22：文字消息都能看原文。以前卡片只显示模型的理由，想知道原话还得去翻源群。
+  const origText = String(c.text || "");
+  const origHtml = origText.trim()
+    ? `<button type="button" class="btn xs ghost cand-orig-btn" title="展开 / 收起源消息原文（共 ${origText.length} 字）">查看原文（${origText.length} 字）</button>`
+      + `<pre class="cand-orig" hidden>${esc(origText)}</pre>`
+    : "";
   card.innerHTML = `
     <label class="cand-check" title="勾选后可批量删除"><input type="checkbox" data-cid="${esc(c.id)}"></label>
     <div class="sc"><b>${score}</b><small>/10</small></div>
@@ -2301,6 +2345,7 @@ function candCard(c) {
       <div class="rr" title="${esc(reasonTxt)}">${esc(reasonTxt)}</div>
       ${kws.length ? `<div class="kws" title="关键词：${esc(kwAll)}">${kws.map((k) => `<span class="kw">${esc(k)}</span>`).join("")}</div>` : ""}
       ${thumbs}
+      ${origHtml}
       <div class="meta">
         <span>${esc(c.group_name || c.source_group || "")}</span>
         ${(c.sender_name || c.sender_uin)
@@ -2318,6 +2363,14 @@ function candCard(c) {
       qLightbox(im.dataset.full, im.alt);
     };
   });
+  const ob = card.querySelector(".cand-orig-btn");
+  if (ob) ob.onclick = (e) => {
+    e.stopPropagation();
+    const pre = card.querySelector(".cand-orig");
+    if (!pre) return;
+    pre.hidden = !pre.hidden;
+    ob.textContent = pre.hidden ? `查看原文（${origText.length} 字）` : "收起原文";
+  };
   const rel = card.querySelector(".rel");
   if (rel) {
     rel.onclick = (e) => {
@@ -4267,8 +4320,9 @@ function tpStringify(doc) {
 function tpApplyDoc(doc) {
   S.tpDoc = JSON.parse(JSON.stringify(doc || {}));
   S.targetPolicies = JSON.parse(JSON.stringify(doc || {}));
+  S.tpErrors = [];
   setValue(tpFieldObj(), tpStringify(S.tpDoc));
-  toast("目标群策略已更新", "ok", `已配 ${Object.keys(S.tpDoc).length} 个目标的策略；点底部「保存」后生效`, 3600);
+  toast("目标群策略已更新", "ok", `已配 ${Object.keys(S.tpDoc).length} 个目标的策略；点底部「保存并热更新」才会写盘生效`, 3600);
 }
 function tpTagInput(host, values, placeholder, onChange) {
   const wrap = el("div", "tp-tags");
@@ -4414,7 +4468,7 @@ function targetPolicyCard() {
     }
     const doc = tpDoc();
     const head = el("div", "tp-head");
-    head.innerHTML = `<h4>目标群策略 <span class="badge-sm">${Object.keys(doc).length} 个目标已配策略</span></h4>`;
+    head.innerHTML = `<h4>目标群策略 <span class="badge-sm${(S.tpErrors || []).length ? " bad" : ""}">${Object.keys(doc).length} 个目标已配策略${(S.tpErrors || []).length && raw.trim() ? " · ⚠ 解析失败" : ""}</span></h4>`;
     const seg = el("div", "seg tp-seg");
     [["card", "卡片模式（推荐）"], ["source", "高级源码"]].forEach(([m, l]) => {
       const b = el("button", m === mode ? "on" : "", l); b.type = "button";
@@ -4435,6 +4489,40 @@ function targetPolicyCard() {
     const warn = el("div", "tp-safety");
     warn.innerHTML = "⚠ 偏好词 / 软放行词只在<b>全局安全放行后</b>加分或软放行，<b>不能绕过</b>敏感、器官检测/NSFW 拦截与审核群强审项；填违法敏感词不会生效。";
     wrap.appendChild(warn);
+    if ((S.tpErrors || []).length && raw.trim()) {
+      const eb = el("div", "tp-errbox");
+      eb.innerHTML = `<b>⚠ 配置里的目标群策略现在解析不了，所以下面显示「未单独配置」：</b>`
+        + (S.tpErrors || []).slice(0, 6).map((x) => `<div>· ${esc(x)}</div>`).join("")
+        + `<div class="hint">修法：直接在下面目标群里点「添加策略」重填并保存一次，会整段覆盖坏内容；或切「高级源码」按提示改好再保存。</div>`;
+      wrap.appendChild(eb);
+    }
+    // 使用说明：默认折叠，点开是完整条理版（一句话 → 生效顺序 → 操作步骤 → 例子与建议 → 出错了怎么办）
+    if (mode === "card") {
+      const help = el("details", "tp-help");
+      help.innerHTML = `<summary>📖 使用说明（点开看）：这是什么 · 生效顺序 · 怎么填 · 例子与建议</summary>
+        <div class="tp-help-body">
+          <p><b>一句话：</b>给某个目标群单独定一套投放规矩，<b>只影响这个群</b>；没配策略的目标群继续用全局规则。它不能改写你的全局设置，只在这个群收内容时多过一道「群规」。</p>
+          <p><b>生效顺序（从硬到软，一道一道过关）：</b></p>
+          <ol>
+            <li><b>屏蔽词 / 硬避开词</b>：命中直接<b>不投这个群</b>，没得商量。适合挡引战、广告、剧透词。</li>
+            <li><b>只投分类 / 排除分类</b>：只投分类留空 = 不挑；选了就只在这些分类里投，命中排除分类也不投。</li>
+            <li><b>最低分</b>（0–10，可填小数）：总分低于它就不投这个群；留空 = 跟随全局门槛。</li>
+            <li><b>语义规则</b>：规则描述/关键词命中后按你选的办——<code>转审核群</code>（人工看一眼）、<code>不投</code>、<code>加分</code>、<code>降权</code>。勾了「有独立看点仍可发」时，即使规则要求转审核/不投，内容本身真有干货或笑点也留一条生路。</li>
+            <li><b>偏好词 / 软放行词 / 避开词</b>：最后微调分数。<b>偏好词</b>命中每条 +0.5；<b>避开词</b>命中 −0.5；<b>软放行词</b> +0.3，并且最多只把分补到门槛附近（差 0.5 以内兜个底），负责「捞一把」，不负责保送。</li>
+          </ol>
+          <p><b>安全底线（这些它绕不过）：</b>违法/敏感内容、器官检测/NSFW、人形检测、审核群强审项，先由<b>全局安全</b>判完；偏好词和软放行词只在安全放行之后帮忙加分，填了敏感词也不会生效。</p>
+          <p><b>怎么操作（四步）：</b></p>
+          <ol>
+            <li>在下面的目标群里点「添加策略」（已配过的点「查看/修改策略」）。</li>
+            <li>填表：数值框直接输数字；分类点选；词语输入后按<b>回车或逗号</b>变成标签；语义规则点「+ 新增语义规则」。</li>
+            <li>点表单里的「保存此群策略」——注意这时只是<b>存进草稿</b>。</li>
+            <li>点页面底部「保存并热更新」。日志出现「目标群策略已热更新生效：目标 xxx · …」才算真正生效。</li>
+          </ol>
+          <p><b>例子：</b>二次元群可以「只投分类 = 二次元图」+「最低分 6.5」+「偏好词：原神、崩铁、明日方舟」；闲聊群把「引战、加微信、代练」写进屏蔽词；影视群给「剧透」加一条「命中 → 不投」的语义规则。第一次用建议只填「最低分 + 只投分类」，观察两天再加词和规则。</p>
+          <p><b>出错了怎么办：</b>保存时后端会逐项校验：字段名不认识、分数超出 0–10、规则忘了填文字、YAML 写错行都会直接拒绝保存，并在这里或「高级源码」里指出具体位置；改完再点保存即可。切到「高级源码」能看/改当前完整 YAML，只读预览在卡片最下面。</p>
+        </div>`;
+      wrap.appendChild(help);
+    }
     if (mode === "source") {
       const box = el("div", "tp-source");
       const ta = el("textarea"); ta.rows = 10; ta.value = raw;
@@ -4448,9 +4536,10 @@ function targetPolicyCard() {
         try {
           const res = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "validate_target_policy", payload: { raw: ta.value } }) });
           if (res.ok !== false) {
-            S.tpDoc = res.doc || {}; S.targetPolicies = res.doc || {};
+            S.tpDoc = res.doc || {}; S.targetPolicies = res.doc || {}; S.tpErrors = [];
             errBox.innerHTML = `<div class="ok-t">✓ 格式正确：解析出 ${Object.keys(res.doc || {}).length} 个目标策略</div>`;
           } else {
+            S.tpErrors = res.errors || [res.message || "格式有误"];
             errBox.innerHTML = (res.errors || [res.message || "格式有误"]).map((x) => `<div class="bad-t">✗ ${esc(x)}</div>`).join("");
           }
         } catch (e) { errBox.innerHTML = `<div class="bad-t">✗ ${esc(e.message)}</div>`; }
