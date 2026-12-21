@@ -1,49 +1,30 @@
 {
-  "generated_at": "2026-12-21 22:27:08",
-  "note": "每日/每周 token 与云端解析用量（聚合数字，不含群号与原文）；token 为 API 返回的 usage，仅供参考；不同模型单价请以官方账单为准。",
+  "generated_at": "2026-12-22 00:13:19",
+  "note": "每日/每周 Token 与云端解析用量（聚合数字，不含群号与原文）；Token 为 API 返回的 usage，仅供参考；不同模型单价请以官方账单为准。「谷时调用」只统计当前接口命中「峰谷调度→只在这些接口上启用峰谷」且落在谷时窗口的调用；只有 DeepSeek 这类分时计价接口才该计入，别家接口不按谷时算。旧日志没有记录接口，单列为「未识别谷时」，不计入谷时调用。",
   "totals": {
-    "api_calls": 1392,
-    "offpeak_calls": 1184,
-    "prompt_tokens": 4745112,
-    "completion_tokens": 186128,
-    "total_tokens": 4931240,
-    "output_chars": 108838,
-    "cloud_images": 1289,
+    "api_calls": 1395,
+    "offpeak_calls": 1187,
+    "offpeak_unknown_calls": 0,
+    "prompt_tokens": 4760297,
+    "completion_tokens": 186649,
+    "total_tokens": 4946946,
+    "output_chars": 109800,
+    "cloud_images": 1292,
     "cloud_texts": 94,
     "cloud_text_chars": 15482,
-    "token_saved": 837660,
-    "published": 580,
-    "candidates": 1132,
-    "raw_new": 1869,
+    "token_saved": 841320,
+    "published": 583,
+    "candidates": 1138,
+    "raw_new": 1875,
     "skipped": 290
   },
   "weeks": [
-    {
-      "week_start": "2026-11-16",
-      "days": 1,
-      "api_calls": 0,
-      "offpeak_calls": 0,
-      "prompt_tokens": 0,
-      "completion_tokens": 0,
-      "total_tokens": 0,
-      "cache_hit_tokens": 0,
-      "cache_miss_tokens": 0,
-      "output_chars": 0,
-      "cloud_images": 0,
-      "cloud_image_msgs": 0,
-      "cloud_texts": 0,
-      "cloud_text_chars": 0,
-      "token_saved": 0,
-      "published": 0,
-      "candidates": 0,
-      "raw_new": 0,
-      "skipped": 0
-    },
     {
       "week_start": "2026-11-23",
       "days": 7,
       "api_calls": 185,
       "offpeak_calls": 184,
+      "offpeak_unknown_calls": 0,
       "prompt_tokens": 350209,
       "completion_tokens": 10806,
       "total_tokens": 361015,
@@ -65,6 +46,7 @@
       "days": 7,
       "api_calls": 166,
       "offpeak_calls": 163,
+      "offpeak_unknown_calls": 0,
       "prompt_tokens": 384793,
       "completion_tokens": 8300,
       "total_tokens": 393093,
@@ -86,6 +68,7 @@
       "days": 7,
       "api_calls": 134,
       "offpeak_calls": 134,
+      "offpeak_unknown_calls": 0,
       "prompt_tokens": 387637,
       "completion_tokens": 12528,
       "total_tokens": 400165,
@@ -107,6 +90,7 @@
       "days": 7,
       "api_calls": 824,
       "offpeak_calls": 661,
+      "offpeak_unknown_calls": 0,
       "prompt_tokens": 3206007,
       "completion_tokens": 141122,
       "total_tokens": 3347129,
@@ -125,49 +109,28 @@
     },
     {
       "week_start": "2026-12-21",
-      "days": 1,
-      "api_calls": 83,
-      "offpeak_calls": 42,
-      "prompt_tokens": 416466,
-      "completion_tokens": 13372,
-      "total_tokens": 429838,
+      "days": 2,
+      "api_calls": 86,
+      "offpeak_calls": 45,
+      "offpeak_unknown_calls": 0,
+      "prompt_tokens": 431651,
+      "completion_tokens": 13893,
+      "total_tokens": 445544,
       "cache_hit_tokens": 11072,
-      "cache_miss_tokens": 405394,
-      "output_chars": 24998,
-      "cloud_images": 81,
-      "cloud_image_msgs": 75,
+      "cache_miss_tokens": 420579,
+      "output_chars": 25960,
+      "cloud_images": 84,
+      "cloud_image_msgs": 78,
       "cloud_texts": 8,
       "cloud_text_chars": 648,
-      "token_saved": 78240,
-      "published": 36,
-      "candidates": 114,
-      "raw_new": 124,
+      "token_saved": 81900,
+      "published": 39,
+      "candidates": 120,
+      "raw_new": 130,
       "skipped": 10
     }
   ],
   "daily": [
-    {
-      "day": "2026-11-22",
-      "api_calls": 0,
-      "offpeak_calls": 0,
-      "prompt_tokens": 0,
-      "completion_tokens": 0,
-      "total_tokens": 0,
-      "cache_hit_tokens": 0,
-      "cache_miss_tokens": 0,
-      "output_chars": 0,
-      "cloud_images": 0,
-      "cloud_image_msgs": 0,
-      "cloud_texts": 0,
-      "cloud_text_chars": 0,
-      "token_saved": 0,
-      "published": 0,
-      "candidates": 0,
-      "raw_new": 0,
-      "skipped": 0,
-      "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
-    },
     {
       "day": "2026-11-23",
       "api_calls": 0,
@@ -188,7 +151,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-11-24",
@@ -210,7 +174,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-11-25",
@@ -232,7 +197,8 @@
       "raw_new": 11,
       "skipped": 1,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-11-26",
@@ -254,7 +220,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-11-27",
@@ -276,7 +243,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-11-28",
@@ -298,7 +266,8 @@
       "raw_new": 58,
       "skipped": 1,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-11-29",
@@ -320,7 +289,8 @@
       "raw_new": 172,
       "skipped": 27,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-11-30",
@@ -342,7 +312,8 @@
       "raw_new": 43,
       "skipped": 10,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-01",
@@ -364,7 +335,8 @@
       "raw_new": 34,
       "skipped": 3,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-02",
@@ -386,7 +358,8 @@
       "raw_new": 49,
       "skipped": 13,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-03",
@@ -408,7 +381,8 @@
       "raw_new": 27,
       "skipped": 9,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-04",
@@ -430,7 +404,8 @@
       "raw_new": 46,
       "skipped": 7,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-05",
@@ -452,7 +427,8 @@
       "raw_new": 113,
       "skipped": 23,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-06",
@@ -474,7 +450,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-07",
@@ -496,7 +473,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-08",
@@ -518,7 +496,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-09",
@@ -540,7 +519,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-10",
@@ -562,7 +542,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-11",
@@ -584,7 +565,8 @@
       "raw_new": 0,
       "skipped": 0,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-12",
@@ -606,7 +588,8 @@
       "raw_new": 65,
       "skipped": 13,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-13",
@@ -628,7 +611,8 @@
       "raw_new": 163,
       "skipped": 37,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-14",
@@ -650,7 +634,8 @@
       "raw_new": 95,
       "skipped": 19,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-15",
@@ -672,7 +657,8 @@
       "raw_new": 174,
       "skipped": 41,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-16",
@@ -694,7 +680,8 @@
       "raw_new": 167,
       "skipped": 20,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-17",
@@ -716,7 +703,8 @@
       "raw_new": 165,
       "skipped": 22,
       "meme_skipped": 0,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-18",
@@ -738,7 +726,8 @@
       "raw_new": 56,
       "skipped": 7,
       "meme_skipped": 22,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-19",
@@ -760,7 +749,8 @@
       "raw_new": 179,
       "skipped": 22,
       "meme_skipped": 60,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-20",
@@ -782,29 +772,54 @@
       "raw_new": 128,
       "skipped": 5,
       "meme_skipped": 106,
-      "generated_at": "2026-12-21 22:27:08"
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     },
     {
       "day": "2026-12-21",
-      "api_calls": 83,
-      "offpeak_calls": 42,
-      "prompt_tokens": 416466,
-      "completion_tokens": 13372,
-      "total_tokens": 429838,
+      "api_calls": 86,
+      "offpeak_calls": 45,
+      "prompt_tokens": 431651,
+      "completion_tokens": 13893,
+      "total_tokens": 445544,
       "cache_hit_tokens": 11072,
-      "cache_miss_tokens": 405394,
-      "output_chars": 24998,
-      "cloud_images": 81,
-      "cloud_image_msgs": 75,
+      "cache_miss_tokens": 420579,
+      "output_chars": 25960,
+      "cloud_images": 84,
+      "cloud_image_msgs": 78,
       "cloud_texts": 8,
       "cloud_text_chars": 648,
-      "token_saved": 78240,
-      "published": 36,
-      "candidates": 114,
-      "raw_new": 124,
+      "token_saved": 81900,
+      "published": 39,
+      "candidates": 120,
+      "raw_new": 130,
       "skipped": 10,
-      "meme_skipped": 64,
-      "generated_at": "2026-12-21 22:27:08"
+      "meme_skipped": 68,
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
+    },
+    {
+      "day": "2026-12-22",
+      "api_calls": 0,
+      "offpeak_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "total_tokens": 0,
+      "cache_hit_tokens": 0,
+      "cache_miss_tokens": 0,
+      "output_chars": 0,
+      "cloud_images": 0,
+      "cloud_image_msgs": 0,
+      "cloud_texts": 0,
+      "cloud_text_chars": 0,
+      "token_saved": 0,
+      "published": 0,
+      "candidates": 0,
+      "raw_new": 0,
+      "skipped": 0,
+      "meme_skipped": 1,
+      "generated_at": "2026-12-22 00:13:19",
+      "offpeak_unknown_calls": 0
     }
   ]
 }

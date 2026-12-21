@@ -26,7 +26,7 @@
     </div>
     <div class="spacer"></div>
     <div class="top-actions">
-      <button class="btn ghost sm" id="btn-doctor" title="一键体检：逐项检查参数是否真的生效（本地模型开关、时段格式、API、群号、链接/表情包/峰谷/策略等）">参数体检</button>
+      <button class="btn ghost sm" id="btn-doctor" title="一键全量体检：逐个检查全部字段的类型/范围/正则/路径/策略与关键开关组合，支持只看问题与搜索">参数体检</button>
       <button class="btn ghost sm" id="btn-help" title="装到跑、每个页签干什么、出问题怎么查 —— 左侧有目录和搜索，当工具书用">使用说明（项目百科）</button>
       <button class="btn ghost sm" id="btn-disclaimer" title="查看使用须知与免责声明">免责声明</button>
       <button class="btn ghost sm" id="btn-guide" title="重新打开新用户配置引导（填管理员/协议端/群号/云端 API）">配置引导</button>
@@ -163,7 +163,7 @@
         <button class="tab" data-tab="quarantine">隔离区 <span class="ct" id="q-count">0</span></button>
         <button class="tab" data-tab="models">本地模型</button>
         <button class="tab" data-tab="lex" title="词库决定哪些内容被免费挡住；提示词决定剩下的怎么分类、打几分（本地模型与云端共用一套分类口径)">词库与提示词</button>
-        <button class="tab" data-tab="token" title="真正决定花不花钱的那些参数，集中一页：门槛 / 时段 / 上云带图数 / 本地兜底 / 单价 / 每日上限">Token 消耗</button>
+        <button class="tab" data-tab="token" title="Token消耗配置项汇总：所有会让 token 花多/花少的参数，按 8 组集中在一页（门槛/时段/带图/本地过滤/本地增强/输出提示词/链接复核/每日上限）">Token消耗配置项汇总</button>
         <button class="tab" data-tab="strategy" title="个性化配置策略：主策略单选 + 副策略多选，一键预配置参数；冲突自动拦截，套用前先看沙盘">个性化配置策略</button>
         <div class="spacer"></div>
         <span class="badge-sm" id="save-state">配置已同步</span>
@@ -320,7 +320,7 @@
     </div>
     <div class="modal-body" id="tk-modal-body"></div>
     <div class="modal-foot">
-      <span class="scrollhint">每次启动只提醒一次，之后可在「Token 消耗」页复核</span>
+      <span class="scrollhint">每次启动只提醒一次，之后可在「Token消耗配置项汇总」页复核</span>
       <button class="btn ghost" id="tk-modal-later">先这样跑</button>
       <button class="btn primary" id="tk-modal-go">去调 Token 参数</button>
     </div>

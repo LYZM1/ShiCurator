@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
   day TEXT PRIMARY KEY,
   api_calls INTEGER DEFAULT 0,
   offpeak_calls INTEGER DEFAULT 0,
+  offpeak_unknown_calls INTEGER DEFAULT 0,
   prompt_tokens INTEGER DEFAULT 0,
   completion_tokens INTEGER DEFAULT 0,
   total_tokens INTEGER DEFAULT 0,
@@ -62,6 +63,13 @@ def _conn(cfg: dict | None = None):
 
 def ensure_schema(conn) -> None:
     conn.executescript(USAGE_SCHEMA)
+    # 老库补列：offpeak_unknown_calls（2026-12-21 谷时口径细分）
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(usage_daily)")}
+        if "offpeak_unknown_calls" not in cols:
+            conn.execute("ALTER TABLE usage_daily ADD COLUMN offpeak_unknown_calls INTEGER DEFAULT 0")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _one(conn, sql: str, args=()) -> tuple:
@@ -75,13 +83,28 @@ def _one(conn, sql: str, args=()) -> tuple:
 def compute_day(conn, day: str) -> dict:
     """从业务表实时算某一天（YYYY-MM-DD）的用量，不依赖快照是否存在。"""
     d = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    # 谷时调用只算「真正按分时计价、且在谷时窗口」的接口调用：
+    # 2026-12-21 新记录用 billing='offpeak'（record_usage 已按 offpeak.providers_text 判定）；
+    # 老库没有 billing 列时退回旧口径（phase='offpeak'），并单列「未识别接口的谷时调用」。
+    _acols = set()
+    try:
+        _acols = {r[1] for r in conn.execute("PRAGMA table_info(api_logs)")}
+    except Exception:  # noqa: BLE001
+        pass
+    if "billing" in _acols:
+        _off_expr = "SUM(CASE WHEN billing='offpeak' THEN 1 ELSE 0 END)"
+        _unk_expr = "SUM(CASE WHEN (billing IS NULL OR billing='') AND phase='offpeak' THEN 1 ELSE 0 END)"
+    else:
+        _off_expr = "SUM(CASE WHEN phase='offpeak' THEN 1 ELSE 0 END)"
+        _unk_expr = "0"
     api = _one(conn,
-               "SELECT COUNT(*), SUM(CASE WHEN phase='offpeak' THEN 1 ELSE 0 END), "
+               "SELECT COUNT(*), " + _off_expr + ", "
                "COALESCE(SUM(COALESCE(prompt_tokens,0)),0), "
                "COALESCE(SUM(COALESCE(completion_tokens,0)),0), "
                "COALESCE(SUM(COALESCE(cache_hit_tokens,0)),0), "
                "COALESCE(SUM(COALESCE(cache_miss_tokens,0)),0), "
-               "COALESCE(SUM(COALESCE(completion_chars,0)),0) "
+               "COALESCE(SUM(COALESCE(completion_chars,0)),0), "
+               "COALESCE(" + _unk_expr + ",0) "
                "FROM api_logs WHERE date(created_at)=?", (d,))
     # candidates 的列因版本而异：用 try 兜底
     cands = _one(conn,
@@ -121,6 +144,7 @@ def compute_day(conn, day: str) -> dict:
         "day": d,
         "api_calls": int(api[0] or 0) if len(api) > 1 else 0,
         "offpeak_calls": int(api[1] or 0) if len(api) > 1 else 0,
+        "offpeak_unknown_calls": int(api[7] or 0) if len(api) > 7 else 0,
         "prompt_tokens": int(api[2] or 0) if len(api) > 1 else 0,
         "completion_tokens": int(api[3] or 0) if len(api) > 1 else 0,
         "cache_hit_tokens": int(api[4] or 0) if len(api) > 1 else 0,
@@ -206,25 +230,29 @@ def weekly_report(cfg: dict | None = None, days: int = 90) -> dict:
         monday = (dt - timedelta(days=dt.weekday())).strftime("%Y-%m-%d")
         w = weeks.setdefault(monday, {
             "week_start": monday, "days": 0, "api_calls": 0, "offpeak_calls": 0,
+            "offpeak_unknown_calls": 0,
             "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
             "cache_hit_tokens": 0, "cache_miss_tokens": 0, "output_chars": 0,
             "cloud_images": 0, "cloud_image_msgs": 0, "cloud_texts": 0,
             "cloud_text_chars": 0, "token_saved": 0, "published": 0,
             "candidates": 0, "raw_new": 0, "skipped": 0})
         w["days"] += 1
-        for k in ("api_calls", "offpeak_calls", "prompt_tokens", "completion_tokens",
+        for k in ("api_calls", "offpeak_calls", "offpeak_unknown_calls", "prompt_tokens", "completion_tokens",
                   "total_tokens", "cache_hit_tokens", "cache_miss_tokens", "output_chars",
                   "cloud_images", "cloud_image_msgs", "cloud_texts", "cloud_text_chars",
                   "token_saved", "published", "candidates", "raw_new", "skipped"):
             w[k] += int(r.get(k) or 0)
     wl = [weeks[k] for k in sorted(weeks.keys())]
     tot = {k: sum(int(w.get(k) or 0) for w in wl) for k in (
-        "api_calls", "offpeak_calls", "prompt_tokens", "completion_tokens", "total_tokens",
-        "output_chars", "cloud_images", "cloud_texts", "cloud_text_chars",
+        "api_calls", "offpeak_calls", "offpeak_unknown_calls", "prompt_tokens", "completion_tokens",
+        "total_tokens", "output_chars", "cloud_images", "cloud_texts", "cloud_text_chars",
         "token_saved", "published", "candidates", "raw_new", "skipped")}
     return {"generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "note": "每日/每周 token 与云端解析用量（聚合数字，不含群号与原文）；"
-                    "token 为 API 返回的 usage，仅供参考；不同模型单价请以官方账单为准。",
+            "note": "每日/每周 Token 与云端解析用量（聚合数字，不含群号与原文）；"
+                    "Token 为 API 返回的 usage，仅供参考；不同模型单价请以官方账单为准。"
+                    "「谷时调用」只统计当前接口命中「峰谷调度→只在这些接口上启用峰谷」且落在谷时窗口的调用；"
+                    "只有 DeepSeek 这类分时计价接口才该计入，别家接口不按谷时算。"
+                    "旧日志没有记录接口，单列为「未识别谷时」，不计入谷时调用。",
             "totals": tot, "weeks": wl, "daily": rows}
 
 
@@ -235,7 +263,7 @@ def export_usage(outdir: str = "", days: int = 90, cfg: dict | None = None) -> d
     # 尽量用已有快照；若没有则临时算（不写库也不影响）
     rep = weekly_report(cfg, days=days)
     daily = rep["daily"]
-    fields = ["day", "api_calls", "offpeak_calls", "prompt_tokens", "completion_tokens",
+    fields = ["day", "api_calls", "offpeak_calls", "offpeak_unknown_calls", "prompt_tokens", "completion_tokens",
               "total_tokens", "cache_hit_tokens", "cache_miss_tokens", "output_chars",
               "cloud_images", "cloud_image_msgs", "cloud_texts", "cloud_text_chars",
               "token_saved", "published", "candidates", "raw_new", "skipped"]
@@ -258,17 +286,22 @@ def export_usage(outdir: str = "", days: int = 90, cfg: dict | None = None) -> d
         "",
         "## 周汇总",
         "",
-        "| 周起始 | 天数 | API调用 | 谷时调用 | 输入Token | 输出Token | 总Token | 云端解析图片 | 云端解析文字(条/字) | 输出字数 | 本地省下Token | 投放 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 周起始 | 天数 | API调用 | 谷时调用（分时计价接口） | 未识别接口的谷时 | 输入Token | 输出Token | 总Token | 云端解析图片 | 云端解析文字(条/字) | 输出字数 | 本地省下Token | 投放 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for w in rep["weeks"]:
         lines.append(
             f"| {w['week_start']} | {w['days']} | {w['api_calls']} | {w['offpeak_calls']} | "
+            f"{w.get('offpeak_unknown_calls', 0)} | "
             f"{w['prompt_tokens']:,} | {w['completion_tokens']:,} | {w['total_tokens']:,} | "
             f"{w['cloud_images']} | {w['cloud_texts']} / {w['cloud_text_chars']:,} | "
             f"{w['output_chars']:,} | {w['token_saved']:,} | {w['published']} |")
     t = rep["totals"]
-    lines += ["", f"**合计**：API 调用 {t['api_calls']} 次（谷时 {t['offpeak_calls']}）· "
+    lines += ["", f"**口径**：谷时调用只算命中「峰谷调度 → 只在这些接口上启用峰谷」的分时计价接口（默认只有 DeepSeek）"
+                  f"且在谷时窗口的调用；其它接口即使在夜间也不计为谷时。旧日志未记接口，单列为「未识别接口的谷时」。",
+              "每周按自然周（周一起）聚合，第一周若从周中开始则天数不足 7 天。",
+              "",
+              f"**合计**：API 调用 {t['api_calls']} 次（谷时 {t['offpeak_calls']}，未识别接口的谷时 {t.get('offpeak_unknown_calls', 0)}）· "
                   f"Token {t['total_tokens']:,}（输入 {t['prompt_tokens']:,} / 输出 {t['completion_tokens']:,}）· "
                   f"云端解析图片 {t['cloud_images']} 张 · 云端解析文字 {t['cloud_texts']} 条/{t['cloud_text_chars']:,} 字 · "
                   f"输出 {t['output_chars']:,} 字 · 本地省下约 {t['token_saved']:,} token", ""]

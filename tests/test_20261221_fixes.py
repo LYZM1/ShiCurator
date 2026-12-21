@@ -143,18 +143,18 @@ chk("card_json" in s_src and "以原分享卡片" in s_src, "分享卡片：入�
 old_cfg = sc._cfg
 try:
     sc._cfg = {**cfg, "target_policy": json.dumps({
-        "871379656": {"categories": ["搞笑", "离谱"], "min_score": 6.5,
+        "100001": {"categories": ["搞笑", "离谱"], "min_score": 6.5,
                       "block_words": ["原神"], "allow_words": []},
         "private:10001": {"deny_categories": ["争议"], "allow_words": ["抽卡"]},
     })}
     sc._TP_DOC_CACHE.clear()
-    ok1, why1 = sc.target_policy_allows("group:871379656", {"category": "搞笑", "score": 7, "content_text": "哈哈"})
+    ok1, why1 = sc.target_policy_allows("group:100001", {"category": "搞笑", "score": 7, "content_text": "哈哈"})
     chk(ok1, "目标群策略：分类/分数/词都满足 → 允许")
-    ok2, why2 = sc.target_policy_allows("group:871379656", {"category": "搞笑", "score": 6, "content_text": "哈哈"})
+    ok2, why2 = sc.target_policy_allows("group:100001", {"category": "搞笑", "score": 6, "content_text": "哈哈"})
     chk(not ok2 and "最低分" in why2, "目标群策略：低于目标群最低分 → 拒绝并说明")
-    ok3, why3 = sc.target_policy_allows("group:871379656", {"category": "搞笑", "score": 8, "content_text": "原神启动"})
+    ok3, why3 = sc.target_policy_allows("group:100001", {"category": "搞笑", "score": 8, "content_text": "原神启动"})
     chk(not ok3 and "屏蔽词" in why3, "目标群策略：命中屏蔽词 → 拒绝")
-    ok4, why4 = sc.target_policy_allows("group:871379656", {"category": "见闻", "score": 9, "content_text": "x"})
+    ok4, why4 = sc.target_policy_allows("group:100001", {"category": "见闻", "score": 9, "content_text": "x"})
     chk(not ok4 and "只收分类" in why4, "目标群策略：分类不在允许列表 → 拒绝")
     ok5, _ = sc.target_policy_allows("group:999", {"category": "见闻", "score": 1, "content_text": "x"})
     chk(ok5, "目标群策略：未配置的目标群不受限")

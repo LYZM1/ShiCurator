@@ -1,0 +1,241 @@
+# -*- coding: utf-8 -*-
+"""2026-12-22 批次回归：Token 汇总全量 / 目标群策略解析评估 / 链接审查顺序 /
+保留期默认 / 控制台防误触急停 / /状态链路 / 23类清理 / SSE 候选载荷。"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import sc_config
+import sc_console
+import shicurator as sc
+
+ok = 0
+fail = []
+
+
+def chk(cond, msg):
+    global ok
+    if cond:
+        ok += 1
+        print("  ok " + msg)
+    else:
+        fail.append(msg)
+        print("  FAIL " + msg)
+
+
+# ---- 1. TOKEN_GROUPS：全量、路径全部存在、含关键 Token 项、23 类字段已删
+all_paths = {f["path"] for _, f in sc_config.all_fields()}
+tg_paths = [p for g in sc_config.TOKEN_GROUPS for p in g["paths"]]
+chk(all(p in all_paths for p in tg_paths), "Token 汇总：分组内路径全部存在于 schema")
+chk(len(tg_paths) == len(set(tg_paths)), "Token 汇总：路径不重复")
+chk(len(tg_paths) >= 80 and len(sc_config.TOKEN_GROUPS) == 8,
+    f"Token 汇总：8 组 {len(tg_paths)} 项全量覆盖")
+for must in ("score_threshold", "offpeak.cloud_policy", "offpeak.providers_text",
+             "vision.max_images", "vision_triage.enabled", "vision.anime_role_enabled",
+             "vision.meme_search", "disable_thinking", "llm.system_prompt",
+             "image_link_gate.mode", "link_policy.cloud_review_enabled",
+             "max_publish_per_day", "vlm_api.enabled"):
+    chk(must in tg_paths, f"Token 汇总：包含 {must}")
+chk("vision_triage.floor_min" not in all_paths, "23 类清理：floor_min 字段已从 schema 删除")
+chk("vision_triage.floor_min" not in tg_paths, "23 类清理：floor_min 不在 Token 汇总")
+chk("图片分类模型23类" not in open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8").read(),
+    "23 类清理：前端状态不再显示 23 类分类模型")
+
+# ---- 2. 保留期默认值
+d = sc_config.defaults()
+chk(d.get("retention_days") == 90, "保留期：原始消息默认 90 天")
+chk(d.get("candidate_retention_days") == 30, "保留期：候选默认 30 天")
+
+# ---- 3. parse_target_policy
+Y1 = """100001:
+  min_score: 6.5
+  prefer_words: [二次元]
+  allow_words: [梗]
+  semantic_rules:
+    - text: 二游互喷
+      action: review
+      allow_if_independent: true
+"""
+doc, errs = sc_config.parse_target_policy(Y1)
+chk(not errs and doc["100001"]["min_score"] == 6.5 and doc["100001"]["prefer_words"] == ["二次元"]
+    and doc["100001"]["semantic_rules"][0]["allow_if_independent"] is True,
+    "策略解析：YAML 正常解析（含旧 allow_words / 语义规则）")
+chk(not errs and doc["100001"]["allow_words"] == ["梗"], "策略解析：allow_words 仍兼容")
+BAD_KEYS = """100001:
+  bogus: 1
+"""
+_, e1 = sc_config.parse_target_policy(BAD_KEYS)
+chk(e1 and "不认识" in e1[0] and "100001" in e1[0], "策略解析：未知字段报错并点名字段")
+_, e2 = sc_config.parse_target_policy("100001:" + chr(10) + "  min_score: 99" + chr(10))
+chk(e2 and "0–10" in e2[0], "策略解析：min_score 超范围报错")
+BAD_ACT = """100001:
+  semantic_rules:
+    - text: x
+      action: nuke
+"""
+_, e3 = sc_config.parse_target_policy(BAD_ACT)
+chk(e3 and "action" in e3[0], "策略解析：非法 action 报错")
+_, e4 = sc_config.parse_target_policy("abc:" + chr(10) + "  min_score: 6" + chr(10))
+chk(e4 and "格式不对" in e4[0], "策略解析：非法目标键报错")
+BAD_YAML = "100001:" + chr(10) + "  min_score: 6" + chr(10) + "   bad: [" + chr(10)
+_, e5 = sc_config.parse_target_policy(BAD_YAML)
+chk(e5 and "行" in e5[0], "策略解析：YAML 语法错误带行号")
+
+# ---- 4. target_policy_eval
+POL = '''100001:
+  min_score: 6.5
+  categories: [二次元图, 见闻]
+  block_words: [广告]
+  avoid_strict_words: [引战]
+  prefer_words: [梗]
+  soft_allow_words: [节目效果]
+  avoid_words: [水印]
+  allow_words: [旧偏好]
+  semantic_rules:
+    - text: 二游互喷
+      action: deny
+      allow_if_independent: true
+    - text: 求资源
+      action: review
+      allow_if_independent: false
+    - text: 名场面
+      action: boost
+    - text: 刷屏
+      action: deprioritize
+'''
+old_cfg = sc._cfg
+try:
+    sc._cfg = {"target_policy": POL,
+               "targets": [{"kind": "group", "id": 100001}, {"kind": "group", "id": 100002}],
+               "categories": {"二次元图": {"enabled": True, "min_score": 6}, "见闻": {"enabled": True}},
+               "score_threshold": 6}
+    sc._TP_DOC_CACHE.clear()
+    ev = sc.target_policy_eval("group:100001", {"category": "二次元图", "score": 7.0,
+                                                 "content_text": "好梗，名场面"})
+    chk(ev["decision"] == "allow" and ev["score_delta"] >= 1.5,
+        "策略评估：偏好词 +0.5、旧 allow_words 并入偏好、boost +1.0")
+    ev = sc.target_policy_eval("group:100001", {"category": "二次元图", "score": 7.0,
+                                                 "content_text": "含广告内容"})
+    chk(ev["decision"] == "deny" and "屏蔽词" in ev["why"], "策略评估：屏蔽词直接 deny")
+    ev = sc.target_policy_eval("group:100001", {"category": "二次元图", "score": 7.0,
+                                                 "content_text": "这是引战帖"})
+    chk(ev["decision"] == "deny" and "引战" in ev["why"], "策略评估：硬避开词直接 deny")
+    ev = sc.target_policy_eval("group:100001", {"category": "二次元图", "score": 5.8,
+                                                 "content_text": "节目效果很好"})
+    chk(ev["decision"] == "allow" and "软放行" in ev["why"], "策略评估：软放行词补足目标群最低分")
+    ev = sc.target_policy_eval("group:100001", {"category": "二次元图", "score": 4.0,
+                                                 "content_text": "普通图"})
+    chk(ev["decision"] == "deny" and "最低分" in ev["why"], "策略评估：低于目标群最低分 deny")
+    ev = sc.target_policy_eval("group:100001", {"category": "日常", "score": 8.0,
+                                                 "content_text": "无关"})
+    chk(ev["decision"] == "deny" and "只收分类" in ev["why"], "策略评估：分类不在白名单 deny")
+    ev = sc.target_policy_eval("group:100001", {"category": "二次元图", "score": 9.0,
+                                                 "content_text": "二游互喷大战"})
+    chk(ev["decision"] == "allow" and "独立看点" in ev["why"], "策略评估：deny 规则有独立看点可豁免")
+    ev = sc.target_policy_eval("group:100001", {"category": "二次元图", "score": 4.5,
+                                                 "content_text": "二游互喷大战"})
+    chk(ev["decision"] == "deny", "策略评估：无独立看点的 deny 规则照常拦截")
+    ev = sc.target_policy_eval("group:100001", {"category": "二次元图", "score": 7.0,
+                                                 "content_text": "求资源"})
+    chk(ev["decision"] == "review" and "人工审核" in ev["why"], "策略评估：review 规则转人工")
+    ev = sc.target_policy_eval("group:100002", {"category": "日常", "score": 1.0,
+                                                 "content_text": "无关"})
+    chk(ev["decision"] == "allow", "策略评估：未配置策略的目标群不受限")
+    note = sc._target_policy_note({"category": "日常", "score": 8.0, "content_text": "无关"})
+    chk("目标群：" in note and "100001（未投" in note and "100002（策略命中）" in note,
+        "审核群目标群提示：只列命中/未投原因，不混在一起")
+finally:
+    sc._cfg = old_cfg
+    sc._TP_DOC_CACHE.clear()
+
+# ---- 5. 链接审查顺序：黑名单只隔离不推审；review 才推审
+called = {"review": 0}
+
+
+class _DummyDB:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, *a, **k):
+        return None
+
+
+old_linkrun, old_save, old_notify, old_db = (sc._link_gate_run, sc.save_candidate,
+                                             sc.notify_review, sc.db)
+old_bump = sc.sc_bus.bump
+try:
+    sc.db = lambda: _DummyDB()
+    sc.sc_bus.bump = lambda *a, **k: None
+    sc.save_candidate = lambda *a, **k: 999
+    sc.notify_review = lambda *a, **k: (called.__setitem__("review", called["review"] + 1) or True)
+    sc._link_gate_run = lambda *a, **k: {"action": "veto", "why": "内置黑名单命中", "links": [], "hidden": True}
+    r = sc._link_gate_apply(["http://x"], raw_id=1, group=1, group_name="g", nickname="n",
+                            category="见闻", score=8, local={}, keywords=[], saved=0,
+                            story_key="", images=[], sent_at="")
+    chk(r and r["action"] == "veto" and called["review"] == 0, "链接审查：黑名单直接拦截不推审核群")
+    called["review"] = 0
+    sc._link_gate_run = lambda *a, **k: {"action": "review", "why": "低风险待复核", "links": ["x.com"]}
+    r = sc._link_gate_apply(["http://x.com"], raw_id=1, group=1, group_name="g", nickname="n",
+                            category="见闻", score=8, local={}, keywords=[], saved=0,
+                            story_key="", images=[], sent_at="")
+    chk(r and r["action"] == "review" and called["review"] == 1, "链接审查：过门槛的 review 才转审核群")
+    called["review"] = 0
+    sc._link_gate_run = lambda *a, **k: {"action": "pass", "why": "白名单", "links": ["x.com"]}
+    r = sc._link_gate_apply(["http://x.com"], raw_id=1, group=1, group_name="g", nickname="n",
+                            category="见闻", score=8, local={}, keywords=[], saved=0,
+                            story_key="", images=[], sent_at="")
+    chk(r is None and called["review"] == 0, "链接审查：放行则返回 None 继续正常流程")
+finally:
+    sc._link_gate_run, sc.save_candidate, sc.notify_review, sc.db = old_linkrun, old_save, old_notify, old_db
+    sc.sc_bus.bump = old_bump
+
+# ---- 6. 控制台防误触急停
+calls = []
+
+
+class _Eng:
+    def _emergency_stop(self, reason):
+        calls.append(reason)
+
+
+old_eng, old_get, old_reply = sc_console._ENGINE, sc_console._get_state, sc_console._reply
+try:
+    sc_console._ENGINE = _Eng()
+    sc_console._get_state = lambda evt: {"stage": "value", "field": {"path": "x", "label": "x"}}
+    sc_console._reply = lambda *a, **k: None
+    evt = {"post_type": "message", "message_type": "private", "user_id": 1,
+           "message": [{"type": "text", "data": {"text": "停止"}}]}
+    sc_console.handle(evt, {"admin_qq": 1}, None, None, scope="full")
+    chk(not calls, "控制台：有交互状态时的普通聊天「停止」不会触发急停")
+    evt2 = {"post_type": "message", "message_type": "private", "user_id": 1,
+            "message": [{"type": "text", "data": {"text": "/急停"}}]}
+    sc_console.handle(evt2, {"admin_qq": 1}, None, None, scope="full")
+    chk(len(calls) == 1 and "原文" in calls[0], "控制台：显式 /急停 才执行并记录来源原文")
+    calls.clear()
+    evt3 = {"post_type": "message", "message_type": "group", "group_id": 555, "user_id": 1,
+            "message": [{"type": "text", "data": {"text": "/急停"}}]}
+    sc_console.handle(evt3, {"admin_qq": 1, "source_groups": [555]}, None, None, scope="lite")
+    chk(not calls, "控制台：源群/目标群里 /急停 不执行（仅私聊/中转群）")
+finally:
+    sc_console._ENGINE, sc_console._get_state, sc_console._reply = old_eng, old_get, old_reply
+
+# ---- 7. /状态 含链路状态；前端/后端关键接线
+src = open(os.path.join(ROOT, "sc_console.py"), encoding="utf-8").read()
+chk("链路状态" in src and "本地鉴图官" in src and "人形检测" in src, "/状态：包含链路状态与人形检测")
+sh = open(os.path.join(ROOT, "shicurator.py"), encoding="utf-8").read()
+chk('"share": float(local.get("share") or score)' in sh, "SSE 打分事件：share 用本地初筛分")
+chk("sc_anime.release()" in sh and "角色识别" in sh, "资源看门狗/急停：覆盖二次元角色识别模型")
+chk("_apply_vt_floor" in sh and "23 类图片分类模型（SigLIP 图库）" in sh, "23 类抬分：已改为空壳不再生效")
+page = open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8").read()
+chk("Token消耗配置项汇总" in page, "前端：Token 页标题为「Token消耗配置项汇总」")
+chk("targetPolicyCard" in page and "validate_target_policy" in page, "前端：目标群策略卡片与源码校验已接线")
+chk("Object.assign({}, prev || {}, d, { key })" in page, "前端：SSE 候选合并保留图片等字段")
+
+print("\n%s（%d 项）" % ("全部通过" if not fail else "有失败：" + "；".join(fail), ok))
+sys.exit(1 if fail else 0)

@@ -319,6 +319,15 @@ def _status_payload() -> dict:
     # 和上面那个「本地视觉语言模型」混在一起显示，用户永远分不清
     # 「本地鉴图明明在跑，为什么说本地模型离线」。
     vt = sc_vision.available(cfg)
+    # 本地鉴图官的第三块：人形检测（sc_person）。单独补进状态里，面板/ /状态 才显示得全。
+    try:
+        import sc_person
+        _pe = sc_person.available(cfg)
+        vt = {**vt, "person": {
+            "enabled": bool(((cfg.get("vision_triage") or {}).get("person_enabled", True))),
+            "exists": bool(_pe.get("exists")), "model": _pe.get("model") or ""}}
+    except Exception:  # noqa: BLE001
+        pass
     heartbeat = {}
     try:
         heartbeat = HOOKS.get("heartbeat")() if HOOKS.get("heartbeat") else {}
@@ -471,6 +480,7 @@ def bootstrap() -> dict:
     schema = sc_config.bootstrap_schema()
     # 分类卡要能改「含义」和「判定口径」，得先知道每类的内置口径原文当初值。
     # CATEGORY_RULES 在引擎模块里（sc_config 引用它会变成循环 import），在这里补一层。
+    _tp_doc, _tp_errs = sc_config.parse_target_policy(cfg.get("target_policy") or "")
     try:
         import shicurator as _sc
         _rules = getattr(_sc, "CATEGORY_RULES", {}) or {}
@@ -484,8 +494,11 @@ def bootstrap() -> dict:
         # 2026-12-21 第 6 条：参数互斥关系（源字段取某值时哪些目标字段置灰 + 悬停原因 + 唤醒）
         "conflicts": sc_config.conflicts_schema(),
         "cfg_hash": _cfg_hash(),
-        # 「Token 消耗」页：只发字段元数据，值复用上面 config 那份。
+        # 「Token 消耗配置项汇总」页：只发字段元数据，值复用上面 config 那份。
         "token_groups": sc_config.token_schema(),
+        # 目标群策略（可视化卡片用）：解析好的 dict + 校验错误（高级源码模式保存前提示）
+        "target_policies": _tp_doc,
+        "target_policy_errors": _tp_errs,
         # 个性化配置策略（个性化配置策略）：只是预设参数包，不新增配置项
         "strategies": sc_strategy.catalog(),
         "categories": cfg.get("categories") or {},
@@ -1030,6 +1043,13 @@ class Handler(BaseHTTPRequestHandler):
                 return _json(self, {"ok": False, "applied": False,
                                     "error": "关键词清单含违法/敏感词，已被拒绝：" + "、".join(_bad[:8]),
                                     "bad_keywords": _bad}, 400)
+        # 2026-12-21 第 11 条：target_policy 保存前校验，出错指出具体行/字段并拒绝保存。
+        if "target_policy" in patch:
+            _tpdoc, _tperrs = sc_config.parse_target_policy(patch.get("target_policy") or "")
+            if _tperrs:
+                return _json(self, {"ok": False, "applied": False,
+                                    "error": "目标群策略格式有误：" + "；".join(_tperrs[:8]),
+                                    "policy_errors": _tperrs}, 400)
         # 底座用**磁盘上的最新配置**，不用引擎内存里的那份。
         # 以前用内存：手改过 config.yaml（比如把投放目标里一个号删掉）之后，
         # 只要在面板上保存任何一项，内存里的旧 targets 就整份写回磁盘，
@@ -1094,6 +1114,20 @@ class Handler(BaseHTTPRequestHandler):
             # 否则同一笔保存会被 SSE 推两次、面板重复刷新。
         result["config"] = sc_config.flatten_values(new)
         result["categories"] = new.get("categories") or {}
+        _tpd, _tpe = sc_config.parse_target_policy(new.get("target_policy") or "")
+        result["target_policies"] = _tpd
+        result["target_policy_errors"] = _tpe
+        if "target_policy" in (changed or []):
+            try:
+                _summ = "、".join(
+                    f"目标 {k}：{len([x for x in (v or {}).get('semantic_rules') or []])} 条语义规则"
+                    + (f"·最低分{v.get('min_score')}" if (v or {}).get("min_score") is not None else "")
+                    + (f"·{sum(len(v.get(f) or []) for f in ('block_words','avoid_strict_words','prefer_words','soft_allow_words','avoid_words','allow_words'))} 个词"
+                       if any((v or {}).get(f) for f in ('block_words','avoid_strict_words','prefer_words','soft_allow_words','avoid_words','allow_words')) else "")
+                    for k, v in (_tpd or {}).items()) or "已清空（所有目标群按全局规则）"
+                sc_bus.emit_log(f"[config] 目标群策略已热更新生效：{_summ}")
+            except Exception:  # noqa: BLE001
+                pass
         result["status"] = _status_payload()
         result["cfg_hash"] = _cfg_hash()
         if not send:

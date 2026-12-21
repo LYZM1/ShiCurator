@@ -1224,7 +1224,7 @@ def check_privacy() -> None:
         # ④ 边界：5 位以下的裸数字不是号码（步数、年份、价格），不能被吃掉
         small = S.anonymize("我走了12345步，2026年再说", 0, "小明")
         # ⑤ 图内 OCR/资料卡：#1440 那种 QQ:号 + 昵称 + ID 要整段脱敏、并被扫出隐私
-        card = "观测者-澜 昵称：Elster QQ:3485009454（ID:rimkafu512) 已确认死亡 他的QQ空间 加好友"
+        card = "测试昵称 昵称：TestUser QQ:100004（ID:rkfake512) 已确认死亡 他的QQ空间 加好友"
         scr = S.scrub_pii(card, 0, "")
         scan = S.pii_scan(card)
         plain = S.pii_scan("已确认死亡 52岁 神椿市 初音未来")
@@ -1233,7 +1233,7 @@ def check_privacy() -> None:
             print(f"{BAD} 没抹干净：{got!r}")
         elif "12345" not in small or "2026" not in small:
             print(f"{BAD} 把日常数字也抹了（P7 回归）：{small!r}")
-        elif (any(x in scr for x in ("Elster", "3485009454", "rimkafu512", "观测者-澜"))
+        elif (any(x in scr for x in ("TestUser", "100004", "rkfake512", "测试昵称"))
               or not scan["hit"] or plain["hit"]):
             print(f"{BAD} 图内个人信息脱敏/扫描不对：{scr!r} {scan} {plain}")
         else:

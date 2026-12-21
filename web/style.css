@@ -1346,3 +1346,90 @@ input::placeholder { color: #4e5b6d; }
 .doctor-name { font-weight: 600; color: var(--text); flex: none; min-width: 96px; }
 .doctor-detail { color: var(--text-2); word-break: break-word; }
 .doctor-fix { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+
+
+/* ==================== 2026-12-21 追加：可拖动滚动条 / 顶栏自适应 / 体检 / 策略卡片 ==================== */
+/* 滚动条：加宽 + 提亮，鼠标能稳稳按住拖动（原来 9px 深色细条几乎抓不到） */
+::-webkit-scrollbar { width: 13px; height: 13px; }
+::-webkit-scrollbar-track { background: rgba(255,255,255,.04); border-radius: 8px; }
+::-webkit-scrollbar-thumb {
+  background: #3b4d68; border-radius: 8px; border: 3px solid transparent;
+  background-clip: content-box; min-height: 36px; min-width: 36px;
+}
+::-webkit-scrollbar-thumb:hover { background: #557196; background-clip: content-box; }
+::-webkit-scrollbar-thumb:active { background: #6f8fb8; background-clip: content-box; }
+html { scrollbar-color: #3b4d68 rgba(255,255,255,.04); scrollbar-width: auto; }
+* { scrollbar-color: #3b4d68 rgba(255,255,255,.04); }
+
+/* 顶栏自适应：按钮多、状态 pill 多时不再裁切；窄屏换行/收紧间距 */
+.topbar { height: auto; min-height: 58px; flex: 0 0 auto; flex-wrap: wrap; row-gap: 6px; padding: 6px 14px; }
+.brand { min-width: 0; flex: 0 0 auto; }
+.pills { flex-wrap: wrap; overflow: visible; row-gap: 4px; }
+.top-actions { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
+.top-actions .btn { white-space: nowrap; }
+@media (max-width: 1500px) {
+  .brand-sub { display: none; }
+  .topbar { gap: 8px; padding: 6px 10px; }
+  .top-actions { gap: 6px; }
+  .top-actions .btn.sm { padding: 4px 7px; font-size: 11.5px; }
+  .pills { gap: 5px; }
+  .pill { font-size: 11px; padding: 3px 7px; }
+}
+@media (max-width: 1100px) {
+  .top-actions .btn.sm { padding: 3px 6px; }
+  .tab { padding: 6px 8px; font-size: 11.5px; }
+}
+.tabs { flex-wrap: wrap; row-gap: 4px; height: auto; min-height: 38px; }
+
+/* 候选卡：候选序号徽标 + 悬停提示 */
+.cand .cid { background: #2a3a52; color: #cfe0f5; font-variant-numeric: tabular-nums; }
+.cand .rr { cursor: help; }
+.cand .kws { cursor: help; }
+
+/* 参数体检弹窗（全量字段） */
+#doctor-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; }
+.doctor-tools { position: sticky; top: 0; z-index: 2; background: var(--bg, #0d121a); padding: 4px 0 8px; border-bottom: 1px solid rgba(255,255,255,.07); }
+.doctor-sum { font-size: 12.5px; line-height: 1.7; }
+.doctor-msg { color: var(--muted, #8fa3bd); font-size: 12px; margin-top: 2px; }
+.doctor-filter { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+.doctor-filter input[type="search"] { flex: 1 1 200px; min-width: 160px; }
+.doctor-top { display: flex; flex-direction: column; gap: 2px; }
+.doctor-sec { border: 1px solid rgba(255,255,255,.08); border-radius: 8px; padding: 4px 8px; }
+.doctor-sec > summary { cursor: pointer; font-size: 12.5px; padding: 4px 2px; }
+.doctor-rows { display: flex; flex-direction: column; gap: 2px; padding: 4px 0 6px; }
+.doctor-legend { color: var(--muted, #8fa3bd); font-size: 11.5px; padding: 4px 0 10px; }
+.bad-t { color: #ff6b6b; } .warn-t { color: #f0b429; } .ok-t { color: #3ecfb2; }
+
+/* 目标群策略卡片 */
+.tp-card { margin: 10px 16px 14px; padding: 12px 14px; border: 1px solid rgba(255,255,255,.1); border-radius: 10px; background: rgba(255,255,255,.025); }
+.tp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.tp-head h4 { margin: 0; font-size: 13.5px; }
+.tp-seg { flex: 0 0 auto; }
+.tp-safety { margin: 8px 0 10px; padding: 7px 10px; border-radius: 8px; font-size: 12px; line-height: 1.6; color: #ffd58a; background: rgba(240,180,41,.08); border: 1px solid rgba(240,180,41,.25); }
+.tp-targets { display: flex; flex-direction: column; gap: 6px; }
+.tp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(255,255,255,.08); background: rgba(255,255,255,.02); flex-wrap: wrap; }
+.tp-row.has { border-color: rgba(62,207,178,.35); }
+.tp-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 220px; }
+.tp-info b { font-size: 12.5px; }
+.tp-sum { font-size: 11.5px; color: #9fd9c9; white-space: normal; word-break: break-word; }
+.tp-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.tp-editor { margin-top: 10px; padding: 10px 12px; border-radius: 8px; border: 1px dashed rgba(255,255,255,.18); background: rgba(0,0,0,.18); display: flex; flex-direction: column; gap: 8px; }
+.tp-editor-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.tp-frow { display: flex; flex-direction: column; gap: 4px; }
+.tp-frow > label { font-size: 12px; color: #cfdceb; }
+.tp-num { width: 140px; }
+.bad-in { border-color: #ff6b6b !important; outline: 1px solid rgba(255,107,107,.5); }
+.tp-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; padding: 4px 6px; border: 1px solid rgba(255,255,255,.12); border-radius: 6px; background: rgba(0,0,0,.18); min-height: 34px; }
+.tp-tags input { flex: 1 1 150px; border: none; background: transparent; outline: none; color: inherit; min-width: 120px; padding: 2px 4px; }
+.tp-tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 5px; background: #2a3a52; color: #dbe8f7; font-size: 11.5px; }
+.tp-tag b { cursor: pointer; color: #ff9a9a; font-weight: 700; padding: 0 2px; }
+.tp-rules { display: flex; flex-direction: column; gap: 6px; }
+.tp-rule { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tp-rule input[type="text"] { flex: 1 1 220px; min-width: 160px; }
+.tp-rule select { flex: 0 0 auto; }
+.tp-chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; white-space: nowrap; }
+.tp-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tp-raw { margin-top: 8px; font-size: 12px; }
+.tp-raw pre { white-space: pre-wrap; word-break: break-word; background: rgba(0,0,0,.25); padding: 8px; border-radius: 6px; max-height: 200px; overflow: auto; }
+.tp-source textarea { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.tp-err { font-size: 12px; line-height: 1.6; margin-top: 4px; }

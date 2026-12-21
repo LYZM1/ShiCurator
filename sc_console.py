@@ -389,13 +389,61 @@ def _status_text() -> str:
     except Exception as exc:  # noqa: BLE001
         return f"状态读取失败：{exc}"
     cfg = _cfg()
+    link_lines = []
+    try:
+        import sc_panel
+        st = sc_panel._status_payload()
+        hb = st.get("engine") or {}
+        if hb.get("mode") == "panel-only":
+            ws_txt = "仅面板模式（未连协议端）"
+        elif hb.get("ws"):
+            ws_txt = f"在线 · {hb.get('ws_name') or '协议端'} · {hb.get('groups', 0)} 个源群"
+        else:
+            ws_txt = "未连接（后台重连中）"
+        lm = st.get("local_model") or {}
+        lm_txt = (f"可用 · {lm.get('text_model') or lm.get('model') or '本地 VLM'}"
+                  f" · {lm.get('latency_ms') or 0}ms") if lm.get("ok") else (lm.get("error") or "未连上")
+        vt = st.get("vision") or {}
+        if vt.get("enabled"):
+            parts = []
+            if vt.get("style"):
+                parts.append("风格")
+            try:
+                import sc_person
+                pe = sc_person.available(cfg)
+                if pe.get("exists") and (cfg.get("vision_triage") or {}).get("person_enabled", True):
+                    parts.append("人形检测")
+            except Exception:  # noqa: BLE001
+                pass
+            if (vt.get("organ") or {}).get("enabled"):
+                parts.append("器官检测")
+            vt_txt = ("+".join(parts) or "待命") + (f" · {int(vt.get('worker', {}).get('rss_mb') or 0)}MB"
+                                                   if (vt.get("worker") or {}).get("rss_mb") else "")
+        else:
+            vt_txt = "已关闭"
+        cl = st.get("cloud") or {}
+        cl_txt = (f"{cl.get('text_model') or '已配置'}" if cl.get("text_key") else "未配 key")
+        ocr = st.get("ocr") or {}
+        ocr_txt = ((ocr.get("loaded") or (ocr.get("usable") or ["可用"])[0])
+                   if (ocr.get("usable") or ocr.get("loaded")) else (ocr.get("error") or "未安装"))
+        link_lines = [
+            f"协议端：{ws_txt}",
+            f"本地 VLM：{lm_txt}",
+            f"本地鉴图官：{vt_txt}",
+            f"云端文本：{cl_txt}",
+            f"OCR：{ocr_txt}",
+            f"队列：待打分 {int(hb.get('queue') or 0)} · 挂起 {int(hb.get('deferred') or 0)}",
+        ]
+    except Exception as exc:  # noqa: BLE001
+        link_lines = [f"链路状态读取失败：{exc}"]
     return (f"📊 搬屎状态\n"
             f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"今日已发：{today} 条\n"
             f"待处理：{pending} 条\n"
             f"隔离区：{quar} 条\n"
             f"搬运模式：{(cfg.get('mode') or {}).get('engine')}\n"
-            f"执法档位：{(cfg.get('sensitive') or {}).get('enforcement')}")
+            f"执法档位：{(cfg.get('sensitive') or {}).get('enforcement')}\n"
+            + "\n🔗 链路状态\n" + "\n".join("· " + x for x in link_lines))
 
 
 def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: str = "full") -> bool:
@@ -420,29 +468,48 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
     text = (text or "").strip()
     if not text:
         return False
-    # 全角斜杠/无斜杠也认
-    if not (text.startswith("/") or text.startswith("／")):
-        st = _get_state(evt)
-        if not st:
+    # 全角斜杠/无斜杠也认 —— 但「无斜杠的普通聊天」只有在存在交互状态时才当输入，
+    # 而且绝不能当指令解析（2026-12-21 第 1 条：普通聊天里发「停止/恢复/重启」，
+    # 因为之前 /改 留下了 5 分钟交互状态，被自动补成 /停止 → 触发急停；这里彻底堵死）。
+    auto_input = False
+    slashed = text.startswith("/") or text.startswith("／")
+    if not slashed:
+        if scope == "lite":
+            return False          # 源群/目标群：普通聊天一律不是指令（只认显式 /状态 /help）
+        st0 = _get_state(evt)
+        if not st0:
             return False
         text = "/" + text
+        auto_input = True
     text = text.replace("／", "/").strip()
+    low_cmd = text.lower()
+    _CMD_WORDS = ("/help", "/帮助", "/取消", "/cancel", "/查找", "/改", "/状态",
+                  "/急停", "/紧急停止", "/停止", "/stop", "/emergency",
+                  "/恢复", "/继续", "/resume", "/重启", "/restart")
+    if auto_input and (low_cmd in _CMD_WORDS or low_cmd.startswith("/help")
+                       or low_cmd.startswith("/查找") or low_cmd.startswith("/改")
+                       or low_cmd.startswith("/状态")):
+        # 有交互状态时发来的普通文字恰好像指令：不执行指令，只当普通输入交给状态机处理；
+        # 急停/恢复/重启这类全局动作必须显式带 / 才会生效。
+        return False
     if scope == "lite":
         low = text.lower()
         if text.startswith("/help") or text == "/帮助":
             _reply(ob, evt,
                    "📋 群里可用的指令（管理员QQ）\n"
-                   "· /状态 — 看投放概况\n"
-                   "· /急停 — 暂停采集/判分/投放（QQ 协议保持在线）\n"
-                   "· /恢复 — 继续搬屎\n"
-                   "· /重启 — 重启搬屎（面板关掉再开）\n"
-                   "· /help — 看这份清单")
+                   "· /状态 — 看投放概况 + 链路状态\n"
+                   "· /help — 看这份清单\n"
+                   "（/急停 /恢复 /重启 为避免误触，请到管理员私聊或中转群发送；源群/目标群不执行）")
             return True
-        _lite_ok = any(low.startswith(p) for p in (
-            "/状态", "/急停", "/紧急停止", "/停止", "/stop", "/emergency",
-            "/恢复", "/继续", "/resume", "/重启", "/restart"))
-        if not _lite_ok:
-            return False
+        if text.startswith("/状态"):
+            _reply(ob, evt, _status_text())
+            return True
+        if low.startswith(("/急停", "/紧急停止", "/停止", "/stop", "/emergency",
+                           "/恢复", "/继续", "/resume", "/重启", "/restart")):
+            _reply(ob, evt, "⚠ 为避免群里误触，源群/目标群不执行急停/恢复/重启。"
+                            "请到管理员私聊或中转群发送。")
+            return True
+        return False
     if text.startswith("/help") or text == "/帮助":
         _reply(ob, evt, _help_text(evt, cfg))
         return True
@@ -465,7 +532,9 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             _eng = _engine()
             if _eng is None:
                 raise RuntimeError("找不到引擎模块")
-            _eng._emergency_stop("控制台急停指令")
+            _origin = ("私聊" if evt.get("message_type") == "private"
+                       else f"群 {evt.get('group_id')}")
+            _eng._emergency_stop(f"控制台急停指令（{_origin}，原文「{text[:20]}」）")
         except Exception as exc:  # noqa: BLE001
             _reply(ob, evt, f"⚠ 急停执行失败：{exc}")
             return True

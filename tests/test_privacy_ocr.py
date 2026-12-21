@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """2026-12-20 #1440：图内 OCR / 资料卡里的号码与昵称脱敏 + 露出个人信息的图转隔离。
 
-现场：QQ 资料卡截图（昵称 Elster / QQ:3485009454 / ID:rimkafu512）被云端判「离谱 6 分」
+现场：QQ 资料卡截图（昵称 TestUser / QQ:100004 / ID:rkfake512）被云端判「离谱 6 分」
 发进目标群——图内号码没法抹，只能整条拦在自动投放前；OCR 文本/关键词/战报也不能原样外带。
 """
 import os
@@ -17,7 +17,7 @@ import sc_config
 import sc_ocr
 import shicurator as S
 
-GID = 607551762
+GID = 100003
 
 
 class FakeOB:
@@ -66,18 +66,18 @@ def test_scan_and_scrub():
     cfg["privacy"] = {"anonymize_sender": True, "strip_qq_number": True}
     S._cfg = cfg
     try:
-        card = ("观测者-澜 昵称：Elster QQ:3485009454（ID:rimkafu512) 已确认死亡 "
+        card = ("测试昵称 昵称：TestUser QQ:100004（ID:rkfake512) 已确认死亡 "
                 "他的QQ空间 加好友 发消息")
         r = S.pii_scan(card)
         assert r["hit"] and r["card"] and "QQ资料卡" in r["kinds"], r
         out = S.scrub_pii(card, 0, "")
-        for bad in ("观测者-澜", "Elster", "3485009454", "rimkafu512"):
+        for bad in ("测试昵称", "TestUser", "100004", "rkfake512"):
             assert bad not in out, (bad, out)
         assert "已确认死亡" in out and "加好友" in out, out
         # 带前缀的 QQ 号（含「QQ号：」写法，#1441）
-        r2 = S.pii_scan("违规详情 QQ号：2366411420 涉嫌传播色情")
+        r2 = S.pii_scan("违规详情 QQ号：100005 涉嫌传播色情")
         assert r2["hit"] and "QQ号" in r2["kinds"], r2
-        assert "2366411420" not in S.scrub_pii("违规详情 QQ号：2366411420", 0, "")
+        assert "100005" not in S.scrub_pii("违规详情 QQ号：100005", 0, "")
         # 手机号 / 身份证 / 微信号 / 资料卡 ID
         assert S.pii_scan("联系方式 13800138000")["hit"]
         assert S.pii_scan("身份证 440301199001011234")["hit"]
@@ -102,13 +102,13 @@ def test_pii_image_quarantined():
         setup(tmp)
         img = os.path.join(tmp, "card.jpg")
         Image.new("RGB", (600, 480), (20, 30, 40)).save(img)
-        card = ("观测者-澜 昵称：Elster QQ:3485009454（ID:rimkafu512) 已确认死亡 "
+        card = ("测试昵称 昵称：TestUser QQ:100004（ID:rkfake512) 已确认死亡 "
                 "男丨52岁 神椿市 初音未来 理芽 他的QQ空间 加好友")
         real_dl, real_recon = S.download_images, sc_ocr.recon_many
         S.download_images = lambda segs, budget: [img]
         sc_ocr.recon_many = lambda paths, cfg=None, safety_all=False: {
             "ok": True, "text": card, "text_all": card,
-            "keywords": ["观测者-澜", "昵称：Elster", "Kaf", "QQ:3485009454"],
+            "keywords": ["测试昵称", "昵称：TestUser", "Kaf", "QQ:100004"],
             "hash": "pii-test-hash", "chars": len(card)}
         try:
             S.process_source_event(evt(1, [
@@ -123,9 +123,9 @@ def test_pii_image_quarantined():
         assert r["status"] == "quarantined" and r["category"] == "隐私", dict(r)
         assert int(r["score"]) == 0 and r["engine"] == "privacy", dict(r)
         assert raw and raw["status"] == "quarantined", raw
-        assert "3485009454" not in (r["reason"] or ""), r["reason"]
+        assert "100004" not in (r["reason"] or ""), r["reason"]
         txt = (r["ocr_text"] or "") + "|" + (r["keywords"] or "")
-        for bad in ("3485009454", "rimkafu512", "Elster", "观测者-澜"):
+        for bad in ("100004", "rkfake512", "TestUser", "测试昵称"):
             assert bad not in txt, (bad, txt)
         assert "已确认死亡" in (r["ocr_text"] or "")
         # 不该走到云端/判分

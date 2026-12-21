@@ -18,7 +18,7 @@ import sc_bus
 import sc_config
 import shicurator as S
 
-GID = 607551762
+GID = 100003
 
 
 class FakeOB:

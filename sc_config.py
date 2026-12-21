@@ -14,6 +14,7 @@ sc_config —— ShiCurator 配置中枢
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import shutil
@@ -145,17 +146,19 @@ SECTIONS = [
               "先填一个自测小群，跑顺了再铺开。中转群、审核群都不算投放目标，别填这里。"
               "多目标会逐个去重后再投。只在投放目标里、没填进「源群」的群不会被采集，"
               "只会收一份去重指纹（别人刚发过的内容不会又搬回去）。"),
-            F("target_policy", "按目标群定制投放策略（YAML/JSON）", "text", "",
-              "每个目标群可以单独限制分类、最低分、屏蔽词，不再一刀切。留空=所有目标群同一套。\n"
-              "例：\n"
-              "871379656:\n"
-              "  categories: [搞笑, 离谱]      # 只发这些分类（可省）\n"
-              "  deny_categories: [争议]       # 这些分类不发\n"
-              "  min_score: 6.5                # 这个群自己的最低分（可省）\n"
-              "  block_words: [二游, 原神]     # 正文/OCR/关键词命中就不发（可省）\n"
-              "  allow_words: [抽卡, 保底]     # 只发命中这些词的（可省）\n"
-              "键写群号；私聊写 private:QQ号。解析失败自动忽略并在日志报错。",
-              "常用：给喜欢二次元的群放二次元图、给聊天群屏蔽二游社区互喷词。", placeholder="871379656:\n  min_score: 6.5\n  block_words: [二游]"),
+            F("target_policy", "按目标群定制投放策略（可视化策略卡 / 高级源码）", "text", "",
+              "每个目标群可以单独限制分类、最低分、屏蔽词和语义规则，不再一刀切。留空=所有目标群同一套。\n"
+              "面板「连接与群号」段里用可视化策略卡编辑，结构由程序锁定，只填值即可；"
+              "高级用户可切源码模式手写 YAML/JSON，保存前会校验并指出具体行/字段。\n"
+              "可用字段：categories、deny_categories、min_score、block_words、avoid_strict_words、"
+              "prefer_words、soft_allow_words、avoid_words、semantic_rules"
+              "（每条含 text / action=deny|review|deprioritize|boost / allow_if_independent）。\n"
+              "旧字段 allow_words 仍兼容，统一按「偏好词」处理；所有允许类/加分规则只在全局安全放行后生效，"
+              "不能绕过敏感内容、器官检测/NSFW 或审核强审项。\n"
+              "键写目标群号；私聊写 private:QQ号。解析失败会阻止保存并提示出错位置。",
+              "常用：给喜欢二次元的群放二次元图、给聊天群屏蔽二游社区互喷词；"
+              "审核群回显只列策略实际命中的目标群和未投原因。",
+              placeholder="100001:\n  min_score: 6.5\n  block_words: [二游]"),
             F("staging_group", "中转群号", "int", 0,
               "所有内容先落这里当缓冲，再由合并转发投到目标群；同一批多条会合成一张聊天记录卡。"
               "程序对这个群只发不收，你在里面发的话不会被当成指令。",
@@ -297,7 +300,7 @@ SECTIONS = [
         "desc": ("出厂逻辑只有一句：能本地定的本地定，本地拿不准的才花云端，而且只在谷时花。\n"
                  "「什么时候送云端」由下面第一项决定，和分数无关——分数只决定发不发。\n"
                  "峰时到达的内容，本地能定的当场定稿；定不了的先存着，到谷时再一起送云端判。\n"
-                 "没开本地模型（或它没答上来）时，所有内容都走这条路：峰时只做零成本的活（读字、看图片分类模型、存库），"
+                 "没开本地模型（或它没答上来）时，所有内容都走这条路：峰时只做零成本的活（读字、本地鉴图、存库），"
                  "判定全部攒到谷时。\n"
                  "下面那几个「门槛」只在「谁来定稿 = 按分数/峰谷」时参与判断；选「本地定稿」时用不到它们。"),
         "fields": [
@@ -500,7 +503,7 @@ SECTIONS = [
     {
         "id": "vlmapi",
         "title": "视觉语言 API 池（本地 VLM 的替补）",
-        "desc": ("本地视觉语言模型没连上时，图片只剩「图片分类模型 + NSFW」两层，文字初分也只能靠规则。\n"
+        "desc": ("本地视觉语言模型没连上时，图片只剩「本地鉴图（风格+人形+器官）+ 安全预筛」这几层，文字初分也只能靠规则。\n"
                  "这里填几个可用的视觉模型（部分服务有免费额度），程序会在启动和切换时各探一次（3 秒超时），"
                  "谁通用谁，失败自动换下一个。\n"
                  "填法：名称 | 接口地址 | 模型名 | key，一行一个；只写「地址 | key」也行"
@@ -540,44 +543,27 @@ SECTIONS = [
         "id": "vision",
         "title": "图片本地预处理",
         "desc": ("图片进来先在这里过一遍，绝大多数能在本地判掉，不花一分钱。\n"
-                 "顺序是 ⓪ 界面闸门（0 token）→ ① 风格（约 60ms）→ ② 图片分类模型（约 1 秒）"
-                 "→ ③ 身体部位检测 / 本地安全预筛：\n"
+                 "顺序是 ⓪ 界面闸门（0 token）→ ① 风格 + 人形检测 → ② 双轨器官检测 → ③ 本地安全预筛：\n"
                  "⓪ 商品页 / 配置单 / 硬件清单 / 行情 / 票务 / 小说阅读页，先按 OCR 文字拦掉，"
                  "模型一个都不用起（判据在「日常截图拦截」那页）；\n"
-                 "① 判 anime / rendered / real，只决定后面采信哪些图片分类模型标签；\n"
-                 "② SigLIP 23 类（22 个栏目 + 不符合审美）：不符合审美、表情包直接丢；"
-                 "内容派·壁纸、其余二次元栏目抬到下限（默认 5.0，可调）；趣图 / 短篇_单图 / 思维视野 "
-                 "这三类实测判不准，不抬分、只采纳分类，直接交云端判；"
-                 "真人照片也过这一层，但只采信跨风格结论，阈值高 5 个点；\n"
-                 "③ 真人图看有没有裸露的部位，再由本地安全预筛（多模态模型）看「没露点但明显是性行为」"
-                 "这种部位看不出来的；漫画图直接交给安全预筛。\n"
+                 "① 判 anime / rendered / real，并检测画面里有没有人（人形检测，只对真人图用作闸门）；\n"
+                 "② 真人轨 / 二次元轨分别跑器官检测，认裸露部位框；\n"
+                 "③ 器官检测看不出的再由本地安全预筛（多模态模型）兜底。\n"
                  "每一步都可以单独关；任何一步缺模型都只是跳过，不影响搬运。"),
         "fields": [
             F("vision_triage.enabled", "启用本地鉴图", "bool", True,
-              "总开关。关掉后图片直接进 OCR → 本地裁判/云端，不跑这三个模型。",
+              "总开关。关掉后图片直接进 OCR → 本地裁判/云端，不跑鉴图这几层模型。",
               "建议开启：它能挡掉最没价值的图，省下的都是云端视觉 token。"),
             F("vision_triage.style_enabled", "① 风格判断（anime/rendered/real）", "bool", True,
               "EfficientNetV2-S，约 60ms。它不判内容，只回答「这是画的还是拍的」：\n"
-              "· anime / rendered → 跑图片分类模型，23 类的结论全部可用（按栏目抬到各自的下限）；\n"
-              "· real → 仍然跑图片分类模型，但只采信跨风格标签（不符合审美/语录/趣图/思维视野），"
-              "二次元专属栏目不采信。\n"
-              "为什么 real 也要跑：图片分类模型标签是栏目名不是画风，「趣图」「思维，视野扩充」"
-              "里本来就有真人截图和表情包。",
-              "开着。关掉后就没法区分真人照和插画，NSFW 也只能对所有图都跑，误报会变多。"),
+              "· anime / rendered → 走二次元轨的器官检测；\n"
+              "· real → 走真人轨器官检测，并启用人形检测。",
+              "开着。关掉后就没法区分真人照和插画，器官检测也没法分轨。"),
             F("vision_triage.style_model", "风格模型目录", "str", "",
               "目录里要有 config.json + model.safetensors（timm 格式，标签 anime/real/rendered）。",
               "可选：换模型就改这里；留空或路径不对会自动跳过这一段，不影响其他步骤。"),
-            F("vision_triage.floor_min", "抬分下限（内容派 / 其余二次元栏目）", "float", 5.0,
-              "图片分类模型认出「内容派」或「其余二次元栏目」时，本地分低于这个值就抬到它。\n"
-              "它不改分类、不改路由，只是不让一条分类可靠的图因为规则分偏低被整条判死。",
-              "5.0 是出厂值：分类可靠但不替内容背书，够不够 6.0/7.0 的门槛仍由门槛自己说了算。\n"
-              "抬分上限会自动压到「最低启用门槛 − 0.5」，设再高也不会顶到门槛变成保送。\n"
-              "抬上来的分标成「下限分」，不许本地定稿——有云端 key 就送云端判。\n"
-              "调回 7.0 会重新出现「糊图按下限直通」——那是 12-12 用户实测到的问题。\n"
-              "0 = 关闭抬分（只采纳分类）。",
-              min=0, max=10, step=0.5),
             F("vision_triage.scan_all", "每张图都过一遍（不开采样）", "bool", True,
-              "开着时，一批图不做抽样，每一张都跑风格+图片分类模型（每张约 1.1 秒）+NSFW。\n"
+              "开着时，一批图不做抽样，每一张都跑风格+人形+器官检测+安全预筛。\n"
               "关掉才用下面的「最多看几张」做预算采样；那时没被采到的图不会投放，\n"
               "所以要么全看、要么少发，不会出现「没看过也跟着发」。",
               "默认开着。九图连发全看约 10–20 秒，但这是后台队列，慢一点换「不漏一张」。\n"
@@ -600,8 +586,8 @@ SECTIONS = [
             # ---------------- 同史折叠（sc_vision.fold_*） ----------------
             F("vision_triage.fold_same_series", "同史折叠：一套图只精读一张", "bool", True,
               "合并聊天里图片一多，先用 dHash 把「同一个史」的连续帧聚成一组，\n"
-              "每组只精读一张（风格 + 图片分类模型），组内其余只跑器官检测。\n"
-              "敢这么做的理由：同套图画风、题材、构图几乎一样，图片分类模型给同一类的概率极高；\n"
+              "每组只精读一张（风格），组内其余只跑器官检测。\n"
+              "敢这么做的理由：同套图画风、题材、构图几乎一样，风格判定大概率同轨；\n"
               "但器官检测必须逐张跑——「第 3 张才露」是最常见的情况。"),
             F("vision_triage.fold_min", "多少张以上才折叠", "int", 10,
               "图数 ≥ 这个值才启动折叠。两三轮图不值得折腾，直接逐张看。",
@@ -633,7 +619,7 @@ SECTIONS = [
               "先按风格分流：真人实拍走 NudeNet / hotscreen 真人版，插画/3D 走\n"
               "anime_censor / hotscreen 二次元版。它输出的是「部位框」（胸、生殖器、臀），\n"
               "不是「整图像不像色情」，对远景、半身、被挡一半的图更可靠。\n"
-              "关掉之后这一层就不跑，只剩图片分类模型和安全预筛。",
+              "关掉之后这一层就不跑，只剩风格、人形检测和安全预筛。",
               "模型没下就在面板「实测」页一键下载。缺模型时这一层直接跳过，\n"
               "日志会写明「模型没下载」——不会静默免检。"),
             F("vision_triage.organ_real_model", "真人轨道模型", "select", "nudenet320",
@@ -730,8 +716,7 @@ SECTIONS = [
         "title": "界面截图拦截",
         "desc": ("群里聊装机、砍价、抢券、抢票、看行情时甩的截图，转发出去没有内容价值。"
                  "判据全在 OCR 文字里：成片界面词 + 数字，0 token，不读画面。\n"
-                 "为什么不能靠图片分类模型：23 类是栏目名，对这类图只会硬塞一个「趣图」。"
-                 "把希望全押在抬分下限上也不行——下限只是压低了误发，商品页照样能被抬到线附近，"
+                 "为什么单独做一层：器官检测和风格模型只看画面，对这类文字界面不敏感，"
                  "所以要有一层在鉴图之前、只看文字就判掉的闸门。\n"
                  "直播界面不在判据里：实测 11 条「直播间/舰长」是虚拟主播画面，属于要发的内容。"),
         "fields": [
@@ -805,7 +790,7 @@ SECTIONS = [
               min=0, max=10),
             F("funny.min_delight", "搞笑·乐分低于此不发", "float", 2.0,
               "「搞笑」这一栏只收好笑的。乐分（delight）低于这条线时，分数直接压到 1.9，"
-              "不管图片分类模型或「信息量大」给了多少分。\n"
+              "不管本地鉴图或「信息量大」给了多少分。\n"
               "依据：2026-12-02~05 已发「搞笑」20 条里，乐分 < 2 的 6 条全是商品页/购物车截图"
               "（字多被当成信息量大），0 条真梗图。\n"
               "只在规则初筛给了乐分时生效——本地裁判（模型）那条路没有这个分项。",
@@ -1922,14 +1907,14 @@ SECTIONS = [
         "title": "数据与日志",
         "desc": "文件都放在脚本目录下，整个文件夹可以打包带走。",
         "fields": [
-            F("retention_days", "原始消息保留天数", "int", 30,
+            F("retention_days", "原始消息保留天数", "int", 90,
               "超过天数的 raw_messages 会被清理（候选还活着的不删）。",
-              "30 天够复盘。想长期做素材库就调到 90。", min=1, max=365),
-            F("candidate_retention_days", "候选与隔离保留天数", "int", 7,
-              "超过天数的待投 / 隔离 / 低分条目会被直接删除，连带删掉它们的本地图片。"
-              "已投放的记录保留下来给日报和查重算账。",
-              "7 天够你把隔离区过一遍。图片是最占地方的，别为了「说不定以后用得上」留成仓库。",
-              min=1, max=90),
+              "默认 90 天。图片是主要占用；空间够就多留，不够再往下调。", min=1, max=3650),
+            F("candidate_retention_days", "候选与隔离保留天数", "int", 30,
+              "超过天数的待投 / 隔离 / 低分条目会被直接删除，连带删掉它们的本地图片；"
+              "已发布的按原图保留。资源占用不多时尽量留长些，方便回查和手动补发。",
+              "默认 30 天。磁盘/图片多可调到 60–180；想省空间再降，最低 1 天。",
+              min=1, max=365),
             F("db_path", "数据库路径", "str", "data/shicurator.db",
               "相对脚本目录。", "别乱改；迁移时整个 data 目录一起搬。", restart=True),
             F("image_dir", "图片目录", "str", "data/images", "相对脚本目录。", "同上。", restart=True),
@@ -1966,7 +1951,7 @@ CATEGORY_META = {
              "开关管这类内容能不能发：\n"
              "关（默认）：一刀切最高优先级——只要识别为色情相关（哪怕只是擦边、"
              "不看提示词/追加规则里怎么写）一律拦截不转发，推审核群留痕；\n"
-             "同时本地图片分类模型（SigLIP 图库）不启用，避免本地误判。\n"
+             "同时本地鉴图（风格+人形+器官）不启用，避免本地误判。\n"
              "开：只在 allow 档、且是擦边项并过了敏感词与鉴黄检查的才按主看点打分；"
              "主体是色情仍进隔离区，不自动发。开了有封号风险。"),
     "暴力": ("打斗冲突；开=allow 档打分，关=一刀切拦截",
@@ -2018,9 +2003,6 @@ _GROUPS = {
     "vision": [
         ("review.", "真人图成批"),
         ("vision_triage.organ_", "③ 身体部位检测"),
-        ("vision_triage.gallery_", "② 图片分类模型"),
-        ("vision_triage.floor_", "② 图片分类模型"),
-        ("vision_triage.funny_", "② 图片分类模型"),
         ("vision_triage.style_", "① 画风与人形"),
         ("vision_triage.person_", "① 画风与人形"),
         ("vision_triage.", "总开关与取样"),
@@ -2110,7 +2092,7 @@ _PLAN = [
     ("local", None, None, ["local"], True),
     ("vision", "图片本地预处理（本地，0 token）",
      "图片进来先在这里过一遍，绝大多数能在本地判掉，不花一分钱。\n"
-     "顺序：① 先看是拍的还是画的 → ② 图片分类模型给出栏目 + 置信度 → ③ 部位检测 / 安全预筛。\n"
+     "顺序：① 先看是拍的还是画的、图里有没有人 → ② 部位检测（真人/二次元分轨）→ ③ 安全预筛。\n"
      "每一步都可以单独关；关掉只是少一层证据，不影响搬运。", ["vision", "review"], True),
     ("shots", "日常截图拦截（界面 / 影视）",
      "群里常见的「不算内容」的图都在这一段挡掉：商品页、配置单、行情、票务、小说阅读页，"
@@ -2298,65 +2280,225 @@ def all_fields():
 TOKEN_GROUPS = [
     {
         "id": "gate",
-        "title": "① 什么内容才配花 token",
-        "desc": ("门槛比的是本地初分，不是云端分——云端还没开始跑。\n"
-                 "调高 = 更少内容上云、更省钱，但 AI 吐槽会变少；调低 = 反过来。\n"
-                 "只有云端可用时，这几项是最有效的刹车。"),
-        "paths": ["offpeak.peak_api_min_share", "offpeak.offpeak_api_min_share",
-                  "text_only.cloud_min_share", "score_threshold"],
+        "title": "① 先过门槛：哪些内容才配花 Token（省）",
+        "desc": ("这些是「要不要调用云端」的闸门：门槛越高，上云的内容越少、越省 Token。\n"
+                 "调高 = 更省但 AI 吐槽变少；调低 = 更费、几乎每条都让云端判。\n"
+                 "纯文字还有单独的云端门槛；峰时/谷时的门槛可以分开设。"),
+        "paths": ["score_threshold", "text_only.cloud_min_share", "funny.min_delight",
+                  "offpeak.peak_api_min_share", "offpeak.offpeak_api_min_share"],
     },
     {
         "id": "time",
-        "title": "② 什么时候花更便宜",
-        "desc": ("谷时 API 打折，峰时全额。先看「什么时候送云端」：只在谷时 = 峰时本地先判、够格的攒到谷时再精修；随时 = 峰时也直接花钱。\n"
-                 "时段行最后那个数字就是「本地初分到多少才送云端」，改它比改折扣有用。"),
-        "paths": ["offpeak.cloud_policy", "offpeak.enabled", "offpeak.windows_text",
-                  "offpeak.defer_to_offpeak", "offpeak.defer_max_hours"],
+        "title": "② 什么时候调用云端更便宜（省）",
+        "desc": ("谷时调用更便宜，峰时全价。先看「什么时候送云端」：\n"
+                 "只在谷时 = 峰时本地先判、够格的攒到谷时再精修；随时 = 峰时也直接花钱。\n"
+                 "「只在这些接口上启用峰谷」很关键：只有 DeepSeek 这类真正分时计价的接口才该等谷时；"
+                 "带免费额度或不分时的接口不参与，否则只是把内容拖晚。\n"
+                 "时段行最后那个数字是「本地初分到多少才送云端」，改它通常比改折扣更有效。"),
+        "paths": ["offpeak.enabled", "offpeak.cloud_policy", "offpeak.providers_text",
+                  "offpeak.windows_text", "offpeak.discount", "offpeak.defer_to_offpeak",
+                  "offpeak.defer_max_hours", "offpeak.defer_batch_per_tick"],
     },
     {
         "id": "images",
-        "title": "③ 一次上云带几张图（最贵的一项）",
-        "desc": ("一张 1080p 图按 600 token 估，一次带 3 张 = 1800 token，比整条文字贵一个数量级。\n"
-                 "带图张数是 token 消耗的第一杠杆；分类已经由本地图片分类判过时，云端其实不需要看图。\n"
-                 "两个张数上限分工不同：「何时动用云端视觉」选 自动判断 → 看「传给云端的最多图数」；\n"
-                 "选 每次都看 → 看「一条内容最多让云端看几张图」。改错那个不会有任何反应。\n"
-                 "「多图时由云端挑该留哪几张」开着时，提示词多一句编号说明、输出多一个 keep 字段，按需多花一点输出 token。"),
-        "paths": ["vision.policy", "vision.max_images",
-                  "llm_max_images", "llm.keep_images", "vision.detail", "vision.token_estimate"],
+        "title": "③ 云端带图与看图：最贵的一项（花）",
+        "desc": ("一张图按 600 Token 估，一次带 3 张就比整段文字贵一个数量级。\n"
+                 "「何时动用云端视觉」选 自动判断/从不 → 看守图策略；选 每次都看 → 看「一条内容最多让云端看几张图」。\n"
+                 "图片上传前压到最长边、JPEG 质量、走低细节档（detail=low）都会减少视觉 Token；"
+                 "开启「同图复用历史分类」也能避免同一张图反复付费。\n"
+                 "「多图时由云端挑该留哪几张」会多一次输出字段，按需多花一点输出 Token。"),
+        "paths": ["vision.policy", "vision.max_images", "llm_max_images", "vision.detail",
+                  "vision.max_side", "vision.jpeg_quality", "llm.keep_images",
+                  "vision.token_estimate", "vision.reuse_days", "vision.use_local_vl",
+                  "max_images_per_message", "aggregate.max_images", "aggregate.enabled",
+                  "aggregate.max_parts", "aggregate.context_max_msgs"],
     },
     {
         "id": "local",
-        "title": "④ 本地先筛挡掉多少",
-        "desc": ("这几项开着，就有一大批内容在本地定稿、0 token。\n"
-                 "关掉它们不会让判断更准，只会让同样的结论多花一次钱。\n"
-                 "「启用本地模型」「谁来定稿」是本地文本这一半的总闸：选本地定稿 = 只有本地拿不准才送云端；关掉本地模型 = 文本条条按规则初筛后走云端。\n"
-                 "「抬分下限」是反向的：它把分类可靠的图抬到及格线附近，抬得越高，够格上云的就越多。"),
-        "paths": ["local_model.enabled", "local_model.decide",
-                  "vision_triage.enabled", "vision_triage.publish_checked_only",
-                  "screenshot.no_cloud", "vision.use_local_vl", "ocr.max_images",
-                  "vision_triage.floor_min",
-                  # 2026-12-17 第 4 条：新增的省 token 参数同步进 Token 页
-                  "vision.reuse_days", "dedupe_store_enabled", "dedupe_store_days",
-                  "dedupe_store_text_min"],
+        "title": "④ 本地先筛：调用前就挡掉，0 Token（省）",
+        "desc": ("这几项开着，就有一大批内容在本地定稿、完全不花云端 Token。\n"
+                 "「启用本地模型」「谁来定稿」是本地文本的总闸：选本地定稿 = 只有本地拿不准才送云端；"
+                 "关掉本地模型 = 文本条条按规则初筛后走云端。\n"
+                 "本地 OCR / 本地鉴图 / 表情包丢弃 / 影视截图不送云端 / 纯文字闲聊拦截，都是零成本拦截。"),
+        "paths": ["local_model.enabled", "local_model.decide", "local_model.unsure_conf",
+                  "local_model.max_chars", "local_model.cache_ttl_minutes",
+                  "ocr.enabled", "ocr.max_images", "ocr.ad_filter",
+                  "vision_triage.enabled", "vision_triage.style_enabled",
+                  "vision_triage.person_enabled", "vision_triage.organ_enabled",
+                  "vision_triage.scan_all", "vision_triage.sample_max",
+                  "vision_triage.sample_similar",
+                  "vision_triage.publish_checked_only",
+                  "vision_triage.fold_same_series", "vision_triage.fold_min",
+                  "vision_triage.fold_similar",
+                  "screenshot.no_cloud", "screenshot.no_cloud_min_hits",
+                  "text_only.enabled", "text_only.mode", "text_only.min_chars", "text_only.chat_block",
+                  "images.drop_meme", "images.meme_size_guard", "images.meme_ratio_pct",
+                  "images.meme_max_side", "beauty_skip", "review.real_batch", "review.real_batch_min"],
+    },
+    {
+        "id": "local_augment",
+        "title": "⑤ 0 Token 的本地增强：角色识别 / 融合梗图",
+        "desc": ("这几项不直接花 Token，而是让本地免费先把画面看清楚，减少误判和重复调用：\n"
+                 "· 二次元角色识别（WD14）：认出画面里的动漫角色和作品，纯 CPU、0 Token；\n"
+                 "· 梗图检索：拿本地画面描述/短配文走免费搜索链补背景，0 Token；\n"
+                 "· 文字太薄时本地看图补描述：只让本地视觉模型补一段，仍不花云端 Token。\n"
+                 "只有「梗图检索也走已配置的搜索 API」会另花搜索 API 的钱（不是 Token），按需再开。"),
+        "paths": ["vision.vl_when_short_text", "vision.anime_role_enabled",
+                  "vision.anime_role_dir", "vision.anime_role_min_score",
+                  "vision.meme_search", "vision.meme_search_max_results",
+                  "vision.meme_search_use_api"],
     },
     {
         "id": "output",
-        "title": "⑤ 输出长度",
-        "desc": ("云端按 token 计费：输入（提示词+正文）和输出分开算。\n"
-                 "关掉吐槽只减输出；关思考能省掉整段思考 token；\n"
-                 "查真假只对 见闻 / 知识 生效，开着每条多 30~40 个输出 token。\n"
-                 "面板不换算成钱，只记 token 和调用次数——要核账看服务商控制台。"),
-        "paths": ["disable_thinking", "llm.roast_enabled", "llm.fact_check"],
+        "title": "⑥ 输出长度与提示词：直接决定输出 Token（花/省）",
+        "desc": ("云端按 Token 计费：输入（提示词 + 正文）和输出分开算。\n"
+                 "关掉「思考模式」能省掉整段思考 Token；关掉吐槽只减输出；"
+                 "查真假只对见闻/知识生效，每条会多一次判真假调用。\n"
+                 "「补充提示词 / 内置提示词 / 各判定段」越长，每次请求的输入 Token 越多；"
+                 "查真假默认走免费搜索链，填了搜索 API 才另计搜索费用。"),
+        "paths": ["disable_thinking", "llm.roast_enabled", "llm.fact_check",
+                  "fact_check.gate_enabled", "fact_check.categories", "fact_check.local_search",
+                  "fact_check.search_apis", "fact_check.cloud_fallback",
+                  "fact_check.search_timeout_seconds", "llm.system_prompt",
+                  "llm.system_prompt_builtin", "llm.prompt_beauty_block",
+                  "llm.prompt_safety_block", "llm.prompt_screenshot_block"],
+    },
+    {
+        "id": "link_review",
+        "title": "⑦ 链接复核：额外调用模型/抓取网页（花/省）",
+        "desc": ("正文或图内出现陌生链接时触发链接审查：\n"
+                 "黑名单/高风险直接拦截，不进审核群；无风险放行；低风险或拿不准才转审核。\n"
+                 "本地 VLM 预筛 0 Token；「云端复核」会额外调用云端模型并消耗 Token。\n"
+                 "把常见网站放进白名单、关掉云端复核或缩短网页正文，都能减少这部分消耗；"
+                 "但别为此关掉黑名单——黑名单拦截不花 Token，还能省掉后续所有调用。"),
+        "paths": ["image_link_gate.mode", "link_policy.local_review_enabled",
+                  "link_policy.cloud_review_enabled", "link_policy.blacklist",
+                  "link_policy.whitelist", "link_policy.expand_short_links",
+                  "link_policy.fetch_timeout_seconds", "link_policy.html_max_chars",
+                  "link_policy.unknown_action", "link_policy.on_unreachable"],
     },
     {
         "id": "quota",
-        "title": "⑥ 每日上限与开关",
-        "desc": ("最后一道闸：每天最多投几条。\n"
-                 "想临时止血就关掉「视觉语言 API 池」的总开关：云端文本终审和云端看图会一起停，\n"
-                 "本地流程照常跑（能打的照发，只是拿不到云端的分类、分数和吐槽）。"),
-        "paths": ["max_publish_per_day", "vlm_api.enabled"],
+        "title": "⑧ 总额度、去重与总开关（省）",
+        "desc": ("最后一道闸：每天最多投几条、每个源群最多几条；命中上限后不再继续调用云端。\n"
+                 "去重仓能拦住发过的图/长文字，避免重复判、重复花钱。\n"
+                 "「关键词模式」只发命中关键词的内容，不调用云端打分，是最省的模式；"
+                 "关掉「视觉语言 API 池」总开关后，文本终审和云端看图一起停，本地流程照常跑。"),
+        "paths": ["max_publish_per_day", "max_per_source_per_day",
+                  "dedupe_store_enabled", "dedupe_store_days", "dedupe_store_text_min",
+                  "mode.engine", "mode.keyword_ocr", "mode.keyword_skip_other",
+                  "vlm_api.enabled"],
     },
 ]
+
+
+# --------------------------------------------------------------------------
+# 目标群策略（target_policy）：解析 / 校验 / 结构说明
+# --------------------------------------------------------------------------
+POLICY_ACTIONS = ("deny", "review", "deprioritize", "boost")
+POLICY_WORD_FIELDS = ("categories", "deny_categories", "block_words", "avoid_strict_words",
+                      "prefer_words", "soft_allow_words", "allow_words", "avoid_words")
+POLICY_FIELDS = POLICY_WORD_FIELDS + ("min_score", "semantic_rules")
+
+
+def _policy_word_list(v) -> list:
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [x.strip() for x in re.split(r"[,，、;；\n]+", v) if x.strip()]
+    if isinstance(v, (list, tuple)):
+        return [str(x).strip() for x in v if str(x).strip()]
+    return [str(v).strip()] if str(v).strip() else []
+
+
+def parse_target_policy(raw) -> tuple:
+    """解析并校验 target_policy（YAML 或 JSON 均可）。返回 (doc, errors)。
+
+    errors 是中文、带行号/字段的列表；保存前调用，有错就阻止保存并提示具体位置。
+    """
+    txt = str(raw or "").strip()
+    if not txt:
+        return {}, []
+    doc, err = None, ""
+    try:
+        doc = json.loads(txt)
+    except Exception as jexc:  # noqa: BLE001
+        try:
+            doc = yaml.safe_load(txt)
+        except yaml.YAMLError as yexc:
+            mark = getattr(yexc, "problem_mark", None)
+            line = (getattr(mark, "line", 0) or 0) + 1 if mark is not None else 0
+            detail = str(getattr(yexc, "problem", "") or yexc).strip().splitlines()[0]
+            err = f"第 {line} 行：YAML 语法错误（{detail}）" if line else f"YAML 语法错误：{detail}"
+        except Exception as exc:  # noqa: BLE001
+            err = f"解析失败：{exc}"
+        if not err:
+            # JSON 解析失败时给 JSON 的行列；能用 YAML 解析就不报
+            try:
+                json.loads(txt)
+            except json.JSONDecodeError as jexc:
+                if doc is None:
+                    err = f"第 {jexc.lineno} 行第 {jexc.colno} 列：JSON 语法错误（{jexc.msg}）"
+    if err:
+        return {}, [err]
+    if not isinstance(doc, dict):
+        return {}, ["顶层必须是「群号 → 策略」的映射（例如 {\"100001\": {\"min_score\": 6.5}}）"]
+    errors: list = []
+    clean: dict = {}
+    for key, rule in doc.items():
+        k = str(key).strip()
+        if not re.match(r"^(private:)?\d+$", k):
+            errors.append(f"目标键「{k}」格式不对：写目标群号（纯数字）或 private:QQ号")
+            continue
+        if rule in (None, ""):
+            clean[k] = {}
+            continue
+        if not isinstance(rule, dict):
+            errors.append(f"目标 {k} 的策略必须是映射/对象，现在是 {type(rule).__name__}")
+            continue
+        item: dict = {}
+        for f, val in rule.items():
+            if f not in POLICY_FIELDS:
+                errors.append(f"目标 {k} 的字段「{f}」不认识（可用：{'、'.join(POLICY_FIELDS)}）")
+                continue
+            if f == "min_score":
+                try:
+                    num = float(val)
+                except (TypeError, ValueError):
+                    errors.append(f"目标 {k} 的 min_score 必须是数字（0–10），现在是「{val}」")
+                    continue
+                if not (0 <= num <= 10):
+                    errors.append(f"目标 {k} 的 min_score 超出范围 0–10：{num:g}")
+                    continue
+                item[f] = num
+            elif f == "semantic_rules":
+                if not isinstance(val, list):
+                    errors.append(f"目标 {k} 的 semantic_rules 必须是规则列表")
+                    continue
+                rules = []
+                for i, rr in enumerate(val, 1):
+                    if not isinstance(rr, dict):
+                        errors.append(f"目标 {k} 的第 {i} 条语义规则必须是对象")
+                        continue
+                    text = str(rr.get("text") or "").strip()
+                    if not text:
+                        errors.append(f"目标 {k} 的第 {i} 条语义规则缺少 text（规则描述/关键词）")
+                        continue
+                    act = str(rr.get("action") or "review").strip().lower()
+                    if act not in POLICY_ACTIONS:
+                        errors.append(f"目标 {k} 的第 {i} 条语义规则 action=「{act}」无效"
+                                      f"（可用：{' / '.join(POLICY_ACTIONS)}）")
+                        continue
+                    rules.append({"text": text, "action": act,
+                                  "allow_if_independent": bool(rr.get("allow_if_independent", False))})
+                item[f] = rules
+            else:
+                if not isinstance(val, (list, tuple, str)):
+                    errors.append(f"目标 {k} 的 {f} 必须是词列表或字符串")
+                    continue
+                item[f] = _policy_word_list(val)
+        clean[k] = item
+    return clean, errors
 
 
 def token_schema() -> list:

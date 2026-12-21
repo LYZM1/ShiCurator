@@ -7,6 +7,9 @@
 const S = {
   schema: null,
   tokenGroups: [],
+  targetPolicies: {},   // 服务端解析好的 target_policy（目标群策略卡片用）
+  tpDoc: null,
+  tpMode: "card",
   cfg: {},
   cats: {},
   catOrder: [],
@@ -83,7 +86,7 @@ async function api(path, opt) {
   const txt = await r.text();
   let data = {};
   try { data = JSON.parse(txt); } catch (e) { data = { error: txt.slice(0, 200) }; }
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  if (!r.ok) { const err = new Error(data.error || `HTTP ${r.status}`); err.data = data; throw err; }
   return data;
 }
 
@@ -96,6 +99,7 @@ async function boot() {
     S.schema = b.schema;
     S.conflicts = b.conflicts || [];
     S.tokenGroups = b.token_groups || [];
+    S.targetPolicies = b.target_policies || {};
     S.strat = b.strategies || null;
     stratBoot();
     S.cfg = b.config || {};
@@ -273,17 +277,18 @@ function renderPills() {
   $("s-lm-b").className = "badge-sm " + (lm.ok ? "ok" : "warn");
   $("s-lm-b").textContent = lm.ok ? "可用" : "降级";
 
-  // 本地图片分类：SigLIP 图片分类模型 + 风格 + 器官检测。它和对话模型是两套东西，
-  // 常年「VLM 离线、图片分类在跑」，所以必须分开显示。
+  // 本地鉴图官：风格 + 人形检测 + 器官检测。它和对话模型是两套东西，
+  // 常年「VLM 离线、鉴图在跑」，所以必须分开显示。（23 类图片分类模型已删）
   const vt = st.vision || {};
   const vtOrgan = !!(vt.organ && vt.organ.enabled);
-  const vtOn = !!vt.enabled && (vt.style || vt.gallery || vtOrgan);
+  const vtPerson = !!(vt.person && vt.person.enabled !== false && vt.person.exists);
+  const vtOn = !!vt.enabled && (vt.style || vtPerson || vtOrgan);
   const vtParts = [
-    vt.style ? "风格" : "", vt.gallery ? "图片分类模型23类" : "", vtOrgan ? "器官检测" : "",
+    vt.style ? "风格" : "", vtPerson ? "人形检测" : "", vtOrgan ? "器官检测" : "",
   ].filter(Boolean);
   if ($("s-vt")) {
     $("s-vt").textContent = vtOn
-      ? (vtParts.join("+") || "已配置") + (vt.worker && vt.worker.rss_mb ? ` · ${Math.round(vt.worker.rss_mb)}MB` : "")
+      ? (vtParts.join("+") || "待命") + (vt.worker && vt.worker.rss_mb ? ` · ${Math.round(vt.worker.rss_mb)}MB` : "")
       : (vt.enabled ? "模型没配全" : "已关闭");
   }
   if ($("s-vt-b")) {
@@ -509,6 +514,7 @@ function renderSections() {
     // 用户 2026-12-13 17:58 就是在这段里找不到（截图问「哪里有探活按钮」）。
     if (sec.id === "model") wrap.appendChild(cloudProbeCard());
     if (sec.id === "rhythm") syncBatchDim(wrap);
+    if ((sec.fields || []).some((f) => f.path === "target_policy")) wrap.appendChild(targetPolicyCard());
 
     // 顶栏目录用短标题：括号里那句是解释，放进 chip 只会把整行撑爆
     const chip = el("button", "chip", esc(String(sec.title).split("（")[0]));
@@ -1445,6 +1451,8 @@ async function _saveNow() {
   }
   try {
     const r = await api("/api/config", { method: "POST", body: JSON.stringify(body) });
+    if (r.target_policies) S.targetPolicies = r.target_policies;
+    if (r.target_policies) S.tpDoc = JSON.parse(JSON.stringify(r.target_policies));
     S.dirty = {}; S.catDirty = {};
     document.querySelectorAll(".field.dirty").forEach((f) => f.classList.remove("dirty"));
     if (r.config) S.cfg = r.config;
@@ -1510,7 +1518,14 @@ async function _saveNow() {
   } catch (e) {
     _cfgSaving = false;
     _cfgPendingEvt = null;
-    toast("保存失败", "err", e.message, 8000);
+    const pe = (e.data && e.data.policy_errors) || [];
+    if (pe.length) {
+      toast("目标群策略格式有误，未保存", "err", pe.slice(0, 8).join("\n"), 10000);
+      const card = document.getElementById("tp-card");
+      if (card && S._tpRedraw) { S.tpMode = "source"; S._tpRedraw(); }
+    } else {
+      toast("保存失败", "err", e.message, 8000);
+    }
     btn.disabled = false;
   }
 }
@@ -1596,6 +1611,7 @@ async function refreshStats() {
         S.schema = b.schema || S.schema;
         S.conflicts = b.conflicts || S.conflicts;
         S.tokenGroups = b.token_groups || S.tokenGroups;
+        if (b.target_policies) S.targetPolicies = b.target_policies;
         if (b.strategies) S.strat = b.strategies;
         S.cfg = b.config || S.cfg;
         S.cats = b.categories || S.cats;
@@ -1939,8 +1955,15 @@ function upsertCand(d) {
   if (!d || !d.category) return;
   if (S.candQ) return;   // 搜索态不插新条目：清空搜索后重新按全量排序加载
   const key = d.id || d.hash || `${d.ts}-${d.category}-${d.score}`;
-  const item = Object.assign({ key }, d);
   const idx = S.cands.findIndex((c) => (c.key || c.id) === key || c.id === d.id);
+  // SSE 打分事件只带「分数/理由/状态」这些轻量字段；以前直接 Object.assign 覆盖整条，
+  // 把已经加载好的缩略图(images)、消息ID、本地裁判明细冲掉了 → 卡片「忽然没图了」。
+  // 现在和已有条目合并：新事件优先，事件里没有的字段沿用旧值。
+  const prev = idx >= 0 ? S.cands[idx] : null;
+  const item = Object.assign({}, prev || {}, d, { key });
+  if (!Array.isArray(d.images) || !d.images.length) {
+    item.images = (prev && prev.images) || item.images || [];
+  }
   if (idx >= 0) S.cands[idx] = item;
   else { S.cands.unshift(item); S.candTotal = (S.candTotal || 0) + 1; }
   renderCands();
@@ -1988,7 +2011,7 @@ function renderCands(force = false) {
   if (desc) {
     const loaded = S.cands.length;
     const total = Math.max(S.candTotal || 0, loaded);
-    const tail = ` · 未投放的超过 ${rt.candidate_days || 7} 天自动删（连图）`
+    const tail = ` · 未投放的超过 ${rt.candidate_days || 30} 天自动删（连图）`
       + ` · 每天 ${rt.cleanup_at || "04:00"} 清一次`;
     desc.textContent = S.candQ
       ? `搜索「${S.candQ}」：共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : "（继续向下滚动加载）"}${tail}`
@@ -2031,18 +2054,99 @@ function showDoctor(r) {
   if (!modal || !body) { toast(r.title || "参数体检", r.ok ? "ok" : "warn", r.message || "", 8000); return; }
   title.textContent = r.title || "参数体检";
   const checks = (r && r.checks) || [];
-  body.innerHTML = (r && r.message ? `<p style="margin:2px 0 10px">${esc(r.message)}</p>` : "")
-    + checks.map((c) => {
-      const lv = c.level || (c.ok ? "ok" : "warn");
-      const tag = lv === "ok" ? "正常" : (lv === "error" ? "错误" : (lv === "warn" ? "提醒" : lv));
-      return `<div class="doctor-row">
-        <span class="doctor-tag ${esc(lv)}">${esc(tag)}</span>
-        <div style="flex:1;min-width:0">
-          <div><span class="doctor-name">${esc(c.name || "")}</span>
-            <span class="doctor-detail">${esc(c.detail || "")}</span></div>
-          ${c.fix ? `<div class="doctor-fix">修法：${esc(c.fix)}</div>` : ""}
-        </div></div>`;
-    }).join("");
+  const detail = (r && r.detail) || {};
+  const nErr = Number(detail.errors ?? checks.filter((c) => c.level === "error").length);
+  const nWarn = Number(detail.warnings ?? checks.filter((c) => c.level === "warn").length);
+  const nField = Number(detail.fields_total ?? checks.filter((c) => c.kind === "field").length);
+  const nOkF = Number(detail.fields_ok ?? 0);
+  const meta = checks.filter((c) => c.kind !== "field" && c.kind !== "section");
+  const secChecks = checks.filter((c) => c.kind === "section");
+  const fieldChecks = checks.filter((c) => c.kind === "field");
+  const secMeta = {};
+  (detail.sections || []).forEach((x) => { secMeta[x.id] = x; });
+  let mode = (nErr + nWarn) ? "issue" : "all";   // 有错/提醒时默认只看有问题的
+  let kw = "";
+
+  const rowHtml = (c) => {
+    const lv = c.level || (c.ok ? "ok" : "warn");
+    const tag = lv === "ok" ? "正常" : (lv === "error" ? "错误" : (lv === "warn" ? "提醒" : lv));
+    return `<div class="doctor-row">
+      <span class="doctor-tag ${esc(lv)}">${esc(tag)}</span>
+      <div style="flex:1;min-width:0">
+        <div><span class="doctor-name">${esc(c.name || "")}</span>
+          <span class="doctor-detail">${esc(c.detail || "")}</span></div>
+        ${c.fix ? `<div class="doctor-fix">修法：${esc(c.fix)}</div>` : ""}
+      </div></div>`;
+  };
+  const hit = (c) => {
+    const lv = c.level || (c.ok ? "ok" : "warn");
+    if (mode === "issue" && lv === "ok") return false;
+    if (mode === "error" && lv !== "error") return false;
+    if (mode === "warn" && lv !== "warn") return false;
+    if (kw) {
+      const blob = `${c.name || ""} ${c.detail || ""} ${c.fix || ""} ${c.path || ""}`.toLowerCase();
+      if (!blob.includes(kw.toLowerCase())) return false;
+    }
+    return true;
+  };
+  const paint = () => {
+    const shownMeta = meta.filter(hit);
+    const shownSec = secChecks.filter((c) => {
+      if (!hit(c)) return false;
+      // 分节汇总本身没命中搜索时，若节内字段命中也要保留整节（见下方字段过滤）
+      return true;
+    });
+    const fieldBySec = {};
+    fieldChecks.forEach((c) => {
+      const k = c.sec || "other";
+      (fieldBySec[k] = fieldBySec[k] || []).push(c);
+    });
+    const secOrder = (detail.sections || []).map((x) => x.id)
+      .concat(Object.keys(fieldBySec).filter((k) => !(detail.sections || []).some((x) => x.id === k)));
+    const secBlocks = [];
+    secOrder.forEach((sid) => {
+      const all = fieldBySec[sid] || [];
+      if (!all.length) return;
+      const shown = all.filter(hit);
+      if (!shown.length && kw) return;
+      if (!shown.length && mode !== "all") return;
+      if (!shown.length && mode === "all") { /* 无问题的字段在全部模式下展示 */ }
+      const sMeta = secMeta[sid] || {};
+      const stitle = sMeta.title || (sid === "conflict" ? "被上游开关关掉的字段" : sid);
+      const bad = all.filter((c) => c.level !== "ok").length;
+      const open = (mode !== "all" && shown.length && bad > 0) || !!kw;
+      const list = (mode === "all" ? all.filter(hit) : shown);
+      secBlocks.push(`<details class="doctor-sec" ${open ? "open" : ""}>
+        <summary>${esc(stitle)} <span class="badge-sm ${bad ? "warn" : ""}">${bad ? `${bad} 个问题 / ` : ""}${all.length} 项</span></summary>
+        <div class="doctor-rows">${list.map(rowHtml).join("")}</div></details>`);
+    });
+    body.innerHTML = `
+      <div class="doctor-tools">
+        <div class="doctor-sum">
+          全量 <b>${fmtInt(nField)}</b> 个字段 · 正常 <b>${fmtInt(nOkF)}</b> ·
+          <b class="${nErr ? "bad-t" : ""}">${nErr} 个错误</b> ·
+          <b class="${nWarn ? "warn-t" : ""}">${nWarn} 个提醒</b>
+          ${r.message ? `<div class="doctor-msg">${esc(r.message)}</div>` : ""}
+        </div>
+        <div class="doctor-filter">
+          <button class="btn sm ${mode === "issue" ? "primary" : "ghost"}" data-m="issue">只看问题 (${nErr + nWarn})</button>
+          <button class="btn sm ${mode === "all" ? "primary" : "ghost"}" data-m="all">全部 ${checks.length} 项</button>
+          <button class="btn sm ${mode === "error" ? "primary" : "ghost"}" data-m="error">仅错误 ${nErr}</button>
+          <button class="btn sm ${mode === "warn" ? "primary" : "ghost"}" data-m="warn">仅提醒 ${nWarn}</button>
+          <input type="search" id="doctor-search" placeholder="搜字段名 / 路径 / 说明…" value="${esc(kw)}">
+        </div>
+      </div>
+      <div class="doctor-top">${shownMeta.map(rowHtml).join("") || ""}</div>
+      ${shownMeta.length ? "" : ""}
+      ${secBlocks.join("")}
+      <div class="doctor-legend">未展开的分节里都是检查正常的字段；点分节标题可展开逐项看。参数体检只读，不改配置。</div>`;
+    body.querySelectorAll(".doctor-filter [data-m]").forEach((b) => {
+      b.onclick = () => { mode = b.dataset.m; paint(); };
+    });
+    const si = body.querySelector("#doctor-search");
+    if (si) si.oninput = () => { kw = si.value.trim(); const pos = si.selectionStart; paint(); const s2 = body.querySelector("#doctor-search"); if (s2) { s2.focus(); try { s2.setSelectionRange(pos, pos); } catch (e) {} } };
+  };
+  paint();
   modal.classList.add("show");
 }
 
@@ -2083,8 +2187,8 @@ function candCard(c) {
     || (c.status === "rejected_low" || c.status === "rejected_dead" ? "未精修" : "");
   // 上云之后卡片上只剩「云端定稿」四个字，本地明明在跑却解释不了为什么还花钱。
   // 把本地那一票直接写在标签后面：本地 5.0 → 云端 7，一眼看出是「踩线」还是「本地没答上来」。
-  const localShare = Number(c.share ?? 0);
-  const routeDelta = (c.route === "cloud" && localShare > 0 && Number.isFinite(localShare))
+  const localShare = Number(c.local && c.local.share != null ? c.local.share : (c.share ?? 0));
+  const routeDelta = (c.route === "cloud" && localShare > 0 && Number.isFinite(localShare) && Math.abs(localShare - score) > 0.04)
     ? ` · 初筛${localShare.toFixed(1)}→${score}` : "";
   const routeTip = c.route_why
     || `route=${c.route || ""} · engine=${c.engine || ""}`
@@ -2151,27 +2255,36 @@ function candCard(c) {
         + "。注意：本地图片分类（图片分类模型 23 类 / 风格 / NSFW）是另一套模型，它可能已经判过图，"
         + "看 reason 里的「本地鉴图」和「图片分类」徽标。")}">规则初筛</span>`
     : "";
+  // 「本地定稿」只该表示「本地模型就是最终裁判」。安全证据已判隔离/拦截时，
+  // 不送云端是因为根本不用再看——标签应说「本地隔离/本地拦截」，别让人以为关了本地定稿没生效。
+  let routeLabelShow = routeLabel;
+  if (c.route === "local" && (c.status === "quarantined" || c.status === "blocked")) {
+    routeLabelShow = c.status === "blocked" ? "本地拦截" : "本地隔离";
+  }
+  const reasonTxt = c.reason || c.roast || "（无理由）";
+  const kwAll = (c.keywords || []).join("、");
   card.innerHTML = `
     <label class="cand-check" title="勾选后可批量删除"><input type="checkbox" data-cid="${esc(c.id)}"></label>
     <div class="sc"><b>${score}</b><small>/10</small></div>
     <div class="body">
       <div class="row1">
+        <span class="badge-sm cid" title="候选序号 cid（自增，越大越新；列表从大到小）：#${esc(c.id)}">#${esc(c.id)}</span>
         <span class="cat ${catUnknown ? "" : esc(c.category || "")}" title="${catUnknown ? "本地模型没给出分类；下面那个名字只是占位，别当成结论" : ""}">${esc(catUnknown ? "未判" : (c.category || "—"))}</span>
         ${(c.tags || []).length ? `<span class="badge-sm tagmore" title="这条内容同时也像：${esc((c.tags || []).join("、"))}；主分类够不着门槛时会以它们之一的名义发">+${esc((c.tags || []).join(" +"))}</span>` : ""}
         <span class="share-mini" title="这一条要过的门槛 ${Number(floor).toFixed(1)} 分；${score >= floor ? "已超线" : "还差"} ${Math.abs(score - floor).toFixed(1)} 分">门槛 ${Number(floor).toFixed(1)}｜${score >= floor ? "+" : "−"}${Math.abs(score - floor).toFixed(1)}</span>
         <span class="badge-sm" title="${esc(c.status || "")}">${esc(disp)}</span>
         ${sfBadge}${nrBadge}${aggBadge}${splitBadge}${ssBadge}${puBadge}${guessBadge}
       </div>
-      <div class="rr">${esc(c.reason || c.roast || "（无理由）")}</div>
-      ${kws.length ? `<div class="kws">${kws.map((k) => `<span class="kw">${esc(k)}</span>`).join("")}</div>` : ""}
+      <div class="rr" title="${esc(reasonTxt)}">${esc(reasonTxt)}</div>
+      ${kws.length ? `<div class="kws" title="关键词：${esc(kwAll)}">${kws.map((k) => `<span class="kw">${esc(k)}</span>`).join("")}</div>` : ""}
       ${thumbs}
       <div class="meta">
         <span>${esc(c.group_name || c.source_group || "")}</span>
         ${(c.sender_name || c.sender_uin)
           ? `<span>${esc(c.sender_name || "")}${c.sender_uin ? `（${esc(c.sender_uin)}）` : ""}</span>` : ""}
-        ${c.msg_id ? `<span title="消息 ID">#${esc(String(c.msg_id))}</span>` : ""}
+        ${c.msg_id ? `<span title="源群消息 ID（协议端消息编号，不是候选序号）">消息 ${esc(String(c.msg_id))}</span>` : ""}
         <span>${esc(c.created_at || c.ts || "")}</span>
-        ${routeLabel ? `<span title="${esc(routeTip)}">${esc(routeLabel)}${esc(routeDelta)}</span>` : ""}
+        ${routeLabelShow ? `<span title="${esc(routeTip)}">${esc(routeLabelShow)}${esc(routeDelta)}</span>` : ""}
         ${["staged", "pending", "quarantined"].includes(c.status)
           ? `<button class="btn xs ghost rel" data-cid="${esc(c.id)}" title="跳过中转确认，直接发到目标群（多图/多条会合成一张合并转发卡）">发到目标群</button>` : ""}
       </div>
@@ -2218,7 +2331,7 @@ async function destroyCands() {
 /* 立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片 */
 async function cleanNow() {
   const rt = (S.stats && S.stats.retention) || {};
-  if (!window.confirm(`立刻清理过期内容？\n\n· 候选：超过 ${rt.candidate_days || 7} 天未投放的删掉\n· 原始消息：超过 ${rt.raw_days || 30} 天的删掉\n· 图片：没人引用的删掉\n\n每天 ${rt.cleanup_at || "04:00"} 也会自动跑一次`)) return;
+  if (!window.confirm(`立刻清理过期内容？\n\n· 候选：超过 ${rt.candidate_days || 30} 天未投放的删掉\n· 原始消息：超过 ${rt.raw_days || 90} 天的删掉\n· 图片：没人引用的删掉\n\n每天 ${rt.cleanup_at || "04:00"} 也会自动跑一次`)) return;
   try {
     const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "cleanup_now" }) });
     if (r.ok === false) return toast("没清成", "err", r.error || "", 7000);
@@ -4055,6 +4168,314 @@ function showResult(r) {
   toast(r.title || "测试结果", "", text, 9000);
 }
 
+/* ------------------------------------------------------------------ 目标群策略卡片（2026-12-21 第 11 条）
+   不用手写 YAML：自动读取投放目标列表，每个目标一张卡片 [添加策略]/[编辑策略]，
+   弹表单里填数值、多选分类、标签式加词、点 + 加语义规则；结构由程序锁定。
+   高级用户仍可切「高级源码」手写 YAML/JSON，保存前强制校验并指出行号/字段。 */
+const TP_WORD_FIELDS = [
+  ["prefer_words", "偏好词（加分，不绕过全局安全）"],
+  ["soft_allow_words", "软放行词（只补不足的分数，不绕过全局安全）"],
+  ["avoid_words", "避开词（命中降权）"],
+  ["avoid_strict_words", "硬避开词（命中不投）"],
+  ["block_words", "屏蔽词（命中直接不投）"],
+];
+function tpFieldObj() {
+  for (const sec of (S.schema?.sections || [])) {
+    for (const f of (sec.fields || [])) if (f.path === "target_policy") return f;
+  }
+  return { path: "target_policy", label: "按目标群定制投放策略", type: "text" };
+}
+function tpTargets() {
+  return (S.cfg.targets || []).map((t) => {
+    if (t && typeof t === "object") return { kind: t.kind || "group", id: String(t.id ?? "") };
+    const x = String(t || "").trim();
+    if (x.startsWith("private:")) return { kind: "private", id: x.slice(8) };
+    return { kind: "group", id: x };
+  }).filter((t) => t.id);
+}
+function tpKey(t) { return t.kind === "private" ? `private:${t.id}` : String(t.id); }
+function tpLabel(t) { return t.kind === "private" ? `私聊 private:${t.id}` : `目标群 ${t.id}`; }
+function tpDoc() {
+  if (!S.tpDoc || typeof S.tpDoc !== "object") S.tpDoc = {};
+  return S.tpDoc;
+}
+function tpSummary(rule) {
+  const parts = [];
+  if (rule.min_score != null && rule.min_score !== "") parts.push(`最低分 ${rule.min_score}`);
+  if ((rule.categories || []).length) parts.push(`只投 ${rule.categories.join("/")}`);
+  if ((rule.deny_categories || []).length) parts.push(`排除 ${rule.deny_categories.join("/")}`);
+  [["prefer_words", "偏好词"], ["soft_allow_words", "软放行词"], ["avoid_words", "避开词"],
+   ["avoid_strict_words", "硬避开词"], ["block_words", "屏蔽词"]].forEach(([f, l]) => {
+    const v = (rule[f] || []).slice();
+    if ((f === "prefer_words") && (rule.allow_words || []).length) v.push(...rule.allow_words);
+    if (v.length) parts.push(`${l} ${v.length}`);
+  });
+  if ((rule.semantic_rules || []).length) parts.push(`语义规则 ${rule.semantic_rules.length}`);
+  return parts.join(" · ") || "已配置（空）";
+}
+function tpStringify(doc) {
+  const lines = [];
+  const WF = ["categories", "deny_categories", "block_words", "avoid_strict_words",
+              "prefer_words", "soft_allow_words", "avoid_words"];
+  Object.keys(doc || {}).forEach((k) => {
+    const rule = doc[k] || {};
+    const sh = {};
+    if (rule.min_score != null && rule.min_score !== "") sh.min_score = Number(rule.min_score);
+    WF.forEach((f) => { if ((rule[f] || []).length) sh[f] = rule[f].map(String); });
+    const sr = (rule.semantic_rules || []).filter((x) => x && String(x.text || "").trim());
+    const has = Object.keys(sh).length || sr.length;
+    if (!has) return;
+    lines.push(`${JSON.stringify(String(k))}:`);
+    if (sh.min_score != null && Number.isFinite(sh.min_score)) lines.push(`  min_score: ${sh.min_score}`);
+    WF.forEach((f) => {
+      if (sh[f]) lines.push(`  ${f}: [${sh[f].map((x) => JSON.stringify(x)).join(", ")}]`);
+    });
+    if (sr.length) {
+      lines.push("  semantic_rules:");
+      sr.forEach((x) => {
+        lines.push(`    - text: ${JSON.stringify(String(x.text || "").trim())}`);
+        lines.push(`      action: ${x.action || "review"}`);
+        lines.push(`      allow_if_independent: ${x.allow_if_independent ? "true" : "false"}`);
+      });
+    }
+  });
+  return lines.join("\n");
+}
+function tpApplyDoc(doc) {
+  S.tpDoc = JSON.parse(JSON.stringify(doc || {}));
+  S.targetPolicies = JSON.parse(JSON.stringify(doc || {}));
+  setValue(tpFieldObj(), tpStringify(S.tpDoc));
+  toast("目标群策略已更新", "ok", `已配 ${Object.keys(S.tpDoc).length} 个目标的策略；点底部「保存」后生效`, 3600);
+}
+function tpTagInput(host, values, placeholder, onChange) {
+  const wrap = el("div", "tp-tags");
+  const input = el("input");
+  input.type = "text"; input.placeholder = placeholder;
+  const draw = () => {
+    wrap.querySelectorAll(".tp-tag").forEach((x) => x.remove());
+    values.forEach((v, i) => {
+      const t = el("span", "tp-tag", esc(v) + " ");
+      const x = el("b", "", "×"); x.title = "移除";
+      x.onclick = () => { values.splice(i, 1); onChange(values); draw(); };
+      t.appendChild(x); wrap.insertBefore(t, input);
+    });
+  };
+  const add = () => {
+    String(input.value || "").split(/[,，、;；\n]+/).map((x) => x.trim()).filter(Boolean)
+      .forEach((v) => { if (!values.includes(v)) values.push(v); });
+    input.value = ""; onChange(values); draw();
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === "," || e.key === "，" || e.key === "、") { e.preventDefault(); add(); }
+  };
+  input.onblur = () => { if (String(input.value || "").trim()) add(); };
+  wrap.appendChild(input);
+  draw();
+  host.appendChild(wrap);
+}
+function tpOpenEditor(host, key, rule, onDone) {
+  host.innerHTML = "";
+  const r = JSON.parse(JSON.stringify(rule || {}));
+  ["categories", "deny_categories", "block_words", "avoid_strict_words", "prefer_words",
+   "soft_allow_words", "avoid_words"].forEach((f) => { if (!Array.isArray(r[f])) r[f] = []; });
+  r.semantic_rules = Array.isArray(r.semantic_rules) ? r.semantic_rules.map((x) => Object.assign({}, x)) : [];
+  const box = el("div", "tp-editor");
+  const hd = el("div", "tp-editor-head");
+  hd.innerHTML = `<b>${esc(key.startsWith("private:") ? "私聊 " + key : "目标群 " + key)} 的投放策略</b>
+    <span class="hint">模板结构由程序锁定，你只填值</span>`;
+  box.appendChild(hd);
+
+  const rowScore = el("div", "tp-frow");
+  rowScore.innerHTML = `<label>最低分门槛 <span class="hint">0–10；留空 = 用全局门槛</span></label>`;
+  const ni = el("input"); ni.type = "number"; ni.min = 0; ni.max = 10; ni.step = 0.5;
+  ni.value = (r.min_score ?? ""); ni.placeholder = "例如 6.5"; ni.className = "tp-num";
+  ni.oninput = () => {
+    const v = ni.value.trim();
+    if (v === "") { delete r.min_score; ni.classList.remove("bad-in"); return; }
+    const n = Number(v);
+    if (Number.isFinite(n) && n >= 0 && n <= 10) { r.min_score = n; ni.classList.remove("bad-in"); }
+    else ni.classList.add("bad-in");
+  };
+  rowScore.appendChild(ni); box.appendChild(rowScore);
+
+  const mkChips = (field, label, tip) => {
+    const row = el("div", "tp-frow");
+    row.innerHTML = `<label>${esc(label)} <span class="hint">${esc(tip)}</span></label>`;
+    const cur = new Set(r[field] || []);
+    const wrap = el("div", "chips-pick");
+    const pool = Array.from(new Set([...Object.keys(S.cats || {}), ...cur]));
+    pool.forEach((c) => {
+      const b = el("button", "pick" + (cur.has(c) ? " on" : ""), esc(c)); b.type = "button";
+      b.onclick = () => { if (cur.has(c)) cur.delete(c); else cur.add(c); b.classList.toggle("on", cur.has(c)); r[field] = Array.from(cur); };
+      wrap.appendChild(b);
+    });
+    row.appendChild(wrap); box.appendChild(row);
+  };
+  mkChips("categories", "只投这些分类", "留空 = 不限；选了就只在这些分类里投");
+  mkChips("deny_categories", "排除这些分类", "命中即不投这个群");
+
+  TP_WORD_FIELDS.forEach(([f, label]) => {
+    const row = el("div", "tp-frow");
+    const tip = (f === "prefer_words" || f === "soft_allow_words")
+      ? "只在全局安全放行后加分/软放行，不能绕过敏感拦截" : "";
+    row.innerHTML = `<label>${esc(label)}${tip ? ` <span class="hint">${esc(tip)}</span>` : ""}</label>`;
+    tpTagInput(row, r[f], "输入后回车或逗号添加成标签", (v) => { r[f] = v; });
+    box.appendChild(row);
+  });
+
+  const srRow = el("div", "tp-frow");
+  srRow.innerHTML = `<label>语义规则 <span class="hint">规则描述/关键词命中后按所选方式处理；可勾「有独立看点仍可发」</span></label>`;
+  const srHost = el("div", "tp-rules");
+  const drawRules = () => {
+    srHost.innerHTML = "";
+    r.semantic_rules.forEach((rule, idx) => {
+      const line = el("div", "tp-rule");
+      const ti = el("input"); ti.type = "text"; ti.placeholder = "规则描述或关键词（如：二游互喷 / 求资源）";
+      ti.value = rule.text || ""; ti.oninput = () => { rule.text = ti.value; };
+      const sel = el("select");
+      [["review", "转审核群（review）"], ["deny", "命中不投（deny）"], ["boost", "加分（boost）"],
+       ["deprioritize", "降权（deprioritize）"]].forEach(([v, l]) => {
+        const o = el("option", "", l); o.value = v; if ((rule.action || "review") === v) o.selected = true; sel.appendChild(o);
+      });
+      sel.onchange = () => { rule.action = sel.value; };
+      const lab = el("label", "tp-chk");
+      const cb = el("input"); cb.type = "checkbox"; cb.checked = !!rule.allow_if_independent;
+      cb.onchange = () => { rule.allow_if_independent = cb.checked; };
+      lab.appendChild(cb); lab.appendChild(document.createTextNode("有独立看点仍可发"));
+      const del = el("button", "btn xs ghost", "删除"); del.type = "button";
+      del.onclick = () => { r.semantic_rules.splice(idx, 1); drawRules(); };
+      line.appendChild(ti); line.appendChild(sel); line.appendChild(lab); line.appendChild(del);
+      srHost.appendChild(line);
+    });
+    const add = el("button", "btn sm ghost", "+ 新增语义规则"); add.type = "button";
+    add.onclick = () => { r.semantic_rules.push({ text: "", action: "review", allow_if_independent: true }); drawRules(); };
+    srHost.appendChild(add);
+  };
+  drawRules(); srRow.appendChild(srHost); box.appendChild(srRow);
+
+  const foot = el("div", "tp-foot");
+  const okB = el("button", "btn primary sm", "保存此群策略"); okB.type = "button";
+  okB.onclick = () => {
+    const errs = [];
+    r.semantic_rules = (r.semantic_rules || []);
+    if (r.semantic_rules.some((x) => !String(x.text || "").trim())) errs.push("有语义规则还没填「规则描述/关键词」");
+    if (r.min_score != null && !(Number(r.min_score) >= 0 && Number(r.min_score) <= 10)) errs.push("最低分门槛必须在 0–10 之间");
+    if (errs.length) { toast("还不能保存", "warn", errs.join("；"), 5600); return; }
+    Object.keys(r).forEach((k) => {
+      const v = r[k];
+      if (v == null || v === "" || (Array.isArray(v) && !v.length)) delete r[k];
+    });
+    delete r.allow_words;
+    if (!r.semantic_rules || !r.semantic_rules.length) delete r.semantic_rules;
+    const doc = JSON.parse(JSON.stringify(tpDoc()));
+    if (Object.keys(r).length) doc[key] = r; else delete doc[key];
+    onDone(doc);
+  };
+  const cancelB = el("button", "btn ghost sm", "取消"); cancelB.type = "button";
+  cancelB.onclick = () => { host.innerHTML = ""; };
+  foot.appendChild(okB); foot.appendChild(cancelB); box.appendChild(foot);
+  box.appendChild(el("div", "hint", "保存后底部「保存」才会写进配置并热更新；日志会显示生效的策略。"));
+  host.appendChild(box);
+}
+function targetPolicyCard() {
+  const wrap = el("div", "tp-card"); wrap.id = "tp-card";
+  let mode = S.tpMode || "card";
+  const draw = () => {
+    wrap.innerHTML = "";
+    const raw = String(S.cfg.target_policy || "");
+    const savedRaw = String((S.savedCfg || {}).target_policy || "");
+    if (mode === "card" && raw.trim() === savedRaw.trim() && S.targetPolicies) {
+      S.tpDoc = JSON.parse(JSON.stringify(S.targetPolicies));
+    } else if (mode === "card" && !S.tpDoc) {
+      try { S.tpDoc = JSON.parse(raw || "{}"); } catch (e) { S.tpDoc = {}; }
+    }
+    const doc = tpDoc();
+    const head = el("div", "tp-head");
+    head.innerHTML = `<h4>目标群策略卡片 <span class="badge-sm">${Object.keys(doc).length} 个目标已配策略</span></h4>`;
+    const seg = el("div", "seg tp-seg");
+    [["card", "卡片模式（推荐）"], ["source", "高级源码"]].forEach(([m, l]) => {
+      const b = el("button", m === mode ? "on" : "", l); b.type = "button";
+      b.onclick = async () => {
+        if (m === mode) return;
+        if (m === "card") {
+          try {
+            const res = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "validate_target_policy", payload: { raw: String(S.cfg.target_policy || "") } }) });
+            if (res.ok === false) { toast("源码有错，先修好才能切回卡片", "err", (res.errors || [res.message]).slice(0, 8).join("\n"), 9000); return; }
+            S.tpDoc = res.doc || {}; S.targetPolicies = res.doc || {};
+          } catch (e) { toast("校验失败", "err", e.message, 7000); return; }
+        }
+        S.tpMode = m; mode = m; draw();
+      };
+      seg.appendChild(b);
+    });
+    head.appendChild(seg); wrap.appendChild(head);
+    const warn = el("div", "tp-safety");
+    warn.innerHTML = "⚠ 允许类字段只做<b>偏好加分 / 软放行</b>：<b>prefer_words、soft_allow_words（旧 allow_words 同义）</b>不能覆盖全局安全——涉政、色情、毒品、赌博、血腥、邪教、未成年、器官检测/NSFW 拦截与审核群强审项照样拦；填违法敏感词不会生效。";
+    wrap.appendChild(warn);
+    if (mode === "source") {
+      const box = el("div", "tp-source");
+      const ta = el("textarea"); ta.rows = 10; ta.value = raw;
+      ta.placeholder = '"100001":\n  min_score: 6.5\n  prefer_words: ["二次元"]';
+      const errBox = el("div", "tp-err");
+      ta.oninput = () => setValue(tpFieldObj(), ta.value);
+      box.appendChild(ta);
+      const bar = el("div", "tp-foot");
+      const vbtn = el("button", "btn sm primary", "校验格式"); vbtn.type = "button";
+      vbtn.onclick = async () => {
+        try {
+          const res = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "validate_target_policy", payload: { raw: ta.value } }) });
+          if (res.ok !== false) {
+            S.tpDoc = res.doc || {}; S.targetPolicies = res.doc || {};
+            errBox.innerHTML = `<div class="ok-t">✓ 格式正确：解析出 ${Object.keys(res.doc || {}).length} 个目标策略</div>`;
+          } else {
+            errBox.innerHTML = (res.errors || [res.message || "格式有误"]).map((x) => `<div class="bad-t">✗ ${esc(x)}</div>`).join("");
+          }
+        } catch (e) { errBox.innerHTML = `<div class="bad-t">✗ ${esc(e.message)}</div>`; }
+      };
+      bar.appendChild(vbtn); bar.appendChild(el("span", "hint", "保存时还会强制校验：有错会阻止保存并指出具体行/字段；字段名未知、min_score 超范围、action 非法都会被点名。"));
+      box.appendChild(bar); box.appendChild(errBox); wrap.appendChild(box);
+      return;
+    }
+    const list = el("div", "tp-targets");
+    const tg = tpTargets();
+    if (!tg.length) list.appendChild(el("div", "hint", "还没有配置投放目标。先在上面「投放目标」里填群号，这里会自动列出每个目标群。"));
+    tg.forEach((t) => {
+      const key = tpKey(t);
+      const rule = doc[key] || doc[String(t.id)] || null;
+      const has = !!rule && Object.keys(rule).length > 0;
+      const row = el("div", "tp-row" + (has ? " has" : ""));
+      const info = el("div", "tp-info");
+      info.innerHTML = `<b>${esc(tpLabel(t))}</b>` + (has
+        ? `<span class="tp-sum">${esc(tpSummary(rule))}</span>`
+        : `<span class="hint">未单独配置 · 用全局规则</span>`);
+      const acts = el("div", "tp-acts");
+      const edit = el("button", "btn sm " + (has ? "ghost" : "primary"), has ? "查看/修改策略" : "添加策略"); edit.type = "button";
+      edit.onclick = () => { const h = wrap.querySelector("#tp-edit-host"); if (h) tpOpenEditor(h, key, rule || {}, (nd) => { tpApplyDoc(nd); draw(); }); };
+      acts.appendChild(edit);
+      if (has) {
+        const del = el("button", "btn sm ghost", "删除策略"); del.type = "button";
+        del.onclick = () => {
+          if (!window.confirm(`删除 ${tpLabel(t)} 的单独策略？（点底部保存后才生效）`)) return;
+          const nd = JSON.parse(JSON.stringify(doc)); delete nd[key]; delete nd[String(t.id)];
+          tpApplyDoc(nd); draw();
+        };
+        acts.appendChild(del);
+      }
+      row.appendChild(info); row.appendChild(acts); list.appendChild(row);
+    });
+    wrap.appendChild(list);
+    const host = el("div"); host.id = "tp-edit-host"; wrap.appendChild(host);
+    const extra = Object.keys(doc).filter((k) => !tg.some((t) => tpKey(t) === k || String(t.id) === k));
+    if (extra.length) wrap.appendChild(el("div", "hint", "配置里另有这些目标（不在当前投放目标列表里，仍会生效）：" + extra.join("、")));
+    const det = el("details", "tp-raw");
+    det.innerHTML = `<summary>查看当前 YAML 源码（只读预览）</summary><pre>${esc(raw || "（空：所有目标群同一套规则）")}</pre>`;
+    wrap.appendChild(det);
+  };
+  S._tpRedraw = () => { mode = S.tpMode || "card"; draw(); };
+  draw();
+  return wrap;
+}
+
 /* ------------------------------------------------------------------ Token 消耗 */
 /* 这一页不产生新参数：只是把散在二十多个分节里、真正决定花不花钱的那几个挑出来。
    字段仍然走 renderField / setValue，所以保存、热更新、重置默认全都和左栏一致。 */
@@ -4099,12 +4520,14 @@ function renderTokenPage() {
 
   const intro = el("div", "lexcard tk-intro");
   intro.innerHTML = `
-    <div class="lexhead"><h3>Token 消耗</h3>
-      <span class="badge-sm">${(S.tokenGroups || []).reduce((n, g) => n + g.fields.length, 0)} 项</span></div>
+    <div class="lexhead"><h3>Token消耗配置项汇总</h3>
+      <span class="badge-sm">${(S.tokenGroups || []).reduce((n, g) => n + g.fields.length, 0)} 项 · ${(S.tokenGroups || []).length} 组</span></div>
     <p class="lexhint">
-      这里只放<b>真正决定花不花钱</b>的参数，按花钱链路排：先决定要不要调 → 什么时候调 →
-      一次带几张图 → 本地挡掉多少 → 输出多贵 → 每天上限。
-      想看全部参数回左栏；改哪边都一样，保存共用底部那条。
+      凡是会让 Token <b>花多 / 花少</b>的参数都集中在这一页，按花钱链路分成 8 组：
+      ① 过门槛 → ② 峰谷时段 → ③ 云端带图 → ④ 本地先筛（调用前挡掉，0 Token）→
+      ⑤ 本地增强（角色识别 / 梗图，0 Token）→ ⑥ 输出长度与提示词 → ⑦ 链接复核 → ⑧ 每日上限与总开关。
+      每个分节标题都标了「（省）/（花）」方向；想看全部参数（含连接、发送节奏等不直接影响 Token 的）回左栏，
+      两边改的是同一份配置，保存共用底部那条。
     </p>
     <div class="tkpis" id="tk-kpis">${tokenKpisHtml()}</div>
     <p class="lexhint">这些数字来自本地调用日志，<b>仅作参考</b>；
@@ -4200,7 +4623,7 @@ async function loadQuarantine() {
     $("q-count").textContent = String(items.length);
     const enf = r.enforcement || "quarantine";
     const rt = (S.stats && S.stats.retention) || {};
-    const keepDays = rt.candidate_days || 7;
+    const keepDays = rt.candidate_days || 30;
     const blockedN = Number((r.counts && r.counts.blocked) || 0);
     $("q-desc").textContent = (enf === "quarantine"
       ? "当前档位 quarantine：不往任何目标群 / 中转群发；配了审核群的话只推一份到审核群给人看，"

@@ -149,8 +149,8 @@ DEFAULTS = {
     "max_per_source_per_day": 2,
     "image_max_bytes": 8 * 1024 * 1024,
     "image_max_side": 1600,
-    "retention_days": 30,
-    "candidate_retention_days": 7,
+    "retention_days": 90,
+    "candidate_retention_days": 30,
     "db_path": "data/shicurator.db",
     "image_dir": "data/images",
     "log_file": "logs/shicurator.log",
@@ -596,7 +596,7 @@ CREATE TABLE IF NOT EXISTS api_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, call_type TEXT,
   prompt_tokens INTEGER, completion_tokens INTEGER,
   cache_hit_tokens INTEGER, cache_miss_tokens INTEGER,
-  phase TEXT, created_at TEXT);
+  phase TEXT, created_at TEXT, provider TEXT DEFAULT '', billing TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS seen_messages (
   msg_hash TEXT PRIMARY KEY, created_at TEXT);
 CREATE TABLE IF NOT EXISTS image_hashes (
@@ -851,6 +851,12 @@ def init_db() -> None:
             conn.execute("ALTER TABLE api_logs ADD COLUMN phase TEXT")
         if "completion_chars" not in cols:
             conn.execute("ALTER TABLE api_logs ADD COLUMN completion_chars INTEGER DEFAULT 0")
+        # 2026-12-21：记下这次调用的接口与计费档。谷时只对「真的按分时计价」的接口成立
+        # （offpeak.providers_text 命中）；旧记录没有这两列，不能事后冒充谷时。
+        if "provider" not in cols:
+            conn.execute("ALTER TABLE api_logs ADD COLUMN provider TEXT DEFAULT ''")
+        if "billing" not in cols:
+            conn.execute("ALTER TABLE api_logs ADD COLUMN billing TEXT DEFAULT ''")
         # 单价估算废了：cost_cny 这一列不再写入也不再读取。留着会让后来的人以为
         # 面板上那个「花了多少钱」是从这儿来的，所以直接删掉（SQLite 3.35+）。
         if "cost_cny" in cols:
@@ -3140,7 +3146,7 @@ _QQ_LEFTOVER = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*号?\s*[:：]?\s*(?:为|
 
 # ---- 图内/OCR 里的个人信息（2026-12-20 #1440：QQ 资料卡截图原样转发，QQ 号全露了）
 # 以前 privacy.strip_qq_number 只作用于正文 text：OCR 出来的图内文字照样进云端战报、
-# 关键词、数据库、面板，#1440 的「QQ:3485009454（ID:rimkafu512）」一路原样带出去。
+# 关键词、数据库、面板，#1440 的「QQ:100004（ID:rkfake512）」一路原样带出去。
 # 这里把同一套（更全的）规则也用于图内文字，并在图里明晃晃露出号码/资料卡时
 # 整条转隔离区——图里的号码没法靠文字脱敏救，只能拦在自动投放之前。
 _PII_QQ = re.compile(r"(?:[Qqｑ]{2}|QQ群)\s*号?\s*[:：]?\s*(?:为|是)?\s*[1-9]\d{4,10}(?![\d.])")
@@ -4547,10 +4553,24 @@ def record_usage(usage: dict, out_chars: int = 0) -> None:
         phase = sc_pricing.info(_cfg)["phase"]
     except Exception:  # noqa: BLE001
         phase = ""
+    # 2026-12-21 第 3 条：谷时只对分时计价接口成立（DeepSeek 等，看 offpeak.providers_text）。
+    # 智谱/中转站这类接口不参与峰谷，哪怕在夜里也不算「谷时调用」。
+    try:
+        provider = sc_vlmapi.provider_key(_cfg)
+    except Exception:  # noqa: BLE001
+        provider = ""
+    try:
+        applies = bool(sc_pricing.offpeak_applies(_cfg, provider))
+    except Exception:  # noqa: BLE001
+        applies = True
+    billing = ("offpeak" if (applies and phase == "offpeak") else
+               ("peak" if applies else "flat"))
     with db() as conn:
         conn.execute("INSERT INTO api_logs (call_type,prompt_tokens,completion_tokens,completion_chars,"
-                     "cache_hit_tokens,cache_miss_tokens,phase,created_at) VALUES (?,?,?,?,?,?,?,?)",
-                     ("classify", p, c, int(out_chars or 0), hit, miss, phase, now_str()))
+                     "cache_hit_tokens,cache_miss_tokens,phase,provider,billing,created_at) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     ("classify", p, c, int(out_chars or 0), hit, miss, phase,
+                      provider, billing, now_str()))
 
 
 # ---------------------------------------------------------------- 采集
@@ -4718,7 +4738,8 @@ def _review_reply_cid(evt: dict) -> int:
 
 def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
                  reason: str = "", group_name: str = "", group="", nickname: str = "",
-                 title: str = "", cid: int = 0, sent_at: str = "") -> str:
+                 title: str = "", cid: int = 0, sent_at: str = "",
+                 obj: dict | None = None, targets_note: str = "") -> str:
     """审核群那条消息的统一格式。拦截、隔离、谷时补处理都走这里，
     免得三个入口各写一份、漏掉发送者或来源。
 
@@ -4741,14 +4762,20 @@ def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
     if cid:
         # 2026-12-19 第 2 条：审核群推送瘦身——分类已由【待审】后的标题说明，不再单列「分类：」；
         # 去掉「编号」这类冗余提示；目标群名单直接写在理由下面，引用回复时直接按序号选群。
-        _ts = []
-        try:
-            _ts = _review_targets()
-        except Exception:  # noqa: BLE001
-            _ts = []
-        if _ts:
-            _names = [f"{t['idx']}.{t['name']}" for t in _ts]
-            body += "\n目标群：" + "、".join(_names)
+        # 2026-12-21 第 11 条：审核群只回显「策略实际命中的目标群 / 未投原因」，
+        # 不把全部目标群名乱列（既误导审核员以为要群发，也泄露群名）。
+        if targets_note:
+            _tnote = targets_note
+        else:
+            _pobj = obj if isinstance(obj, dict) else {
+                "category": category, "score": score, "content_text": reason or "",
+                "reason": reason or ""}
+            try:
+                _tnote = _target_policy_note(_pobj)
+            except Exception:  # noqa: BLE001
+                _tnote = ""
+        if _tnote:
+            body += "\n" + _tnote
         body += "\n" + _review_cmd_lines(cid)
     return body
 
@@ -5427,6 +5454,80 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
             "links": still[:3],
             "why": (f"链接审查无结果：{'、'.join(_lf.norm_host(u) for u in still[:2])} "
                     f"{'；'.join(_whybits)} → 转审核群人工复核")}
+
+
+def _content_passes_publish_floor(category: str, score) -> tuple:
+    """内容本身能不能过转发门槛：分类存在且开着 + 达到该分类有效门槛。
+
+    链接审查现在放在「内容门槛」之后：过不了门槛的内容本来就不投、也不该占审核群。
+    """
+    cat = str(category or "")
+    if not cat:
+        return False, "没有分类"
+    try:
+        if not cat_exists(cat):
+            return False, "分类不存在"
+        if not cat_rule(cat)["enabled"]:
+            return False, "分类已关闭"
+        floor = float(effective_floor(cat))
+    except Exception as exc:  # noqa: BLE001
+        return False, f"门槛读取失败：{exc}"
+    try:
+        sc = float(score or 0)
+    except (TypeError, ValueError):
+        sc = 0.0
+    if sc + 1e-9 < floor:
+        return False, f"{sc:g} 分低于门槛 {floor:g}"
+    return True, ""
+
+
+def _link_gate_apply(links: list, *, body: str = "", ocr_text: str = "", ocr_all_raw: str = "",
+                     raw_id: int, group, group_name: str, nickname: str, category: str,
+                     score, local: dict, keywords: list, saved: int, story_key: str,
+                     images: list, sent_at: str = "", forward_text: str = "",
+                     fwd_seg=None, segments: list | None = None) -> dict | None:
+    """在「内容已过门槛」之后跑链接审查并落库/通知。
+
+    返回 None = 链接放行（继续原流程）；返回 {cid, action, why} = 已处理（拦截/隔离/转审）。
+      · 黑名单 / 拉人头参数 / 高风险 / 模型判 high → 直接拦截（quarantined，不推审核群）；
+      · 低风险 / 抓不到 / 没结论 → 转审核群人工复核；
+    调用方保证此时内容分数、分类都已确定且够门槛，低分内容不会因为陌生链接被推去审核群。
+    """
+    gate = _link_gate_run(links, body=body, ocr_all=(ocr_all_raw or ocr_text))
+    act = str(gate.get("action") or "")
+    if act not in ("veto", "block", "review"):
+        log(f"[link] {group_name} 链接审查通过（{gate.get('why')}）→ 内容已过门槛，继续正常流程")
+        return None
+    uls = "、".join(gate.get("links") or [])
+    if act == "veto":
+        # 内置黑名单命中：只写类目，不落任何域名（gate.links 为空），直接拦截、不推审核
+        uwhy = (f"链接审查：{gate.get('why')}" if gate.get("hidden")
+                else f"链接审查（{uls}）：{gate.get('why')}，直接拦截不进审核群")
+    elif act == "block":
+        uwhy = f"链接审查（{uls}）：{gate.get('why')}，直接拦截不进审核群"
+    else:
+        uwhy = f"链接审查：{gate.get('why')}（{uls}）→ 内容已过门槛，转审核群人工复核，不自动投放"
+    cid = save_candidate(raw_id, group, category="链接审查", score=float(score or 0),
+                         reason=uwhy, roast="", local=local, keywords=keywords,
+                         ocr_text=ocr_text, route="quarantined", engine="link_policy",
+                         token_saved=saved, status="quarantined", defer_reason=uwhy[:120],
+                         story_key=story_key)
+    with db() as conn:
+        conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?", (raw_id,))
+    sc_bus.bump("quarantined")
+    log(f"[{'隔离' if act == 'review' else '拦截'}] {group_name} #{cid} 链接审查：{gate.get('why')}"
+        + ("" if act == "review" else "（直接拦截，不推审核群）"))
+    if act == "review":
+        urv = _review_text(None, category="链接审查", score=float(score or 0), reason=uwhy,
+                           group_name=group_name, group=group, nickname=nickname,
+                           title="链接审查", cid=cid, sent_at=sent_at)
+        if notify_review(urv, images, bundle=len(images) > 3,
+                         fwd_text=(forward_text if fwd_seg else ""),
+                         orig_text=(body if (not fwd_seg and images) else ""),
+                         orig_segments=(segments if (not fwd_seg and images) else None),
+                         cid=cid):
+            log(f"[review] {group_name} #{cid} 链接审查已推送到审核群")
+    return {"cid": cid, "action": act, "why": uwhy}
 
 
 # ---------------------------------------------------------------- 查真假·发布前闸门（2026-12-20）
@@ -7110,102 +7211,13 @@ def _local_decide_route(route: dict, local: dict, cfg: dict, *, vt_cloud: bool =
                                            else "未报把握") + "），不花云端")), False
 
 
-_FLOOR_CAP_WARNED: set = set()
-
-
-def _floor_cap(cfg: dict) -> float:
-    """抬分下限最多能抬到哪里：最低的启用门槛 - 0.5。0 表示没有可抬空间。
-
-    抬分只是「这栏分类可靠，别整条当垃圾扔」，不是判定。抬到门槛就等于保送：
-    2026-12-12 那版 floor=7.0 时，#485/#486 两张糊图就是这么发出去的。
-    留 0.5 的缝，抬完仍然差半口气，发不发还得有人判。
-    """
-    vals = []
-    for v in (cfg.get("categories") or {}).values():
-        if not isinstance(v, dict) or not v.get("enabled"):
-            continue
-        ms = v.get("min_score")
-        if ms is None:
-            continue
-        vals.append(max(float(cfg.get("score_threshold", 5) or 5), float(ms)))
-    return (min(vals) - 0.5) if vals else 0.0
-
-
 def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
                     group_name: str = "") -> bool:
-    """图片分类模型结论落地：能定的抬分，判不准的交云端。就地改 local，返回「要不要上云」。
+    """23 类图片分类模型（SigLIP 图库）及其抬分下限已于 2026-12-21 随字段一起删除。
 
-    图片分类模型那 23 类是二次元栏目名，「命中」只说明这张图像某一栏，不说明它值得发。
-    所以只有两类真给下限（内容派/百合、其余二次元栏目）：
-    这两栏的判定实测可靠，抬到位就能按本地分走。
-
-    趣图 / 短篇_单图 / 思维视野 不抬分，只采纳分类，然后标 cloud=True 交云端——
-    以前给它们 5.5/6.0 的下限，实测直通的 17 条趣图里能核对正文的 12 条全是
-    商品页/票务/币价/新闻，0 条是笑图。下限只是把错误延后一步，不如直接换个人判。
+    保留这个空壳只是为了让旧调用点/旧测试不至于 AttributeError；这里不再改分、不再改分类。
+    本地鉴图现在只做：风格 → 人形检测 → 双轨器官检测 → 本地安全预筛。
     """
-    action = vt.get("action")
-    if action == "pass_content" or action == "figure" or action == "pass_cloud":
-        # 抬分下限（2026-12-13 恢复；出厂 5.0，面板「本地鉴图」页可调）。
-        # 7.0 那版的问题是门槛等于下限：糊成一片的 3D 渲染、动画开播海报
-        # 从「其余二次元图」这个口子直接过线（用户实测两条）。
-        # 5.0 的定位是「分类可靠，别把这整条当垃圾扔掉」——它仍然够不到
-        # 6.0/7.0 的分类门槛，发不发还是由门槛和云端说了算。
-        floor = float((cfg.get("vision_triage") or {}).get("floor_min", 5.0) or 0)
-        cap = _floor_cap(cfg)
-        if floor > 0 and 0 < cap < floor:
-            # 只提醒一次：这段每条图都会走，配置写错时不能每条刷一行日志。
-            if (floor, cap) not in _FLOOR_CAP_WARNED:
-                _FLOOR_CAP_WARNED.add((floor, cap))
-                log(f"[vt] 抬分下限设的是 {floor:g}，会顶到最低门槛（{cap + 0.5:g}）"
-                    f"→ 实际只抬到 {cap:g}，不然抬分就是保送")
-            floor = cap
-        old = float(local.get("share") or 0)
-        lifted = ""
-        if floor > 0 and old < floor:
-            local["share"] = floor
-            local["score"] = floor
-            # 这个分不是任何一方判的，是分类下限顶上来的：标成 floor，
-            # 后面 _vt_can_finalize / _local_decide_route 不许拿它定稿。
-            local["score_kind"] = "floor"
-            lifted = f"本地 {old:.1f} → 抬到下限 {floor:g}"
-            if group_name:
-                log(f"[vt] {group_name} 图片分类模型判「{vt.get('category') or '二次元图'}」"
-                    f"，{lifted}")
-        if vt.get("category"):
-            # 2026-12-16：图库 23 栏只是「像哪一栏」，不是最终分类。本地模型已经判成
-            # 纯美图（二次元美图/三次元美图）时保留它——否则攒批分类永远进不去，
-            # 精心画的插画全被图库按老栏目名硬改回 二次元图、单张就发出去了。
-            _lc = str(local.get("category") or "")
-            if not (_lc in ("二次元美图", "三次元美图") and vt["category"] in ("二次元图", "三次元图")):
-                local["category"] = vt["category"]
-        local["comment"] = ("图片分类模型判「" + (vt.get("category") or "二次元图") + "」"
-                            + ("（" + lifted + "）" if lifted else "")
-                            + "｜" + (local.get("comment") or "")).strip("｜")
-        if action == "pass_cloud":
-            # 这一类只采纳分类：抬分只用于「没配 key 时的兜底」，
-            # 抬上来的分是 floor（不是任何人判的），不能定稿 → 一律交云端复判。
-            vt["cloud"] = True
-            local["comment"] = (local["comment"]
-                                + "｜这一类本地判不准，交云端复判").strip("｜")
-            if group_name:
-                log(f"[vt] {group_name} 图片分类模型判「{vt.get('category') or '二次元图'}」"
-                    f"（{vt.get('why') or ''}）→ 本地判不准，交云端")
-            return True
-        return False
-
-    if action in VT_CLOUD_ACTIONS:
-        vt["cloud"] = True
-        if vt.get("category"):
-            local["category"] = vt["category"]
-        why = {"pass_funny": "趣图", "pass_single": "短篇_单图",
-               "pass_knowledge": "思维视野",
-               "pass_cloud": "撩人心弦/壁纸/女仆/修女/无色之色/神椿"}[action]
-        local["comment"] = (f"图片分类模型判「{why}」但这类判不准，交云端｜"
-                            + (local.get("comment") or "")).strip("｜")
-        if group_name:
-            log(f"[vt] {group_name} 图片分类模型判「{why}」（{vt.get('why') or ''}）"
-                f" → 这类不做本地定论，改送云端")
-        return True
     return False
 
 
@@ -7986,7 +7998,7 @@ def process_source_event(evt: dict) -> None:
             f"交给画面证据复核；确认无性化按常规判分，拿不准进隔离区推审核群")
 
     # 7.16 图里露出个人号码/资料卡 → 不自动发，整条转隔离区（人工决定发不发）。
-    #   2026-12-20 #1440：一张 QQ 资料卡截图（QQ:3485009454 / ID:rimkafu512）一路走完
+    #   2026-12-20 #1440：一张 QQ 资料卡截图（QQ:100004 / ID:rkfake512）一路走完
     #   云端定稿，按「离谱 6 分」发进两个目标群——文字能脱敏，图里的号码没法抹，
     #   只能在自动投放前整条拦下；放不进隔离区就还会有人顺手放行。
     #   只在 privacy.strip_qq_number 开着时生效（关掉=你接受号码外露）。
@@ -8343,7 +8355,7 @@ def process_source_event(evt: dict) -> None:
         _kw2 = []
         for _k in keywords:
             _ks = scrub_pii(str(_k), sender, nickname)
-            # 整个号码/昵称被换成「某群友」的 token（如「昵称：Elster」「QQ:xxx」）
+            # 整个号码/昵称被换成「某群友」的 token（如「昵称：TestUser」「QQ:xxx」）
             # 留着没意义，直接丢掉
             if _ks and "某群友" not in _ks:
                 _kw2.append(_ks)
@@ -8407,10 +8419,9 @@ def process_source_event(evt: dict) -> None:
     if not keywords:
         keywords = list(local.get("keywords") or [])[:sc_ocr.kw_opts(_cfg)["top"]]
 
-    # 8.05 图片分类模型结论落地：内容派/其余二次元图给抬分下限；
-    #   趣图 / 短篇_单图 / 思维视野 这三类不抬分，只采纳分类，然后标 vt.cloud
-    #   交给云端判（这三栏的 top-1 实测是商品页/票务/直播界面，本地说了不算）。
-    vt_cloud = _apply_vt_floor(local, vt, ocr_text, _cfg, group_name)
+    # 8.05 23 类图片分类模型已删除（2026-12-21）：不再有栏目抬分/免审直通，本地鉴图只留
+    #   风格 / 人形 / 器官检测结论。vt_cloud 仍保留（器官检测「疑似」等会用到）。
+    vt_cloud = False
     # 器官检测「疑似」也要上云（2026-12-13）：本地只留痕不定罪，云端看图和文字一起判。
     # 这一条不抬分、不给分类，只是把「谁来判」改成云端；没配 key 时
     # _vt_cloud_promote 会挂 _vt_no_key，证据里要写明「没人复核过」。
@@ -8652,62 +8663,10 @@ def process_source_event(evt: dict) -> None:
         route=route["route"], n_images=len(images or []),
         text_called=(route["route"] in ("api", "defer")))
 
-    # ================================================================ 9.-0 第 12 条：链接审查漏斗（2026-12-20）
-    #   链接来自正文 + 图内 OCR。顺序：黑名单一票否决 → 拉人头/助力参数直接拦 →
-    #   白名单豁免（mode=all 连白名单也过模型）→ 风险特征直接拦 → 短链展开再判 →
-    #   本地 VLM 预筛（0 元）→ 云端复核（可选）。
-    #   分级去向：无风险 → 放行去判分（够格直发）；低风险/没结论/抓不到 → 转审核群；
-    #   高风险/黑名单/拉人头 → 直接拦截跳过（落隔离区留痕，不推审）。
-    if route["route"] not in ("reject_low", "reject_dead"):
-        _ulinks = _urls_in_text((body or "") + "\n" + (_ocr_all_raw or ocr_text))
-        if _ulinks:
-            # 本地证据已经判拦/隔离的，让原分类处理，链接审查不重复介入
-            _ucat0 = _pick_category(local.get("category") or hint)
-            _uvd0 = _verdict(_ucat0, local, sf, body, ocr_text, n_images=len(images))
-            if _uvd0.get("status") in ("blocked", "quarantined") and _uvd0.get("kind"):
-                log(f"[link] {group_name} 本地证据已判 {_uvd0.get('status')}，链接审查不重复介入")
-            else:
-                _gate = _link_gate_run(_ulinks, body=body, ocr_all=(ocr_all or ocr_text))
-                _act = _gate.get("action")
-                if _act in ("veto", "block", "review"):
-                    _uls = "、".join(_gate.get("links") or [])
-                    if _act == "veto":
-                        # 内置黑名单命中：只写类目，不落任何域名（_gate.links 为空）
-                        # 自定义黑名单 / 拉人头参数：直接拦截跳过，不推审核群
-                        _uwhy = (f"链接审查：{_gate.get('why')}" if _gate.get("hidden")
-                                 else f"链接审查（{_uls}）：{_gate.get('why')}，不投放不进候选不转审")
-                    elif _act == "block":
-                        # 高风险（风险特征 / 模型判 high）直接拦截跳过：落隔离区留痕，不推审
-                        _uwhy = f"链接审查（{_uls}）：{_gate.get('why')}"
-                    else:
-                        # 只有低风险 / 抓不到 / 没结论才转审核群人工复核
-                        _uwhy = f"链接审查：{_gate.get('why')}（{_uls}）→ 转审核群人工复核，不自动投放"
-                    _ucid = save_candidate(raw_id, group, category="链接审查", score=_score_of(local),
-                                           reason=_uwhy, roast="", local=local, keywords=keywords,
-                                           ocr_text=ocr_text, route="quarantined", engine="link_policy",
-                                           token_saved=saved, status="quarantined",
-                                           defer_reason=_uwhy[:120], story_key=story_key)
-                    with db() as conn:
-                        conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?",
-                                     (raw_id,))
-                    sc_bus.bump("quarantined")
-                    log(f"[{'隔离' if _act == 'review' else '拦截'}] {group_name} #{_ucid} "
-                        f"链接审查：{_gate.get('why')}"
-                        + ("" if _act == "review" else "（直接拦截，不推审核群）"))
-                    if _act == "review":
-                        _urv = _review_text(None, category="链接审查", score=_score_of(local),
-                                            reason=_uwhy, group_name=group_name, group=group,
-                                            nickname=nickname, title="链接审查", cid=_ucid,
-                                            sent_at=_sent_at)
-                        if notify_review(_urv, images, bundle=len(images) > 3,
-                                         fwd_text=(forward_text if fwd_seg else ""),
-                                         orig_text=(body if (not fwd_seg and images) else ""),
-                                         orig_segments=(segments if (not fwd_seg and images) else None),
-                                         cid=_ucid):
-                            log(f"[review] {group_name} #{_ucid} 链接审查已推送到审核群")
-                    return
-                log(f"[link] {group_name} 链接审查通过（{_gate.get('why')}）→ 正常判分")
-
+    # 链接审查（2026-12-21 第 6 条重构）：不再在这里提前跑。
+    # 先让内容走完打分/分类/敏感判定，确认它真的过了转发门槛，再查链接；
+    # 低分/分类关闭/敏感已处理的内容不会因为陌生链接被拉进审核群。
+    # 黑名单/高风险仍然直接拦截；只有低风险/抓不到/没结论才转审核群。
     # 9.0 判死 / 判低分：仍落库，改门槛后 resweep 才能把它们捞回来
     if route["route"] in ("reject_low", "reject_dead"):
         rej_status = "rejected_low" if route["route"] == "reject_low" else "rejected_dead"
@@ -8736,7 +8695,10 @@ def process_source_event(evt: dict) -> None:
         sc_bus.emit("score", {"id": cid, "group_name": group_name, "source_group": group,
                               "category": _pick_category(local.get("category") or hint),
                               "score": _score_of(local),
-                              "share": _score_of(local),
+                              "share": float(local.get("share") or _score_of(local)),
+                              "images": [{"rid": raw_id, "i": i}
+                                         for i in range(min(len(images or []), 9))],
+                              "local": local,
                               "why": local.get("why"), "keywords": _kw_list(keywords),
                               "reason": route["reason"], "status": rej_status,
                               "engine": local.get("engine"), "route": rej_status,
@@ -8794,6 +8756,21 @@ def process_source_event(evt: dict) -> None:
             elif vd_d["minor"]:
                 log(f"[safety] {group_name} 涉未成年但属报道体 → 进隔离区，原图保留待人工")
             return
+        # 先看内容能否过门槛，能过才做链接审查；低分内容直接按 defer 存着，不占审核群。
+        if _cfg.get("image_link_gate", {}).get("mode", "risky") != "off":
+            _dok, _dwhy = _content_passes_publish_floor(_pick_category(local.get("category") or hint),
+                                                       _score_of(local))
+            _dlinks = _urls_in_text((body or "") + "\n" + (_ocr_all_raw or ocr_text)) if _dok else []
+            if _dlinks:
+                _dres = _link_gate_apply(_dlinks, body=body, ocr_text=ocr_text,
+                                         ocr_all_raw=ocr_all_raw, raw_id=raw_id, group=group,
+                                         group_name=group_name, nickname=nickname,
+                                         category=_pick_category(local.get("category") or hint),
+                                         score=_score_of(local), local=local, keywords=keywords,
+                                         saved=saved, story_key=story_key, images=images,
+                                         sent_at=_sent_at)
+                if _dres:
+                    return
         cid = save_candidate(raw_id, group, category=_pick_category(local.get("category") or hint),
                              score=_score_of(local), reason=_local_reason(local),
                              roast="", local=local, keywords=keywords, ocr_text=ocr_text,
@@ -8808,7 +8785,10 @@ def process_source_event(evt: dict) -> None:
         sc_bus.emit("score", {"id": cid, "group_name": group_name, "source_group": group,
                               "category": _pick_category(local.get("category") or hint),
                               "score": _score_of(local),
-                              "share": _score_of(local),
+                              "share": float(local.get("share") or _score_of(local)),
+                              "images": [{"rid": raw_id, "i": i}
+                                         for i in range(min(len(images or []), 9))],
+                              "local": local,
                               "why": local.get("why"), "keywords": _kw_list(keywords),
                               "reason": route["reason"], "status": "deferred",
                               "engine": local.get("engine"), "route": "defer",
@@ -9039,6 +9019,26 @@ def process_source_event(evt: dict) -> None:
                         if _vt_no_key else ""))
     if saved_note:
         _ev["saved"] = saved_note
+    # 2026-12-21 第 6 条：链接审查放在最终分数/分类/敏感判定之后。
+    # 只有「不是敏感拦截/隔离/低质」且「分类开着 + 分数达到有效门槛」的内容才做链接审查；
+    # 未过门槛的内容照常落库（低分/待定），不会因为陌生链接被推审核群。
+    if sens_status not in ("blocked", "quarantined", "rejected_low"):
+        _lg_mode = str((_cfg.get("image_link_gate") or {}).get("mode") or "risky").lower()
+        if _lg_mode != "off":
+            _lg_ok, _lg_why = _content_passes_publish_floor(category, score)
+            _lg_links = _urls_in_text((body or "") + "\n" + (_ocr_all_raw or ocr_text)) if _lg_ok else []
+            if _lg_links:
+                _lg_res = _link_gate_apply(
+                    _lg_links, body=body, ocr_text=ocr_text, ocr_all_raw=ocr_all_raw,
+                    raw_id=raw_id, group=group, group_name=group_name, nickname=nickname,
+                    category=category, score=score, local=local, keywords=keywords,
+                    saved=saved, story_key=story_key, images=images, sent_at=_sent_at,
+                    forward_text=(forward_text if fwd_seg else ""), fwd_seg=fwd_seg,
+                    segments=segments)
+                if _lg_res:
+                    return
+            elif _urls_in_text((body or "") + "\n" + (_ocr_all_raw or ocr_text)) and not _lg_ok:
+                log(f"[link] {group_name} 内容未过转发门槛（{_lg_why}），跳过链接审查，不推审核群")
     cid = save_candidate(raw_id, group, category=category, score=score, reason=reason, roast=roast,
                          local=local, keywords=keywords, ocr_text=ocr_text, route=route_tag,
                          engine=engine, token_saved=saved, status=sens_status, tags=tags,
@@ -9096,7 +9096,14 @@ def process_source_event(evt: dict) -> None:
     sc_bus.emit("score", {"id": cid, "group_name": group_name, "source_group": group,
                           # share 必须跟 score 同值：以前这里填的是本地分，
                           # 云端条目在仪表盘上显示的分和候选卡上的分是两个数。
-                          "category": category, "score": score, "share": score,
+                          "category": category, "score": score,
+                          # share 是本地初筛分（卡片上「初筛 X→Y」用）；以前这里误写 score，
+                          # 导致云端改分后卡片显示成「初筛 4.0→4」、gauge/share 全乱。
+                          "share": float(local.get("share") or score),
+                          "images": [{"rid": raw_id, "i": i}
+                                     for i in range(min(len(images or []), 9))],
+                          "local": local,
+                          "route_why": _route_why(route, local, score),
                           # 副标签：这条内容同时还像哪些分类。只是旁证，不影响分。
                           "tags": tags,
                           "why": (result.get("reason") if route["route"] == "api"
@@ -11588,6 +11595,7 @@ def _under_threshold_push(cfg=None, agg=None, fwd_seg=None) -> bool:
 
 
 _TP_DOC_CACHE: dict = {}          # target_policy 原文 → 解析后的 dict
+_TP_SHOWN: set = set()
 
 
 def _target_policy_raw() -> str:
@@ -11595,13 +11603,7 @@ def _target_policy_raw() -> str:
 
 
 def _as_word_list(v) -> list:
-    if v is None:
-        return []
-    if isinstance(v, str):
-        return [x.strip() for x in re.split(r"[,，、;；\s]+", v) if x.strip()]
-    if isinstance(v, (list, tuple, set)):
-        return [str(x).strip() for x in v if str(x).strip()]
-    return [str(v).strip()] if str(v).strip() else []
+    return sc_config._policy_word_list(v)
 
 
 def _target_policy_doc() -> dict:
@@ -11610,16 +11612,10 @@ def _target_policy_doc() -> dict:
         return {}
     if raw in _TP_DOC_CACHE:
         return _TP_DOC_CACHE[raw]
-    doc = {}
-    try:
-        import yaml
-        d = yaml.safe_load(raw)
-        if isinstance(d, dict):
-            doc = d
-        else:
-            log("[policy] target_policy 解析后不是「群号 → 规则」的映射，已忽略")
-    except Exception as exc:  # noqa: BLE001
-        log(f"[policy] target_policy 解析失败（已忽略）：{str(exc)[:120]}")
+    doc, errs = sc_config.parse_target_policy(raw)
+    if errs and raw not in _TP_SHOWN:
+        _TP_SHOWN.add(raw)
+        log("[policy] target_policy 校验失败（本次按未配置处理）：" + "；".join(errs[:4]))
     if len(_TP_DOC_CACHE) > 8:
         _TP_DOC_CACHE.clear()
     _TP_DOC_CACHE[raw] = doc
@@ -11640,7 +11636,6 @@ def _target_policy_for(label: str) -> dict:
             v = doc[k]
             break
     if not v:
-        # 兼容字符串键写成 int/float 的 YAML
         for k, vv in doc.items():
             if str(k) in keys and isinstance(vv, dict):
                 v = vv
@@ -11656,47 +11651,182 @@ def _target_policy_for(label: str) -> dict:
         "deny_categories": set(_as_word_list(v.get("deny_categories"))),
         "min_score": ms,
         "block_words": _as_word_list(v.get("block_words")),
-        "allow_words": _as_word_list(v.get("allow_words")),
+        "avoid_strict_words": _as_word_list(v.get("avoid_strict_words")),
+        # 旧字段 allow_words 统一并入偏好词：只在全局安全放行后加分，不作为白名单绕过任何拦截。
+        "prefer_words": _as_word_list(v.get("prefer_words")) + _as_word_list(v.get("allow_words")),
+        "soft_allow_words": _as_word_list(v.get("soft_allow_words")),
+        "avoid_words": _as_word_list(v.get("avoid_words")),
+        "semantic_rules": [dict(r) for r in (v.get("semantic_rules") or []) if isinstance(r, dict)],
     }
 
 
-def target_policy_allows(label: str, obj) -> tuple:
-    """按目标群策略判这条内容能不能发到这个目标。返回 (是否允许, 原因)。"""
-    pol = _target_policy_for(label)
-    if not pol:
-        return True, ""
+def _policy_text_of(obj) -> str:
     keys = set(obj.keys()) if hasattr(obj, "keys") else set()
 
-    def g(k, d=""):
+    def g(k):
         try:
-            v = obj[k] if k in keys else d
+            v = obj[k] if k in keys else ""
         except Exception:  # noqa: BLE001
-            v = d
-        return d if v is None else v
+            v = ""
+        if isinstance(v, (list, tuple, set)):
+            return " ".join(str(x) for x in v)
+        return "" if v is None else str(v)
 
-    cat = str(g("category", "")).strip()
-    cats = pol["categories"]
-    deny = pol["deny_categories"]
-    if cats and cat not in cats:
-        return False, f"{label} 只收分类 {'/'.join(sorted(cats))}（这条是 {cat or '未知'}）"
-    if deny and cat in deny:
-        return False, f"{label} 屏蔽分类 {cat}"
-    ms = pol["min_score"]
-    if ms is not None:
-        try:
-            sc = float(g("score", 0) or 0)
-        except (TypeError, ValueError):
-            sc = 0.0
-        if sc + 1e-9 < ms:
-            return False, f"{label} 最低分 {ms:g}（这条 {sc:g}）"
-    text = " ".join(str(g(k, "") or "") for k in (
-        "content_text", "ocr_text", "reason", "roast", "keywords", "tags", "defer_reason"))
-    for w in pol["block_words"]:
+    return " ".join(g(k) for k in (
+        "content_text", "ocr_text", "reason", "roast", "keywords", "tags",
+        "defer_reason", "title", "body"))
+
+
+def _policy_rule_hit(rule_text: str, text: str) -> bool:
+    """语义规则命中：整句包含，或空格分开的多个词都出现（全中文短语按整句包含）。"""
+    t = str(rule_text or "").strip().lower()
+    if not t:
+        return False
+    low = (text or "").lower()
+    parts = [x for x in re.split(r"\s+", t) if x]
+    if len(parts) > 1:
+        return all(p in low for p in parts)
+    return t in low
+
+
+def _policy_has_independent(obj, score: float = 0.0) -> bool:
+    """这条内容去掉该策略命中的话题后，是否仍有独立看点（高分 / 明确标记）。"""
+    keys = set(obj.keys()) if hasattr(obj, "keys") else set()
+    if "independent" in keys and bool(obj.get("independent")):
+        return True
+    try:
+        sc = float(obj.get("score", score) or 0) if hasattr(obj, "get") else float(score or 0)
+    except Exception:  # noqa: BLE001
+        sc = 0.0
+    cat = str(obj.get("category", "") if hasattr(obj, "get") else "") or ""
+    try:
+        floor = float(effective_floor(cat)) if cat else 5.0
+    except Exception:  # noqa: BLE001
+        floor = 5.0
+    return sc >= max(6.0, floor)
+
+
+def target_policy_eval(label: str, obj) -> dict:
+    """按目标群策略判断，返回 {decision: allow|deny|review, why, score_delta, notes}。
+
+    · prefer_words / 旧 allow_words / semantic boost：只在全局安全放行后给目标群偏好加分；
+    · soft_allow_words：只对目标群自己的软限制（低分、avoid_words）软放行，不越全局安全；
+    · avoid_words：软扣分；avoid_strict_words / block_words：直接不投；
+    · semantic_rules：deny / review / deprioritize / boost，勾了 allow_if_independent
+      且内容有独立看点时，deny/review 降为仍可发（并留说明）。
+    全局安全（敏感/违法/器官/NSFW/审核强审）在这之前已经由判定链拦下，本函数无权放行。
+    """
+    pol = _target_policy_for(label)
+    if not pol:
+        return {"decision": "allow", "why": "", "score_delta": 0.0, "notes": []}
+    obj = obj if hasattr(obj, "get") else {}
+    try:
+        raw_score = float(obj.get("score", 0) or 0)
+    except (TypeError, ValueError):
+        raw_score = 0.0
+    score = raw_score
+    cat = str(obj.get("category", "") or "").strip()
+    text = _policy_text_of(obj)
+    notes: list = []
+
+    if pol["categories"] and cat not in pol["categories"]:
+        return {"decision": "deny", "score_delta": 0.0, "notes": notes,
+                "why": f"{label} 只收分类 {'/'.join(sorted(pol['categories']))}（这条是 {cat or '未知'}）"}
+    if pol["deny_categories"] and cat in pol["deny_categories"]:
+        return {"decision": "deny", "score_delta": 0.0, "notes": notes,
+                "why": f"{label} 屏蔽分类 {cat}"}
+    for w in list(pol["block_words"]) + list(pol["avoid_strict_words"]):
         if w and w in text:
-            return False, f"{label} 屏蔽词「{w}」"
-    if pol["allow_words"] and not any(w and w in text for w in pol["allow_words"]):
-        return False, f"{label} 必须命中词 {'/'.join(pol['allow_words'][:5])}"
-    return True, ""
+            return {"decision": "deny", "score_delta": 0.0, "notes": notes,
+                    "why": f"{label} 屏蔽词「{w}」"}
+
+    soft_hit = [w for w in pol["soft_allow_words"] if w and w in text]
+    prefer_hit = [w for w in pol["prefer_words"] if w and w in text]
+    avoid_hit = [w for w in pol["avoid_words"] if w and w in text]
+    delta = 0.0
+    if prefer_hit:
+        delta += 0.5
+        notes.append(f"偏好词命中：{'/'.join(prefer_hit[:3])} +0.5")
+    if avoid_hit:
+        if soft_hit:
+            notes.append(f"软放行词 {'/'.join(soft_hit[:2])} 抵消规避词 {'/'.join(avoid_hit[:2])}")
+        else:
+            delta -= 0.5
+            notes.append(f"规避词命中：{'/'.join(avoid_hit[:3])} -0.5")
+    if soft_hit:
+        delta += 0.3
+        notes.append(f"软放行词：{'/'.join(soft_hit[:3])} +0.3")
+    independent = _policy_has_independent(obj, score)
+    for rr in pol["semantic_rules"]:
+        txt = str(rr.get("text") or "").strip()
+        act = str(rr.get("action") or "review").lower()
+        if not txt or not _policy_rule_hit(txt, text):
+            continue
+        if act == "deny":
+            if rr.get("allow_if_independent") and independent:
+                notes.append(f"语义规则「{txt}」命中，但有独立看点 → 仍可发")
+                continue
+            return {"decision": "deny", "score_delta": delta, "notes": notes,
+                    "why": f"{label} 语义规则命中：{txt}（deny）"}
+        if act == "review":
+            if rr.get("allow_if_independent") and independent:
+                notes.append(f"语义规则「{txt}」命中，但有独立看点 → 仍可发")
+                continue
+            return {"decision": "review", "score_delta": delta, "notes": notes,
+                    "why": f"{label} 语义规则命中：{txt}（需人工审核）"}
+        if act == "boost":
+            delta += 1.0
+            notes.append(f"语义规则「{txt}」boost +1.0")
+        elif act == "deprioritize":
+            delta -= 1.0
+            notes.append(f"语义规则「{txt}」deprioritize -1.0")
+    adjusted = score + delta
+    ms = pol["min_score"]
+    if ms is not None and adjusted + 1e-9 < ms:
+        # 软放行只补很小的缺口（≤0.5 分），且只在目标群内部；不改变全局安全结论。
+        if soft_hit and adjusted + 0.5 + 1e-9 >= ms:
+            notes.append(f"软放行词补足目标群最低分（{adjusted:g}→{ms:g}）")
+        else:
+            return {"decision": "deny", "score_delta": delta, "notes": notes,
+                    "why": f"{label} 最低分 {ms:g}（这条 {adjusted:g}）"}
+    return {"decision": "allow", "why": ("；".join(notes) if notes else ""),
+            "score_delta": delta, "notes": notes}
+
+
+def target_policy_allows(label: str, obj) -> tuple:
+    """按目标群策略判这条内容能不能发到这个目标。返回 (是否允许, 原因)。
+
+    兼容旧调用：decision=review 视为「不自动投」（false，原因前缀「需人工审核」）。
+    """
+    ev = target_policy_eval(label, obj)
+    if ev["decision"] == "allow":
+        return True, ev.get("why") or ""
+    return False, ev.get("why") or "目标群策略不允许"
+
+
+def _target_policy_note(obj) -> str:
+    """审核群消息里的目标群提示：只列策略实际命中的目标与未投原因（不暴露群名）。"""
+    try:
+        ts = _review_targets()
+    except Exception:  # noqa: BLE001
+        ts = []
+    if not ts:
+        return ""
+    if _target_policy_raw():
+        ok, bad = [], []
+        for t in ts:
+            ev = target_policy_eval(t["label"], obj)
+            if ev["decision"] == "allow":
+                ok.append(f"{t['idx']}.{t['id']}（策略命中）")
+            else:
+                wh = str(ev.get("why") or "策略不允许")
+                wh = re.sub(r"^[^\s]*\s*", "", wh, count=1) if wh.startswith("group:") or wh.startswith("private:") else wh
+                bad.append(f"{t['idx']}.{t['id']}（未投：{wh}）")
+        line = "目标群：" + ("、".join(ok) if ok else "无（全部策略未命中）")
+        if bad:
+            line += "\n" + "未投：" + "；".join(bad)
+        return line
+    return "目标群：" + "、".join(f"{t['idx']}.{t['id']}" for t in ts)
 
 
 def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> bool:
@@ -11742,6 +11872,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             ensure_target_index(f"{_t['kind']}:{_t['id']}")
 
     _hot_deferred = False
+    _policy_review = None
     with db() as conn:
         if not force and published_today(conn) >= _cfg["max_publish_per_day"]:
             log("[pub] 今日总额度已满")
@@ -11804,24 +11935,41 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                 log(f"[pub] #{cand['id']} 所有目标都已有同款（{_why_dup}），跳过")
                 sc_bus.bump("skipped")
                 continue
-            # 按目标群定制策略（target_policy）：每个目标可以只收某些分类 / 最低分 / 屏蔽词 / 必含词。
+            # 按目标群定制策略（target_policy）：每个目标可以只收某些分类 / 最低分 / 屏蔽词 / 偏好词 /
+            # 语义规则。review = 该目标需人工审核（不自动投）；只有全部目标都 review 才整条进隔离区并推审核群。
+            # 注意：这里位于敏感判定之后，策略的 prefer/soft-allow/boost 无权绕过任何全局安全拦截。
             if todo and _target_policy_raw():
-                _ptodo, _pwhy = [], []
+                _ptodo, _pwhy, _prev = [], [], []
                 for _t in todo:
-                    _okp, _wp = target_policy_allows(f"{_t['kind']}:{_t['id']}", cand)
-                    if _okp:
+                    _evp = target_policy_eval(f"{_t['kind']}:{_t['id']}", cand)
+                    if _evp["decision"] == "allow":
                         _ptodo.append(_t)
+                        if _evp.get("notes"):
+                            log(f"[policy] #{cand['id']} → {_t['kind']}:{_t['id']}："
+                                + "；".join(_evp["notes"]))
+                    elif _evp["decision"] == "review":
+                        _prev.append((_t, _evp.get("why") or "需人工审核"))
                     else:
-                        _pwhy.append(_wp)
+                        _pwhy.append(_evp.get("why") or "目标群策略不匹配")
                 if not _ptodo:
+                    if _prev:
+                        _preason = ("目标群策略要求人工审核：" + "；".join(w for _, w in _prev))[:220]
+                        conn.execute("UPDATE candidate_pool SET status='quarantined', defer_reason=? WHERE id=?",
+                                     (_preason, cand["id"]))
+                        conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?",
+                                     (cand["raw_message_id"],))
+                        log(f"[policy] #{cand['id']} {_preason} → 转审核群人工复核")
+                        _policy_review = (cand, _preason, _prev)
+                        break
                     _preason = ("目标群策略不匹配：" + "；".join(_pwhy))[:220]
                     conn.execute("UPDATE candidate_pool SET status='policy_skip', defer_reason=? WHERE id=?",
                                  (_preason, cand["id"]))
                     log(f"[pub] #{cand['id']} {_preason}，跳过")
                     sc_bus.bump("skipped")
                     continue
-                if _pwhy:
-                    log(f"[pub] #{cand['id']} 按目标策略只发部分目标（跳过：{'；'.join(_pwhy)[:120]}）")
+                if _pwhy or _prev:
+                    _skipbits = list(_pwhy) + [w for _, w in _prev]
+                    log(f"[pub] #{cand['id']} 按目标策略只发部分目标（跳过：{'；'.join(_skipbits)[:120]}）")
                 todo = _ptodo
             # 热聊避让：任一目标群正在热聊 → 整条留在待投（不丢目标、等待计时继续累积）
             _cool, _hotwhy = [], ""
@@ -11838,6 +11986,28 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             log(f"[hot-chat] #{cand['id']} 目标群正热聊，整条先留在待投（{_hotwhy}）")
             break
         if _hot_deferred:
+            return False
+        if _policy_review:
+            _pc, _pwhy2, _prev2 = _policy_review
+            sc_bus.bump("quarantined")
+            try:
+                _pgid = int(_pc["source_group"] or 0)
+                _pgname = (OB.get_group_name(_pgid) if OB and _pgid else str(_pgid))
+                _prv = _review_text(None, category=str(_pc["category"] or ""),
+                                    score=_pc["score"] or 0, reason=_pwhy2,
+                                    group_name=_pgname, group=_pgid,
+                                    nickname=str(_pc.get("sender_name") or ""),
+                                    cid=int(_pc["id"]),
+                                    obj={"category": _pc["category"] or "",
+                                         "score": _pc["score"] or 0,
+                                         "content_text": _pc["content_text"] or "",
+                                         "reason": _pc["reason"] or ""},
+                                    targets_note=("目标群：" + "、".join(t["label"] for t, _ in _prev2)
+                                                  + "（需人工审核）"))
+                if notify_review(_prv, [], cid=int(_pc["id"])):
+                    log(f"[review] #{_pc['id']} 目标群策略要求人工审核 → 已推审核群")
+            except Exception as _exc:  # noqa: BLE001
+                log(f"[review] #{_pc['id']} 策略转审推送失败：{_exc}")
             return False
         if not row:
             if not quiet:
@@ -13156,12 +13326,12 @@ def cleanup() -> dict:
     候选池等于只进不出，图也一张不删——跑一个月 data 目录就是几个 G，
     面板上翻十条全是上辈子的史。现在三样都有自己的期限：
 
-      · 候选（待投/隔离/低分）：candidate_retention_days，默认 7 天
+      · 候选（待投/隔离/低分）：candidate_retention_days，默认 30 天
       · 已投放的候选：跟原始消息一起走 retention_days，留着算日报
       · 图片：没人引用就删（1 小时内的新图先放过，可能正在判）
     """
-    days = max(1, int(_cfg.get("retention_days") or 30))
-    cdays = max(1, int(_cfg.get("candidate_retention_days") or 7))
+    days = max(1, int(_cfg.get("retention_days") or 90))
+    cdays = max(1, int(_cfg.get("candidate_retention_days") or 30))
     now = datetime.now()
     raw_cut = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     cand_cut = (now - timedelta(days=cdays)).strftime("%Y-%m-%d %H:%M:%S")
@@ -13841,7 +14011,7 @@ def _direct_card_publish(rows, targets, out_ids: dict | None = None) -> int:
         ok_n = 0
         for t in _tlist:
             lbl = f"{t.get('kind')}:{t.get('id')}"
-            allowed = [r for r in rows if target_policy_allows(lbl, r)[0]]
+            allowed = [r for r in rows if target_policy_eval(lbl, r)["decision"] == "allow"]
             if not allowed:
                 continue
             nodes = _nodes_for(allowed)
@@ -15072,14 +15242,175 @@ def config_doctor() -> dict:
     else:
         add("目标群策略", True, "未配置（所有目标群同一套门槛）")
 
+    # ------------------------------------------------------------------ 全字段体检（2026-12-21 第 1 条）
+    # 以前只查 11 组开关组合，很多字段写错/超范围/正则写坏/路径不存在都不报。
+    # 现在遍历 schema 的每一个字段：类型/范围/选项/正则/格式/路径/策略/关键词逐一检查。
+    raw_cfg = {}
+    raw_err = ""
+    try:
+        import yaml as _yaml
+        with open(sc_config.CONFIG_PATH, "r", encoding="utf-8") as _fh:
+            raw_cfg = _yaml.safe_load(_fh.read()) or {}
+        if not isinstance(raw_cfg, dict):
+            raw_cfg = {}
+            raw_err = "顶层不是映射"
+    except Exception as exc:  # noqa: BLE001
+        raw_err = str(exc)[:120]
+    _MISS = object()
+    fields_total = 0
+    fields_ok = 0
+    sec_stats = []
+    for sec in sc_config.SECTIONS:
+        sec_n, sec_bad, sec_warn = 0, 0, 0
+        for f in sec["fields"]:
+            fields_total += 1
+            sec_n += 1
+            path = f["path"]
+            val = sc_config.get_path(cfg, path, f.get("default"))
+            rv = sc_config.get_path(raw_cfg, path, _MISS) if raw_cfg else _MISS
+            issues = []       # (level, detail, fix)
+            typ = f.get("type")
+            # 1) 类型/枚举/时间格式：raw 里写的值若不被接受，normalize 会静默重置成默认，这里抓出来。
+            if rv is not _MISS and rv is not None:
+                if typ == "bool" and not isinstance(rv, bool):
+                    issues.append(("warn", f"配置里写的是 {type(rv).__name__} 值「{rv}」，建议写 true/false",
+                                   "改成 true 或 false"))
+                elif typ == "int" and (isinstance(rv, bool) or not isinstance(rv, int)):
+                    issues.append(("warn", f"配置里不是整数：「{rv}」，保存/加载时会转换或退回默认",
+                                   "填写整数"))
+                elif typ == "float" and (isinstance(rv, bool) or not isinstance(rv, (int, float))):
+                    issues.append(("warn", f"配置里不是数字：「{rv}」", "填写数字"))
+                elif typ == "select" and str(rv) not in [str(x) for x in (f.get("options") or [])]:
+                    issues.append(("error", f"值「{rv}」不在可选范围（{' / '.join(f.get('options') or [])}），"
+                                   f"当前不会按它生效", "改成下拉选项里的值"))
+                elif typ == "time":
+                    _sv = str(rv).replace("：", ":").strip()
+                    if not re.match(r"^\d{1,2}:\d{2}$", _sv):
+                        issues.append(("error", f"时间格式「{rv}」不对（应 HH:MM）", "改成 06:00 这种格式"))
+                elif typ in ("intlist",):
+                    if not isinstance(rv, list):
+                        issues.append(("warn", f"配置里不是列表：「{rv}」", "改成一行的数字列表"))
+                    elif any((not str(x).strip().isdigit()) or int(str(x)) <= 0 for x in rv):
+                        issues.append(("error", f"列表里有非正整数：{rv}", "只填正整数，逗号分隔"))
+                elif typ in ("strlist",):
+                    if not isinstance(rv, list) or any(not str(x).strip() for x in (rv or [])):
+                        issues.append(("warn", "词表里有空项或不是列表，加载时会被清理", "逐行填写非空词"))
+            # 2) 数值范围
+            if typ in ("int", "float") and isinstance(val, (int, float)) and not isinstance(val, bool):
+                lo, hi = f.get("min"), f.get("max")
+                if lo is not None and val < lo:
+                    issues.append(("error", f"当前值 {val} 小于允许下限 {lo}", f"调到 ≥ {lo}"))
+                if hi is not None and val > hi:
+                    issues.append(("error", f"当前值 {val} 大于允许上限 {hi}", f"调到 ≤ {hi}"))
+            # 3) 正则写坏（lex.*_extra）
+            if str(path).endswith("_extra") and isinstance(val, str) and val.strip():
+                try:
+                    re.compile(val)
+                except re.error as exc:
+                    issues.append(("error", f"正则写错：{exc}", "改成合法正则，或先清空这项"))
+            # 4) 路径类：填了但不存在（仅提醒，程序可能会自动创建）
+            if isinstance(val, str) and val.strip() and (
+                    str(path).endswith(("_dir", "_root")) or "目录" in str(f.get("label") or "")
+                    or str(path) in ("local_model.override_file",)):
+                try:
+                    import os as _os
+                    _p = val if _os.path.isabs(val) else _os.path.join(ROOT, val)
+                    if not _os.path.exists(_p):
+                        issues.append(("warn", f"路径不存在：{val}", "检查目录是否填错；用到时会跳过该功能"))
+                except Exception:  # noqa: BLE001
+                    pass
+            # 5) 特定字段专项
+            if path == "target_policy" and str(val or "").strip():
+                _doc_tp, _err_tp = sc_config.parse_target_policy(val)
+                for _e in _err_tp:
+                    issues.append(("error", _e, "到「连接与群号 → 目标群策略」用卡片编辑，或按提示改源码"))
+            if path == "mode.keywords":
+                _bad_kw = sc_config.validate_keywords(val or [])
+                for _w in _bad_kw[:5]:
+                    issues.append(("error", f"关键词含违法/敏感词：{_w}", "删掉该词；保存时也会被拒绝"))
+            if path == "offpeak.windows_text":
+                for _i, _line in enumerate(val or [], 1):
+                    if str(_line).strip() and not sc_config.parse_window_line(_line):
+                        issues.append(("error", f"第 {_i} 行看不懂：{_line}", "格式：[工作日|周末] HH:MM-HH:MM 折扣 门槛"))
+            if path in ("publish.scheduled.windows_text", "publish.scheduled.quiet_text"):
+                _bl = _bad_range_lines(val)
+                for _line in _bl[:5]:
+                    issues.append(("error", f"时段行看不懂：{_line}", "格式 HH:MM-HH:MM"))
+            if path == "snowluma_ws" and str(val or "").strip() and not re.match(r"^wss?://", str(val).strip()):
+                issues.append(("warn", f"地址不是 ws:// 或 wss:// 开头：{val}", "改成 ws://127.0.0.1:3001 这种"))
+            if path == "vlm_api.items":
+                try:
+                    _rows = sc_vlmapi.parse(cfg)
+                    _nonempty = [str(x) for x in (val or []) if str(x).strip() and not str(x).strip().startswith("#")]
+                    if _nonempty and len(_rows) < len(_nonempty):
+                        issues.append(("warn", f"API 列表有 {len(_nonempty) - len(_rows)} 行格式无法识别（需含 http(s) 地址）",
+                                       "按「地址 | 模型名 | key」或「地址 | key」检查"))
+                except Exception:  # noqa: BLE001
+                    pass
+            if path in ("db_path", "image_dir", "log_file") and isinstance(val, str) and val.strip():
+                try:
+                    import os as _os
+                    _p = val if _os.path.isabs(val) else _os.path.join(ROOT, val)
+                    _parent = _os.path.dirname(_p)
+                    if _parent and not _os.path.isdir(_parent):
+                        issues.append(("warn", f"所在目录还不存在：{_parent}", "首次运行会自动创建，可忽略"))
+                except Exception:  # noqa: BLE001
+                    pass
+            lvl = "ok" if not issues else ("error" if any(x[0] == "error" for x in issues) else "warn")
+            if issues:
+                sec_bad += sum(1 for x in issues if x[0] == "error")
+                sec_warn += sum(1 for x in issues if x[0] == "warn")
+                detail = "；".join(x[1] for x in issues)
+                fix = "；".join(dict.fromkeys(x[2] for x in issues if x[2]))
+            else:
+                fields_ok += 1
+                _show = val
+                if typ == "password" or "key" in path or "token" in path:
+                    _show = "（已隐藏）" if val else "（空）"
+                detail = f"已检查，当前值 {str(_show)[:80]}" if _show not in ("", None, []) else "已检查，当前为空（使用默认/关闭）"
+                fix = ""
+            checks.append({"name": f"字段 · {f.get('label') or path}", "ok": not issues,
+                           "level": lvl, "detail": detail[:300], "fix": fix,
+                           "kind": "field", "path": path, "sec": sec["id"]})
+        sec_stats.append({"id": sec["id"], "title": sec["title"], "fields": sec_n,
+                          "issues": sec_bad + sec_warn, "errors": sec_bad, "warnings": sec_warn})
+        checks.append({"name": f"分节检查 · {sec['title']}", "ok": not (sec_bad or sec_warn),
+                       "level": "ok" if not (sec_bad or sec_warn) else ("error" if sec_bad else "warn"),
+                       "detail": f"已逐项检查 {sec_n} 个字段"
+                                 + (f"，{sec_bad} 个错误 / {sec_warn} 个提醒，明细见下方字段行" if (sec_bad or sec_warn) else "，全部正常"),
+                       "fix": "", "kind": "section", "sec": sec["id"]})
+    # 互斥/被上游关掉的字段：配了值但当前不生效 → 提醒（别让人以为改了会有用）
+    for _c in sc_config.FIELD_CONFLICTS:
+        try:
+            _cur = sc_config.get_path(cfg, _c["if_path"], None)
+            if _cur not in (_c.get("if_in") or []):
+                continue
+            for _p in _c.get("disables") or []:
+                _fld = next((ff for _, ff in sc_config.all_fields() if ff["path"] == _p), None)
+                if not _fld:
+                    continue
+                _pv = sc_config.get_path(cfg, _p, _fld.get("default"))
+                if _pv != _fld.get("default"):
+                    checks.append({"name": f"字段不生效 · {_fld.get('label') or _p}", "ok": False,
+                                   "level": "warn", "kind": "field", "path": _p, "sec": "conflict",
+                                   "detail": f"{_c['if_path']} 当前为 {_cur!r}，这项被上游开关禁用：{_c.get('reason') or ''}",
+                                   "fix": f"想用就唤醒 {_c['if_path']}；不用可忽略"})
+        except Exception:  # noqa: BLE001
+            pass
+    if raw_err:
+        add("原始配置读取", False, f"config.yaml 原始文件读取告警：{raw_err}", "warn")
     na = str((cfg.get("panel") or {}).get("nickname") or "搬屎")
     errs = sum(1 for c in checks if c["level"] == "error")
     warns = sum(1 for c in checks if c["level"] == "warn")
-    return {"ok": errs == 0, "title": f"参数体检：{len(checks)} 项，{errs} 个错误 / {warns} 个提醒",
+    return {"ok": errs == 0,
+            "title": f"参数体检：全量 {fields_total} 个字段（{fields_ok} 个正常），{errs} 个错误 / {warns} 个提醒",
             "message": ("；".join(f"[{c['level']}] {c['name']}：{c['detail']}"
-                                for c in checks if c["level"] != "ok")[:500]
-                        or "全部检查通过，参数都能生效"),
-            "checks": checks, "detail": {"checks": checks, "errors": errs, "warnings": warns},
+                                for c in checks if c.get("kind") != "field" and c["level"] != "ok")[:500]
+                        or ("全量检查通过：所有字段和专项配置都能生效" if fields_ok == fields_total
+                            else f"已检查全部 {fields_total} 个字段，详见下方列表")),
+            "checks": checks,
+            "detail": {"checks": checks, "errors": errs, "warnings": warns,
+                       "fields_total": fields_total, "fields_ok": fields_ok, "sections": sec_stats},
             "refresh": False}
 
 
@@ -15105,7 +15436,12 @@ def panel_stats() -> dict:
         calls = int(val(f"SELECT COUNT(*) FROM api_logs WHERE {TODAY}") or 0)
         # 谷时调用占比：以前这里显示「谷时省下 ¥x」，那个数同样是按手填单价估的。
         # 现在只报事实——今天多少次调用落在谷时窗口，钱由官方用量导出给。
-        off_calls = int(val(f"SELECT COUNT(*) FROM api_logs WHERE phase='offpeak' AND {TODAY}") or 0)
+        try:
+            _acols = {r["name"] for r in conn.execute("PRAGMA table_info(api_logs)")}
+        except Exception:  # noqa: BLE001
+            _acols = set()
+        _off_cond = "billing='offpeak'" if "billing" in _acols else "phase='offpeak'"
+        off_calls = int(val(f"SELECT COUNT(*) FROM api_logs WHERE {_off_cond} AND {TODAY}") or 0)
         tokens = int(val(f"SELECT COALESCE(SUM(prompt_tokens+completion_tokens),0) FROM api_logs WHERE {TODAY}") or 0)
         saved_tokens = int(val(f"SELECT COALESCE(SUM(token_saved),0) FROM candidate_pool WHERE {TODAY}") or 0)
         pending_raw = int(val("SELECT COUNT(*) FROM candidate_pool WHERE status='pending'") or 0)
@@ -15276,8 +15612,8 @@ def panel_stats() -> dict:
         "agg_pending": AGG.pending(),
         # 保留期：面板要把「几天后自动删」写在列表头上，不然用户看见条目消失会以为丢数据
         "retention": {
-            "candidate_days": int(_cfg.get("candidate_retention_days") or 7),
-            "raw_days": int(_cfg.get("retention_days") or 30),
+            "candidate_days": int(_cfg.get("candidate_retention_days") or 30),
+            "raw_days": int(_cfg.get("retention_days") or 90),
             "cleanup_at": "04:00",
         },
         "phase": sc_pricing.info(_cfg),
@@ -15337,6 +15673,12 @@ def _release_local_resources(reason: str = "") -> None:
             freed.append("本地鉴图子进程/器官/人形模型")
     except Exception as exc:  # noqa: BLE001
         log(f"[stop] 释放本地鉴图资源失败（忽略）：{exc}")
+    try:
+        import sc_anime
+        sc_anime.release()
+        freed.append("二次元角色识别（WD14）")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stop] 释放角色识别模型失败（忽略）：{exc}")
     try:
         import sc_ocr
         sc_ocr.release()
@@ -15724,8 +16066,8 @@ def panel_action(name: str, payload: dict) -> dict:
 
         _th.Thread(target=_run, daemon=True).start()
         return {"ok": True, "title": "正在清理",
-                "message": f"候选超过 {int(_cfg.get('candidate_retention_days') or 7)} 天、"
-                           f"原始超过 {int(_cfg.get('retention_days') or 30)} 天的会删掉，图片一起删。"
+                "message": f"候选超过 {int(_cfg.get('candidate_retention_days') or 30)} 天、"
+                           f"原始超过 {int(_cfg.get('retention_days') or 90)} 天的会删掉，图片一起删。"
                            f"结果看日志。",
                 "refresh": True}
 
@@ -15888,6 +16230,10 @@ def panel_action(name: str, payload: dict) -> dict:
 
     if name == "vision_release":
         r = sc_vision.release_all()
+        try:
+            sc_anime.release()
+        except Exception:  # noqa: BLE001
+            pass
         log(f"[vt] 手动释放鉴图模型：{'、'.join(r.get('released') or []) or '本来就没载入'}")
         return {"ok": True, "title": "已释放鉴图模型",
                 "message": ("释放了 " + "、".join(r.get("released") or [])) if r.get("released")
@@ -16324,6 +16670,11 @@ def panel_action(name: str, payload: dict) -> dict:
         return {"ok": True, "message": "统计不会重置（数据留着复盘更有用）"}
     if name == "config_doctor":
         return config_doctor()
+    if name == "validate_target_policy":
+        raw = payload.get("raw") if isinstance(payload, dict) else ""
+        doc, errs = sc_config.parse_target_policy(raw)
+        return {"ok": not errs, "errors": errs, "doc": doc,
+                "message": ("策略格式校验通过" if not errs else "；".join(errs[:6]))}
     return {"ok": False, "error": f"未知动作：{name}"}
 
 
@@ -16502,8 +16853,8 @@ def main() -> None:
     try:
         sc_guard.start(lambda: _cfg, targets=[
             ("视觉鉴图（SigLIP 子进程）", 10, sc_vision.release_all),
-            ("器官/人体检测", 20,
-             lambda: (sc_organ.release(), sc_person.release())),
+            ("器官/人体/角色识别（onnx）", 20,
+             lambda: (sc_organ.release(), sc_person.release(), sc_anime.release())),
             ("本地 VLM（从搬屎卸载）", 30,
              lambda: sc_local.detach("资源看门狗：可用内存/显存过低，已从搬屎卸载")),
         ])
