@@ -579,7 +579,7 @@ CREATE TABLE IF NOT EXISTS raw_messages (
   source_group INTEGER, message_type TEXT, content_text TEXT,
   image_path TEXT, image_paths TEXT, video_urls TEXT, forward_summary TEXT, msg_hash TEXT UNIQUE,
   source_msg_id INTEGER, sender_uin INTEGER, sender_name TEXT,
-  status TEXT DEFAULT 'new', created_at TEXT);
+  status TEXT DEFAULT 'new', created_at TEXT, card_json TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS candidate_pool (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   raw_message_id INTEGER, category TEXT, score INTEGER, reason TEXT, roast TEXT,
@@ -634,6 +634,10 @@ def init_db() -> None:
         # 旧数据没有这一列 → 转发时退回「文字在前、图片在后」的老顺序。
         if "seg_order" not in rcols:
             conn.execute("ALTER TABLE raw_messages ADD COLUMN seg_order TEXT")
+        if "card_json" not in rcols:
+            # 2026-12-21 第 8 条：链接/小程序分享卡片（B站/小黑盒/贴吧…）原始 json 段。
+            # 存下来才能在投放时原样以「分享卡片」形式发出，而不是只剩一行标题链接。
+            conn.execute("ALTER TABLE raw_messages ADD COLUMN card_json TEXT DEFAULT ''")
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(candidate_pool)")}
         # 同一条消息拆出来的多个候选（九图拆组）用同一个 story_key，
         # 投放端靠它判断「这条史是不是还缺几张没判完」——不许先发一半。
@@ -1755,7 +1759,7 @@ def _fact_quote_text(fact: dict) -> str:
     if src:
         lines.append(f"来源：{src}")
     lines.append("（AI 判断，仅供参考）")
-    return "\n".join(lines)[:360]
+    return "\n".join(lines)[:900]
 
 
 def _quote_fact_to_target(row, target_label: str, message_id) -> bool:
@@ -2650,6 +2654,78 @@ def video_urls_of(segments):
     return out
 
 
+def _video_cover_thumb(segments, videos=None) -> str:
+    """尝试从协议端视频段自带的封面/缩略图字段取一张图（绝不下载原视频）。
+
+    各协议端（NapCat / SnowLuma / Lagrange）有的会在 video 段的 data 里带
+    cover / thumb / pic / preview 等字段（URL 或 base64://）。拿到就下载/解码
+    到临时文件供审核群提醒当配图；没有、下载失败、不是图片 → 返回 ""。
+    """
+    cands = []
+
+    def _walk(obj, depth=0):
+        if depth > 6:
+            return
+        if isinstance(obj, dict):
+            if (obj.get("type") or "") in ("video", "shortvideo") or _card_is_video(obj):
+                d = obj.get("data") or {}
+                for k in ("cover", "thumb", "thumb_url", "cover_url", "pic", "preview",
+                          "image", "image_url"):
+                    v = d.get(k)
+                    if isinstance(v, str) and v.strip():
+                        cands.append(v.strip())
+                    elif isinstance(v, dict):
+                        vv = v.get("url") or v.get("file")
+                        if vv:
+                            cands.append(str(vv))
+            for k in ("data", "content", "message", "messages"):
+                v = obj.get(k)
+                if isinstance(v, (list, dict)):
+                    _walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for it in obj:
+                _walk(it, depth + 1)
+
+    _walk(segments or [])
+    if not cands:
+        return ""
+    import tempfile
+    for raw in cands[:6]:
+        tmp = ""
+        try:
+            if raw.startswith("base64://"):
+                data = base64.b64decode(raw[9:])[:3 * 1024 * 1024]
+            elif raw.startswith("http://") or raw.startswith("https://"):
+                r = requests.get(raw, timeout=5, stream=True)
+                if r.status_code != 200:
+                    continue
+                chunks, total = [], 0
+                for ch in r.iter_content(65536):
+                    chunks.append(ch)
+                    total += len(ch)
+                    if total > 3 * 1024 * 1024:
+                        break
+                data = b"".join(chunks)
+            else:
+                continue
+            if not data:
+                continue
+            with Image.open(BytesIO(data)) as im:
+                im.verify()
+            fd, tmp = tempfile.mkstemp(prefix="scvthumb_", suffix=".jpg")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            return tmp
+        except Exception:  # noqa: BLE001
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            continue
+    return ""
+
+
 def all_image_segs(segments):
     return [s for s in (segments or []) if s.get("type") == "image"]
 
@@ -2839,7 +2915,10 @@ def meme_check(images, body_text: str) -> str:
     if len((body_text or "").strip()) >= 40:
         return ""
     cfg = _cfg.get("images") or {}
+    if not bool(cfg.get("meme_size_guard", True)):
+        return ""
     max_side = int(cfg.get("meme_max_side", 400) or 400)
+    ratio_pct = int(cfg.get("meme_ratio_pct", 12) or 12)
     sizes = []
     for path in images:
         try:
@@ -2852,7 +2931,7 @@ def meme_check(images, body_text: str) -> str:
             return ""                       # 读不出尺寸就不判，别赌
         if max(w, h) > max_side:
             return ""
-        if abs(w - h) > max(6, int(max(w, h) * 0.12)):
+        if abs(w - h) > max(6, int(max(w, h) * ratio_pct / 100.0)):
             return ""                       # 长宽差得多：截图/画作，不是方表情包
         sizes.append(f"{w}x{h}")
     return "、".join(sizes[:3])
@@ -3332,7 +3411,7 @@ category 只能从这些里选：{categories}
 先写 reason（好在哪/差在哪），再填 worth（true=值得发）、why_share（多选：笑点/信息量/荒诞/争议/共鸣/猎奇/其他），最后 score（评整条值不值得发，不评与分类适配度）。
 评分锚点（值不值得发来给分）：10=忍不住想转；8-9=明确看点、值得单发；6-7=说得出看点；4-5=平平/见过；0-3=低质凑数。分类另有上限以口径为准；worth=false 且没有实质分享理由时程序判低质、不转发。
 「刚发生/新鲜/时效」只是时间属性，不是分享理由：没实质看点（笑点/信息量/荒诞/争议/共鸣/猎奇）别因新就高分；新鲜度只作辅助参考，值得发就大胆高分，别硬找看点。
-链接/分享卡片只看标题和来源，不读正文；只有标题/链接、没正文无图时绝不编造内容（如脑补视频剧情），reason 只写标题字面能看出的，看不出 ≤5 分。
+链接/分享卡片（B站、小黑盒、贴吧、小程序等）按标题+来源判断值不值得转：标题本身有信息量、反差、离谱或好笑的梗就正常打分；只有光秃秃链接/标题党、没实质内容 ≤5；绝不编造标题里没有的正文（如脑补视频剧情），reason 只写标题字面能看出的。转发时若保留了原卡片会直接以原分享卡片形式发出。
 tags 填其余也确实像的分类，最多 2 个，没有填 []；敏感属性用 sensitive_kind。
 punch 逐字抄原文（含图里字）最想转的那句，不改写，信息类写「无」；punch_type 选 反差|荒诞|自嘲|双关|群体梗|无（群体梗=只有某圈子懂）；punch_why 10 字说落差；三字段只记录，不改分数。
 sensitive_kind 填实际敏感属性（{sensitive_kinds}），没有留空，别因整体搞笑漏填；role：main=主看点，side=附带/擦边标签，mention=只提一句，分不清填 unknown；fictional=true=影视/游戏/动漫虚构。
@@ -3342,6 +3421,7 @@ category 与 sensitive_kind 独立如实填，不许为了过审改分类；role
 日常吐槽、别人聊天截图：没反转、没看点 ≤5；纯截图没信息 ≤3，别因「群友日常/很真实」给高分。
 标题、文案、账号展示里自称的荒诞、夸张或身份标签本身不是笑点：要看内容里真有反转、真有荒诞或具体信息，才谈得上 6+，否则 ≤5（worth=false）。
 融合梗图的放宽只给画面本身真有世界冲突、梗闭合的图；只是图里出现了二次元角色/作品名、或带点二次元元素但画面里没有冲突，不算，按内容本身正常判。角色识别、梗图检索只是帮你看清画面的线索，不是看点：认出了谁、搜到了同款，不等于值得发，本身没笑点/信息量/反转照常 ≤5、worth=false。
+二游社区/圈子互喷：内容主要靠「某社区骂某社区」「站队拉踩互扣帽子」驱动，对圈外人没有独立笑点、信息量、故事性 → 归 争议，score ≤4；如果有独立成立的梗、反转或信息量，按实际主看点正常判，不一票否决。
 评分锚点与分类口径给的区间对不上时，按更保守的那个判。
 {image_block}
 {fact_block}
@@ -3474,11 +3554,12 @@ DEFAULT_SAFETY_BLOCK = """【画面安全：每张图都过一遍，不按 categ
 没人也没性内容（纯文字截图/K线/菜单/对话）正常判，不用硬找。"""
 
 
-DEFAULT_SCREENSHOT_BLOCK = """【影视特征优先于图类】
-画面本身是影视/动漫/游戏CG的一帧，且有宽荧幕比例（16:9、21:9）/上下大黑边/进度条/满屏弹幕/台词字幕任一 → 剥夺图类资格，category 必须填「影视截图」。
-这条落在 category 上，不是 reason 上：填「二次元图」再在 reason 写「实为影视截图」，程序只认 category，照样当图发。
-评论区、聊天记录、帖子、微博/动态、网页截图不是影视截图：没有作品画面，只有别人写的话（左对齐文字/头像/时间/回复/点赞），按 搞笑/见闻/故事 判；填「影视截图」会被改回去，理由写也没用；提片名、贴剧照缩略图也不变。
-归为影视截图后，弹幕字幕杂乱、无上下文、只是过场（无神级吐槽/破防发疯/搞笑反转）最高 5 分。"""
+DEFAULT_SCREENSHOT_BLOCK = """【影视画面不等于扣分项】
+影视/动漫/游戏CG的一帧、有宽幕/黑边/字幕，本身不是问题，也不是扣分理由。
+· 只有在「整条内容就只是分享这一帧画面」、且台词没有可转述的笑点/信息/剧情（纯过场对白、空镜、随手看剧分享）时，才按「影视截图」压低分或不发；这种才是纯日常观影分享。
+· 画面里的影视截图只是配图/证据，内容本身有独立信息量、新闻性、好笑的梗或完整故事 → 按实际主分类（见闻/知识/搞笑/故事等）正常判分，影视截图只当副标签，不扣分。
+· 纯日常观影分享（主分类是日常/图类，只有影视截图副标签、没独立看点）才是扣分项。
+· 评论区、聊天记录、帖子、微博/动态、网页截图不是影视截图：没有作品画面，只有别人写的话，按 搞笑/见闻/故事 判。"""
 
 
 DEFAULT_FACT_BLOCK = (
@@ -3569,7 +3650,7 @@ def _prompt_ctx(cats: list, group_name: str, has_images: bool) -> dict:
     if bool(llm.get("fact_check", False)) and ("见闻" in cats or "知识" in cats):
         fact_block = _block_text(llm.get("prompt_fact_block"), DEFAULT_FACT_BLOCK, plain)
         fact_fmt = (',"fact":{"verdict":"真|假|存疑|无法判断",'
-                    '"basis":"30字内依据","source":"依据来自哪里，可留空"}')
+                    '"basis":"30字内依据","source":"依据来自哪里，查到网址就贴链接，可留空"}')
     return {
         "categories": "|".join(cats),
         "legend": legend,
@@ -3990,6 +4071,19 @@ def _says_screenshot(*texts) -> bool:
     return False
 
 
+def _screenshot_penalty_applies(category: str) -> bool:
+    """副标签「影视截图」的扣分只针对纯日常观影分享，别的内容不因画面是截图被扣。
+
+    纯日常观影分享 = 主分类是 日常，或图类（二次元/三次元图、美图、表情包）。
+    见闻/知识/故事/搞笑/离谱/争议/敏感等有独立看点，影视画面只是配图/证据 → 不扣。
+    主分类本身就是 影视截图 时由它自己的门槛管，也不叠加扣分。
+    """
+    cat = str(category or "").strip()
+    if not cat or cat == _SCREEN_CAT:
+        return False
+    return cat == "日常" or cat in IMAGE_ONLY_CATS
+
+
 def _screenshot_lock(category: str, reason: str = "", ss: dict | None = None) -> tuple:
     """把「影视截图」这个名义钉住，返回 (分类, 是否锁定, 依据)。
 
@@ -4114,8 +4208,8 @@ def _fact_of(out: dict, category: str, score=None) -> dict:
     if v not in _FACT_VERDICTS:
         v = "无法判断"
     return {"verdict": v,
-            "basis": str(f.get("basis") or "").strip()[:80],
-            "source": str(f.get("source") or "").strip()[:40]}
+            "basis": str(f.get("basis") or "").strip()[:260],
+            "source": str(f.get("source") or "").strip()[:320]}
 
 
 SHARE_REASON_KEYS = ("笑点", "信息量", "荒诞", "争议", "共鸣", "猎奇", "其他")
@@ -4506,13 +4600,10 @@ def _review_cmd_lines(cid: int = 0) -> str:
     2026-12-20：卡片顶部和底部都保留「编号 #cid」与老写法，引用失败 / 旧消息 /
     没记到映射时，照样能直接看到条目号手打 /发 1357。
     """
-    tail = (f"老写法：/发 {cid} [群序号] · /撤 {cid} · /丢 {cid}"
-            if cid else "老写法：/发 条目号 [群序号] · /撤 条目号 · /丢 条目号")
-    return ("引用本条消息回复（不用打编号）：\n"
+    return ("引用本条消息回复：\n"
             "/发 [到全部目标群；/发 1,3 只发指定群]\n"
             "/撤 [撤回已发（2 分钟内）]\n"
-            "/丢 [后台删掉该条]\n"
-            + tail)
+            "/丢 [后台删掉该条]")
 
 
 def _review_map_add(msg_id, cid: int) -> None:
@@ -4632,7 +4723,7 @@ def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
     免得三个入口各写一份、漏掉发送者或来源。
 
     带 cid 时会附操作说明：在审核群**引用这条推送消息**回复 /发、/发 1,3、/撤、/丢
-    就能处理，不用打编号，也不用开电脑。手机上看群消息就是复核工作台。
+    就能直接引用回复处理，也不用开电脑。手机上看群消息就是复核工作台。
 
     sent_at：原消息的发送时间（2026-12-16 第 2 条：审核群要带发送时间，方便回源群定位）。
     传的是原始消息时间，不是推送/判定时间——回源群翻记录时按它找。
@@ -4801,6 +4892,7 @@ def _urls_in_text(txt: str) -> list:
 _SAFE_LINK_HOSTS = {
     # —— 视频 / 弹幕 / 直播 ——
     "bilibili.com", "b23.tv", "bilivideo.com", "hdslb.com", "biliimg.com",
+    "xiaoheihe.cn", "xiaoheihe.com", "heybox.com", "xiaoheiheapp.com",
     "biliintl.com", "acfun.cn", "douyin.com", "iesdouyin.com", "ixigua.com",
     "douyinpic.com", "douyinvod.com", "kuaishou.com", "gifshow.com", "kwaixiaodian.com",
     "youku.com", "tudou.com", "iqiyi.com", "qiyi.com", "mgtv.com", "le.com",
@@ -5223,13 +5315,14 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
                 fu, okf = _lf.expand_short(u, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8))
                 if okf and fu:
                     fh = _lf.norm_host(fu)
-                    if mode != "all" and _lf.host_match(fh, wl):
-                        continue
+                    # 2026-12-21 第 8 条：黑名单优先于白名单——先判黑，再谈白名单豁免
                     if _lf.host_match(fh, _builtin_bl):
                         return {"action": "veto", "links": [], "hidden": True,
                                 "why": "内置黑名单命中（血腥/邪教/反动类，短链展开后）→ 一票否决"}
                     if _lf.host_match(fh, bl_hosts):
                         return {"action": "veto", "links": [fu], "why": f"短链展开后命中黑名单 {fh}"}
+                    if mode != "all" and _lf.host_match(fh, wl):
+                        continue
                     u, h = fu, fh
             expanded.append((u, h))
         unk = expanded
@@ -5417,11 +5510,14 @@ def _fact_gate_run(row) -> dict:
                       "why": str(d2.get("why") or "")[:160]}
             except Exception as exc:  # noqa: BLE001
                 jd = {"verdict": "unavailable", "why": f"云端兜底失败：{exc}"}
+        _lnks = [str(r.get("url") or "").strip() for r in results[:3] if str(r.get("url") or "").strip()]
         if jd.get("verdict") in ("trusted", "doubtful"):
             jd["results"] = len(results)
+            jd["links"] = _lnks
             return jd
         return {"verdict": "unavailable",
-                "why": f"模型判不出结论（{jd.get('why')}）", "results": len(results)}
+                "why": f"模型判不出结论（{jd.get('why')}）", "results": len(results),
+                "links": _lnks}
     # 搜索链全挂：云端凭自身知识兜底判一次（可选）
     if fc.get("cloud_fallback"):
         try:
@@ -5629,7 +5725,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     失败只记日志，绝不影响主流程。
 
     cid：这条推送对应的隔离条目号。带 cid 时把每条发出去的消息 id 都记进
-    review_msg_map → 群友引用那条消息回 /发 /撤 /丢 就能直接处理（不用打编号）。
+    review_msg_map → 群友引用那条消息回 /发 /撤 /丢 就能直接处理。
 
     2026-12-20 第 3 条：转入审核群一律完整、不省略、不刷屏：
       · 摘要文字全文发送（不再截断理由 / 目标群名单）；
@@ -7113,6 +7209,32 @@ def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
     return False
 
 
+def estimate_token_saved(route: str, n_images: int = 0, text_called: bool = False) -> tuple:
+    """估算这一条「没花出去的 token」。返回 (token 数, 明细 dict)。
+
+    口径（2026-12-21 第 4 条重构）：
+      · 只统计本来会发生的调用：route=api/defer 都算「还要上云」，不省；
+      · 不走云端时，图片按 min(张数, max_images 上限或 3) × token_estimate 估算；
+      · 文本一次云端对话按 420 token 估算（与是否带图无关，仅作对比参考）；
+      · 返回的是估算值不是账单；明细里写清算法，面板可解释。
+    """
+    vis = int((_cfg.get("vision") or {}).get("token_estimate", 600) or 600)
+    cap = int((_cfg.get("vision") or {}).get("max_images", 1) or 1)
+    try:
+        cap = max(cap, int((_cfg.get("llm_max_images", 3)) or 3))
+    except Exception:  # noqa: BLE001
+        cap = 3
+    if route in ("api", "defer") or text_called:
+        return 0, {"why": "已安排上云（或随后补判），不算节省"}
+    n_img = max(0, int(n_images or 0))
+    img_saved = min(n_img, cap) * vis if n_img else 0
+    text_saved = 420
+    return img_saved + text_saved, {
+        "images": n_img, "image_tokens": img_saved, "text_tokens": text_saved,
+        "vision_est": vis, "cap": cap,
+        "why": f"未调云端：图 {min(n_img, cap)}×{vis} + 文本 420（估算）"}
+
+
 def save_candidate(raw_id: int, group: int, *, category: str, score: float, reason: str, roast: str,
                    local: dict, keywords: list, ocr_text: str, route: str, engine: str,
                    token_saved: int = 0, status: str = "pending", defer_reason: str = "",
@@ -7384,9 +7506,13 @@ def process_source_event(evt: dict) -> None:
                     f"来源群：{group_name} ({group})\n"
                     f"发送者：{nickname}\n"
                     f"时间：{datetime.now().strftime('%H:%M:%S')}\n"
+                    f"原消息ID：{evt.get('message_id') or '未知'}\n"
                     f"嵌套：{'、'.join(_xtitles) or f'{_xml_n} 张聊天记录卡'}\n"
                     f"原因：协议端把内层聊天记录发成了 XML 预览卡，没有可展开的转发 id，"
                     f"自动搬运只能拿到第一层，继续发会缺内容。\n"
+                    f"可选替代做法：把这张卡在源群长按「逐条转发」成普通聊天记录再发一次（会进候选）；"
+                    f"或截图其中的关键内容；需要的话在配置里把 forward.nested_xml_action 设为 preview，"
+                    f"会照常发第一层+标题预览（内容不全）。\n"
                     f"【已跳过自动搬运】，请前往源群手动转发完整卡片。"
                 )
                 log(f"[人工介入] {group_name} 合并记录含 {_xml_n} 个无法展开的嵌套聊天记录 → 转审核群")
@@ -7431,21 +7557,27 @@ def process_source_event(evt: dict) -> None:
 
     if videos:
         notify_text = (
-            f"【🚨 发现带视频的抽象内容】\n"
-            f"来源群：{group_name} ({group})\n"
+            f"【🚨 发现视频内容】\n"
+            f"来源群：{group_name}（{group}）\n"
             f"发送者：{nickname}\n"
             f"时间：{datetime.now().strftime('%H:%M:%S')}\n"
             + (f"视频位置：合并聊天记录里 {inner_videos} 个\n" if inner_videos else "")
-            + "【已跳过自动搬运】，请前往源群手动转发哦！"
+            + "【已跳过自动搬运】，请前往源群审查哦！"
         )
         log(f"[人工介入] {notify_text}")
-        # 视频没法自动搬（体积/转码/风控），但也不能只私聊一句就埋了：
-        # 配了审核群就推到群里，让人直接在群里决定手动转不转。
-        pushed = False
-        if (_cfg.get("sensitive") or {}).get("review_video", True):
-            pushed = notify_review(notify_text)
-        if not pushed:
-            notify_admin(notify_text)
+        # 2026-12-21 第 20 条：开关真正管住「推不推」；关掉就只在日志留一行（不刷屏）。
+        sens_v = _cfg.get("sensitive") or {}
+        if bool(sens_v.get("review_video", True)):
+            _vthumb = []
+            if bool(sens_v.get("video_notify_thumb", True)):
+                try:
+                    _vc = _video_cover_thumb(segments, videos)
+                    if _vc:
+                        _vthumb = [_vc]
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[video] 取视频封面失败（不影响提醒）：{exc}")
+            if not notify_review(notify_text, _vthumb):
+                notify_admin(notify_text)
         sc_bus.bump("skipped")
         return
 
@@ -7559,10 +7691,14 @@ def process_source_event(evt: dict) -> None:
         conn.execute("INSERT OR IGNORE INTO seen_messages (msg_hash,created_at) VALUES (?,?)",
                      (msg_hash, now_str()))
         # 顶层图下载了几张（不含后面追加的合并记录图），用来校验图文顺序映射是否可靠
+        _cards_keep = []
+        for _cs in (segments or []):
+            if isinstance(_cs, dict) and (_cs.get("type") or "") == "json" and isinstance(_cs.get("data"), dict):
+                _cards_keep.append(_cs.get("data"))
         cur = conn.execute(
             "INSERT INTO raw_messages (source_group,message_type,content_text,image_path,image_paths,"
             "video_urls,forward_nodes,source_msg_id,sender_uin,sender_name,forward_summary,msg_hash,"
-            "status,created_at,seg_order) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "status,created_at,seg_order,card_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (group, "forward" if forward_text else ("image" if image_path else "text"),
              anonymize(body, sender, nickname), image_path, json.dumps(images, ensure_ascii=False),
              json.dumps(videos, ensure_ascii=False),
@@ -7571,7 +7707,8 @@ def process_source_event(evt: dict) -> None:
              sender or None, (nickname or "")[:40] or None,
              forward_text, msg_hash, "new", now_str(),
              _build_seg_order(segments, images, sender, nickname,
-                              n_top_downloaded=top_imgs) if not fwd_seg else ""))
+                              n_top_downloaded=top_imgs) if not fwd_seg else "",
+             json.dumps(_cards_keep[:2], ensure_ascii=False) if _cards_keep and not fwd_seg else ""))
         raw_id = cur.lastrowid
 
     # ---- 2026-12-18 第 2 条：合并记录（含嵌套）/ 单条多图 图片数超阈值 → 直接转审核群（不调模型）
@@ -7766,7 +7903,12 @@ def process_source_event(evt: dict) -> None:
     sens_ocr = sens["words"]
     hard_detail = sc_safety.hard_hits_detail(ocr_all, _cfg) if ocr_all else []
     hard_ocr = [d["code"] for d in hard_detail]
-    if sens_ocr or hard_ocr:
+    # 2026-12-21 第 12 条：只命中「涉未成年」一条时不再在这里直接拦截删图——
+    # 交给后面的画面证据 + 正常判分去分辨「二次元美图/新闻提到未成年」与真正的性化内容；
+    # 拿不准的由 _verdict 放进隔离区推审核群（保留原图）。
+    _minor_text_pass = (bool(hard_ocr) and set(hard_ocr) == {"minor"}
+                        and bool((_cfg.get("sensitive") or {}).get("minor_soft_review", True)))
+    if sens_ocr or (hard_ocr and not _minor_text_pass):
         code = hard_ocr[0] if hard_ocr else ""
         kind = (sc_safety.CODES.get(code, ("", "", ""))[1].split()[0]
                 if code else "色情" if any(w in "".join(sens_ocr) for w in
@@ -7837,6 +7979,11 @@ def process_source_event(evt: dict) -> None:
                 conn.execute("UPDATE raw_messages SET image_path='', image_paths='[]' WHERE id=?",
                              (raw_id,))
         return
+
+    if _minor_text_pass:
+        _mw = "」「".join((hard_detail[0].get("hits") or [])[:3]) if hard_detail else ""
+        log(f"[safety] {group_name} 图内文字只命中涉未成年关键词（「{_mw}」）→ 先不拦，"
+            f"交给画面证据复核；确认无性化按常规判分，拿不准进隔离区推审核群")
 
     # 7.16 图里露出个人号码/资料卡 → 不自动发，整条转隔离区（人工决定发不发）。
     #   2026-12-20 #1440：一张 QQ 资料卡截图（QQ:3485009454 / ID:rimkafu512）一路走完
@@ -8496,12 +8643,14 @@ def process_source_event(evt: dict) -> None:
         log(f"[story] {group_name} 合并记录拆组（story={story_key}）→ 整组等谷时，不发单页")
 
     path_label = {"api": "云端精修", "local": "本地定稿", "defer": "存到谷时"}.get(route["route"], route["route"])
-    token_est = int((_cfg.get("vision") or {}).get("token_estimate", 600) or 600)
-    saved = 0
-    if images:
-        saved += min(len(images), 3) * token_est      # 没传图 = 省下的视觉 token
-    if route["route"] != "api":
-        saved += 420                                   # 没调文本打分 = 省下的对话 token
+    # 2026-12-21 第 4 条：节省量按「这次真的没发生」算，纯估算、不冒充精确账单：
+    #   · 只有不走云端（local / reject / 拦截隔离 / 链接审查拦下）才省；
+    #     defer 只是延后到谷时，后面照样要调云端，不算省；
+    #   · 图片省 = 本来会传给云端的张数 × 单图估算 token（传了图就不算省）；
+    #   · 文本省 = 一次云端对话估算 420 token，没调云端时计入。
+    saved, saved_note = estimate_token_saved(
+        route=route["route"], n_images=len(images or []),
+        text_called=(route["route"] in ("api", "defer")))
 
     # ================================================================ 9.-0 第 12 条：链接审查漏斗（2026-12-20）
     #   链接来自正文 + 图内 OCR。顺序：黑名单一票否决 → 拉人头/助力参数直接拦 →
@@ -8792,13 +8941,16 @@ def process_source_event(evt: dict) -> None:
         #   a) 副标签挂着「影视截图」：实测是动画开播海报/宣发物料，画面确实是
         #      作品一帧，但没有可转述的台词、也没有梗。
         #   b) 糊图：清晰度低于阈值的压到 blur_cap 以下。
-        if any(t == _SCREEN_CAT for t in tags):
+        # 2026-12-21 第 21 条：影视截图不一定是扣分项。只有纯日常观影分享
+        # （主分类是 日常/图类、只挂着影视截图副标签、没有独立信息量/笑点/故事）
+        # 才扣；见闻/知识/故事/搞笑/离谱/争议这些有独立看点的，影视画面只是配图/证据，不扣。
+        if any(t == _SCREEN_CAT for t in tags) and _screenshot_penalty_applies(category):
             _pen = float((_cfg.get("screenshot") or {}).get("side_penalty", 1.5) or 0)
             if _pen > 0 and score > 0:
                 _old = score
                 score = max(0, int(float(score) - _pen))
-                reason = f"副标签「影视截图」，扣 {_pen:g} 分｜{reason}"
-                log(f"[screen] {group_name} 副标签影视截图 {_old} → {score}")
+                reason = f"纯日常观影分享·副标签「影视截图」，扣 {_pen:g} 分｜{reason}"
+                log(f"[screen] {group_name} 纯日常观影分享副标签影视截图 {_old} → {score}")
         if blur_note:
             _cap = float((_cfg.get("vision") or {}).get("blur_cap", 4.5) or 0)
             if _cap and float(score) > _cap:
@@ -8885,6 +9037,8 @@ def process_source_event(evt: dict) -> None:
                          f"这一类本地判不准、本该交云端复核；没配 DeepSeek key，"
                          f"所以这个 {score} 分是本地单方面结论，没有任何一方推翻过它")
                         if _vt_no_key else ""))
+    if saved_note:
+        _ev["saved"] = saved_note
     cid = save_candidate(raw_id, group, category=category, score=score, reason=reason, roast=roast,
                          local=local, keywords=keywords, ocr_text=ocr_text, route=route_tag,
                          engine=engine, token_saved=saved, status=sens_status, tags=tags,
@@ -10591,6 +10745,13 @@ def _allow_add(key: str, kind: str = "", role: str = "", preview: str = "", note
     return True
 
 
+def _text_looks_anime(text: str) -> bool:
+    """画面证据里有没有二次元/动漫迹象（角色识别标签或本地视觉描述）。"""
+    t = str(text or "")
+    return any(w in t for w in ("二次元角色", "动漫插画", "动漫风格", "二次元", "动画风格",
+                                "anime", "manga", "CG插画", "立绘", "漫画风格"))
+
+
 def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
              n_images: int = 0) -> dict:
     """
@@ -10667,10 +10828,20 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
     news = sc_safety.looks_like_news((text or "") + "\n" + (ocr_text or ""))
     med = sc_safety.looks_medical(_blob)
     dom_pol = sc_safety.is_domestic_political(_blob, _cfg) if kind == "政治" else False
+    # 第 12 条：区分「画面性化」与「文字只是提到/报道」——
+    # 二次元/美图有动漫迹象（视觉判虚构、角色识别追加了二次元标签）且没有 nude 命中才放宽；
+    # 文字里出现明确针对性的性化词才拦（新闻/报道体裁不算针对性）。
+    _anime_like = bool(sf.get("fictional")) or _text_looks_anime(ocr_text or "")
+    _visual_sexual = "nude" in hits
+    _targeted = (not news) and any(w in _blob for w in (
+        "做爱", "性交", "口交", "约炮", "裸照", "裸体", "全裸", "色情", "涩图",
+        "性暗示", "调教", "迷奸", "猥亵", "强奸", "轮奸", "卖淫", "援交", "自慰",
+        "露点", "脱衣", "脱光", "看片", "啪啪", "性侵", "乱伦"))
     d = sc_safety.decide(kind, role, fictional, _cfg, codes=codes, minor=minor,
                          cult_news=news, news=news,
                          minor_from_image=minor_from_image, medical=med,
-                         political_domestic=dom_pol)
+                         political_domestic=dom_pol, anime=_anime_like,
+                         visual_sexual=_visual_sexual, text_targeted=_targeted)
     # 拦截理由里带上命中的词：只写「因【露骨性描述】被拦」，
     # 用户看到一条病例讨论被拦会一头雾水——他需要知道是哪个字踩的线。
     if d.get("code") and text_detail:
@@ -11141,6 +11312,7 @@ def pick_candidate(conn):
             rows = conn.execute(
                 "SELECT p.*, r.content_text AS content_text, r.image_path AS image_path, "
                 "r.image_paths AS image_paths, r.video_urls AS video_urls, "
+                "r.card_json AS card_json, r.seg_order AS seg_order, "
                 "r.source_msg_id AS source_msg_id, r.forward_nodes AS forward_nodes, "
                 "r.forward_summary AS forward_summary, r.seg_order AS seg_order, "
                 "COALESCE(s.credit_score,0) AS credit "
@@ -11180,7 +11352,60 @@ def _disclaimer_ok() -> bool:
     return bool((_cfg.get("legal") or {}).get("accepted"))
 
 
-def _direct_forward_all(message_id, targets, out_ids: dict | None = None) -> list:
+def _row_card_payloads(row) -> list:
+    """候选行里保存的原始分享卡片（B站/小黑盒/贴吧小程序 json 段）。没有返回 []。"""
+    try:
+        if not (hasattr(row, "keys") and "card_json" in row.keys()):
+            return []
+        raw = row["card_json"] or ""
+    except Exception:  # noqa: BLE001
+        return []
+    if not raw:
+        return []
+    try:
+        d = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return []
+    if isinstance(d, dict):
+        d = [d]
+    return [x for x in d if isinstance(x, dict) and x]
+
+
+def _send_share_card_to(row, targets, tag: str = "card") -> tuple:
+    """把原始分享卡片原样发给目标（send_group_msg/private_msg 的 json 段）。
+    返回 (成功标签列表, 失败原因列表, 标签→发出消息 id)。失败不抛异常。"""
+    cards = _row_card_payloads(row)
+    ok, errs, mids = [], [], {}
+    if not cards or OB is None:
+        return ok, errs, mids
+    for t in targets or []:
+        label = f"{t.get('kind')}:{t.get('id')}"
+        if str(t.get("kind") or "group") == "group":
+            _okh, _hwhy = _hot_gate(t["id"], label)
+            if not _okh:
+                errs.append(f"{label}：{_hwhy}")
+                continue
+        is_group = t.get("kind") == "group"
+        act = "send_group_msg" if is_group else "send_private_msg"
+        base = {"group_id": t["id"]} if is_group else {"user_id": t["id"]}
+        got = 0
+        for data in cards[:2]:
+            try:
+                d = OB.call(act, {**base, "message": [{"type": "json", "data": data}]}, timeout=90) or {}
+                if isinstance(d, dict) and d.get("message_id") is not None:
+                    mids.setdefault(label, []).append(d.get("message_id"))
+                got += 1
+                time.sleep(0.5)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"{label}：分享卡片发送失败：{str(exc)[:120]}")
+                log(f"[{tag}] #{row['id']} 分享卡片发往 {label} 失败：{str(exc)[:120]}")
+                break
+        if got:
+            ok.append(label)
+    return ok, errs, mids
+
+
+def _direct_forward_all(message_id, targets, out_ids: dict | None = None, errs: list | None = None) -> list:
     """把「原合并聊天记录卡片」原样转到目标。返回成功的目标标签。
 
     OneBot 标准没有这个动作，NapCat / SnowLuma 这类实现提供
@@ -11210,6 +11435,8 @@ def _direct_forward_all(message_id, targets, out_ids: dict | None = None) -> lis
             time.sleep(0.6)
         except Exception as exc:  # noqa: BLE001
             log(f"[fwd] 直转原卡片到 {label} 失败: {str(exc)[:80]}")
+            if errs is not None:
+                errs.append(f"{label}：直转原卡片失败：{str(exc)[:120]}")
     return ok
 
 
@@ -11360,12 +11587,135 @@ def _under_threshold_push(cfg=None, agg=None, fwd_seg=None) -> bool:
             and int((agg or {}).get("parts") or 0) > 1 and not fwd_seg)
 
 
+_TP_DOC_CACHE: dict = {}          # target_policy 原文 → 解析后的 dict
+
+
+def _target_policy_raw() -> str:
+    return str(_cfg.get("target_policy") or "").strip()
+
+
+def _as_word_list(v) -> list:
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [x.strip() for x in re.split(r"[,，、;；\s]+", v) if x.strip()]
+    if isinstance(v, (list, tuple, set)):
+        return [str(x).strip() for x in v if str(x).strip()]
+    return [str(v).strip()] if str(v).strip() else []
+
+
+def _target_policy_doc() -> dict:
+    raw = _target_policy_raw()
+    if not raw:
+        return {}
+    if raw in _TP_DOC_CACHE:
+        return _TP_DOC_CACHE[raw]
+    doc = {}
+    try:
+        import yaml
+        d = yaml.safe_load(raw)
+        if isinstance(d, dict):
+            doc = d
+        else:
+            log("[policy] target_policy 解析后不是「群号 → 规则」的映射，已忽略")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[policy] target_policy 解析失败（已忽略）：{str(exc)[:120]}")
+    if len(_TP_DOC_CACHE) > 8:
+        _TP_DOC_CACHE.clear()
+    _TP_DOC_CACHE[raw] = doc
+    return doc
+
+
+def _target_policy_for(label: str) -> dict:
+    """取某个目标标签（group:ID / private:QQ）的定制策略，没配返回 {}。"""
+    doc = _target_policy_doc()
+    if not doc:
+        return {}
+    keys = [str(label)]
+    if str(label).startswith("group:"):
+        keys.append(str(label).split(":", 1)[1])
+    v = None
+    for k in keys:
+        if k in doc and isinstance(doc.get(k), dict):
+            v = doc[k]
+            break
+    if not v:
+        # 兼容字符串键写成 int/float 的 YAML
+        for k, vv in doc.items():
+            if str(k) in keys and isinstance(vv, dict):
+                v = vv
+                break
+    if not v:
+        return {}
+    try:
+        ms = float(v.get("min_score")) if v.get("min_score") not in (None, "") else None
+    except (TypeError, ValueError):
+        ms = None
+    return {
+        "categories": set(_as_word_list(v.get("categories"))),
+        "deny_categories": set(_as_word_list(v.get("deny_categories"))),
+        "min_score": ms,
+        "block_words": _as_word_list(v.get("block_words")),
+        "allow_words": _as_word_list(v.get("allow_words")),
+    }
+
+
+def target_policy_allows(label: str, obj) -> tuple:
+    """按目标群策略判这条内容能不能发到这个目标。返回 (是否允许, 原因)。"""
+    pol = _target_policy_for(label)
+    if not pol:
+        return True, ""
+    keys = set(obj.keys()) if hasattr(obj, "keys") else set()
+
+    def g(k, d=""):
+        try:
+            v = obj[k] if k in keys else d
+        except Exception:  # noqa: BLE001
+            v = d
+        return d if v is None else v
+
+    cat = str(g("category", "")).strip()
+    cats = pol["categories"]
+    deny = pol["deny_categories"]
+    if cats and cat not in cats:
+        return False, f"{label} 只收分类 {'/'.join(sorted(cats))}（这条是 {cat or '未知'}）"
+    if deny and cat in deny:
+        return False, f"{label} 屏蔽分类 {cat}"
+    ms = pol["min_score"]
+    if ms is not None:
+        try:
+            sc = float(g("score", 0) or 0)
+        except (TypeError, ValueError):
+            sc = 0.0
+        if sc + 1e-9 < ms:
+            return False, f"{label} 最低分 {ms:g}（这条 {sc:g}）"
+    text = " ".join(str(g(k, "") or "") for k in (
+        "content_text", "ocr_text", "reason", "roast", "keywords", "tags", "defer_reason"))
+    for w in pol["block_words"]:
+        if w and w in text:
+            return False, f"{label} 屏蔽词「{w}」"
+    if pol["allow_words"] and not any(w and w in text for w in pol["allow_words"]):
+        return False, f"{label} 必须命中词 {'/'.join(pol['allow_words'][:5])}"
+    return True, ""
+
+
 def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> bool:
     # 保险丝：没在面板里确认过免责声明之前，绝不自动往外发。
     # 这条是给「刚 clone 下来、配置还没看就双击」的场景兜底的。
     if not _disclaimer_ok() and not force and not dry:
         log("[pub] 免责声明尚未确认，暂停自动投放（打开面板确认后自动恢复）")
         return False
+    # 2026-12-21 第 2 条：禁发时段 / 可发时段以前只在定时攒批路径检查，
+    # 攒批关着时这里直接发，凌晨照样吐消息。自动投放统一先过时段闸门；
+    # 手动放行（force=True）不受限。
+    if not force:
+        _pg = publish_gate()
+        if not _pg.get("allowed"):
+            _now = time.time()
+            if _now - float(_PUB_GATE_NOTE.get("at") or 0) > 300:
+                _PUB_GATE_NOTE["at"] = _now
+                log(f"[pub] 当前不在可投时段（{_pg.get('why')}），自动投放暂停，候选留在待投")
+            return False
     targets = _cfg.get("targets") or []
     # stage_first = 所有达标内容先落中转群，等人工点「发到目标群」。
     # 它比 staging_only 更强：就算用户把 staging_only 关了，也不会自动投出去。
@@ -11454,6 +11804,25 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                 log(f"[pub] #{cand['id']} 所有目标都已有同款（{_why_dup}），跳过")
                 sc_bus.bump("skipped")
                 continue
+            # 按目标群定制策略（target_policy）：每个目标可以只收某些分类 / 最低分 / 屏蔽词 / 必含词。
+            if todo and _target_policy_raw():
+                _ptodo, _pwhy = [], []
+                for _t in todo:
+                    _okp, _wp = target_policy_allows(f"{_t['kind']}:{_t['id']}", cand)
+                    if _okp:
+                        _ptodo.append(_t)
+                    else:
+                        _pwhy.append(_wp)
+                if not _ptodo:
+                    _preason = ("目标群策略不匹配：" + "；".join(_pwhy))[:220]
+                    conn.execute("UPDATE candidate_pool SET status='policy_skip', defer_reason=? WHERE id=?",
+                                 (_preason, cand["id"]))
+                    log(f"[pub] #{cand['id']} {_preason}，跳过")
+                    sc_bus.bump("skipped")
+                    continue
+                if _pwhy:
+                    log(f"[pub] #{cand['id']} 按目标策略只发部分目标（跳过：{'；'.join(_pwhy)[:120]}）")
+                todo = _ptodo
             # 热聊避让：任一目标群正在热聊 → 整条留在待投（不丢目标、等待计时继续累积）
             _cool, _hotwhy = [], ""
             for _t in todo:
@@ -11474,6 +11843,33 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             if not quiet:
                 log("[pub] 没有达标候选")
             return False
+
+    # 2026-12-21 第 8 条：原消息是分享卡片（B站/小黑盒/贴吧小程序等）→ 原样以卡片发出，
+    # 不再退化成「标题 + 链接」纯文字。卡片发送失败才回退到后面的文字/图片流程。
+    if _row_card_payloads(row) and pending_targets:
+        if dry:
+            log(f"[dry] 会以原分享卡片直发 #{row['id']} → {len(pending_targets)} 个目标")
+            return True
+        _sc_ok, _sc_errs, _sc_mids = _send_share_card_to(row, pending_targets, tag="card")
+        if _sc_ok:
+            _sc_flat = [m for v in _sc_mids.values() for m in (v or [])]
+            with db() as conn:
+                conn.execute("UPDATE candidate_pool SET status='published', published_at=?, "
+                             "defer_reason='', sent_message_id=?, sent_ids=? WHERE id=?",
+                             (now_str(), (_sc_flat[0] if _sc_flat else None),
+                              json.dumps(_sc_flat, ensure_ascii=False), row["id"]))
+                conn.execute("INSERT INTO source_credit (group_id,total_published,updated_at) VALUES (?,1,?) "
+                             "ON CONFLICT(group_id) DO UPDATE SET total_published=total_published+1, "
+                             "updated_at=excluded.updated_at", (row["source_group"], now_str()))
+                for _lbl in _sc_ok:
+                    index_one(conn, row["content_text"] or "", row["image_path"] or "", None, "sent", _lbl,
+                              ocr_text=_row_ocr_text(row), category=row["category"] or "")
+                    dedupe_store_remember_cid(conn, row["id"], target=_lbl)
+            log(f"[pub] #{row['id']} 以原分享卡片直接投放 → {', '.join(_sc_ok)}"
+                + (f"；未发出：{'；'.join(_sc_errs)[:160]}" if _sc_errs else ""))
+            return True
+        if _sc_errs:
+            log(f"[pub] #{row['id']} 原分享卡片直发失败（回退文字+链接）：{'；'.join(_sc_errs)[:200]}")
 
     # 文字部分。原文是空的时候，吐槽必须自报家门，不能伪装成原群配文。
     text_segs = []
@@ -11533,11 +11929,13 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
     # 判存疑 → 不投放，转审核群人工复核；判不出 → 照常投放，引用回复标注「未核验+原因」。
     _fgv = _fact_gate_run(row)
     if _fgv.get("verdict") == "doubtful":
+        _flinks = "、".join((_fgv.get("links") or [])[:3])
         _fwhy = (f"查真假判存疑：{_fgv.get('why') or ''}"
-                 f"（搜索 {_fgv.get('results', 0)} 条结果交叉比对）→ 暂停投放，转人工复核")
+                 f"（搜索 {_fgv.get('results', 0)} 条结果交叉比对）→ 暂停投放，转人工复核"
+                 + (f"；查证链接：{_flinks}" if _flinks else ""))
         with db() as conn:
             conn.execute("UPDATE candidate_pool SET status='fact_doubt', defer_reason=? WHERE id=?",
-                         (_fwhy[:120], row["id"]))
+                         (_fwhy[:400], row["id"]))
         sc_bus.bump("quarantined")
         log(f"[fact] #{row['id']} {_fwhy}")
         _frv = _review_text(None, category=str(row["category"] or "见闻"), score=row["score"],
@@ -11552,15 +11950,36 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             _fimgs = [row["image_path"]]
         notify_review(_frv, _fimgs, cid=row["id"])
         return False
+    if _fgv.get("verdict") == "trusted" and _fgv.get("links"):
+        # 第 7 条：查真假判「真」时，把查到的链接贴进依据（引用回复里能看到原文出处）。
+        try:
+            _ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
+            if isinstance(_ex, dict):
+                _f = _ex.get("fact") if isinstance(_ex.get("fact"), dict) else {}
+                _fl = "、".join((_fgv.get("links") or [])[:3])
+                _ex["fact"] = {**_f, "verdict": _f.get("verdict") or "真",
+                               "basis": ((_f.get("basis") or "") + f"；查证链接：{_fl}").strip("；")[:260],
+                               "source": _fl[:320]}
+                with db() as conn:
+                    conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
+                                 (json.dumps(_ex, ensure_ascii=False), row["id"]))
+                _rowd = {k: row[k] for k in row.keys()}
+                _rowd["extra"] = json.dumps(_ex, ensure_ascii=False)
+                row = _rowd
+                log(f"[fact] #{row['id']} 查真假判真，依据已附 {len(_fgv.get('links') or [])} 条查证链接")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[fact] #{row['id']} 写入查证链接失败（忽略）：{exc}")
     if _fgv.get("verdict") == "unavailable" and (_cfg.get("fact_check") or {}).get("annotate_skip", True):
         # 判不出 ≠ 核验过。照常投放，但把「未核验+原因」写进旁证：
         # 投放成功后 _quote_fact_to_target 会在目标群引用回复里明示，不假装核验过。
         try:
             _ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
             if isinstance(_ex, dict) and not _ex.get("fact"):
+                _fl = "、".join((_fgv.get("links") or [])[:3])
                 _ex["fact"] = {"verdict": "未核验",
-                               "basis": f"查真假未完成：{_fgv.get('why') or '原因未知'}，该条未核验，请自行判断",
-                               "source": "on_fact_check_unavailable=skip"}
+                               "basis": f"查真假未完成：{_fgv.get('why') or '原因未知'}，该条未核验，请自行判断"
+                                        + (f"；可查：{_fl}" if _fl else ""),
+                               "source": _fl or "on_fact_check_unavailable=skip"}
                 with db() as conn:
                     conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
                                  (json.dumps(_ex, ensure_ascii=False), row["id"]))
@@ -11828,6 +12247,7 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
         row = conn.execute(
             "SELECT p.*, r.content_text AS content_text, r.image_path AS image_path, "
             "r.image_paths AS image_paths, r.video_urls AS video_urls, "
+            "r.card_json AS card_json, "
             "r.source_msg_id AS source_msg_id, r.forward_nodes AS forward_nodes, "
             "r.seg_order AS seg_order "
             "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
@@ -11902,6 +12322,21 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
     fwd_mode = str(_cfg.get("forward_mode") or "auto")
     done, left = [], list(todo)
     rel_ids: dict = {}        # 目标标签 → 发出去的消息/卡片 id（引用回复靠它反查）
+    fail_notes: list = []     # 2026-12-21 第 19 条：每个目标的真实失败原因，最后要贴给用户
+
+    # 0) 原消息是分享卡片（B站/小黑盒/贴吧小程序）→ 优先原样以卡片发出
+    if left and _row_card_payloads(row):
+        _c_ok, _c_errs, _c_mids = _send_share_card_to(row, left, tag="release")
+        if _c_mids:
+            rel_ids.update(_c_mids)
+        for _lbl in _c_ok:
+            done.append(_lbl)
+            left[:] = [t for t in left if f"{t['kind']}:{t['id']}" != _lbl]
+        fail_notes.extend(_c_errs)
+        if _c_ok:
+            log(f"[release] #{row['id']} 以原分享卡片发出 → {', '.join(_c_ok)}")
+        if not _c_ok and _c_errs:
+            fail_notes.append("原分享卡片发送失败，改走文字/图片回退")
 
     # ① 直转原卡片。做不了要留原因：消息号缺失在这里说明，协议端动作失败
     # 的逐目标原因由 _direct_forward_all 逐条打出来。
@@ -11910,7 +12345,9 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
             log(f"[release] #{row['id']} 直转原卡片做不了：没记下原消息号"
                 f"（source_msg_id 为空）→ 走回退链")
         else:
-            done = _direct_forward_all(row["source_msg_id"], left, rel_ids)
+            _dfe: list = []
+            done = _direct_forward_all(row["source_msg_id"], left, rel_ids, errs=_dfe)
+            fail_notes.extend(_dfe)
             left = [t for t in left if f"{t['kind']}:{t['id']}" not in done]
 
     # ② 重建卡片
@@ -11930,6 +12367,7 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
                     time.sleep(0.8)
                 except Exception as exc:  # noqa: BLE001
                     log(f"[release] 重建卡片到 {label} 失败: {str(exc)[:80]}")
+                    fail_notes.append(f"{label}：重建卡片失败：{str(exc)[:120]}")
             if got:
                 done.append(label)
                 left.remove(t)
@@ -11954,11 +12392,15 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
                     got += 1
                     time.sleep(delay_s)
                 except Exception as exc:  # noqa: BLE001
-                    log(f"[release] #{row['id']} 单条原格式发往 {label} 失败: {str(exc)[:80]}")
-            if got:
+                    log(f"[release] #{row['id']} 单条原格式发往 {label} 失败: {str(exc)[:120]}")
+                    fail_notes.append(f"{label}：单条原格式发送失败：{str(exc)[:120]}")
+                    break
+            if got and got >= len(msgs):
                 done.append(label)
                 left.remove(t)
                 log(f"[release] #{row['id']} 按原消息格式发出（{got}/{len(msgs)} 条）→ {label}")
+            elif got:
+                fail_notes.append(f"{label}：只发出 {got}/{len(msgs)} 条，剩余失败（见上）")
 
     # ③ 多图 / 多条 → 合成一张合并转发卡（默认 auto）
     # 以前这里直接掉到「文字一条、图片一张一张发」：九宫格一次发九张，
@@ -11980,6 +12422,7 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
             if nodes:
                 ok_labels, errs = _send_card_nodes(nodes, left, tag="release",
                                                    out_ids=rel_ids)
+                fail_notes.extend(errs or [])
                 for label in ok_labels:
                     done.append(label)
                     left[:] = [t for t in left if f"{t['kind']}:{t['id']}" != label]
@@ -12013,10 +12456,13 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
             if seq_pieces:
                 done.append(label)
         except Exception as exc:  # noqa: BLE001
-            log(f"[release] 发往 {label} 失败: {str(exc)[:80]}")
+            log(f"[release] 发往 {label} 失败: {str(exc)[:120]}")
+            fail_notes.append(f"{label}：逐条发送失败：{str(exc)[:120]}")
 
     if not done:
-        return {"ok": False, "error": "所有目标都发送失败，保持原状态"}
+        _why = "；".join(dict.fromkeys(fail_notes))[:600]
+        return {"ok": False,
+                "error": ("所有目标都发送失败，保持原状态" + (f"。失败原因：{_why}" if _why else ""))}
 
     with db() as conn:
         _rel = [m for v in rel_ids.values() for m in (v or [])]
@@ -12035,7 +12481,10 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
         _mids = rel_ids.get(label) or []
         if _mids:
             _quote_fact_to_target(row, label, _mids[0])
-    return {"ok": True, "title": "已放行", "message": f"#{row['id']} 已发到 {', '.join(done)}"}
+    _msg = f"#{row['id']} 已发到 {', '.join(done)}"
+    if fail_notes:
+        _msg += f"；未发出：{'；'.join(dict.fromkeys(fail_notes))[:400]}"
+    return {"ok": True, "title": "已放行", "message": _msg}
 
 
 def find_target_candidate(evt: dict):
@@ -12123,12 +12572,11 @@ def _review_direct_help() -> str:
         else:
             lines.append(f"{t['idx']}. 私聊 {t['name']}")
     lines += [
-        "用法（在审核群引用机器人的那条推送，直接回复指令即可，不用打编号）：",
+        "用法（在审核群引用机器人的那条推送回复指令即可）：",
         "· /发 → 发到全部目标群",
         "· /发 1,3 → 只发指定群（多个用英文逗号、顿号或空格隔开；写「群1」也认）",
         "· /撤 → 撤回已直发出去的消息（QQ 限发出后 2 分钟内）",
         "· /丢 → 后台删掉该条",
-        "老写法仍可用：/发 条目号 [群序号]、/撤 条目号、/丢 条目号。",
     ]
     return "\n".join(lines)
 
@@ -12389,7 +12837,7 @@ def handle_review_cmd(evt: dict) -> None:
     """审核群里的一句话指令（斜杠可省、全角也行）。
 
     新玩法（2026-12-19）：**引用机器人推的那条审核消息**，在引用里回复指令即可，
-    不用打编号：
+    直接引用回复：
       引用 + /发 → 全部目标群；引用 + /发 1,3 → 只发指定群；
       引用 + /撤 → 撤回；引用 + /丢 → 销毁；引用 + /看 → 重发详情。
     老写法继续兼容：/发 12、/发 12 1,3、/撤 12、/丢 12、/看 12。
@@ -12479,7 +12927,7 @@ def handle_review_cmd(evt: dict) -> None:
 
     # [4] 只回了 /撤、/丢、/看 却既没引用也没写编号 → 教一下怎么用
     if _REVIEW_BARE_RX.match(text or ""):
-        _review_reply(gid, "引用机器人推的那条审核消息再回指令就行（不用打编号）："
+        _review_reply(gid, "引用机器人推的那条审核消息再回指令就行："
                            "/发 发全部群 · /发 1,3 只发指定群 · /撤 撤回 · /丢 删掉")
 
 
@@ -12618,6 +13066,11 @@ def daily_report(day: str = "", force: bool = False) -> dict:
     之前只要 sent>0 就把整天标成已发 → 某个群被踢/网络失败后永远补不上（12-17 只到了 1/2 个群）。
     现在：送过的跳过，没送到的调度器会按 5 分钟间隔重试；全部送达才标记 report 完成。"""
     day = day or datetime.now().strftime("%Y-%m-%d")
+    try:
+        import sc_usage
+        sc_usage.snapshot(day, _cfg)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[usage] 每日用量快照失败（不影响史报）：{exc}")
     targets = _report_targets()
     res = {"ok": False, "total": len(targets), "sent": 0, "already": 0,
            "failed": 0, "failed_targets": []}
@@ -12643,6 +13096,8 @@ def daily_report(day: str = "", force: bool = False) -> dict:
                                (day,)).fetchall()
         ugly = conn.execute("SELECT COUNT(*) c FROM raw_messages WHERE status='skipped_ugly' "
                             "AND date(created_at)=?", (day,)).fetchone()["c"]
+        dedup = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE date(created_at)=? "
+                             "AND status IN ('dup_target','dup_store','dup_text')", (day,)).fetchone()["c"]
         # 云端拦截 = 云端判拦截/隔离（送隔离区）的条数
         cloud_block = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE status='quarantined' "
                                    "AND date(created_at)=? AND lower(COALESCE(route,''))='cloud'",
@@ -12658,7 +13113,7 @@ def daily_report(day: str = "", force: bool = False) -> dict:
     if topcats:
         lines.append("投放 Top3：" + " / ".join(f"{r['category']} {r['c']}" for r in topcats))
     lines.append(f"今日拦截：不符合审美 {int(ugly or 0)} ｜ 云端拦截 {int(cloud_block or 0)} ｜ "
-                 f"表情包 {_day_get('meme', day)} ｜ "
+                 f"去重拦截 {int(dedup or 0)} ｜ 表情包 {_day_get('meme', day)} ｜ "
                  f"器官检测拦截 {_day_get('organ', day)} ｜ 敏感信息拦截 {_day_get('sens', day)}")
     text = "\n".join(lines)
     msg = [{"type": "text", "data": {"text": text}}]
@@ -13364,22 +13819,42 @@ def _direct_card_publish(rows, targets, out_ids: dict | None = None) -> int:
     _sg = int(_cfg.get("staging_group", 0) or 0)
     if _sg and not any(t.get("kind") == "group" and int(t.get("id") or 0) == _sg for t in _tlist):
         _tlist.append({"kind": "group", "id": _sg})
-    nodes = []
     cap = int(_cfg.get("max_images_publish", 9) or 9)
-    for r in rows:
-        keys = set(r.keys()) if hasattr(r, "keys") else set()
-        roast = r["roast"] if "roast" in keys else ""
-        try:
-            paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
-        except Exception:  # noqa: BLE001
-            paths = []
-        if not paths and "image_path" in keys and r["image_path"] and os.path.exists(r["image_path"]):
-            paths = [r["image_path"]]
-        nodes.extend(_card_nodes(roast, r["content_text"], paths, cap=cap, layout=_layout_of(r)))
+
+    def _nodes_for(rows_):
+        out = []
+        for r in rows_:
+            keys = set(r.keys()) if hasattr(r, "keys") else set()
+            roast = r["roast"] if "roast" in keys else ""
+            try:
+                paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
+            except Exception:  # noqa: BLE001
+                paths = []
+            if not paths and "image_path" in keys and r["image_path"] and os.path.exists(r["image_path"]):
+                paths = [r["image_path"]]
+            out.extend(_card_nodes(roast, r["content_text"], paths, cap=cap, layout=_layout_of(r)))
+        return out
+
+    _want = {f"{t.get('kind')}:{t.get('id')}" for t in targets}
+    if _target_policy_raw():
+        # 有按目标群定制策略：每个目标只拿自己策略允许的那些候选，分别拼卡发送。
+        ok_n = 0
+        for t in _tlist:
+            lbl = f"{t.get('kind')}:{t.get('id')}"
+            allowed = [r for r in rows if target_policy_allows(lbl, r)[0]]
+            if not allowed:
+                continue
+            nodes = _nodes_for(allowed)
+            if not nodes:
+                continue
+            oks, _errs = _send_card_nodes(nodes, [t], tag="direct", out_ids=out_ids)
+            if any(lb in _want for lb in oks):
+                ok_n += 1
+        return ok_n
+    nodes = _nodes_for(rows)
     if not nodes:
         return 0
     ok_labels, _errs = _send_card_nodes(nodes, _tlist, tag="direct", out_ids=out_ids)
-    _want = {f"{t.get('kind')}:{t.get('id')}" for t in targets}
     return sum(1 for lb in ok_labels if lb in _want)
 
 
@@ -13886,6 +14361,7 @@ def _eligible_pending(conn, limit: int = 300) -> list:
 
 
 _RANGE_WARNED: set = set()
+_PUB_GATE_NOTE: dict = {}          # 时段挡住时别每轮刷日志（5 分钟一条）
 
 
 def _warn_ranges_once(bad: list) -> None:
@@ -14390,6 +14866,221 @@ def staged_count() -> int:
         return int(row["c"] if row else 0)
     except Exception:  # noqa: BLE001
         return 0
+
+
+def candidates_page(offset: int = 0, limit: int = 20, q: str = "") -> dict:
+    """候选队列分页/搜索（2026-12-21 第 16 条）：滚动加载旧消息 + 关键字搜全部候选。
+
+    q 命中范围：候选号/分数/状态/分类/理由/吐槽/延迟原因/标签/关键词/原文/图内文字/屏蔽原因。
+    返回 {items, total, offset, limit, q}；隐藏分类仍按 panel.hide_categories 挡住。
+    """
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(100, int(limit or 20)))
+    q = str(q or "").strip()
+    hidden = [str(x) for x in ((_cfg.get("panel") or {}).get("hide_categories") or []) if str(x)]
+    where, args = [], []
+    if hidden:
+        where.append("COALESCE(p.category,'') NOT IN (%s)" % ",".join("?" * len(hidden)))
+        args.extend(hidden)
+    if q:
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        fields = ["CAST(p.id AS TEXT)", "CAST(p.score AS TEXT)", "COALESCE(p.status,'')",
+                  "COALESCE(p.category,'')", "COALESCE(p.reason,'')", "COALESCE(p.roast,'')",
+                  "COALESCE(p.defer_reason,'')", "COALESCE(p.tags,'')", "COALESCE(p.keywords,'')",
+                  "COALESCE(p.block_reason,'')", "COALESCE(p.ocr_text,'')",
+                  "COALESCE(r.content_text,'')"]
+        where.append("(" + " OR ".join(f"{f} LIKE ? ESCAPE '\\'" for f in fields) + ")")
+        args.extend([like] * len(fields))
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    kw_panel = sc_ocr.kw_opts(_cfg)["in_panel"]
+    with db() as conn:
+        total = int(conn.execute(
+            "SELECT COUNT(*) c FROM candidate_pool p LEFT JOIN raw_messages r "
+            "ON r.id = p.raw_message_id" + wsql, tuple(args)).fetchone()["c"] or 0)
+        rows = conn.execute(
+            "SELECT p.*, r.content_text AS content_text, r.id AS raw_id, "
+            "r.image_path AS image_path, r.image_paths AS image_paths, "
+            "r.sender_name AS sender_name, r.sender_uin AS sender_uin, "
+            "r.source_msg_id AS source_msg_id FROM candidate_pool p "
+            "LEFT JOIN raw_messages r ON r.id = p.raw_message_id" + wsql +
+            " ORDER BY p.id DESC LIMIT ? OFFSET ?", tuple(args) + (limit, offset)).fetchall()
+        items = []
+        for r in rows:
+            try:
+                ev = json.loads(r["extra"] or "{}") if "extra" in r.keys() else {}
+            except Exception:  # noqa: BLE001
+                ev = {}
+            items.append({
+                "id": r["id"], "score": r["score"], "category": r["category"],
+                "tags": [t for t in (r["tags"] or "").split(",") if t],
+                "share": r["share"], "freshness": r["freshness"], "info": r["info_gain"],
+                "delight": r["delight"], "reason": r["reason"], "roast": r["roast"],
+                "keywords": ([k for k in (r["keywords"] or "").split(",") if k] if kw_panel else []),
+                "status": r["status"], "route": r["route"], "engine": r["engine"],
+                "agg": ev.get("agg") or {}, "screenshot": ev.get("screenshot") or {},
+                "text_only": ev.get("text_only") or {}, "punch": ev.get("punch") or {},
+                "local": ev.get("local") or {}, "route_why": ev.get("route_why") or "",
+                "vt_no_review": ev.get("vt_no_review") or "",
+                "disposition": disposition_of(r["status"], r["score"], r["category"], r["route"],
+                                              defer=(r["defer_reason"] or ""),
+                                              engine=str(r["engine"] or ""), extra=ev),
+                "source_group": r["source_group"], "group_name": _group_name_of(r["source_group"]),
+                "created_at": (r["created_at"] or "")[5:16],
+                "created_full": r["created_at"] or "",
+                "text": (r["content_text"] or "")[:1200],
+                "images": [{"rid": r["raw_id"], "i": i}
+                           for i in range(min(len(_split_json_list(r["image_paths"])
+                                                or ([r["image_path"]] if r["image_path"] else [])), 9))],
+                "sender_name": r["sender_name"] or "",
+                "sender_uin": _mask_uin(r["sender_uin"]),
+                "msg_id": r["source_msg_id"] or 0,
+            })
+    return {"items": items, "total": total, "offset": offset, "limit": limit, "q": q}
+
+
+def config_doctor() -> dict:
+    """一键体检（2026-12-21 第 3 条）：逐项检查参数是否真的配置完整、能生效。
+
+    只读检查 + 少量本地探活，不改配置、不发消息。返回 checks 列表（ok/level/detail/fix）。
+    """
+    checks = []
+
+    def add(name, ok, detail, level="", fix=""):
+        checks.append({"name": name, "ok": bool(ok),
+                       "level": level or ("ok" if ok else "warn"),
+                       "detail": str(detail or "")[:300], "fix": fix})
+
+    cfg = _cfg
+    try:
+        sc_config.load()
+        add("配置文件解析", True, f"config.yaml 可读，字段 {sum(1 for _ in sc_config.all_fields())} 项")
+    except Exception as exc:  # noqa: BLE001
+        add("配置文件解析", False, f"config.yaml 读不了：{exc}", "error", "检查 config.yaml 语法/编码")
+
+    # 时段
+    sc = (cfg.get("publish") or {}).get("scheduled") or {}
+    bad = _bad_range_lines(sc.get("windows_text")) + _bad_range_lines(sc.get("quiet_text"))
+    try:
+        gate = publish_gate()
+        if bad:
+            add("投放时段", False, f"看不懂的时段行：{'、'.join(bad[:3])}（格式 06:00-23:00）", "error",
+                "到「投放方式」把时段改成 HH:MM-HH:MM")
+        else:
+            add("投放时段", True, f"现在{'在' if gate.get('allowed') else '不在'}可投时段：{gate.get('why') or '可投'}"
+                f"｜允许 {sc.get('windows_text') or '全天'}｜禁发 {sc.get('quiet_text') or '无'}")
+    except Exception as exc:  # noqa: BLE001
+        add("投放时段", False, f"时段闸门计算失败：{exc}", "error")
+
+    # 本地模型
+    lm = cfg.get("local_model") or {}
+    lm_on = bool(lm.get("enabled", True))
+    decide = str(lm.get("decide") or "local")
+    if not lm_on:
+        if decide == "local":
+            add("本地模型", False, "local_model.enabled=false，但 local_model.decide=local："
+                "本地裁判/本地定稿参数全部不会生效，实际走规则初筛 + 云端", "error",
+                "到「本地模型」打开总开关，或把本地定稿改成云端定稿")
+        else:
+            add("本地模型", True, f"总开关关闭，本地定稿模式 {decide}（按云端/规则运行）")
+    else:
+        try:
+            st = sc_local.status_cached(cfg=cfg)
+        except Exception as exc:  # noqa: BLE001
+            st = {"ok": False, "message": str(exc)}
+        if st.get("ok"):
+            add("本地模型", True, f"已连上：{st.get('backend') or lm.get('backend') or 'auto'} · "
+                f"{st.get('message') or '可用'}")
+            try:
+                roles = sc_local.resolve_roles(cfg=cfg, live=st.get("models") or [])
+                miss = [k for k, v in (roles or {}).items() if not str(v or "").strip()]
+                add("本地模型角色", not miss,
+                    ("角色齐全：" + "、".join(f"{k}={v}" for k, v in roles.items()))
+                    if not miss else f"缺角色：{'、'.join(miss)}（用到时会跳过该步）",
+                    "ok" if not miss else "warn", "到「本地模型 → 角色指派」重新选一下模型")
+            except Exception as exc:  # noqa: BLE001
+                add("本地模型角色", False, f"角色解析失败：{exc}", "warn")
+        else:
+            add("本地模型", False, f"总开关开着但服务不可用：{st.get('message') or st.get('error') or '未启动'}",
+                "error", "到「本地模型」点启动/探活，或先关掉总开关改用云端")
+
+    # 云端 API
+    try:
+        api = sc_vlmapi.primary(cfg)
+    except Exception:  # noqa: BLE001
+        api = None
+    has_api = bool(api and str(api.get("model") or "").strip())
+    need_api = (not lm_on) or decide == "cloud"
+    if has_api:
+        add("云端 API", True, f"可用：{api.get('name') or api.get('base')} / {api.get('model')}")
+    else:
+        add("云端 API", not need_api,
+            "API 池没有可用模型" + ("，而当前是云端定稿/本地关闭，云端判分不会工作" if need_api
+                                else "（本地可用，纯本地模式可接受）"),
+            "error" if need_api else "warn", "到「云端 API」填 key 与模型名并点探活")
+
+    # 群号与连接
+    add("源群", bool(cfg.get("source_groups")), f"source_groups：{len(cfg.get('source_groups') or [])} 个")
+    add("投放目标", bool(cfg.get("targets")), f"targets：{len(cfg.get('targets') or [])} 个")
+    rg = int(cfg.get("review_group") or 0)
+    add("审核群", bool(rg), f"review_group：{rg or '未配置'}（未配置时隔离通知只走私聊/不推送）")
+    if OB is None:
+        add("协议端连接", False, "引擎未连接协议端（当前可能面板孤立运行）", "warn")
+    else:
+        try:
+            alive = bool(getattr(OB, "alive", False))
+            add("协议端连接", alive, "已连接" if alive else "未连接/已断开", "ok" if alive else "error",
+                "检查 SnowLuma 是否在跑、WS 端口/令牌")
+        except Exception as exc:  # noqa: BLE001
+            add("协议端连接", False, str(exc), "error")
+
+    # 表情包 / 截图 / 链接 / 峰谷 / 查真假 / 策略等开关组合
+    im = cfg.get("images") or {}
+    add("表情包尺寸兜底", True,
+        (f"开：小方图 ≤{im.get('meme_max_side', 400)}px、长宽容差 {im.get('meme_ratio_pct', 12)}%、"
+         f"正文 <40 字才丢") if im.get("meme_size_guard", True) else "关：只认协议端标记的表情包")
+
+    lp = cfg.get("link_policy") or {}
+    lg = cfg.get("image_link_gate") or {}
+    lmode = str(lg.get("mode") or "risky")
+    if lmode == "off":
+        add("链接审查", True, "mode=off：图内/正文链接完全不审（高风险链接也不会拦）", "warn",
+            "想防引流/博彩/邪教站就改回 risky")
+    elif not lp.get("local_review_enabled") and not lp.get("cloud_review_enabled"):
+        add("链接审查", False, "本地/云端链接复核都关着：陌生链接会直接按 unknown_action="
+            f"{lp.get('unknown_action') or 'review'} 处理", "warn",
+            "至少开一个本地/云端链接复核")
+    else:
+        add("链接审查", True, f"mode={lmode} · 本地复核 {'开' if lp.get('local_review_enabled') else '关'} · "
+            f"云端复核 {'开' if lp.get('cloud_review_enabled') else '关'} · "
+            f"白名单内置+{len(lp.get('whitelist') or [])}条 · 黑名单内置+{len(lp.get('blacklist') or [])}条")
+
+    op = cfg.get("offpeak") or {}
+    if op.get("enabled", True):
+        wins = op.get("windows") or []
+        add("峰谷调度", bool(wins), f"谷时窗口 {len(wins)} 段 · 云端策略 {op.get('cloud_policy')}"
+            if wins else "峰谷已开但 windows 解析为空，峰谷门槛不会生效", "ok" if wins else "warn",
+            "到「峰谷调度」检查时段格式 HH:MM-HH:MM 折扣 门槛")
+    else:
+        add("峰谷调度", True, "总开关关闭（不分峰谷）")
+
+    tp_raw = _target_policy_raw()
+    if tp_raw:
+        doc = _target_policy_doc()
+        add("目标群策略", bool(doc), f"已配置 {len(doc)} 个目标的定制策略" if doc
+            else "target_policy 解析失败或为空，已忽略（按统一策略）", "ok" if doc else "error",
+            "target_policy 用 YAML/JSON：群号: {categories, deny_categories, min_score, block_words, allow_words}")
+    else:
+        add("目标群策略", True, "未配置（所有目标群同一套门槛）")
+
+    na = str((cfg.get("panel") or {}).get("nickname") or "搬屎")
+    errs = sum(1 for c in checks if c["level"] == "error")
+    warns = sum(1 for c in checks if c["level"] == "warn")
+    return {"ok": errs == 0, "title": f"参数体检：{len(checks)} 项，{errs} 个错误 / {warns} 个提醒",
+            "message": ("；".join(f"[{c['level']}] {c['name']}：{c['detail']}"
+                                for c in checks if c["level"] != "ok")[:500]
+                        or "全部检查通过，参数都能生效"),
+            "checks": checks, "detail": {"checks": checks, "errors": errs, "warnings": warns},
+            "refresh": False}
 
 
 def panel_stats() -> dict:
@@ -15631,6 +16322,8 @@ def panel_action(name: str, payload: dict) -> dict:
             return {"ok": False, "error": str(exc)}
     if name == "reset_stats":
         return {"ok": True, "message": "统计不会重置（数据留着复盘更有用）"}
+    if name == "config_doctor":
+        return config_doctor()
     return {"ok": False, "error": f"未知动作：{name}"}
 
 
@@ -15659,6 +16352,7 @@ def start_panel(args) -> None:
         "get_cfg": lambda: _cfg,
         "apply_cfg": apply_config,
         "stats": panel_stats,
+        "candidates": candidates_page,
         "action": panel_action,
         "heartbeat": panel_heartbeat,
         "staged_count": staged_count,

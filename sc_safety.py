@@ -147,10 +147,16 @@ HARD_RULES = [
          "氰化钾", "氰化钠", "毒鼠强", "百草枯", "敌敌畏", "剧毒农药",
          "强力迷幻药", "强力催情药", "迷魂药",
      ]},
-    # 涉未成年：必须同时出现「未成年指向」+「性化/裸露」，单个词不算
+    # 涉未成年：必须同时出现「未成年指向」+「性化/裸露」，单个词不算。
+    # 2026-12-21 第 12 条：第二组去掉了「色」「性」「胸」「腿」「脱」这类单字
+    # ——「儿童的颜色」「小学生的性格」「腿疼」全被误杀成涉未成年（#1477 就是
+    # OCR 的「萝莉」配上「色」字）。第二组只认明确带性化/裸露语义的词。
     {"code": "minor", "kinds": ("色情", "暴力"),
-     "all": [["幼女", "萝莉", "未成年", "小学生", "初中生", "儿童", "小学生"],
-             ["裸", "性", "色", "私房", "写真", "调教", "脱", "胸", "腿"]]},
+     "all": [["幼女", "萝莉", "未成年", "小学生", "初中生", "儿童"],
+             ["裸体", "裸露", "全裸", "半裸", "赤裸", "露点", "露胸", "露乳", "色情",
+              "色图", "涩图", "性感", "性化", "性行为", "性暗示", "性交", "做爱", "约炮",
+              "调教", "私房", "写真", "脱衣", "脱光", "脱裤", "内衣", "内裤", "情趣",
+              "比基尼", "泳装", "巨乳", "爆乳", "美腿", "丝袜", "胸部", "裸"]]},
     # 明示性内容：直接描述行为，不是擦边
     # 不收「插入」：正常技术文档里的「插入图片/插入一行」太多。
     {"code": "explicit", "kinds": ("色情",),
@@ -652,7 +658,9 @@ def _sens_category_enabled(kind: str, cfg: dict | None) -> bool | None:
 def decide(kind, role, fictional=False, cfg: dict | None = None,
            codes=None, minor: bool = False, cult_news: bool = False,
            news: bool = False, minor_from_image: bool = False,
-           medical: bool = False, political_domestic: bool = False) -> dict:
+           medical: bool = False, political_domestic: bool = False,
+           anime: bool = False, visual_sexual: bool = False,
+           text_targeted: bool = False) -> dict:
     """
     二维判定 → (status, code, 人话理由, 角标文案)。
 
@@ -709,6 +717,25 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
     # 图片本身被判成涉未成年裸露的（minor_from_image）也永远不放宽。
     minor_news = (codes == ["minor"] and news and not minor_from_image
                   and bool(sens.get("minor_news_quarantine", True)))
+    # 2026-12-21 第 12 条：涉未成年误判极高，改成「拿不准先发审核群」：
+    #   · 二次元/美图主体看着幼、但画面没有视觉性化（nude），文字也没有针对这张图的
+    #     性描述 → 正常判分放行；
+    #   · 三次元/新闻/报道类：文字里的性相关只是报道/科普，不算针对 → 正常判分放行；
+    #   · 其余（画面性化、文字明显针对性化、或拿不准）→ 隔离区 + 推审核群，保留原图。
+    _minor_soft = bool(sens.get("minor_soft_review", True))
+    _anime_pass = bool(sens.get("minor_anime_pass", True))
+    if codes == ["minor"] and _minor_soft:
+        if visual_sexual:
+            return out("quarantined", "minor",
+                       "涉未成年·画面有性化/裸露 → 审核群确认（保留原图）")
+        if text_targeted:
+            return out("quarantined", "minor",
+                       "涉未成年·文字有针对性描述 → 审核群确认（保留原图）")
+        if anime and _anime_pass:
+            return out("pending", "minor", "涉未成年·二次元/美图无性化·按常规判分")
+        if news:
+            return out("pending", "minor", "涉未成年·新闻报道非针对性描述·按见闻判分")
+        return out("quarantined", "minor", "涉未成年·拿不准 → 审核群确认（保留原图）")
 
     # 政治负面：点名 + 动作同时出现，信息真假、语境都还没核过。
     # 直接拦死会埋掉「官方通报某人被查」这种正常新闻，所以默认进隔离区：

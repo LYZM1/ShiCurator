@@ -26,6 +26,7 @@
     </div>
     <div class="spacer"></div>
     <div class="top-actions">
+      <button class="btn ghost sm" id="btn-doctor" title="一键体检：逐项检查参数是否真的生效（本地模型开关、时段格式、API、群号、链接/表情包/峰谷/策略等）">参数体检</button>
       <button class="btn ghost sm" id="btn-help" title="装到跑、每个页签干什么、出问题怎么查 —— 左侧有目录和搜索，当工具书用">使用说明（项目百科）</button>
       <button class="btn ghost sm" id="btn-disclaimer" title="查看使用须知与免责声明">免责声明</button>
       <button class="btn ghost sm" id="btn-guide" title="重新打开新用户配置引导（填管理员/协议端/群号/云端 API）">配置引导</button>
@@ -192,8 +193,11 @@
         <div class="qbar">
           <div class="qinfo">
             <b>候选队列</b>
-            <span id="cbar-desc">最近 15 条</span>
+            <span id="cbar-desc">正在加载…</span>
           </div>
+          <input id="cand-search" class="cand-search" type="search"
+                 placeholder="搜索全部候选：关键词 / 分类 / 理由 / 原文 / 编号…"
+                 title="搜全部候选队列（不只是已加载的）">
           <div class="spacer"></div>
           <span class="cnt" id="csel-count">未选</span>
           <button class="btn sm ghost" id="c-selectall">全选</button>
@@ -277,6 +281,17 @@
 </div>
 
 <div id="toast"></div>
+
+<!-- 参数体检结果（2026-12-21 第 3 条） -->
+<div class="modal" id="doctor-modal">
+  <div class="modal-box" style="width:min(780px,100%);max-height:84vh;display:flex;flex-direction:column">
+    <div class="modal-head">
+      <h3 id="doctor-title">参数体检</h3>
+      <span class="x" id="doctor-x" title="关闭">×</span>
+    </div>
+    <div class="modal-body" id="doctor-body" style="flex:1"></div>
+  </div>
+</div>
 
 <!-- ============================ 已停止遮罩 -->
 <div class="stopped-mask" id="stopped-mask" hidden>

@@ -145,6 +145,17 @@ SECTIONS = [
               "先填一个自测小群，跑顺了再铺开。中转群、审核群都不算投放目标，别填这里。"
               "多目标会逐个去重后再投。只在投放目标里、没填进「源群」的群不会被采集，"
               "只会收一份去重指纹（别人刚发过的内容不会又搬回去）。"),
+            F("target_policy", "按目标群定制投放策略（YAML/JSON）", "text", "",
+              "每个目标群可以单独限制分类、最低分、屏蔽词，不再一刀切。留空=所有目标群同一套。\n"
+              "例：\n"
+              "871379656:\n"
+              "  categories: [搞笑, 离谱]      # 只发这些分类（可省）\n"
+              "  deny_categories: [争议]       # 这些分类不发\n"
+              "  min_score: 6.5                # 这个群自己的最低分（可省）\n"
+              "  block_words: [二游, 原神]     # 正文/OCR/关键词命中就不发（可省）\n"
+              "  allow_words: [抽卡, 保底]     # 只发命中这些词的（可省）\n"
+              "键写群号；私聊写 private:QQ号。解析失败自动忽略并在日志报错。",
+              "常用：给喜欢二次元的群放二次元图、给聊天群屏蔽二游社区互喷词。", placeholder="871379656:\n  min_score: 6.5\n  block_words: [二游]"),
             F("staging_group", "中转群号", "int", 0,
               "所有内容先落这里当缓冲，再由合并转发投到目标群；同一批多条会合成一张聊天记录卡。"
               "程序对这个群只发不收，你在里面发的话不会被当成指令。",
@@ -1146,11 +1157,10 @@ SECTIONS = [
               options=["needs_punchline", "drop", "off"],
               labels={"needs_punchline": "看台词有没有分享性（推荐）",
                       "drop": "见到就压分", "off": "不判"}),
-            F("screenshot.side_penalty", "影视截图当副标签时扣几分", "float", 1.5,
-              "主分类是别的（二次元图/见闻…），副标签里却挂着「影视截图」时，"
-              "从最终分里扣掉这么多。这类内容实测是动画开播海报、宣发物料："
-              "画面确实是作品一帧，但没有可转述的台词、也没有梗，"
-              "这种内容常拿到 7 分以上，从「二次元图」的门槛旁边绕过去。\n"
+            F("screenshot.side_penalty", "纯日常观影分享扣几分（副标签影视截图）", "float", 1.5,
+              "只有「纯日常观影分享」类（主分类是 日常 / 图类、只挂着副标签「影视截图」、"
+              "没有独立信息量/笑点/故事）才从最终分里扣这么多；见闻/知识/故事/搞笑这类"
+              "有独立看点的内容，影视截图只是配图/证据，不扣分。\n"
               "0 = 不扣（等于关掉这条）。",
               "1.5 分。判得准要严一点就调到 2~3；美图确实该发就调到 0.5。",
               min=0.0, max=5.0, step=0.5),
@@ -1459,6 +1469,13 @@ SECTIONS = [
               "最长边超过这个值就不算表情包（截图、画作、长图都在这条线以上）。",
               "400。误伤正常小图就调到 300；漏了表情包就调到 500。",
               min=120, max=800, step=20),
+            F("images.meme_size_guard", "按尺寸兜底判表情包", "bool", True,
+              "协议端没把表情包标成表情时，用「小方图 + 正文不足 40 字」兜底丢。\n"
+              "关掉后只认协议端明确标记的表情包（sub_type=1 / 动画表情 / mface），没标的一律进流程。",
+              "保持开启。QQ 经常把表情包当普通图发（sub_type=0），关掉会漏进候选池。"),
+            F("images.meme_ratio_pct", "小方图长宽容差（%）", "int", 12,
+              "长宽差超过这个百分比就不算方图（截图/横图/长图不是表情包）。",
+              "12。对偏方的表情包漏判就调到 20；误伤截图就调到 8。", min=0, max=50, step=1),
         ],
     },
     # ------------------------------------------------------------------ 去重
@@ -1599,9 +1616,13 @@ SECTIONS = [
             F("sensitive.review_images", "推审核群时带上原图", "bool", True,
               "关闭后只推文字摘要（分类/分数/理由），不推图——省流量，也避免审核群被一堆图刷屏。",
               "建议开启：看不到图就没法判断该不该捞。审核群号本身在「连接与群号」页。"),
-            F("sensitive.review_video", "带视频的也转审核群", "bool", True,
-              "视频没法自动搬。开启后推到审核群，让群里的人直接决定手动转不转。",
-              "开着。私聊容易漏，群里有记录。"),
+            F("sensitive.review_video", "视频跳过提醒（推送审核群）", "bool", True,
+              "视频没法自动搬。开启后按模板推一条提醒到审核群；关掉后只在日志留一行、不推送（免得刷屏）。",
+              "开着。私聊容易漏，群里有记录；嫌刷屏可关掉。"),
+            F("sensitive.video_notify_thumb", "视频提醒尝试带封面/首帧", "bool", True,
+              "协议端视频段里若带封面图字段（cover/thumb/pic），提醒时顺带下载那张小图；\n"
+              "不下载原视频。很多协议端不给封面字段，拿不到就只发文字（不会为此去拉整段视频）。",
+              "开着。拿不到封面不影响提醒。"),
             F("sensitive.never_release_kinds", "额外加严：勾上的类别直接拦死", "multiselect",
               [],
               "不勾 = 什么都不额外加严。所有类别照旧走四层判定（是不是结论 / 主体还是附带 / "
@@ -1627,6 +1648,20 @@ SECTIONS = [
               "图片本身被判成涉未成年裸露的永远不存原图，不受这条影响。",
               "保持开启。放宽的是「报道/合影」，不是「性化内容」。",
               risk="关闭后，涉未成年的新闻、合影等不再先送隔离区，而按普通内容判分发往目标群；涉及未成年人的内容请格外谨慎，转发后等同于对外公开发布，处理不当可能承担相应法律责任，请确认。"),
+            F("sensitive.minor_soft_review", "涉未成年：拿不准先发审核群（不直接删图）", "bool", True,
+              "未成年关键词联合判断误判率高（如「萝莉+色」命中的文字、二次元美图主体看着幼）。\n"
+              "开启后：只命中「涉未成年」这一条、又拿不准是性化内容时，不再直接拦截删图，"
+              "而是保留原图进隔离区、推审核群让人看一眼；同时交给画面证据再判一次，"
+              "确认没有视觉性化、文字也不是针对这张图的性描述 → 照常判分放行。",
+              "建议开启。关掉则退回旧行为：命中涉未成年关键词/视觉判未成年即拦截删图。",
+              risk="开启后，涉未成年关键词/画面判定拿不准的条目会先进入隔离区并推送审核群（保留原图），由人工复核，不再一律直接拦截删图；若复核不严可能减少对擦边内容的拦截。请确认会认真处理审核群推送。"),
+            F("sensitive.minor_anime_pass", "涉未成年：二次元/美图无性化可放行", "bool", True,
+              "二次元图/美图主体看起来未成年时放宽：只要画面没有视觉性化（裸露/性行为），"
+              "且图中文字、正文、合并记录、单条图文里的文字没有针对这张图的性相关描述，"
+              "就照常判分放行；否则进审核群（隔离区，保留原图）。\n"
+              "三次元图同理，但新闻/报道类文字里出现性相关词（报道案件、科普等）不算针对性描述，可放行。",
+              "建议开启。误判多数来自「萝莉」「未成年」这类标签被当成性化证据。",
+              risk="开启后，二次元/美图及三次元图中主体看起来未成年、但画面与文字均无针对性化描述的内容，会照常判分并可能自动投放到目标群。请确认仅对确实非性化的正常美图/新闻放行。"),
             F("sensitive.porn_main_quarantine", "色情主体进隔离区（不直接删图）", "bool", True,
               "画面主体就是裸露/性行为时，默认放进隔离区：原图保留、一个群都不发、"
               "面板上能看到它到底露到什么程度，再决定销毁还是手动处理。"
@@ -3061,3 +3096,53 @@ if __name__ == "__main__":
     c = load()
     print("字段数：", sum(1 for _ in all_fields()))
     print(yaml.safe_dump(c, allow_unicode=True, sort_keys=False)[:800])
+
+
+# 字段互斥/依赖关系（2026-12-21 第 6 条）：源字段取某个值时，目标字段置灰不可用，
+# 鼠标悬停显示原因；点「唤醒」会把源字段切回允许状态并恢复目标字段。
+# 结构：{if_path, if_in, disables:[path...], reason, wake:{path: value}}
+FIELD_CONFLICTS = [
+    {"if_path": "local_model.enabled", "if_in": [False], "disables": [
+        "local_model.decide", "local_model.unsure_conf", "local_model.backend",
+        "local_model.base", "local_model.roles.judge", "local_model.roles.safety",
+        "local_model.roles.ocr_fallback"],
+     "reason": "本地模型总开关关着：下面这些本地模型/定稿参数不会生效",
+     "wake": {"local_model.enabled": True}},
+    {"if_path": "offpeak.enabled", "if_in": [False], "disables": [
+        "offpeak.cloud_policy", "offpeak.windows_text", "offpeak.discount",
+        "offpeak.peak_api_min_share", "offpeak.offpeak_api_min_share",
+        "offpeak.defer_to_offpeak", "offpeak.defer_max_hours", "offpeak.defer_batch_per_tick"],
+     "reason": "峰谷调度总开关关着：所有峰谷/谷时段门槛都不参与判断",
+     "wake": {"offpeak.enabled": True}},
+    {"if_path": "images.drop_meme", "if_in": [False], "disables": [
+        "images.meme_max_side", "images.meme_size_guard", "images.meme_ratio_pct"],
+     "reason": "表情包直接丢已关闭：尺寸兜底判据不会运行",
+     "wake": {"images.drop_meme": True}},
+    {"if_path": "images.meme_size_guard", "if_in": [False], "disables": [
+        "images.meme_max_side", "images.meme_ratio_pct"],
+     "reason": "按尺寸兜底已关闭：只认协议端标记的表情包，尺寸参数无效",
+     "wake": {"images.meme_size_guard": True}},
+    {"if_path": "vision.policy", "if_in": ["never"], "disables": [
+        "vision.max_images", "llm_max_images", "vision.token_estimate"],
+     "reason": "选「从不传云端看图」：云端传图张数/估算参数不会生效",
+     "wake": {"vision.policy": "auto"}},
+    {"if_path": "image_link_gate.mode", "if_in": ["off"], "disables": [
+        "link_policy.blacklist", "link_policy.whitelist", "link_policy.expand_short_links",
+        "link_policy.unknown_action"],
+     "reason": "图中链接处理选了「不管链接」：黑白名单与链接审查参数全部不生效",
+     "wake": {"image_link_gate.mode": "risky"}},
+    {"if_path": "publish.scheduled.enabled", "if_in": [False], "disables": [
+        "publish.scheduled.check_interval_minutes", "publish.scheduled.min_batch",
+        "publish.scheduled.max_batch", "publish.scheduled.as_digest",
+        "publish.scheduled.max_wait_minutes", "publish.scheduled.urgent_freshness"],
+     "reason": "定时攒批关着：这些「攒多少/等多久/合成卡」参数不会生效（可投时段仍生效）",
+     "wake": {"publish.scheduled.enabled": True}},
+    {"if_path": "sensitive.review_video", "if_in": [False], "disables": [
+        "sensitive.video_notify_thumb"],
+     "reason": "视频跳过提醒已关闭：提醒都不会推，带封面/首帧也不会用",
+     "wake": {"sensitive.review_video": True}},
+]
+
+
+def conflicts_schema() -> list:
+    return FIELD_CONFLICTS

@@ -377,7 +377,7 @@ def _list_matches(evt: dict, hits: list, cfg: dict, title: str) -> str:
 
 def _status_text() -> str:
     try:
-        with __import__("shicurator").db() as conn:
+        with _engine().db() as conn:
             pending = conn.execute(
                 "SELECT COUNT(*) c FROM candidate_pool WHERE status IN ('pending','deferred')"
             ).fetchone()["c"]

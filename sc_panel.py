@@ -481,6 +481,8 @@ def bootstrap() -> dict:
     return {
         "schema": schema,
         "config": sc_config.flatten_values(cfg),
+        # 2026-12-21 第 6 条：参数互斥关系（源字段取某值时哪些目标字段置灰 + 悬停原因 + 唤醒）
+        "conflicts": sc_config.conflicts_schema(),
         "cfg_hash": _cfg_hash(),
         # 「Token 消耗」页：只发字段元数据，值复用上面 config 那份。
         "token_groups": sc_config.token_schema(),
@@ -665,6 +667,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stats":
                 return _json(self, {"stats": _stats(), "metrics": sc_bus.metrics(),
                                     "status": _status_payload(), "cfg_hash": _cfg_hash()})
+            if path == "/api/candidates":
+                # 2026-12-21 第 16 条：候选队列分页 + 全量关键字搜索（滚动加载旧消息）
+                qs = parse_qs(parsed.query)
+                try:
+                    off = max(0, int((qs.get("offset") or ["0"])[0]))
+                except Exception:  # noqa: BLE001
+                    off = 0
+                try:
+                    lim = max(1, min(100, int((qs.get("limit") or ["20"])[0])))
+                except Exception:  # noqa: BLE001
+                    lim = 20
+                kw = str((qs.get("q") or [""])[0] or "")
+                fn = HOOKS.get("candidates")
+                if not fn:
+                    return _json(self, {"items": [], "total": 0, "offset": off,
+                                        "limit": lim, "q": kw})
+                return _json(self, fn(off, lim, kw))
             if path == "/api/stream":
                 return self._stream()
             if path == "/api/logs":

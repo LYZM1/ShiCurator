@@ -30,6 +30,8 @@ const S = {
   savedCfg: {},
   savedCats: {},
   strat: null,          // 个性化配置策略策略目录（/api/bootstrap 的 strategies）
+  conflicts: [],        // 第 6 条：参数互斥关系（/api/bootstrap 的 conflicts）
+  candPaged: false, candQ: "", candTotal: 0, candDone: false, candLoading: false, candReqSeq: 0,
   stratPick: null,      // 当前勾选：{main, subs:[]}（未必已套用）
   stratState: null,     // 持久化状态：{pick, applied, ack}
   stratDev: [],         // 套用后被手动改掉的项
@@ -92,6 +94,7 @@ async function boot() {
   try {
     const b = await api("/api/bootstrap");
     S.schema = b.schema;
+    S.conflicts = b.conflicts || [];
     S.tokenGroups = b.token_groups || [];
     S.strat = b.strategies || null;
     stratBoot();
@@ -114,6 +117,7 @@ async function boot() {
     refreshStrategyConflicts();
     $("field-count").textContent = `${countFields()} 项参数`;
     await refreshStats();
+    loadCands(true);
     renderBanner();
     if (!NO_LIVE) connect();
     // 保活计时器：动一下就重置，闲置超时由 _armIdle 自己断 SSE
@@ -618,6 +622,79 @@ function syncBatchDim(scope) {
   });
 }
 
+/* 第 6 条：互斥/依赖参数联动。
+   源字段取到 if_in 里的值时，disables 里的目标字段全部置灰不可改，鼠标悬停显示原因；
+   每个被置灰的行带一个「唤醒」按钮，点了把源字段改回可用值并恢复目标字段。
+   规则由后端 sc_config.FIELD_CONFLICTS 定义，随 /api/bootstrap 的 conflicts 下发。 */
+function _conflictHits(path) {
+  const out = [];
+  const cur = S.cfg || {};
+  (S.conflicts || []).forEach((c) => {
+    if (!c || !Array.isArray(c.disables) || !c.disables.includes(path)) return;
+    if ((c.if_in || []).includes(cur[c.if_path])) out.push(c);
+  });
+  return out;
+}
+function wakeConflict(c) {
+  const wake = c.wake || {};
+  Object.keys(wake).forEach((p) => {
+    S.cfg[p] = wake[p];
+    S.dirty[p] = wake[p];
+    document.querySelectorAll(`.field[data-path="${p}"]`).forEach((row) => {
+      const cb = row.querySelector('input[type="checkbox"]');
+      if (cb) {
+        cb.checked = !!wake[p];
+        const st = row.querySelector(".state");
+        if (st) st.textContent = wake[p] ? "开" : "关";
+      }
+      const sel = row.querySelector("select");
+      if (sel && typeof wake[p] === "string") sel.value = wake[p];
+      const inp = row.querySelector('textarea, input[type="text"], input[type="number"]');
+      if (inp && typeof wake[p] === "string") inp.value = wake[p];
+    });
+  });
+  renderSections();
+  renderCats();
+  syncSaveBar();
+  if (typeof applyConflicts === "function") applyConflicts();
+}
+function applyConflicts(scope) {
+  const rows = [];
+  if (scope && scope.matches && scope.matches(".field[data-path]")) rows.push(scope);
+  const root = (scope && scope.querySelectorAll) ? scope : document;
+  root.querySelectorAll(".field[data-path]").forEach((r) => { if (!rows.includes(r)) rows.push(r); });
+  rows.forEach((row) => {
+    const path = row.dataset.path;
+    const hits = _conflictHits(path);
+    if (!hits.length) {
+      row.classList.remove("conflict-off");
+      row.removeAttribute("title");
+      row.querySelectorAll(".conflict-wake").forEach((b) => b.remove());
+      row.querySelectorAll("input,select,textarea,button").forEach((x) => {
+        if (!x.classList.contains("conflict-wake")) x.disabled = false;
+      });
+      return;
+    }
+    const c = hits[0];
+    row.classList.add("conflict-off");
+    row.title = "已置灰：" + (c.reason || "上游参数把它关了")
+      + `（因为 ${c.if_path} = ${JSON.stringify((S.cfg || {})[c.if_path])}）`;
+    row.querySelectorAll("input,select,textarea,button").forEach((x) => {
+      if (!x.classList.contains("conflict-wake")) x.disabled = true;
+    });
+    if (!row.querySelector(".conflict-wake")) {
+      const btn = el("button", "conflict-wake", "唤醒");
+      btn.type = "button";
+      btn.title = "点一下把「" + c.if_path + "」改回可用值，并恢复这一项（记得保存）";
+      btn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); wakeConflict(c); };
+      const top = row.querySelector(".field-top") || row;
+      top.appendChild(btn);
+    }
+    const wk = row.querySelector(".conflict-wake");
+    if (wk) wk.onclick = (e) => { e.preventDefault(); e.stopPropagation(); wakeConflict(c); };
+  });
+}
+
 function renderField(f) {
   const row = el("div", "field");
   row.dataset.path = f.path;
@@ -662,6 +739,7 @@ function renderField(f) {
   if (f.advice) main.appendChild(el("div", "advice", `<b>建议</b> · ${esc(f.advice).replace(/\n/g, "<br>")}`));
 
   row.appendChild(main);
+  if (typeof applyConflicts === "function") applyConflicts(row);
   return row;
 }
 
@@ -862,6 +940,7 @@ function setValue(f, v, fromReset) {
     });
   }
   syncSaveBar();
+  if (typeof applyConflicts === "function") applyConflicts();
   if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
 }
 
@@ -1515,6 +1594,7 @@ async function refreshStats() {
       try {
         const b = await api("/api/bootstrap");
         S.schema = b.schema || S.schema;
+        S.conflicts = b.conflicts || S.conflicts;
         S.tokenGroups = b.token_groups || S.tokenGroups;
         if (b.strategies) S.strat = b.strategies;
         S.cfg = b.config || S.cfg;
@@ -1534,7 +1614,12 @@ async function refreshStats() {
     renderHist();
     renderKw();
     if (r.stats?.latest) renderGauge(r.stats.latest);
-    if (r.stats?.recent) { S.cands = r.stats.recent; renderCands(); }
+    // 第 16 条：候选队列改成滚动分页 + 全量搜索后，不再每 5 秒用最近 15 条冲掉已加载的列表。
+    if (r.stats?.recent && !S.candPaged) {
+      S.cands = r.stats.recent;
+      S.candTotal = Math.max(S.candTotal || 0, S.cands.length);
+      renderCands();
+    }
     updateTokenKpis();
     renderBanner();
     // 云端模型段的探活结果跟着 stats 刷新（只读后端缓存，不额外打接口）
@@ -1852,11 +1937,12 @@ function handleEvent(ev) {
 /* ------------------------------------------------------------------ 候选 */
 function upsertCand(d) {
   if (!d || !d.category) return;
+  if (S.candQ) return;   // 搜索态不插新条目：清空搜索后重新按全量排序加载
   const key = d.id || d.hash || `${d.ts}-${d.category}-${d.score}`;
   const item = Object.assign({ key }, d);
   const idx = S.cands.findIndex((c) => (c.key || c.id) === key || c.id === d.id);
-  if (idx >= 0) S.cands[idx] = item; else S.cands.unshift(item);
-  S.cands = S.cands.slice(0, 40);
+  if (idx >= 0) S.cands[idx] = item;
+  else { S.cands.unshift(item); S.candTotal = (S.candTotal || 0) + 1; }
   renderCands();
 }
 
@@ -1867,14 +1953,46 @@ function upsertCand(d) {
 S.candSel = new Set();
 let _candSig = "";
 
+async function loadCands(reset = false) {
+  if (reset) {
+    S.candDone = false;
+    S.candLoading = false;
+  }
+  if (S.candLoading || (S.candDone && !reset)) return;
+  S.candLoading = true;
+  S.candPaged = true;
+  const seq = ++S.candReqSeq;
+  const offset = reset ? 0 : S.cands.length;
+  try {
+    const r = await api(`/api/candidates?offset=${offset}&limit=20&q=${encodeURIComponent(S.candQ || "")}`);
+    if (seq !== S.candReqSeq) { S.candLoading = false; return; }
+    const items = r.items || [];
+    if (reset) S.cands = [];
+    const seen = new Set((S.cands || []).map((c) => String(c.id)));
+    items.forEach((c) => { if (!seen.has(String(c.id))) { S.cands.push(c); seen.add(String(c.id)); } });
+    S.candTotal = Number(r.total || 0);
+    S.candDone = S.cands.length >= S.candTotal || items.length === 0;
+    renderCands(true);
+  } catch (e) {
+    // 失败时保留已加载内容；滚动到底会再试
+  } finally {
+    if (seq === S.candReqSeq) S.candLoading = false;
+  }
+}
+
 function renderCands(force = false) {
   const host = $("cands");
   if (!host) return;
   const rt = (S.stats && S.stats.retention) || {};
   const desc = $("cbar-desc");
   if (desc) {
-    desc.textContent = `最近 ${S.cands.length} 条 · 未投放的超过 ${rt.candidate_days || 7} 天自动删（连图）`
+    const loaded = S.cands.length;
+    const total = Math.max(S.candTotal || 0, loaded);
+    const tail = ` · 未投放的超过 ${rt.candidate_days || 7} 天自动删（连图）`
       + ` · 每天 ${rt.cleanup_at || "04:00"} 清一次`;
+    desc.textContent = S.candQ
+      ? `搜索「${S.candQ}」：共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : "（继续向下滚动加载）"}${tail}`
+      : `共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : " · 向下滚动加载更早的候选"}${tail}`;
   }
   if (!S.cands.length) {
     host.innerHTML = `<div class="empty-c">候选池还是空的。等源群有新消息，这里会一条条冒出来。</div>`;
@@ -1904,6 +2022,28 @@ function renderCands(force = false) {
   host.scrollTop = keepTop;
   $("cand-count").textContent = String(S.cands.length);
   updateCandSel();
+}
+
+function showDoctor(r) {
+  const modal = $("doctor-modal");
+  const title = $("doctor-title");
+  const body = $("doctor-body");
+  if (!modal || !body) { toast(r.title || "参数体检", r.ok ? "ok" : "warn", r.message || "", 8000); return; }
+  title.textContent = r.title || "参数体检";
+  const checks = (r && r.checks) || [];
+  body.innerHTML = (r && r.message ? `<p style="margin:2px 0 10px">${esc(r.message)}</p>` : "")
+    + checks.map((c) => {
+      const lv = c.level || (c.ok ? "ok" : "warn");
+      const tag = lv === "ok" ? "正常" : (lv === "error" ? "错误" : (lv === "warn" ? "提醒" : lv));
+      return `<div class="doctor-row">
+        <span class="doctor-tag ${esc(lv)}">${esc(tag)}</span>
+        <div style="flex:1;min-width:0">
+          <div><span class="doctor-name">${esc(c.name || "")}</span>
+            <span class="doctor-detail">${esc(c.detail || "")}</span></div>
+          ${c.fix ? `<div class="doctor-fix">修法：${esc(c.fix)}</div>` : ""}
+        </div></div>`;
+    }).join("");
+  modal.classList.add("show");
 }
 
 function selectedCids() {
@@ -5694,6 +5834,48 @@ document.addEventListener("DOMContentLoaded", () => {
   const sendAll = $("q-send-all");
   if (sendAll) sendAll.onclick = () => forwardAllStaged();
   // 候选队列：勾选 → 批量删 / 清理过期
+  // 第 16 条：候选队列滚动到底动态加载更早消息 + 搜索栏关键字搜全部候选
+  const _candsHost = $("cands");
+  if (_candsHost) {
+    _candsHost.addEventListener("scroll", () => {
+      if (_candsHost.scrollTop + _candsHost.clientHeight >= _candsHost.scrollHeight - 140) {
+        loadCands(false);
+      }
+    });
+  }
+  const _candSearch = $("cand-search");
+  if (_candSearch) {
+    let _candTimer = null;
+    _candSearch.oninput = () => {
+      clearTimeout(_candTimer);
+      _candTimer = setTimeout(() => {
+        S.candQ = _candSearch.value.trim();
+        loadCands(true);
+      }, 260);
+    };
+  }
+  // 第 3 条：参数体检按钮
+  const _docBtn = $("btn-doctor");
+  if (_docBtn) {
+    _docBtn.onclick = async () => {
+      _docBtn.disabled = true;
+      const oldTxt = _docBtn.textContent;
+      _docBtn.textContent = "体检中…";
+      try {
+        const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "config_doctor" }) });
+        showDoctor(r);
+      } catch (e) {
+        toast("参数体检失败", "err", e.message || "");
+      } finally {
+        _docBtn.disabled = false;
+        _docBtn.textContent = oldTxt;
+      }
+    };
+  }
+  const _docX = $("doctor-x");
+  if (_docX) _docX.onclick = () => $("doctor-modal").classList.remove("show");
+  const _docM = $("doctor-modal");
+  if (_docM) _docM.onclick = (e) => { if (e.target === _docM) _docM.classList.remove("show"); };
   $("c-selectall").onclick = () => {
     const allOn = S.cands.length && selectedCids().length >= S.cands.length;
     S.candSel.clear();
