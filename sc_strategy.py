@@ -415,7 +415,7 @@ SUBS = [
         "slogan": "你发的是一套，我懂，别装了。",
         "detail": (
             "同一个人连着发的内容尽量合成一组判（看成套，不看原创史）：自带完整内容也不拆，配文 30 字才独立，"
-            "最长攒 5 分钟、最多 20 条 / 20 张图一起看；"
+            "不设条数 / 时长上限，这一梭子发完再一起看（最多 20 张图）；"
             "关掉「连发密集转审」闸——那闸一口气超 10 条不同内容会把整包直接送审，就不合起来判了；"
             "重复串仍只判一次、共用代表分。"
         ),
@@ -428,8 +428,6 @@ SUBS = [
             "aggregate.enabled": True,
             "aggregate.split_complete": False,
             "aggregate.max_images": 20,
-            "aggregate.max_parts": 20,
-            "aggregate.max_window": 300.0,
             "aggregate.join_gap": 120.0,
             "aggregate.split_text_chars": 30,
             "aggregate.flood_enabled": False,
@@ -440,7 +438,7 @@ SUBS = [
             {"path": "aggregate.split_complete", "bad": [True],
              "why": "「连发激进聚合」要把一套内容合起来判，你又让它遇完整内容就拆——刚焊好的又给拆了。"},
             {"path": "aggregate.flood_enabled", "bad": [True],
-             "why": "「连发激进聚合」攒到 20 条是为了合起来判；把「连发密集转审」闸打开，超过 10 条不同内容会被整包送去审核群、一条都不判。"},
+             "why": "「连发激进聚合」要把一梭子合起来判；把「连发密集转审」闸打开，超过 10 条不同内容会被整包送去审核群、一条都不判。"},
         ],
     },
     {
@@ -450,7 +448,7 @@ SUBS = [
         "slogan": "拆开看，一条一条数清楚，谁也别想蒙混过关。",
         "detail": (
             "遇到自带完整内容的消息就拆条、不再硬凑一组；配文 12 字以上就独立，"
-            "组内最多 12 条 / 4 张图，图文齐全后 3 秒就发、只图无文等 5 秒；"
+            "组内最多 4 张图（不设条数 / 时长上限），图文齐全后 3 秒就发、只图无文等 5 秒；"
             "关掉「连发密集转审」与「重复串只判一次」两道省 token 闸，每条各判各的、各发各的。"
         ),
         "suits": (
@@ -462,7 +460,6 @@ SUBS = [
             "aggregate.enabled": True,
             "aggregate.split_complete": True,
             "aggregate.max_images": 4,
-            "aggregate.max_parts": 12,
             "aggregate.gap_done": 3.0,
             "aggregate.image_wait_gap": 5.0,
             "aggregate.same_sender_only": True,

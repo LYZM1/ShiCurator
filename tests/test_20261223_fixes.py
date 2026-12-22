@@ -16,7 +16,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
+import time
 import sc_config
+import sc_aggregate
 import shicurator as sc
 
 _fail = []
@@ -225,10 +227,88 @@ for _img in ("panel-candidates.png", "panel-strategy.png", "panel-prompt.png", "
              "panel-token.png", "review-group.png", "qq-console.png", "赛博诗人修图.jpeg"):
     chk(os.path.exists(os.path.join(ROOT, "docs", "screenshots", _img)), f"README 图片存在：{_img}")
 chk("### 8. 词库与云端 AI 提示词" in rd and "个性化配置策略" in rd, "README：补充词库提示词与个性化策略说明")
-chk('A["源群消息"]' in rd and "无法" not in rd.split("```mermaid", 1)[1].split("```", 1)[0],
-    "README：流程图节点标签加引号（修复 GitHub mermaid 渲染报错）")
+chk("A[源群消息]" in rd and "-->" in rd.split("```mermaid", 1)[1].split("```", 1)[0]
+    and "|\"" not in rd.split("```mermaid", 1)[1].split("```", 1)[0],
+    "README：流程图改为最简无引号语法（修复 GitHub mermaid 渲染报错）")
 chk("资源看门狗（防爆内存 / 爆显存）" in rd and "图像匹配/分类资源看门狗" not in rd,
     "README：看门狗行标题与说明匹配")
+
+# ---- 第四轮：api_floor 位置、连发聚合不设上限、README 措辞与图片位置、FAQ、备份
+_paths = [f["path"] for _, f in sc_config.all_fields()]
+chk("local_model.decide" in _paths and "offpeak.api_floor" in _paths
+    and _paths.index("offpeak.api_floor") == _paths.index("local_model.decide") + 1,
+    "字段：最低送云端分紧跟在「谁来定稿」下方（本地模型分节）")
+chk("aggregate.max_window" not in _paths and "aggregate.max_parts" not in _paths,
+    "聚合：schema 已删除 max_window / max_parts（不设条数、时长上限）")
+chk("max_window" not in page and "max_parts" not in page, "聚合：前端单位表同步清理上限项")
+_agg_cfg = {"aggregate": {"enabled": True, "gap_done": 8, "image_wait_gap": 10, "join_gap": 90}}
+_agg = sc_aggregate.Aggregator(lambda: _agg_cfg)
+def _mk(i):
+    return {"post_type": "message", "message_type": "group", "group_id": 1, "user_id": 7,
+            "sender": {"nickname": "u7"},
+            "message": [{"type": "text", "data": {"text": f"第{i}条"}},
+                        {"type": "image", "data": {"url": f"http://x/{i}.jpg"}}]}
+_mid = sum(len(_agg.feed(_mk(i))) for i in range(15))
+chk(_mid == 0 and len(_agg._bufs[(1, 7)]["evts"]) == 15, "聚合：连发 15 条中途不截断（无条数上限）")
+_agg._bufs[(1, 7)]["last_ts"] = time.time() - 30
+_out = _agg.tick()
+chk(_out and _out[0]["_agg"]["parts"] == 15 and "静默" in _out[0]["_agg"]["why"],
+    "聚合：静默到期整包结清，不因时长上限硬拆")
+chk("max_parts" not in _ST.get("agg_aggressive")["values"] and "max_window" not in _ST.get("agg_aggressive")["values"]
+    and "max_parts" not in _ST.get("agg_conservative")["values"],
+    "策略：聚合两条策略不再带已删除的上限参数")
+chk("不设条数 / 时长上限" in _ST.get("agg_aggressive")["detail"], "策略：连发激进聚合文案说明不设上限")
+chk("不设条数和时长上限" in rd and "180 秒/12 条" not in rd and "兜底上限" not in rd,
+    "README：连发聚合改为不设条数/时长上限")
+chk("不能传播的敏感内容" in rd, "README：简介补上不能传播的敏感内容")
+chk("先集中转审核群由你自己看过再决定" in rd, "README：真人图成批/资源包改为中性说明（集中给自己过目）")
+chk("动图不止一帧" in rd and "逐帧全判成本高又容易漏" in rd, "README：三次元动图补充原因")
+_rd5 = rd.index("### 5. 中转、审核与人工指令"); _rd6 = rd.index("### 6. 不静默丢弃")
+_rd8 = rd.index("### 8. 词库与云端 AI 提示词"); _rd_arch = rd.index("## 三、架构与数据流")
+_rg = rd.index("docs/screenshots/review-group.png"); _qq = rd.index("docs/screenshots/qq-console.png")
+chk(_rd5 < _rg < _rd6, "README：审核群演示图放在「中转、审核与人工指令」之后")
+chk(rd.index("### QQ 控制台") < _qq < rd.index("### 目标群反馈"), "README：QQ 控制台演示图放在控制台小节之后")
+chk(not (_rd8 < _rg < _rd_arch) and not (_rd8 < _qq < _rd_arch), "README：演示图不再堆在词库与提示词末尾")
+_faq = rd.split("**Q：如何备份或迁移？**", 1)[1].split("**Q：", 1)[0]
+chk("导出配置" in _faq and "导入配置" in _faq and "打码" in _faq, "README FAQ：备份/迁移提到导出配置与导入配置")
+_ex = io.open(os.path.join(ROOT, "config.example.yaml"), encoding="utf-8").read()
+chk("max_window:" not in _ex and "max_parts:" not in _ex, "示例配置：已移除聚合上限项")
+_us = io.open(os.path.join(ROOT, "使用说明.md"), encoding="utf-8").read()
+chk("攒到 12 条或窗口到期" not in _us and "不设条数 / 时长上限" in _us, "使用说明：两道闸说明改为不设上限")
+chk("只是先集中到你自己的审核群，由你看过再决定要不要发，不是判违规" in _us, "使用说明：真人图成批改为中性说明")
+
+# ---- 第五轮：#1694 纯图连发不同史不能硬并 ----
+_agg2 = sc_aggregate.Aggregator(lambda: _agg_cfg)
+def _mkimg(i):
+    return {"post_type": "message", "message_type": "group", "group_id": 1, "user_id": 8,
+            "sender": {"nickname": "u8"},
+            "message": [{"type": "image", "data": {"url": f"http://x/story{i}.jpg"}}]}
+_outs = []
+for _i in range(4):
+    _outs += _agg2.feed(_mkimg(_i))
+_outs += _agg2.flush_all()
+chk(len(_outs) == 4 and all(len(e["message"]) == 1 for e in _outs),
+    "#1694：连续 4 条纯图无配文消息各成一条候选（不再硬并成同一 cid）")
+chk(len({(e["_agg"].get("batch") or {}).get("of") for e in _outs}) == 4
+    and all(e["_agg"].get("batch", {}).get("total") == 4 for e in _outs),
+    "#1694：拆出的 4 条带独立 batch 页号 1/4..4/4")
+# 同一条消息自带多图仍算一套，不拆
+_agg3 = sc_aggregate.Aggregator(lambda: _agg_cfg)
+def _mkset():
+    return {"post_type": "message", "message_type": "group", "group_id": 1, "user_id": 9,
+            "sender": {"nickname": "u9"},
+            "message": [{"type": "image", "data": {"url": f"http://x/set{i}.jpg"}} for i in range(3)]}
+_o3 = _agg3.feed(_mkset()) + _agg3.flush_all()
+chk(len(_o3) == 1 and len(_o3[0]["message"]) == 3, "聚合：同一条消息自带 3 图仍是一套")
+# 图 + 短配文仍并一条
+_agg4 = sc_aggregate.Aggregator(lambda: _agg_cfg)
+_agg4.feed(_mkimg(9))
+_o4 = _agg4.feed({"post_type": "message", "message_type": "group", "group_id": 1, "user_id": 8,
+                  "sender": {"nickname": "u8"},
+                  "message": [{"type": "text", "data": {"text": "哈哈哈哈"}}]}) + _agg4.flush_all()
+chk(len(_o4) == 1 and any(s.get("type") == "text" for s in _o4[0]["message"]),
+    "聚合：图 + 短配文仍并成一条")
+chk("纯图连发不硬并" in rd and "纯图" in _us, "文档：连发聚合补充「纯图连发不硬并」规则")
 
 print("")
 if _fail:

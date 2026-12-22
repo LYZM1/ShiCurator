@@ -678,7 +678,7 @@ def check_aggregate() -> None:
 
         import sc_aggregate
         cfg = {"aggregate": {"enabled": True, "gap_done": 8, "image_wait_gap": 25,
-                             "join_gap": 90, "max_window": 180, "max_parts": 12,
+                             "join_gap": 90,
                              "same_sender_only": True, "context_enabled": True,
                              "context_max_msgs": 6, "context_chars": 400}}
 
@@ -795,15 +795,19 @@ def check_aggregate() -> None:
         else:
             print(f"{BAD} context_text 为空")
 
-        # 满上限强制结清
-        a3 = sc_aggregate.Aggregator(lambda: {"aggregate": dict(cfg["aggregate"], max_parts=3)})
-        a3.feed(mk(5, "a", True))
-        a3.feed(mk(5, "b", True))
-        o3 = a3.feed(mk(5, "c", True))
-        if o3 and "已满" in o3[0]["_agg"]["why"]:
-            print(f"{OK} 攒满 {3} 条立即结清，不会一直等")
+        # 不设条数上限：连发 15 条也不中途截断，静默到期整包结清
+        a3 = sc_aggregate.Aggregator(lambda: cfg)
+        mid = sum(len(a3.feed(mk(5, str(i), True))) for i in range(15))
+        if mid == 0 and len(a3._bufs[(1, 5)]["evts"]) == 15:
+            print(f"{OK} 不设条数上限：连发 15 条仍在同一包，不中途截断")
         else:
-            print(f"{BAD} 满上限没触发：{o3}")
+            print(f"{BAD} 连发中途被截断：mid={mid} parts={len(a3._bufs.get((1, 5), {}).get('evts', []))}")
+        a3._bufs[(1, 5)]["last_ts"] = _t.time() - 30
+        o3 = a3.tick()
+        if o3 and o3[0]["_agg"]["parts"] == 15:
+            print(f"{OK} 静默到期整包结清（{o3[0]['_agg']['why']}）")
+        else:
+            print(f"{BAD} 静默到期没整包结清：{o3}")
 
         # 关掉聚合 → 逐条
         a4 = sc_aggregate.Aggregator(lambda: {"aggregate": {"enabled": False}})
@@ -828,17 +832,17 @@ def check_aggregate() -> None:
         else:
             print(f"{BAD} 缓冲没恢复：restored={restored} out={len(out6)}")
 
-        # 一梭子一直有人接话也不能无限等：到 max_window 强制发（D8）
+        # 不设时长上限：隔很久才发的新图也接着等，不因「攒太久」被硬拆
         a7 = sc_aggregate.Aggregator(lambda: cfg)
         a7.feed(mk(8, "官宣图", True))
         k8 = (1, 8)
-        a7._bufs[k8]["first_ts"] = _t.time() - 200      # 已经等了 200 秒 > 180
+        a7._bufs[k8]["first_ts"] = _t.time() - 500      # 这包已经攒了很久
         a7._bufs[k8]["last_ts"] = _t.time() - 5         # 但 5 秒前刚有新动静（还没到静默线）
         out7 = a7.tick()
-        if out7 and "到上限" in out7[0]["_agg"]["why"]:
-            print(f"{OK} 一梭子等满 180 秒强制发出（{out7[0]['_agg']['why']}）")
+        if not out7 and len(a7._bufs.get(k8, {}).get("evts", [])) == 1:
+            print(f"{OK} 不设时长上限：刚有新动静就继续等，不硬拆")
         else:
-            print(f"{BAD} 超上限没强制发：{out7}")
+            print(f"{BAD} 仍被时长上限硬拆：{out7}")
     except Exception as exc:  # noqa: BLE001
         print(f"{BAD} 聚合自检异常：{exc}")
 
