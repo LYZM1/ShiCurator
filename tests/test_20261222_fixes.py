@@ -258,7 +258,7 @@ import sc_text
 # 9.1 多行字符串（target_policy / system_prompt）保存-读取回环不能折叠换行
 cfg0 = sc_config.load()
 NL = chr(10)
-tp_raw = '"100003":' + NL + '  deny_categories: ["色情"]' + NL + '  semantic_rules:' + NL + '    - text: 二游互喷' + NL + '      action: review' + NL + '      allow_if_independent: true'
+tp_raw = '"923902308":' + NL + '  deny_categories: ["色情"]' + NL + '  semantic_rules:' + NL + '    - text: 二游互喷' + NL + '      action: review' + NL + '      allow_if_independent: true'
 cfg0["target_policy"] = tp_raw
 cfg0.setdefault("llm", {})["system_prompt"] = "第一行" + NL + "  缩进行" + NL + NL + "末行" + NL
 p_tmp = os.path.join(tempfile.gettempdir(), "sc_rt_%d.yaml" % os.getpid())
@@ -269,7 +269,7 @@ try:
     chk(back.get("llm", {}).get("system_prompt") == cfg0["llm"]["system_prompt"],
         "配置回环：system_prompt 多行原样保存/读回")
     doc_rt, err_rt = sc_config.parse_target_policy(back.get("target_policy"))
-    chk(not err_rt and doc_rt.get("100003", {}).get("deny_categories") == ["色情"],
+    chk(not err_rt and doc_rt.get("923902308", {}).get("deny_categories") == ["色情"],
         "配置回环：读回后的 target_policy 可正常解析")
 finally:
     try:
@@ -305,10 +305,11 @@ chk('el("div", "tp-errbox")' in page and "S.tpErrors" in page and "解析不了"
     "前端：策略解析失败时卡片明确提示原因与修法，不再静默显示未配置")
 chk("S.tpErrors = r.target_policy_errors" in page and "S.tpErrors = b.target_policy_errors" in page,
     "前端：保存/刷新/事件同步 target_policy 错误与解析结果")
-chk("probe-collapsed" in page and 'probe-fold' in page and "收起 ▴" in page and "展开 ▾" in page,
-    "前端：探活卡可收起/展开且状态常驻标题行")
-chk("#cloud-probe .probe-head" in css and ".probe-fold" in css,
-    "样式：探活卡折叠按钮与标题行")
+# 2026-12-23：探活卡不再单独折叠（跟着「云端模型」分节走）；顶栏改为「全部收起/展开 + 说明」两个切换
+chk("probe-head" in page and "probe-body" in page and "probe-fold" not in page,
+    "前端：探活卡不再单独折叠，直接并进所属参数分节")
+chk("#cloud-probe .probe-head" in css and "#cloud-probe .probe-body" in css,
+    "样式：探活卡标题行与内容区（无折叠）")
 chk("cand-orig-btn" in page and "查看原文（" in page and "收起原文" in page,
     "前端：候选卡文字消息可展开/收起原文")
 chk("cand-orig" in css and "tp-help-body" in css and "tp-errbox" in css,
@@ -317,7 +318,8 @@ chk("群聊搬史工具：本地初筛" in html and "群聊搬史工具：本地
     "前端：顶栏品牌简介改为搬史项目简要介绍")
 chk("pills" in html and '"brand brand" "pills actions"' in css,
     "前端：状态 pills 移到第二行与操作按钮同行")
-chk("S.cloudProbeOpen" in page and 'sc_cloudProbeOpen' in page, "前端：探活卡折叠状态持久化")
+chk("notesOpen" in page and "foldAllNotes" in page and "btn-fold-notes" in page,
+    "前端：全部说明一键展开/收起（状态 notesOpen）")
 
 print("\n%s（%d 项）" % ("全部通过" if not fail else "有失败：" + "；".join(fail), ok))
 sys.exit(1 if fail else 0)

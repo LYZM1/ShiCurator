@@ -64,13 +64,14 @@ SAVED_PATHS: list = []
 #     （后台给足时间，是因为浏览器节流 + 电脑休眠都会让心跳变慢）；
 #   · 真正关页面时前端会发一个 bye，服务端立刻摘掉那个标签页；
 #   · 只有「一个标签页都不剩」且过了 BYE_GRACE 秒，才让引擎优雅退出——
-#     刷新时新页面 10 秒内就会重新报到，所以不会误杀。
+#     刷新时新页面 2 秒内就会重新报到，所以不会误杀（2026-12-23：宽限从 10 秒
+#     压到 3 秒、轮询从 3 秒压到 1 秒，关页面后几秒内完成收尾退出）。
 # 用 monotonic 而不是 time.time()：Windows 上它不含休眠时间，
 # 合盖一晚上再打开不会因为「15 小时没心跳」把进程误杀。
 HB = {"seen": False, "tabs": {}, "empty_since": 0.0}
 EXIT_GRACE_VISIBLE = 180      # 秒。前台标签页多久没动静算它没了
 EXIT_GRACE_HIDDEN = 6 * 3600  # 秒。后台标签页给足 6 小时（节流/休眠）
-BYE_GRACE = 10               # 秒。最后一个标签页 bye 之后等这么久，留给刷新
+BYE_GRACE = 3                # 秒。最后一个标签页 bye 之后等这么久，留给刷新
 HB_INTERVAL = 10             # 前端每隔这么久报一次
 
 MIME = {
@@ -1300,7 +1301,7 @@ def _watch_close() -> None:
     ④ 只触发一次，避免和面板「停止搬屎」按钮抢着收尾。
     """
     while True:
-        time.sleep(3)
+        time.sleep(1.0)
         try:
             cfg = _cfg()
             if not (cfg.get("panel") or {}).get("exit_on_close", True):

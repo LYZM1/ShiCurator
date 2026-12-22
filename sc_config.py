@@ -333,15 +333,6 @@ SECTIONS = [
               "所以可以先用一行兜底、再用两行给周末放宽。"
               "折扣只影响提示文字（「谷时5折」）；门槛才是真正决定哪条上云的那一项，花费以控制台账单为准。"
               "夜里全是 5 分内容时几乎条条上云，就是这个门槛太低——调到 7.0 立刻安静。"),
-            F("offpeak.api_floor", "最低送云端分（低于它不花 token）", "float", 4.5,
-              "本地初分低于这个数 → 直接判低分落库（可复活），连云端都省了；"
-              "达到或超过它的，再按上面的峰时/谷时门槛决定送不送云端。\n"
-              "它是所有送云判断的硬下限：峰时/谷时门槛写得再低，低于这一条也不会送。\n"
-              "想让本地彻底不定稿（4.5 分以上都交云端精修）：把「峰时/谷时：本地初分到多少才送云端」"
-              "和这一项都调到 4.5 即可。",
-              "4.5 是出厂值，日常不用动。想连 4 分内容都让云端看一眼就调到 3.5–4.0（更费 token）；"
-              "只想省钱就调到 5.0–5.5。别低于 3.0——那是死亡线，低于它的本来就不花任何算力。",
-              min=0.0, max=9.0, step=0.1),
             F("offpeak.discount", "谷时价格折扣", "float", 0.5,
               "0.5 = 半价。只用于提示文字，不改变上不上云，也不换算成钱（钱看实际账单）。",
               "chat 模型官方是 5 折，reasoner 更低；按你用的模型填。", min=0.05, max=1.0, step=0.05),
@@ -502,6 +493,15 @@ SECTIONS = [
             F("local_model.cache_ttl_minutes", "判过的内容缓存（分钟）", "int", 30,
               "同一条内容被重复扫到时，直接复用上次结论，0 延迟。",
               "保持 30 就行；改模型后会在下一轮自然失效。", min=0, max=1440),
+            F("offpeak.api_floor", "最低送云端分（低于它不花 token）", "float", 4.5,
+              "本地初分低于这个数 → 直接判低分落库（可复活），连云端都省了；"
+              "达到或超过它的，再按「峰谷调度」里的峰时/谷时门槛决定送不送云端。\n"
+              "它是所有送云判断的硬下限：峰时/谷时门槛写得再低，低于这一条也不会送。\n"
+              "想让本地彻底不定稿（4.5 分以上都交云端精修）：把「峰时：本地初分到多少才送云端」和「谷时段列表」里的门槛"
+              "和这一项都调到 4.5 即可。",
+              "4.5 是出厂值，日常不用动。想连 4 分内容都让云端看一眼就调到 3.5–4.0（更费 token）；"
+              "只想省钱就调到 5.0–5.5。别低于 3.0——那是死亡线，低于它的本来就不花任何算力。",
+              min=0.0, max=9.0, step=0.1),
         ],
     },
     # ------------------------------------------------------------------ 视觉语言 API
@@ -1870,7 +1870,8 @@ SECTIONS = [
               "0 = 不限制。大于 0 时，长时间无操作会自动断开 SSE 省资源。",
               "一般填 0。只在低配机器上才需要限制。", min=0, max=1440),
             F("panel.exit_on_close", "关掉控制台页面就停进程", "bool", True,
-              "开着：页面关掉约 45 秒后，引擎自己优雅退出（不再接消息、不再投放），不会留下看不见的后台进程。"
+              "开着：页面关掉约 3 秒后（刷新不算关），引擎自己优雅退出：断协议、结清缓冲、落库、"
+              "释放本地模型/子进程、关面板，不会留下看不见的后台进程。"
               "关掉：页面只是关掉，引擎继续在后台跑，下次打开页面照样能接管。",
               "一台机器只跑一个号，通常开着更省心——关页面 = 收工。"
               "想让它整夜挂着跑，就把这项关掉。"),
@@ -2348,7 +2349,8 @@ TOKEN_GROUPS = [
                   "screenshot.no_cloud", "screenshot.no_cloud_min_hits",
                   "text_only.enabled", "text_only.mode", "text_only.min_chars", "text_only.chat_block",
                   "images.drop_meme", "images.meme_size_guard", "images.meme_ratio_pct",
-                  "images.meme_max_side", "beauty_skip", "review.real_batch", "review.real_batch_min"],
+                  "images.meme_max_side", "beauty_skip", "review.real_batch", "review.real_batch_min",
+                  "offpeak.api_floor"],
     },
     {
         "id": "local_augment",
@@ -2411,6 +2413,7 @@ TOKEN_GROUPS = [
 # 目标群策略（target_policy）：解析 / 校验 / 结构说明
 # --------------------------------------------------------------------------
 POLICY_ACTIONS = ("deny", "review", "deprioritize", "boost")
+POLICY_RULE_MODES = ("llm", "literal")   # 语义规则判定方式：llm=轻量大模型语义判断（默认）；literal=字面包含
 POLICY_WORD_FIELDS = ("categories", "deny_categories", "block_words", "avoid_strict_words",
                       "prefer_words", "soft_allow_words", "allow_words", "avoid_words")
 POLICY_FIELDS = POLICY_WORD_FIELDS + ("min_score", "semantic_rules")
@@ -2504,7 +2507,12 @@ def parse_target_policy(raw) -> tuple:
                         errors.append(f"目标 {k} 的第 {i} 条语义规则 action=「{act}」无效"
                                       f"（可用：{' / '.join(POLICY_ACTIONS)}）")
                         continue
-                    rules.append({"text": text, "action": act,
+                    mode = str(rr.get("mode") or "llm").strip().lower()
+                    if mode not in POLICY_RULE_MODES:
+                        errors.append(f"目标 {k} 的第 {i} 条语义规则 mode=「{mode}」无效"
+                                      f"（可用：{' / '.join(POLICY_RULE_MODES)}）")
+                        continue
+                    rules.append({"text": text, "action": act, "mode": mode,
                                   "allow_if_independent": bool(rr.get("allow_if_independent", False))})
                 item[f] = rules
             else:

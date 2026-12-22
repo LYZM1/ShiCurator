@@ -87,6 +87,9 @@ _SESSION = {"started": time.time(), "api_ok": False, "api_error": "", "panel_por
 # 用 Event 而不是直接 kill 进程，是为了让"正在发的那条"发完、状态落库、WS 正常断开。
 _STOP = threading.Event()
 _STOP_REASON = ""
+# 页面关闭触发的停止（2026-12-23）：跳过「已停止」遮罩的 2.5 秒动画等待——
+# 页面都已经没了，没人看动画；其余收尾步骤（落库、结清缓冲、释放本地资源、关面板）照常做。
+_PAGE_CLOSE = threading.Event()
 # 紧急停止（控制台 /急停）：跳过退出前的缓冲结清与面板动画，直接收尾。
 _EMERGENCY = threading.Event()
 # 急停（QQ 控制台 /急停）：只暂停业务（不采集入队/不判分/不聚合/不投放），
@@ -3251,6 +3254,68 @@ _PRIV_JOKE_RX = re.compile(
 _PRIV_PUBLIC_RX = re.compile(
     r"通报|新闻|公告|警情|案件|判决|报道|官方|客服|热线|招聘|公开|新闻发布会|通缉")
 _PRIV_FAKE_NUM = {"13800138000", "12345678901", "10000000000", "13800138001"}
+
+
+def _local_worth_gate(body: str, ocr_text: str = "", keywords=None, category_hint: str = "",
+                      *, where: str = "") -> dict:
+    """本地 VLM 已载入时，先让裁判模型判一下「值不值得发」（2026-12-23 第 5 条）。
+
+    规则命中（隐私、图内文字敏感词等）不再一律直接隔离推审核群：
+      · 本地裁判（local_model 的 judge 角色）在线、且这次分数真的来自模型
+        （score_kind == "model"，不是启发式粗估）→ 按正常发布门槛给它打分；
+      · 分数够线、且模型没把它归到敏感类别 → worth=True，调用方放行，
+        让它继续走正常的打分/分类/安全判定流程（后面该拦的照拦，不跳闸）；
+      · 本地模型没载入 / 调用失败 / 给出 heuristic → ok=False，调用方照原规则处理。
+
+    「规则命中的处理方式本身就是直接送审」的那几条（真人图成批、三次元动图、多图超限、
+    隐私里的硬处理、安全判定 _verdict 的硬证据）不会调用这个函数，永远按规则走。
+    """
+    try:
+        lm = _cfg.get("local_model") or {}
+    except Exception:  # noqa: BLE001
+        lm = {}
+    if not lm.get("enabled", True):
+        return {"ok": False, "worth": False, "share": 0.0, "category": "", "why": "",
+                "engine": "", "reason": "本地模型总开关关着"}
+    try:
+        st = sc_local.status_cached(cfg=_cfg, auto=False)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "worth": False, "share": 0.0, "category": "", "why": "",
+                "engine": "", "reason": f"本地模型状态读取失败：{type(exc).__name__}"}
+    if not st.get("ok"):
+        return {"ok": False, "worth": False, "share": 0.0, "category": "", "why": "",
+                "engine": "", "reason": "本地 VLM 未载入"}
+    try:
+        out = sc_local.judge(body or "", ocr_text or "", list(keywords or []),
+                             category_hint=category_hint or "", cfg=_cfg,
+                             use_model=True)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[worth] {where} 本地裁判调用失败（忽略，按规则走）：{type(exc).__name__}: {str(exc)[:80]}")
+        return {"ok": False, "worth": False, "share": 0.0, "category": "", "why": "",
+                "engine": "", "reason": "调用失败"}
+    if str(out.get("score_kind") or "") != "model":
+        return {"ok": False, "worth": False, "share": float(out.get("share") or 0),
+                "category": str(out.get("category") or ""),
+                "why": str(out.get("why") or ""), "engine": str(out.get("engine") or ""),
+                "reason": "这次是启发式粗估，不是本地模型判的"}
+    share = float(out.get("share") if out.get("share") is not None else (out.get("score") or 0))
+    cat = str(out.get("category") or "")
+    cats = _cfg.get("categories") or {}
+    floor = float(_cfg.get("score_threshold", 5) or 5)
+    try:
+        cfloor = float((cats.get(cat) or {}).get("min_score", 0) or 0)
+    except Exception:  # noqa: BLE001
+        cfloor = 0.0
+    floor = max(floor, cfloor)
+    sensitive_cats = set(getattr(sc_safety, "KINDS", ()) or ()) | {
+        "色情", "政治", "暴恐", "血腥", "未成年", "敏感", "隐私", "违法"}
+    worth = bool(share >= floor and cat not in sensitive_cats)
+    _why = str(out.get("why") or "").strip()
+    log(f"[worth] {where} 本地裁判 {share:.1f} 分（{cat or '未分类'}，门槛 {floor:.1f}"
+        f"{'，' + _why[:40] if _why else ''}）→ "
+        + ("值得发，规则让路，继续正常打分/投放流程" if worth else "不值得发/拿不准 → 仍按规则处理"))
+    return {"ok": True, "worth": worth, "share": share, "category": cat,
+            "why": _why, "engine": str(out.get("engine") or ""), "reason": ""}
 
 
 def _privacy_eval(text: str, cfg: dict | None = None) -> dict:
@@ -8106,7 +8171,17 @@ def process_source_event(evt: dict) -> None:
     # 拿不准的由 _verdict 放进隔离区推审核群（保留原图）。
     _minor_text_pass = (bool(hard_ocr) and set(hard_ocr) == {"minor"}
                         and bool((_cfg.get("sensitive") or {}).get("minor_soft_review", True)))
-    if sens_ocr or (hard_ocr and not _minor_text_pass):
+    # 2026-12-23 第 5 条：纯敏感词（没有硬规则码）命中的，本地 VLM 已载入时先问它
+    # 「值不值得发」；值得发就放行，继续走正常打分/投放，不直接甩审核群。
+    # 带 hard_ocr 硬规则码的（涉未成年/渠道/教程/红线等）处理方式本身就是直接拦/送审，不询。
+    # 只对「品类词/交易词」这种软命中询本地裁判；政治红线/人物/符号类层（redline/leader/
+    # figure/symbol）一律不询，按原规则拦。
+    _txt_worth_ok = False
+    if sens_ocr and not hard_ocr and str(sens.get("layer") or "") == "commodity":
+        _w = _local_worth_gate(body, ocr_all or ocr_text, keywords, "",
+                               where=f"{group_name} 图内文字规则")
+        _txt_worth_ok = bool(_w.get("worth"))
+    if (sens_ocr or (hard_ocr and not _minor_text_pass)) and not _txt_worth_ok:
         code = hard_ocr[0] if hard_ocr else ""
         kind = (sc_safety.CODES.get(code, ("", "", ""))[1].split()[0]
                 if code else "色情" if any(w in "".join(sens_ocr) for w in
@@ -8200,36 +8275,46 @@ def process_source_event(evt: dict) -> None:
         log(f"[privacy] {group_name} 命中 {','.join(_prv_eval['kinds'])}，但{_prv_eval['why']} → 不拦，照常脱敏")
     if _prv_eval["level"] in ("real", "maybe") and _priv_on("strip_qq_number"):
         _kinds_txt = "、".join(_prv_eval["kinds"])
-        _pii_why = (f"含个人信息（{_kinds_txt}）：{_prv_eval['why']} → 不自动发，先隔离待人工确认"
-                    if _prv_eval["level"] == "real" else
-                    f"疑似含个人信息（{_kinds_txt}）：{_prv_eval['why']} → 拿不准，送审核群")
-        cid = save_candidate(raw_id, group, category="隐私", score=0,
-                             reason=_pii_why, roast="", local={}, keywords=[],
-                             ocr_text=scrub_pii(ocr_text, sender, nickname),
-                             route="quarantined", engine="privacy", status="quarantined",
-                             defer_reason=("图内含个人号码/资料卡" if images else "含个人隐私信息"),
-                             story_key=story_key)
-        with db() as conn:
-            conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?", (raw_id,))
-        sc_bus.bump("quarantined")
-        log(f"[隔离] {group_name} #{cid} {_pii_why}")
-        _prv = _review_text(None, category="隐私", score=0, reason=_pii_why,
-                            group_name=group_name, group=group, nickname=nickname,
-                            title=("图内个人信息" if images else "个人信息"), cid=cid,
-                            sent_at=_sent_at,
-                            layer="本地规则引擎（PII 识别）",
-                            rule=("真实/疑似可定位到个人的手机号/QQ/微信/身份证/住址/资料卡"
-                                  if _prv_eval["level"] == "real" else
-                                  "疑似隐私（语境不明，拿不准）"),
-                            evidence=f"命中类型：{_kinds_txt}；{_prv_eval['why']}")
-        if int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg:
-            _notify_agg_bundle(_prv, evt, images, cid=cid)
+        # 2026-12-23 第 5 条：本地 VLM 已载入时先让本地裁判判「值不值得发」；
+        # 够发布线且不属敏感分类 → 不隔离、不推审核群，继续正常打分（后面仍会脱敏）。
+        _pw = _local_worth_gate(body, ocr_all or ocr_text, keywords, "",
+                                where=f"{group_name} 隐私规则（{_kinds_txt}）")
+        if _pw.get("worth"):
+            log(f"[privacy] {group_name} 规则命中个人信息（{_kinds_txt}），但本地裁判 "
+                f"{_pw['share']:.1f} 分（{_pw['category'] or '未分类'}）判值得发 → 不隔离，续走正常流程")
+            _prv_eval = {"level": "joke", "kinds": _prv_eval["kinds"],
+                         "why": f"本地裁判判值得发（{_pw['share']:.1f} 分），规则让路"}
         else:
-            notify_review(_prv, images, bundle=len(images) > 3,
-                          fwd_text=(forward_text if fwd_seg else ""),
-                          orig_text=(body if (not fwd_seg and images) else ""),
-                          orig_segments=(segments if (not fwd_seg and images) else None),
-                          cid=cid)
+            _pii_why = (f"含个人信息（{_kinds_txt}）：{_prv_eval['why']} → 不自动发，先隔离待人工确认"
+                        if _prv_eval["level"] == "real" else
+                        f"疑似含个人信息（{_kinds_txt}）：{_prv_eval['why']} → 拿不准，送审核群")
+            cid = save_candidate(raw_id, group, category="隐私", score=0,
+                                 reason=_pii_why, roast="", local={}, keywords=[],
+                                 ocr_text=scrub_pii(ocr_text, sender, nickname),
+                                 route="quarantined", engine="privacy", status="quarantined",
+                                 defer_reason=("图内含个人号码/资料卡" if images else "含个人隐私信息"),
+                                 story_key=story_key)
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?", (raw_id,))
+            sc_bus.bump("quarantined")
+            log(f"[隔离] {group_name} #{cid} {_pii_why}")
+            _prv = _review_text(None, category="隐私", score=0, reason=_pii_why,
+                                group_name=group_name, group=group, nickname=nickname,
+                                title=("图内个人信息" if images else "个人信息"), cid=cid,
+                                sent_at=_sent_at,
+                                layer="本地规则引擎（PII 识别）",
+                                rule=("真实/疑似可定位到个人的手机号/QQ/微信/身份证/住址/资料卡"
+                                      if _prv_eval["level"] == "real" else
+                                      "疑似隐私（语境不明，拿不准）"),
+                                evidence=f"命中类型：{_kinds_txt}；{_prv_eval['why']}")
+            if int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg:
+                _notify_agg_bundle(_prv, evt, images, cid=cid)
+            else:
+                notify_review(_prv, images, bundle=len(images) > 3,
+                              fwd_text=(forward_text if fwd_seg else ""),
+                              orig_text=(body if (not fwd_seg and images) else ""),
+                              orig_segments=(segments if (not fwd_seg and images) else None),
+                              cid=cid)
         return
 
     # 7.2 图内文字去重：同一张梗图被压缩重发，文字 hash 一样
@@ -12063,6 +12148,93 @@ def _policy_has_independent(obj, score: float = 0.0) -> bool:
     return sc >= max(6.0, floor)
 
 
+# ---------------------------------------------------------------- 语义规则 AI 判定（2026-12-23 第 0 条）
+# 目标群策略里的 semantic_rules 不再只做字面包含：本地 VLM 已载入就用本地裁判模型，
+# 否则用「视觉语言 API 池」里的轻量文本模型，按目标群、按内容接一次很短的判定请求
+# （一次判完该目标下所有规则，结果带缓存，避免重复花 token）。模型不可用/失败时退回字面匹配。
+_POLICY_LLM_CACHE: dict = {}
+_POLICY_LLM_TTL = 1800.0
+_POLICY_LLM_SYS = (
+    "你是群聊投放策略的语义规则判定器。给你一条群消息内容，以及若干条规则描述。"
+    "判断哪些规则在语义上命中了这条内容：看主题、意图、指涉、圈内梗，不是字面包含；"
+    "同义改写、简称、反讽、阴阳怪气都算命中。拿不准就不要算命中（宁可漏判，避免误伤正常内容）。\n"
+    '只返回 JSON：{"hits":[命中的规则序号数字]}；没有命中返回 {"hits":[]}。'
+)
+
+
+def _policy_llm_hits(label: str, rules: list, text: str):
+    """让轻量 LLM 判定规则命中情况。返回 {规则下标} 集合；模型不可用/失败返回 None（调用方回退字面匹配）。"""
+    items = [(i, str(r.get("text") or "").strip()) for i, r in enumerate(rules or [])
+             if str(r.get("text") or "").strip()]
+    if not items:
+        return set()
+    blob = (text or "").strip()[:900]
+    if not blob:
+        return set()
+    cache_key = hashlib.sha1(json.dumps(
+        {"label": label, "rules": items, "text": blob}, ensure_ascii=False).encode("utf-8")).hexdigest()
+    now = time.time()
+    hit = _POLICY_LLM_CACHE.get(cache_key)
+    if hit and now - float(hit[0]) < _POLICY_LLM_TTL:
+        return set(hit[1])
+    prompt = ("【规则】\n" + "\n".join(f"{n}. {txt}" for n, (_, txt) in enumerate(items, 1))
+              + "\n\n【内容】\n" + blob)
+    raw, via = "", ""
+    # 1) 本地 VLM 已载入：优先本地（0 token）
+    try:
+        lm = _cfg.get("local_model") or {}
+        st = sc_local.status_cached(cfg=_cfg, auto=False)
+        roles = st.get("roles") or {}
+        model = str(roles.get("judge") or st.get("text_model") or "").strip()
+        if lm.get("enabled", True) and st.get("ok") and model:
+            lm_d = {"base": st.get("base") or lm.get("base") or "http://127.0.0.1:11434",
+                    "model": model, "backend": st.get("backend") or lm.get("backend") or "auto",
+                    "timeout": min(20.0, float(lm.get("timeout", 25) or 25))}
+            raw = sc_local._chat_raw(prompt, lm_d, system=_POLICY_LLM_SYS,
+                                     json_mode=True, max_tokens=120)
+            via = "local"
+    except Exception as exc:  # noqa: BLE001
+        raw = ""
+        log(f"[policy] 语义规则本地判定失败（尝试云端）：{type(exc).__name__}: {str(exc)[:60]}")
+    # 2) 本地不可用：走云端 API 池（轻量、短超时）
+    if not str(raw or "").strip():
+        try:
+            import sc_vlmapi
+            if sc_vlmapi.opts(_cfg).get("enabled") and sc_vlmapi.call_order(_cfg):
+                raw = _link_cloud_chat(prompt, _POLICY_LLM_SYS, timeout=10.0)
+                via = "cloud"
+        except Exception as exc:  # noqa: BLE001
+            raw = ""
+            log(f"[policy] 语义规则云端判定失败（回退字面匹配）：{type(exc).__name__}: {str(exc)[:60]}")
+    if not str(raw or "").strip():
+        return None
+    hits = set()
+    parsed = False
+    try:
+        txt = _strip_think(str(raw)).strip()
+        m = re.search(r"\{[\s\S]*\}", txt)
+        js = json.loads(m.group(0) if m else txt)
+        arr = js.get("hits") if isinstance(js, dict) else js
+        if isinstance(arr, (list, tuple, set)):
+            for x in arr:
+                try:
+                    n = int(x)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= n <= len(items):
+                    hits.add(items[n - 1][0])
+            parsed = True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[policy] 语义规则判定结果解析失败（回退字面匹配）：{type(exc).__name__}: {str(raw)[:60]}")
+    if not parsed:
+        return None
+    if len(_POLICY_LLM_CACHE) > 256:
+        _POLICY_LLM_CACHE.clear()
+    _POLICY_LLM_CACHE[cache_key] = (now, hits)
+    log(f"[policy] {label} 语义规则 AI 判定（{via}）：命中 {len(hits)}/{len(items)} 条")
+    return hits
+
+
 def target_policy_eval(label: str, obj) -> dict:
     """按目标群策略判断，返回 {decision: allow|deny|review, why, score_delta, notes}。
 
@@ -12114,10 +12286,29 @@ def target_policy_eval(label: str, obj) -> dict:
         delta += 0.3
         notes.append(f"软放行词：{'/'.join(soft_hit[:3])} +0.3")
     independent = _policy_has_independent(obj, score)
-    for rr in pol["semantic_rules"]:
+    # 语义规则：默认（mode=llm）交给轻量 LLM 按语义判；mode=literal 或模型不可用时走字面包含。
+    _srules = pol["semantic_rules"]
+    _need_llm = any(str(r.get("mode") or "llm").lower() != "literal"
+                    and str(r.get("text") or "").strip() for r in _srules)
+    _llm_hits = None
+    if _need_llm:
+        _masked = [r if str(r.get("mode") or "llm").lower() != "literal" else {"text": ""}
+                   for r in _srules]
+        try:
+            _llm_hits = _policy_llm_hits(label, _masked, text)
+        except Exception as exc:  # noqa: BLE001
+            _llm_hits = None
+            log(f"[policy] {label} 语义规则判定异常（回退字面匹配）：{type(exc).__name__}: {str(exc)[:60]}")
+    for _ri, rr in enumerate(_srules):
         txt = str(rr.get("text") or "").strip()
         act = str(rr.get("action") or "review").lower()
-        if not txt or not _policy_rule_hit(txt, text):
+        if not txt:
+            continue
+        if str(rr.get("mode") or "llm").lower() == "literal" or _llm_hits is None:
+            _hit = _policy_rule_hit(txt, text)
+        else:
+            _hit = _ri in _llm_hits
+        if not _hit:
             continue
         if act == "deny":
             if rr.get("allow_if_independent") and independent:
@@ -15983,6 +16174,12 @@ def _request_stop(reason: str = "") -> None:
     _STOP.set()
 
 
+def _panel_closed_stop(reason: str = "") -> None:
+    """面板最后一个标签页关闭（sc_panel 心跳判定）：快速退出，但仍做完整收尾。"""
+    _PAGE_CLOSE.set()
+    _request_stop(reason or "控制台页面已关闭")
+
+
 def _emergency_stop(reason: str = "控制台紧急停止指令") -> None:
     """急停（QQ 控制台 /急停）：只停「搬屎的业务动作」，不停 QQ 协议端。
 
@@ -16047,7 +16244,7 @@ def _release_local_resources(reason: str = "") -> None:
         gc.collect()
     except Exception:  # noqa: BLE001
         pass
-    log(f"[stop] 急停释放完成（{reason}）：{('、'.join(freed) if freed else '本机没有在跑的本地模型/子进程')}")
+    log(f"[stop] 本地资源已释放（{reason}）：{('、'.join(freed) if freed else '本机没有在跑的本地模型/子进程')}")
 
 
 def _write_pause_flag(reason: str = "") -> None:
@@ -17060,7 +17257,7 @@ def start_panel(args) -> None:
         "staged_count": staged_count,
         "image": panel_image,
         # 页面关掉 → 跟点「停止搬屎」走同一条收尾路径：断 WS、落库、关面板。
-        "shutdown": lambda reason: _request_stop(reason or "控制台页面已关闭"),
+        "shutdown": _panel_closed_stop,
     })
     port = int(getattr(args, "port", 0) or panel_cfg.get("port", 8765))
     real = sc_panel.start(port)
@@ -17130,15 +17327,32 @@ def _graceful_shutdown() -> None:
         except Exception as exc:  # noqa: BLE001
             log(f"[exit] 结清连发缓冲失败（忽略）: {exc}")
 
+    # 2.8) 退出前把本地资源还回去（2026-12-23）：
+    #      视觉子进程 / WD14 / OCR / 本地 VLM 服务 / 资源守护线程，一个都不留在后台；
+    #      放在缓冲结清之后，是因为结清时还可能用到 OCR 和本地模型。
+    try:
+        _release_local_resources("退出收尾")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[exit] 释放本地资源失败（忽略）: {exc}")
+    try:
+        import sc_guard
+        sc_guard.stop()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[exit] 停止资源守护失败（忽略）: {exc}")
+
     # 3) 通知前端进入「已停止」态。留 2.5 秒让浏览器把遮罩画出来再关服务，
-    #    否则用户只会看到「无法连接」，不知道是正常停止还是崩了。紧急停止不等动画。
-    if not _EMERGENCY.is_set():
+    #    否则用户只会看到「无法连接」，不知道是正常停止还是崩了。
+    #    紧急停止、以及「页面已经关了」的快速退出都不等动画。
+    fast = _EMERGENCY.is_set() or _PAGE_CLOSE.is_set()
+    if not fast:
         try:
             sc_bus.emit("stopping", {"reason": _STOP_REASON, "at": now_str(),
                                      "panel_port": _SESSION.get("panel_port", 0)})
             time.sleep(2.5)
         except Exception:  # noqa: BLE001
             pass
+    elif _PAGE_CLOSE.is_set():
+        log("[exit] 页面已关闭：跳过停止动画等待，直接收尾")
 
     # 4) 关面板
     try:

@@ -36,8 +36,8 @@ def main():
     try:
         cfg = {
             "admin_qq": 10001,
-            "targets": [{"kind": "group", "id": 100003}],
-            "target_policy": '"100003":\n  deny_categories: ["色情"]\n',
+            "targets": [{"kind": "group", "id": 923902308}],
+            "target_policy": '"923902308":\n  deny_categories: ["色情"]\n',
             "categories": {"搞笑": {}, "见色": {}, "_default": {}},
         }
         ob = FakeOB()
@@ -53,7 +53,7 @@ def main():
             sc_console.handle(mk("1"), cfg, ob)
             last = ob.sent[-1]
         assert "回复序号编辑该目标" in last, last[:120]
-        assert "100003" in last and "排除 色情" in last, last[:200]
+        assert "923902308" in last and "排除 色情" in last, last[:200]
         print("    ✓ 显示目标与现有策略")
 
         # 2) 选目标 1 → 字段菜单
@@ -92,7 +92,7 @@ def main():
         if "匹配「" in ob.sent[-1]:
             sc_console.handle(mk("1"), cfg, ob)
         sc_console.handle(mk("源码"), cfg, ob)
-        yml = '"100003":\n  min_score: 7\n  block_words: ["二游"]'
+        yml = '"923902308":\n  min_score: 7\n  block_words: ["二游"]'
         sc_console.handle(mk(yml), cfg, ob)
         assert applied[-1][0] == "target_policy" and "min_score" in applied[-1][1]
         print("    ✓ /源码 贴 YAML 成功")
@@ -103,7 +103,7 @@ def main():
         if "匹配「" in ob.sent[-1]:
             sc_console.handle(mk("1"), cfg, ob)
         sc_console.handle(mk("/源码"), cfg, ob)
-        sc_console.handle(mk('"100003":\n  min_score: abc'), cfg, ob)
+        sc_console.handle(mk('"923902308":\n  min_score: abc'), cfg, ob)
         assert len(applied) == n0, "坏值不该写回"
         assert "校验失败" in ob.sent[-1] or "⚠" in ob.sent[-1], ob.sent[-1]
         print("    ✓ 坏值被拦截并提示")

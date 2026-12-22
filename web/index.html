@@ -51,12 +51,17 @@
         </div>
         <div class="search" id="search-wrap">
           <span class="icon">⌕</span>
-          <input id="search" type="text" placeholder="搜索参数：峰时 / OCR / 阈值…" title="搜索参数：支持参数名、说明、路径，例如：峰时 / OCR / 阈值 / target_policy">
+          <input id="search" type="text" placeholder="搜索参数：峰时 / OCR / 阈值…" title="搜索参数：支持参数名、说明、路径，例如：峰时 / OCR / 阈值 / target_policy。回车下一条，Shift+回车上一条">
+          <span class="snav" id="search-nav">
+            <span class="scnt" id="search-hcnt"></span>
+            <button type="button" class="sbtn" id="search-prev" title="上一条（Shift+回车）">‹</button>
+            <button type="button" class="sbtn" id="search-next" title="下一条（回车）">›</button>
+          </span>
           <span class="clr" id="search-clr">✕</span>
         </div>
         <div class="config-tools">
-          <button class="btn xs ghost" id="btn-fold-all" title="把所有分节收起来，只留目录">全部收起</button>
-          <button class="btn xs ghost" id="btn-unfold-all" title="展开所有分节（想逐段找参数时用）">全部展开</button>
+          <button class="btn xs ghost" id="btn-fold-all" title="一键收起或展开所有分节">全部收起</button>
+          <button class="btn xs ghost" id="btn-fold-notes" title="一键展开或收起所有参数说明">展开全部说明</button>
         </div>
         <div class="navchips" id="navchips"></div>
       </div>
@@ -178,7 +183,14 @@
             <button data-level="warn">拦截</button>
             <button data-level="error">错误</button>
           </div>
-          <input id="log-search" type="text" placeholder="搜索日志…" title="在日志里搜索：群名 / 关键词 / 分类 / 分数 / 拦截原因">
+          <span class="sbox">
+            <input id="log-search" type="text" placeholder="搜索日志…" title="在日志里搜索：群名 / 关键词 / 分类 / 分数 / 拦截原因。回车下一条，Shift+回车上一条">
+            <span class="snav" id="log-nav">
+              <span class="scnt" id="log-hcnt"></span>
+              <button type="button" class="sbtn" id="log-prev" title="上一条（Shift+回车）">‹</button>
+              <button type="button" class="sbtn" id="log-next" title="下一条（回车）">›</button>
+            </span>
+          </span>
           <button class="btn sm ghost" id="btn-pause" title="暂停自动滚动">暂停</button>
           <button class="btn sm ghost" id="btn-clear">清屏</button>
           <span class="cnt" id="log-cnt">0 行</span>
@@ -190,25 +202,37 @@
 
       <!-- 候选 -->
       <div class="pane" id="pane-cands">
-        <div class="qbar">
-          <div class="qinfo">
-            <b>候选队列</b>
+        <div class="qbar cand-bar">
+          <div class="qinfo cand-info">
+            <div class="cand-title"><b>候选队列</b><span class="cand-sel" id="csel-count">未选</span></div>
             <span id="cbar-desc">正在加载…</span>
           </div>
-          <input id="cand-search" class="cand-search" type="search"
-                 placeholder="搜索候选：关键词/分类/编号…"
-                 title="搜索全部候选：关键词 / 分类 / 理由 / 原文 / 编号（搜整个候选队列，不只是已加载的）">
-          <div class="spacer"></div>
-          <span class="cnt" id="csel-count">未选</span>
-          <button class="btn sm ghost" id="c-selectall">全选</button>
-          <button class="btn sm danger" id="c-destroy"
-                  title="直接删掉选中的候选（连带本地图片），今天已投放的会保留给日报">删除选中</button>
-          <button class="btn sm ghost" id="c-clean"
-                  title="立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片">清理过期</button>
-          <button class="btn sm ghost" id="c-regate"
-                  title="按当前门槛把低分记录重新判一遍：够线的捞回待投。改了及格线或分类门槛后点它">按现门槛重判</button>
-          <button class="btn sm ghost" id="c-backfill"
-                  title="回头翻一遍源群历史，把程序没在线时群里发的内容补进来（关机、断网、重启那段的漏网）。重复内容会自动跳过，不会重复进候选">补采历史</button>
+          <span class="sbox cand-sbox">
+            <input id="cand-search" class="cand-search" type="search"
+                   placeholder="搜索候选：关键词/分类/编号…"
+                   title="搜索全部候选：关键词 / 分类 / 理由 / 原文 / 编号（搜整个候选队列，不只是已加载的）。回车下一条，Shift+回车上一条">
+            <span class="snav" id="cand-nav">
+              <span class="scnt" id="cand-hcnt"></span>
+              <button type="button" class="sbtn" id="cand-prev" title="上一条（Shift+回车）">‹</button>
+              <button type="button" class="sbtn" id="cand-next" title="下一条（回车）">›</button>
+            </span>
+          </span>
+          <div class="cand-tools">
+            <button class="btn sm ghost" id="c-selectall">全选</button>
+            <button class="btn sm danger" id="c-destroy"
+                    title="直接删掉选中的候选（连带本地图片），今天已投放的会保留给日报">删除选中</button>
+            <span class="cand-more">
+              <button class="btn sm ghost" id="cand-more-btn" title="清理过期 / 按现门槛重判 / 补采历史">更多 ▾</button>
+              <div class="cand-more-menu" id="cand-more-menu" hidden>
+                <button class="btn sm ghost" id="c-clean"
+                        title="立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片">清理过期</button>
+                <button class="btn sm ghost" id="c-regate"
+                        title="按当前门槛把低分记录重新判一遍：够线的捞回待投。改了及格线或分类门槛后点它">按现门槛重判</button>
+                <button class="btn sm ghost" id="c-backfill"
+                        title="回头翻一遍源群历史，把程序没在线时群里发的内容补进来（关机、断网、重启那段的漏网）。重复内容会自动跳过，不会重复进候选">补采历史</button>
+              </div>
+            </span>
+          </div>
         </div>
         <div class="cands" id="cands"><div class="empty-c">候选池还是空的。</div></div>
       </div>

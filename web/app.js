@@ -11,7 +11,7 @@ const S = {
   tpErrors: [],         // target_policy 解析错误（卡片上直接显示，别默默当「没配」）
   tpDoc: null,
   tpMode: "card",
-  cloudProbeOpen: (() => { try { return localStorage.getItem("sc_cloudProbeOpen") !== "0"; } catch (e) { return true; } })(),
+  notesOpen: false,     // 全局说明展开状态：点「展开全部说明」后，新渲染出来的说明也自动展开
   cfg: {},
   cats: {},
   catOrder: [],
@@ -71,6 +71,151 @@ const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const num = (v, d = 1) => (v === null || v === undefined || isNaN(Number(v)) ? "—" : Number(v).toFixed(d));
 const fmtInt = (v) => Number(v || 0).toLocaleString("zh-CN");
+
+/* ------------------------------------------------------------------ 统一搜索
+   2026-12-23：web 里所有搜索框共用一套逻辑 —— 命中片段 <mark class="sm-hl"> 高亮、
+   计数、上一条/下一条按钮（输入框内 Enter = 下一条，Shift+Enter = 上一条）、
+   切到哪一条就滚到哪一条并让那条高亮变「当前」。 */
+const SM_SKIP = "script,style,textarea,noscript,select,option,.sm-nohl";
+function smClear(root) {
+  if (!root) return;
+  const ms = root.querySelectorAll("mark.sm-hl");
+  if (!ms.length) return;
+  ms.forEach((m) => {
+    const p = m.parentNode;
+    if (p) p.replaceChild(document.createTextNode(m.textContent), m);
+  });
+  if (root.normalize) root.normalize();
+}
+function smMark(root, q, skipSel) {
+  const out = [];
+  if (!root || !q) return out;
+  const ql = String(q).toLowerCase();
+  if (!ql) return out;
+  const skip = skipSel || SM_SKIP;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      const v = n.nodeValue;
+      if (!v || v.length < ql.length || v.toLowerCase().indexOf(ql) < 0) return NodeFilter.FILTER_REJECT;
+      const p = n.parentNode;
+      if (!p || p.nodeType !== 1) return NodeFilter.FILTER_REJECT;
+      if (p.closest && p.closest(skip)) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach((node) => {
+    const s = node.nodeValue, low = s.toLowerCase();
+    let idx = low.indexOf(ql), pos = 0;
+    if (idx < 0) return;
+    const frag = document.createDocumentFragment();
+    while (idx >= 0) {
+      if (idx > pos) frag.appendChild(document.createTextNode(s.slice(pos, idx)));
+      const m = document.createElement("mark");
+      m.className = "sm-hl";
+      m.textContent = s.slice(idx, idx + ql.length);
+      frag.appendChild(m);
+      out.push(m);
+      pos = idx + ql.length;
+      idx = low.indexOf(ql, pos);
+    }
+    if (pos < s.length) frag.appendChild(document.createTextNode(s.slice(pos)));
+    node.parentNode.replaceChild(frag, node);
+  });
+  return out;
+}
+/* 通用滚动：把 mark 滚到所在滚动容器的中间；顺带把折叠的说明/折叠块展开 */
+function smReveal(m) {
+  if (!m) return;
+  let p = m.parentElement;
+  while (p && p !== document.body) {
+    if (p.classList && p.classList.contains("note-fold") && !p.classList.contains("open")) {
+      p.classList.add("open");
+      const b = p.querySelector(".note-toggle");
+      if (b) b.textContent = "收起 ▴";
+      if (typeof notesOpenSync === "function") notesOpenSync();
+    }
+    if (p.classList && p.classList.contains("cand")) {
+      const pre = m.closest(".cand-orig");
+      if (pre && pre.hidden) {
+        pre.hidden = false;
+        const ob = p.querySelector(".cand-orig-btn");
+        if (ob) ob.textContent = "收起原文";
+      }
+    }
+    p = p.parentElement;
+  }
+  const r = m.getBoundingClientRect();
+  // 先在最近的内层滚动容器里居中（日志 / 候选 / 弹窗 / 使用说明正文 / 参数栏）
+  const sc = m.closest(".log, .cands, .modal-body, .usage-doc, .config-body, .qlist");
+  if (sc) {
+    const sr = sc.getBoundingClientRect();
+    const out = r.top < sr.top + 8 || r.bottom > sr.bottom - 8;
+    if (out || sc.classList.contains("log") || sc.classList.contains("cands")) {
+      sc.scrollTo({ top: Math.max(0, sc.scrollTop + (r.top - sr.top) - sr.height / 2), behavior: "smooth" });
+    }
+  }
+  if (r.top < 0 || r.bottom > (window.innerHeight || 0)) {
+    try { m.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) { m.scrollIntoView(); }
+  }
+}
+let notesOpenSync = null;   // 由 renderSections 挂上：展开单条说明后同步顶栏「收起说明」文案
+function makeSmNav(opts) {
+  const st = { marks: [], cur: -1, active: false };
+  const sync = () => {
+    const n = st.marks.length;
+    if (opts.cnt) opts.cnt.textContent = !st.active ? "" : (n ? (st.cur >= 0 ? `${st.cur + 1}/${n}` : `${n} 个`) : "0 个");
+    if (opts.prev) opts.prev.disabled = !st.active || !n;
+    if (opts.next) opts.next.disabled = !st.active || !n;
+    if (opts.root) opts.root.classList.toggle("on", !!st.active);
+  };
+  const go = (dir) => {
+    const n = st.marks.length;
+    if (!n) return;
+    let idx;
+    if (dir > 0) idx = st.cur < 0 ? 0 : (st.cur + 1) % n;
+    else idx = st.cur < 0 ? n - 1 : (st.cur - 1 + n) % n;
+    st.cur = idx;
+    st.marks.forEach((m, i) => m.classList.toggle("cur", i === idx));
+    const m = st.marks[idx];
+    if (m) { if (opts.onJump) opts.onJump(m, idx); else smReveal(m); }
+    sync();
+  };
+  st.set = (marks, active) => {
+    st.marks = marks || [];
+    st.cur = -1;
+    st.active = active !== false && st.marks.length > 0;
+    sync();
+  };
+  st.clear = () => st.set([], false);
+  st.next = () => go(1);
+  st.prev = () => go(-1);
+  st.sync = sync;
+  if (opts.prev) opts.prev.onclick = (e) => { e.preventDefault(); st.prev(); };
+  if (opts.next) opts.next.onclick = (e) => { e.preventDefault(); st.next(); };
+  sync();
+  return st;
+}
+/* 给输入框绑 Enter / Shift+Enter（不覆盖原有的 onkeydown，用 addEventListener） */
+function smBindKeys(inp, nav) {
+  if (!inp || !nav) return;
+  inp.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    if (!nav.active) return;
+    e.preventDefault();
+    if (e.shiftKey) nav.prev(); else nav.next();
+  });
+}
+/* 动态创建的搜索框（体检 / 使用说明）需要自己带一个 nav 行 */
+function smNavEl(extraCls) {
+  const root = el("span", "snav" + (extraCls ? " " + extraCls : ""));
+  const cnt = el("span", "scnt");
+  const prev = el("button", "sbtn", "‹"); prev.type = "button"; prev.title = "上一条（Shift+回车）";
+  const next = el("button", "sbtn", "›"); next.type = "button"; next.title = "下一条（回车）";
+  root.appendChild(cnt); root.appendChild(prev); root.appendChild(next);
+  return { root, cnt, prev, next };
+}
 
 function toast(msg, kind = "", detail = "", ms = 3600) {
   const t = el("div", "toast " + kind, esc(msg) + (detail ? `<small>${esc(detail)}</small>` : ""));
@@ -183,8 +328,8 @@ function countFields() {
    ① 每个标签页有自己的 id，每 10 秒报一次到，带上「前台/后台」。
       前台 3 分钟没动静才认为这个标签页没了；后台给足 6 小时（浏览器节流 + 电脑休眠）。
    ② 真正关页面时 pagehide 会触发，用 sendBeacon 发一个 bye，服务端立刻摘掉这个
-      标签页；只剩 0 个标签页才退出。刷新也算 pagehide，但新页面 10 秒内就报到，
-      服务端有 5 秒缓冲，所以刷新不会误杀。
+      标签页；只剩 0 个标签页才退出。刷新也算 pagehide，但新页面 2 秒内就报到，
+      服务端只留 3 秒缓冲（2026-12-23 从 10 秒压下来），所以刷新不会误杀、关页几秒内就退出。
    ③ sendBeacon 优先：页面正在卸载时 fetch 会被浏览器掐掉，beacon 专为此设计。 */
 const HEARTBEAT = {
   timer: 0,
@@ -493,8 +638,39 @@ function foldAllSections(closed) {
   });
   // 空数组 = 全部展开：closedSet() 见数组为空就是「没有收起的」
   localStorage.setItem(CLOSED_KEY, JSON.stringify(closed ? ids : []));
+  syncFoldButtons();
   toast(closed ? "已全部收起" : "已全部展开", "ok",
-        closed ? "只留分节标题，点哪段开哪段" : "19 段都摊开了，滚动会变长", 2600);
+        closed ? "只留分节标题，点哪段开哪段" : "所有分节都摊开了，滚动会变长", 2600);
+}
+
+/* 2026-12-23：顶部「全部收起 / 全部展开」合并成一个切换按钮，旁边再加一个「说明」总开关。
+   按钮文案永远显示「点下去会做什么」：全收起时显示「全部展开」，否则显示「全部收起」。 */
+function syncFoldButtons() {
+  const secs = [...document.querySelectorAll("#sections .section")];
+  const b1 = $("btn-fold-all");
+  if (b1 && secs.length) {
+    const allClosed = secs.every((s) => s.classList.contains("closed"));
+    b1.textContent = allClosed ? "全部展开" : "全部收起";
+    b1.title = allClosed ? "展开所有分节" : "收起所有分节，只留分节标题";
+  }
+  const b2 = $("btn-fold-notes");
+  if (b2) {
+    b2.textContent = S.notesOpen ? "收起全部说明" : "展开全部说明";
+    b2.title = S.notesOpen ? "把所有参数说明收回到两行" : "把所有参数说明展开看全文";
+  }
+}
+
+function foldAllNotes(open) {
+  S.notesOpen = !!open;
+  document.querySelectorAll("#sections .note-fold").forEach((box) => {
+    box.classList.toggle("open", S.notesOpen);
+    const b = box.querySelector(".note-toggle");
+    if (b) b.textContent = S.notesOpen ? "收起 ▴" : "展开说明 ▾";
+  });
+  syncFoldButtons();
+  toast(S.notesOpen ? "已展开全部说明" : "已收起全部说明", "ok",
+        S.notesOpen ? "已渲染的说明都摊开了；收起分节里的说明展开分节后也是展开的"
+                    : "长说明回到两行，点各条下方的「展开说明」可单独看", 2800);
 }
 
 // 长说明默认折叠成两行，点「展开说明」再看全文；短说明直出
@@ -507,12 +683,16 @@ function foldNote(cls, html, plain, limit) {
   box.appendChild(el("div", "note-body", html));
   const btn = el("button", "note-toggle", "展开说明 ▾");
   btn.type = "button";
-  btn.onclick = (e) => {
-    e.preventDefault(); e.stopPropagation();
-    const open = box.classList.toggle("open");
+  const apply = (open) => {
+    box.classList.toggle("open", !!open);
     btn.textContent = open ? "收起 ▴" : "展开说明 ▾";
   };
+  btn.onclick = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    apply(!box.classList.contains("open"));
+  };
   box.appendChild(btn);
+  if (S.notesOpen) apply(true);
   return box;
 }
 
@@ -561,6 +741,9 @@ function renderSections() {
         curGroup = f.group || null;
         fields.appendChild(renderField(f));
       });
+      // 2026-12-23：探活卡跟着「云端模型」分节走，收进这个分节的 fields 里：
+      // 分节收起时它一起折叠，不再单独占着左栏。放在字段后面、仍归这个分节管。
+      if (sec.id === "model") fields.appendChild(cloudProbeCard());
       if (typeof syncBatchDim === "function") syncBatchDim(wrap);
     };
     wrap._fillFields = fillFields;
@@ -570,16 +753,14 @@ function renderSections() {
       if (opening) fillFields();
       persistClosed(sec.id, wrap.classList.contains("closed"));
       syncTip();
+      syncFoldButtons();
     };
     wrap.appendChild(head);
     if (sec.desc) wrap.appendChild(foldNote("section-desc", esc(sec.desc).replace(/\n/g, "<br>"), sec.desc, 140));
     if (!closed.has(sec.id)) fillFields();
     wrap.appendChild(fields);
     host.appendChild(wrap);
-    // 云端模型这一段：把「探活」按钮和上一轮结果直接放在填 key 的下面。
-    // 说明文案里写着「先用探活按钮」，但按钮原来只在「本地模型」页，
-    // 用户 2026-12-13 17:58 就是在这段里找不到（截图问「哪里有探活按钮」）。
-    if (sec.id === "model") wrap.appendChild(cloudProbeCard());
+    // 云端模型这一段：探活卡由 fillFields 追加在 fields 末尾，随分节一起收起
     if (sec.id === "rhythm") syncBatchDim(wrap);
 
     // 顶栏目录用短标题：括号里那句是解释，放进 chip 只会把整行撑爆
@@ -591,6 +772,7 @@ function renderSections() {
       if (typeof wrap._fillFields === "function") wrap._fillFields();
       persistClosed(wrap.dataset.sec, false);
       syncTip();
+      syncFoldButtons();
       wrap.scrollIntoView({ behavior: "smooth", block: "start" });
     };
     chips.appendChild(chip);
@@ -619,6 +801,7 @@ function renderSections() {
     wrap.classList.toggle("closed");
     persistClosed("categories", wrap.classList.contains("closed"));
     syncCatTip();
+    syncFoldButtons();
   };
   wrap.appendChild(head);
   wrap.appendChild(el("div", "section-desc",
@@ -634,10 +817,13 @@ function renderSections() {
     document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
     chip.classList.add("active");
     wrap.classList.remove("closed");
+    persistClosed("categories", false);
+    syncFoldButtons();
     wrap.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   chips.appendChild(chip);
   if (!closed.has("categories")) renderCats();
+  syncFoldButtons();
 }
 
 function paintCloudProbe(box) {
@@ -651,10 +837,7 @@ function paintCloudProbe(box) {
     : (rows.length ? `${good}/${rows.length} 行通`
                    : (items.length ? `${items.length} 行未探活` : "一行都没填"));
   const list = (rows.length ? rows : items.map((it) => ({ name: it.name, model: it.model, ok: it.ok })));
-  const open = S.cloudProbeOpen !== false;
-  // 2026-12-22：整张探活卡可折叠。以前它一直摊在左栏，点完探活/没填行时也收不起来，
-  // 占着「云端模型」下面一大块；现在标题行常驻显示状态（几行通/未探活），其余可收起。
-  box.classList.toggle("probe-collapsed", !open);
+  // 2026-12-23：探活卡不再单独折叠，跟着「云端模型」分节一起收起/展开。
   const listHtml = list.length
     ? `<div style="margin-top:6px">` + list.map((r) => {
         const mark = r.ok === true ? "✓" : (r.ok === false ? "✗" : "·");
@@ -665,17 +848,10 @@ function paintCloudProbe(box) {
           + ` <code>${esc(r.model || "自动挑")}</code><span style="color:${color}">${tail}</span></div>`;
       }).join("") + `</div>`
     : "";
-  box.innerHTML = `<div class="probe-head"><b>探活</b>　<span class="probe-state">${esc(head)}</span>`
-    + `<button type="button" class="btn xs ghost probe-fold" title="${open ? "收起探活卡（状态仍在这一行显示，再点展开）" : "展开探活卡与探活按钮"}">${open ? "收起 ▴" : "展开 ▾"}</button></div>`
-    + (open ? `<div class="probe-body">` + listHtml
-        + `<div class="probe-hint">填好上面「视觉语言 API 池」一行再点：每个地址并发打一遍 /models，404 的补一次最小对话（约几个 token）。</div></div>` : "");
-  box.querySelector(".probe-fold").onclick = () => {
-    S.cloudProbeOpen = !open;
-    try { localStorage.setItem("sc_cloudProbeOpen", S.cloudProbeOpen ? "1" : "0"); } catch (e) { /* 隐私模式忽略 */ }
-    paintCloudProbe(box);
-    if (S.cloudProbeOpen) refreshStats();   // 展开时顺手拉最新探活缓存
-  };
-  if (!open) return;
+  box.classList.remove("probe-collapsed");
+  box.innerHTML = `<div class="probe-head"><b>探活</b>　<span class="probe-state">${esc(head)}</span></div>`
+    + `<div class="probe-body">` + listHtml
+    + `<div class="probe-hint">填好上面「视觉语言 API 池」一行再点：每个地址并发打一遍 /models，404 的补一次最小对话（约几个 token）。</div></div>`;
   const b = mkBtn("探活（3 秒/个）", "primary", async () => {
     b.disabled = true;
     b.textContent = "探活中…";
@@ -932,8 +1108,204 @@ function apiListEditor(f, val) {
   draw();
   return box;
 }
+
+/* 2026-12-23：时段类手填参数卡片化（沿用目标群策略卡片的行编辑逻辑）。
+   覆盖：允许投放的时段 / 绝对禁发时段（HH:MM-HH:MM）与谷时段列表（[工作日|周末] HH:MM-HH:MM 折扣 门槛）。
+   时间用文本框而不是 input[type=time]：24:00 和跨午夜（23:00-01:00）是合法写法，原生时间控件放不下 24:00。 */
+function _twClean(s) {
+  return String(s || "").replace(/[：∶]/g, ":").replace(/[－–—~～]/g, "-").replace(/　/g, " ").trim();
+}
+function _twTime(s) {
+  const m = _twClean(s).match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return "";
+  const h = Number(m[1]), mi = Number(m[2]);
+  if (h > 24 || mi > 59 || (h === 24 && mi !== 0)) return "";
+  return String(h).padStart(2, "0") + ":" + m[2];
+}
+function _twParseRangeLine(line) {
+  const s = _twClean(line);
+  const m = s.match(/^(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})$/);
+  if (!m) return null;
+  const a = _twTime(m[1]), b = _twTime(m[2]);
+  return (a && b) ? { start: a, end: b } : null;
+}
+function _twParseOffpeakLine(line) {
+  const s = _twClean(line).replace(/[，；]/g, " ");
+  const m = s.match(/^(?:(工作日|周末|每天|全部)\s+)?(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})(?:\s+([0-9]*\.?[0-9]+))?(?:\s+([0-9]*\.?[0-9]+))?$/);
+  if (!m) return null;
+  const a = _twTime(m[2]), b = _twTime(m[3]);
+  if (!a || !b) return null;
+  return {
+    day: (m[1] === "工作日" || m[1] === "周末") ? m[1] : "",
+    start: a, end: b,
+    discount: m[4] || "0.5",
+    min: m[5] || "5.0",
+  };
+}
+function _twTimeInput(r, key, ph, emit) {
+  const i = el("input", "tw-in tw-time");
+  i.type = "text"; i.value = r[key] || ""; i.placeholder = ph; i.maxLength = 5;
+  i.oninput = () => {
+    r[key] = i.value;
+    i.classList.toggle("bad-in", !!i.value.trim() && !_twTime(i.value));
+    emit();
+  };
+  i.onchange = () => {
+    const t = _twTime(i.value);
+    if (t) { r[key] = t; i.value = t; }
+    i.classList.remove("bad-in");
+    emit();
+  };
+  return i;
+}
+function rangeCardEditor(f, val) {
+  const rows = [];
+  (val || []).forEach((ln) => {
+    const s = String(ln || "").trim();
+    if (!s) return;
+    rows.push(_twParseRangeLine(s) || { raw: s });
+  });
+  const isQuiet = f.path.endsWith("quiet_text");
+  const box = el("div", "tw-card");
+  const emit = () => setValue(f, rows.map((r) => {
+    if (r.raw !== undefined) return String(r.raw || "").trim();
+    const a = _twTime(r.start), b = _twTime(r.end);
+    return (a && b) ? `${a}-${b}` : "";
+  }).filter(Boolean));
+  const draw = () => {
+    box.innerHTML = "";
+    const head = el("div", "tw-head");
+    const n = rows.filter((r) => r.raw === undefined && r.start && r.end).length;
+    head.innerHTML = `<b>${isQuiet ? "绝对禁发时段" : "允许投放时段"}</b>`
+      + `<span class="badge-sm">${n} 段</span>`
+      + `<span class="hint">${isQuiet ? "落在这里的一条都不发；优先级高于允许时段" : "留空 = 全天都能发；支持跨午夜（23:00-01:00）"}</span>`;
+    box.appendChild(head);
+    if (rows.some((r) => r.raw === undefined)) {
+      const cols = el("div", "tw-cols range");
+      cols.innerHTML = "<span>开始（HH:MM）</span><span></span><span>结束（HH:MM）</span><span></span>";
+      box.appendChild(cols);
+    }
+    if (!rows.length) {
+      box.appendChild(el("div", "tw-empty", isQuiet ? "还没有禁发时段（= 不禁止）。点下面「添加时段」。" : "还没有设置允许时段（= 全天都能发）。点下面「添加时段」。"));
+    }
+    rows.forEach((r, idx) => {
+      const row = el("div", "tw-row range");
+      if (r.raw !== undefined) {
+        const inp = el("input", "tw-in");
+        inp.type = "text"; inp.value = r.raw; inp.style.gridColumn = "1 / 4";
+        inp.title = "这行格式看不懂，请改成 HH:MM-HH:MM 或删掉";
+        inp.oninput = () => { r.raw = inp.value; emit(); };
+        inp.onchange = () => { const p = _twParseRangeLine(inp.value); if (p) { rows[idx] = p; draw(); emit(); } };
+        row.appendChild(inp);
+      } else {
+        row.appendChild(_twTimeInput(r, "start", "例如 12:00", emit));
+        row.appendChild(el("span", "tw-sep", "—"));
+        row.appendChild(_twTimeInput(r, "end", "例如 13:30", emit));
+      }
+      const del = el("button", "btn xs ghost tw-del", "删除"); del.type = "button";
+      del.onclick = () => { rows.splice(idx, 1); emit(); draw(); };
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+    const foot = el("div", "tw-foot");
+    const add = el("button", "btn sm ghost", "＋ 添加时段"); add.type = "button";
+    add.onclick = () => { rows.push({ start: "12:00", end: "13:30" }); emit(); draw(); };
+    foot.appendChild(add);
+    box.appendChild(foot);
+  };
+  draw();
+  return box;
+}
+function offpeakWindowsEditor(f, val) {
+  const rows = [];
+  (val || []).forEach((ln) => {
+    const s = String(ln || "").trim();
+    if (!s) return;
+    rows.push(_twParseOffpeakLine(s) || { raw: s });
+  });
+  const box = el("div", "tw-card");
+  const emit = () => setValue(f, rows.map((r) => {
+    if (r.raw !== undefined) return String(r.raw || "").trim();
+    const a = _twTime(r.start), b = _twTime(r.end);
+    if (!a || !b) return "";
+    const d = Number(r.discount);
+    const m = Number(r.min);
+    const dd = (r.discount === "" || r.discount == null || !Number.isFinite(d)) ? 0.5 : d;
+    const mm = (r.min === "" || r.min == null || !Number.isFinite(m)) ? 5.0 : m;
+    return `${r.day ? r.day + " " : ""}${a}-${b} ${dd} ${mm}`;
+  }).filter(Boolean));
+  const mkNum = (r, key, ph, lo, hi, step) => {
+    const i = el("input", "tw-in");
+    i.type = "number"; i.min = lo; i.max = hi; i.step = step;
+    i.value = r[key] != null && r[key] !== "" ? r[key] : "";
+    i.placeholder = ph;
+    i.oninput = () => {
+      r[key] = i.value;
+      const n = Number(i.value);
+      i.classList.toggle("bad-in", i.value !== "" && (!Number.isFinite(n) || n < lo || n > hi));
+      emit();
+    };
+    return i;
+  };
+  const draw = () => {
+    box.innerHTML = "";
+    const head = el("div", "tw-head");
+    const n = rows.filter((r) => r.raw === undefined && r.start && r.end).length;
+    head.innerHTML = `<b>谷时段列表</b><span class="badge-sm">${n} 段</span>`
+      + `<span class="hint">写「工作日 / 周末」的段优先于「每天」；折扣只影响提示文字，门槛才决定哪条送云端</span>`;
+    box.appendChild(head);
+    if (rows.some((r) => r.raw === undefined)) {
+      const cols = el("div", "tw-cols off");
+      cols.innerHTML = "<span>适用日</span><span>开始</span><span></span><span>结束</span><span>折扣</span><span>送云门槛</span><span></span>";
+      box.appendChild(cols);
+    }
+    if (!rows.length) box.appendChild(el("div", "tw-empty", "还没有谷时段（会用内置的 00:30-08:30 兜底）。点下面「添加谷时段」。"));
+    rows.forEach((r, idx) => {
+      const row = el("div", "tw-row off");
+      if (r.raw !== undefined) {
+        const inp = el("input", "tw-in");
+        inp.type = "text"; inp.value = r.raw; inp.style.gridColumn = "1 / 7";
+        inp.title = "这行格式看不懂，请改成「[工作日|周末] HH:MM-HH:MM 折扣 门槛」或删掉";
+        inp.oninput = () => { r.raw = inp.value; emit(); };
+        inp.onchange = () => { const p = _twParseOffpeakLine(inp.value); if (p) { rows[idx] = p; draw(); emit(); } };
+        row.appendChild(inp);
+      } else {
+        const sel = el("select", "tw-in tw-day");
+        [["", "每天"], ["工作日", "工作日"], ["周末", "周末"]].forEach(([v, l]) => {
+          const o = el("option", "", l); o.value = v; if ((r.day || "") === v) o.selected = true; sel.appendChild(o);
+        });
+        sel.onchange = () => { r.day = sel.value; emit(); };
+        row.appendChild(sel);
+        row.appendChild(_twTimeInput(r, "start", "00:30", emit));
+        row.appendChild(el("span", "tw-sep", "—"));
+        row.appendChild(_twTimeInput(r, "end", "08:30", emit));
+        row.appendChild(mkNum(r, "discount", "0.5", 0.1, 1, 0.05));
+        row.appendChild(mkNum(r, "min", "5.0", 0, 10, 0.1));
+      }
+      const del = el("button", "btn xs ghost tw-del", "删除"); del.type = "button";
+      del.onclick = () => { rows.splice(idx, 1); emit(); draw(); };
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+    const foot = el("div", "tw-foot");
+    const add = el("button", "btn sm ghost", "＋ 添加谷时段"); add.type = "button";
+    add.onclick = () => { rows.push({ day: "", start: "00:30", end: "08:30", discount: "0.5", min: "5.0" }); emit(); draw(); };
+    foot.appendChild(add);
+    box.appendChild(foot);
+  };
+  draw();
+  return box;
+}
 function buildControl(f) {
   const val = S.cfg[f.path];
+  // 2026-12-23：时段类参数用卡片行编辑（同目标群策略卡片），不再让人背「一行一段」的格式
+  if (f.type === "strlist" && (f.path === "publish.scheduled.windows_text"
+      || f.path === "publish.scheduled.quiet_text")) {
+    return rangeCardEditor(f, val);
+  }
+  if (f.type === "strlist" && f.path === "offpeak.windows_text") {
+    return offpeakWindowsEditor(f, val);
+  }
   // 需求 15：API 池 / 搜索 API 用卡片行编辑，不再让用户手写竖线分隔的行
   if ((f.path === "vlm_api.items" || f.path === "fact_check.search_apis") && f.type === "strlist") {
     return apiListEditor(f, val);
@@ -2032,6 +2404,7 @@ function appendLog(item) {
   while (host.childElementCount > 700) host.firstElementChild.remove();
   $("log-cnt").textContent = `${S.logs.length} 行`;
   $("log-count").textContent = String(S.logs.length);
+  if (S.q) syncLogNav();
   if (!S.logPaused && host.scrollHeight - host.scrollTop - host.clientHeight < 120) {
     host.scrollTop = host.scrollHeight;
   }
@@ -2046,6 +2419,11 @@ function buildLine(item) {
   ln.innerHTML = `<span class="t">${esc(item.ts || "")}</span><span class="m">${text}</span>`;
   ln.dataset.raw = (item.text || "").toLowerCase();
   if (!lineVisible(ln, item)) ln.classList.add("hide");
+  // 搜索态下新来的日志也要带上高亮，不然「搜着搜着新条目没标」
+  if (S.q && (item.text || "").toLowerCase().includes(S.q)) {
+    const m = ln.querySelector(".m");
+    if (m) smMark(m, S.q);
+  }
   return ln;
 }
 
@@ -2055,12 +2433,31 @@ function lineVisible(node, item) {
   return true;
 }
 
+let _logNav = null;
+function syncLogNav() {
+  if (!_logNav) return;
+  if (!S.q) { _logNav.clear(); return; }
+  const marks = [];
+  document.querySelectorAll("#log .ln").forEach((ln) => {
+    if (ln.classList.contains("hide")) return;
+    ln.querySelectorAll("mark.sm-hl").forEach((m) => marks.push(m));
+  });
+  _logNav.set(marks, true);
+}
+
 function applyLogFilter() {
+  const marks = [];
   document.querySelectorAll("#log .ln").forEach((ln, i) => {
     const item = S.logs[i];
     if (!item) return;
-    ln.classList.toggle("hide", !lineVisible(ln, item));
+    const show = lineVisible(ln, item);
+    ln.classList.toggle("hide", !show);
+    const m = ln.querySelector(".m");
+    if (!m) return;
+    smClear(m);
+    if (show && S.q) smMark(m, S.q).forEach((x) => marks.push(x));
   });
+  if (_logNav) _logNav.set(marks, !!S.q);
 }
 
 async function stopCurator() {
@@ -2203,6 +2600,7 @@ function upsertCand(d) {
    现在勾选跟着 id 走，重画时再贴回去，刷新多少遍都不丢。 */
 S.candSel = new Set();
 let _candSig = "";
+let _candNav = null;
 
 async function loadCands(reset = false) {
   if (reset) {
@@ -2250,6 +2648,7 @@ function renderCands(force = false) {
     S.candSel.clear();
     $("cand-count").textContent = "0";
     _candSig = "";
+    if (_candNav) _candNav.clear();
     updateCandSel();
     return;
   }
@@ -2266,7 +2665,13 @@ function renderCands(force = false) {
 
   const keepTop = host.scrollTop;
   host.innerHTML = "";
-  S.cands.forEach((c) => host.appendChild(candCard(c)));
+  const marks = [];
+  S.cands.forEach((c) => {
+    const card = candCard(c);
+    if (S.candQ) card.querySelectorAll("mark.sm-hl").forEach((m) => marks.push(m));
+    host.appendChild(card);
+  });
+  if (_candNav) _candNav.set(marks, !!S.candQ);
   host.querySelectorAll("input[data-cid]").forEach((inp) => {
     if (S.candSel.has(String(inp.dataset.cid))) inp.checked = true;
   });
@@ -2294,6 +2699,7 @@ function showDoctor(r) {
   (detail.sections || []).forEach((x) => { secMeta[x.id] = x; });
   let mode = (nErr + nWarn) ? "issue" : "all";   // 有错/提醒时默认只看有问题的
   let kw = "";
+  let sTimer = 0;
 
   const rowHtml = (c) => {
     const lv = c.level || (c.ok ? "ok" : "warn");
@@ -2344,9 +2750,12 @@ function showDoctor(r) {
       const bad = all.filter((c) => c.level !== "ok").length;
       const open = (mode !== "all" && shown.length && bad > 0) || !!kw;
       const list = (mode === "all" ? all.filter(hit) : shown);
-      secBlocks.push(`<details class="doctor-sec" ${open ? "open" : ""}>
+      // 「全部」模式不搜索时 358 行一次塞进 DOM 太沉：先只渲染分节标题，
+      // 点开哪一节再现场填行（2026-12-23 卡顿优化）。
+      const lazy = mode === "all" && !kw;
+      secBlocks.push(`<details class="doctor-sec" ${open ? "open" : ""}${lazy ? ` data-lazy="${esc(sid)}"` : ""}>
         <summary>${esc(stitle)} <span class="badge-sm ${bad ? "warn" : ""}">${bad ? `${bad} 个问题 / ` : ""}${all.length} 项</span></summary>
-        <div class="doctor-rows">${list.map(rowHtml).join("")}</div></details>`);
+        <div class="doctor-rows">${lazy ? "" : list.map(rowHtml).join("")}</div></details>`);
     });
     body.innerHTML = `
       <div class="doctor-tools">
@@ -2368,11 +2777,39 @@ function showDoctor(r) {
       ${shownMeta.length ? "" : ""}
       ${secBlocks.join("")}
       <div class="doctor-legend">未展开的分节里都是检查正常的字段；点分节标题可展开逐项看。参数体检只读，不改配置。</div>`;
+    body.querySelectorAll("details.doctor-sec[data-lazy]").forEach((d) => {
+      const sid = d.dataset.lazy;
+      const fill = () => {
+        const bx = d.querySelector(".doctor-rows");
+        if (!bx || bx.childElementCount) return;
+        bx.innerHTML = (fieldBySec[sid] || []).map(rowHtml).join("");
+      };
+      if (d.open) fill();
+      d.addEventListener("toggle", () => { if (d.open) fill(); });
+    });
     body.querySelectorAll(".doctor-filter [data-m]").forEach((b) => {
       b.onclick = () => { mode = b.dataset.m; paint(); };
     });
     const si = body.querySelector("#doctor-search");
-    if (si) si.oninput = () => { kw = si.value.trim(); const pos = si.selectionStart; paint(); const s2 = body.querySelector("#doctor-search"); if (s2) { s2.focus(); try { s2.setSelectionRange(pos, pos); } catch (e) {} } };
+    if (si) {
+      const navEl = smNavEl();
+      si.insertAdjacentElement("afterend", navEl.root);
+      const nav = makeSmNav({ root: navEl.root, cnt: navEl.cnt, prev: navEl.prev, next: navEl.next });
+      smBindKeys(si, nav);
+      // 命中高亮 + 计数 + 上一条/下一条（跳过顶部工具条与图例，避免把按钮/统计也标黄）
+      const marks = kw ? smMark(body, kw, SM_SKIP + ",.doctor-tools,.doctor-legend") : [];
+      nav.set(marks, !!kw);
+      si.oninput = () => {
+        clearTimeout(sTimer);
+        sTimer = setTimeout(() => {
+          kw = si.value.trim();
+          const pos = si.selectionStart;
+          paint();
+          const s2 = body.querySelector("#doctor-search");
+          if (s2) { s2.focus(); try { s2.setSelectionRange(pos, pos); } catch (e) {} }
+        }, 110);
+      };
+    }
   };
   paint();
   modal.classList.add("show");
@@ -2550,6 +2987,8 @@ function candCard(c) {
       releaseOne(Number(rel.dataset.cid));
     };
   }
+  // 搜索态：把命中的关键词在卡片上直接标黄（含隐藏的原文 pre，跳到时会自动展开）
+  if (S.candQ) smMark(card, S.candQ);
   return card;
 }
 
@@ -4483,6 +4922,7 @@ function tpStringify(doc) {
       sr.forEach((x) => {
         lines.push(`    - text: ${JSON.stringify(String(x.text || "").trim())}`);
         lines.push(`      action: ${x.action || "review"}`);
+        if ((x.mode || "llm") === "literal") lines.push("      mode: literal");
         lines.push(`      allow_if_independent: ${x.allow_if_independent ? "true" : "false"}`);
       });
     }
@@ -4573,7 +5013,7 @@ function tpOpenEditor(host, key, rule, onDone) {
   });
 
   const srRow = el("div", "tp-frow");
-  srRow.innerHTML = `<label>语义规则 <span class="hint">规则描述/关键词命中后按所选方式处理；可勾「有独立看点仍可发」</span></label>`;
+  srRow.innerHTML = `<label>语义规则 <span class="hint">默认由本地 VLM（已载入时）或云端轻量模型按「语义」判断是否命中（每个目标群一次短请求、带缓存，有 token 成本）；可切「字面包含」不花 token。命中后按所选方式处理；可勾「有独立看点仍可发」</span></label>`;
   const srHost = el("div", "tp-rules");
   const drawRules = () => {
     srHost.innerHTML = "";
@@ -4587,17 +5027,22 @@ function tpOpenEditor(host, key, rule, onDone) {
         const o = el("option", "", l); o.value = v; if ((rule.action || "review") === v) o.selected = true; sel.appendChild(o);
       });
       sel.onchange = () => { rule.action = sel.value; };
+      const msel = el("select"); msel.title = "规则怎么判断命中：AI 语义判断（默认）或字面包含";
+      [["llm", "AI 语义判断"], ["literal", "字面包含"]].forEach(([v, l]) => {
+        const o = el("option", "", l); o.value = v; if ((rule.mode || "llm") === v) o.selected = true; msel.appendChild(o);
+      });
+      msel.onchange = () => { rule.mode = msel.value; };
       const lab = el("label", "tp-chk");
       const cb = el("input"); cb.type = "checkbox"; cb.checked = !!rule.allow_if_independent;
       cb.onchange = () => { rule.allow_if_independent = cb.checked; };
       lab.appendChild(cb); lab.appendChild(document.createTextNode("有独立看点仍可发"));
       const del = el("button", "btn xs ghost", "删除"); del.type = "button";
       del.onclick = () => { r.semantic_rules.splice(idx, 1); drawRules(); };
-      line.appendChild(ti); line.appendChild(sel); line.appendChild(lab); line.appendChild(del);
+      line.appendChild(ti); line.appendChild(sel); line.appendChild(msel); line.appendChild(lab); line.appendChild(del);
       srHost.appendChild(line);
     });
     const add = el("button", "btn sm ghost", "+ 新增语义规则"); add.type = "button";
-    add.onclick = () => { r.semantic_rules.push({ text: "", action: "review", allow_if_independent: true }); drawRules(); };
+    add.onclick = () => { r.semantic_rules.push({ text: "", action: "review", mode: "llm", allow_if_independent: true }); drawRules(); };
     srHost.appendChild(add);
   };
   drawRules(); srRow.appendChild(srHost); box.appendChild(srRow);
@@ -5485,7 +5930,7 @@ function showDisclaimer(force) {
    复用免责声明那个弹窗，但去掉「我已同意」的卡口：
    使用说明是给你查的参考，不是一份要签字的东西。
    改成「左侧分级目录 + 搜索，右侧正文」，方便当工具书查：点目录跳转、搜标题/正文过滤目录、滚动高亮当前章节。 */
-let _usageEl = null, _usageMd = "", _usageApi = null;
+let _usageEl = null, _usageMd = "", _usageApi = null, _usageCleanup = null;
 async function showUsage() {
   const box = $("modal-body");
   const dlg = $("modal").querySelector(".modal-box");
@@ -5515,6 +5960,8 @@ async function showUsage() {
   try {
     const r = await api("/api/docs?name=usage");
     const md = r.text || "";
+    // 先让「正在读取」的弹窗画出来，再构建 157KB 使用说明的 DOM（2026-12-23 卡顿优化）
+    await new Promise((res) => setTimeout(res, 20));
     if (!_usageEl || _usageMd !== md) { _usageMd = md; _buildUsage(md); }
     box.innerHTML = "";
     box.appendChild(_usageEl);
@@ -5536,7 +5983,13 @@ function _buildUsage(md) {
   inp.title = "搜索使用说明：章节标题 / 正文关键词";
   inp.autocomplete = "off";
   const toc = document.createElement("div"); toc.className = "usage-toc"; toc.id = "usage-toc";
-  nav.appendChild(inp); nav.appendChild(toc);
+  const srow = document.createElement("div"); srow.className = "usage-srow";
+  srow.appendChild(inp);
+  const unav = smNavEl();
+  srow.appendChild(unav.root);
+  nav.appendChild(srow); nav.appendChild(toc);
+  const uNav = makeSmNav({ root: unav.root, cnt: unav.cnt, prev: unav.prev, next: unav.next });
+  smBindKeys(inp, uNav);
   const doc = document.createElement("div"); doc.className = "usage-doc"; doc.id = "usage-doc";
   doc.innerHTML = mdRender(md);
   el.appendChild(nav); el.appendChild(doc);
@@ -5576,13 +6029,17 @@ function _buildUsage(md) {
     sTimer = setTimeout(() => {
       const q = inp.value.trim().toLowerCase();
       firstHit = -1;
-      if (!q) { renderToc(allList, ""); return; }
+      smClear(doc);
+      if (!q) { renderToc(allList, ""); uNav.clear(); return; }
       const hits = [];
       items.forEach((it, i) => {
         if (it.text.indexOf(q) >= 0) { if (firstHit < 0) firstHit = i; hits.push([i, it]); }
       });
       renderToc(hits, q);
-    }, 120);
+      // 正文里所有命中片段都标黄，并接到同一条上一条/下一条导航（2026-12-23 统一搜索）
+      const marks = smMark(doc, q);
+      uNav.set(marks, true);
+    }, 140);
   };
   const markActive = (i) => {
     if (i === cur) return;
@@ -5598,7 +6055,7 @@ function _buildUsage(md) {
     markActive(i);
   };
   toc.onclick = (e) => { const b = e.target.closest(".usage-toc-item"); if (b) jump(Number(b.dataset.i)); };
-  inp.onkeydown = (e) => { if (e.key === "Enter" && firstHit >= 0) jump(firstHit); };
+  // 回车 / Shift+回车的上下条跳转由 smBindKeys(inp, uNav) 统一处理（2026-12-23）
   // 滚动高亮：用缓存的 top 做二分，只动上一个/当前按钮两个 class，不在滚动帧里触发回流
   let raf = 0;
   const onScroll = () => {
@@ -6287,11 +6744,11 @@ function stratSandbox(cfg) {
     load += 1;
     if (on("vision_triage.scan_all")) load += 1;
     const heavy = ["vision_triage.style_enabled", "vision_triage.person_enabled",
-      "vision_triage.gallery_enabled", "vision_triage.organ_enabled"].filter((p) => on(p)).length;
+      "vision_triage.organ_enabled"].filter((p) => on(p)).length;
     if (heavy >= 3) load += 1;
-    if (on("vision_triage.gallery_enabled") && on("vision_triage.gallery_on_real")) load += 1;
     if (n(cfg["vision_triage.person_threads"], 2) + n(cfg["vision_triage.organ_threads"], 2) >= 5) load += 1;
     if (n(cfg["vision_triage.idle_release_s"], 300) <= 60) load -= 0.5;
+    if (on("vision_triage.release_after")) load -= 0.4;
   }
   if (localOn && on("local_model.lazy")) load -= 0.5;
   const triDesc = triageOn ? (on("vision_triage.scan_all") ? "全量" : "抽样") : "关";
@@ -6325,13 +6782,14 @@ function stratSandbox(cfg) {
   if (on("text_only.enabled")) t += 5;
   if (on("offpeak.defer_to_offpeak")) t -= 6;
   t += Math.round((7.5 - n(cfg["offpeak.peak_api_min_share"], 7.5)) * 4);
+  t += Math.round((5.0 - n(cfg["offpeak.api_floor"], 4.5)) * 5);
   if (triageOn && on("vision_triage.publish_checked_only")) t -= 6;
   if (on("dedupe_store_enabled")) t -= 2;
   t = Math.max(0, Math.min(100, t));
   const tok = t >= 65 ? { label: "烧 · 给赛博女友刷火箭", cls: "bad" }
     : t >= 38 ? { label: "中 · 细水长流", cls: "warn" }
     : { label: "省 · 铁公鸡转世", cls: "ok" };
-  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("llm.fact_check") ? "开" : "关"}`;
+  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 最低送云 ${n(cfg["offpeak.api_floor"], 4.5)} 分 · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("llm.fact_check") ? "开" : "关"}`;
 
   const enf = cfg["sensitive.enforcement"] || "quarantine";
   const ENF = { quarantine: "隔离（一个群都不发）", staging: "发中转群", allow: "擦边项可直投目标群", review: "全部发审核群（原不判定）" };
@@ -6349,7 +6807,7 @@ function stratSandbox(cfg) {
   const rev = r >= 62 ? { label: "滴滴滴 · 群友陪审团加班", cls: "bad" }
     : r >= 34 ? { label: "正常营业 · 偶尔响一下", cls: "warn" }
     : { label: "清静 · 基本不打扰", cls: "ok" };
-  rev.desc = `执法档位：${ENF[enf] || enf} · 审核群带图${on("sensitive.review_images") ? "✓" : "✗"} / 视频${on("sensitive.review_video") ? "✓" : "✗"} · 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 擦线复核带 ${band} 分 · 直投白名单 ${white} 类`;
+  rev.desc = `执法档位：${ENF[enf] || enf} · 审核群带图${on("sensitive.review_images") ? "✓" : "✗"} / 视频${on("sensitive.review_video") ? "✓" : "✗"} · 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 连发密集转审${on("aggregate.flood_enabled") ? "开" : "关"} · 擦线复核带 ${band} 分 · 直投白名单 ${white} 类`;
 
   let l = 12;
   if (enf === "allow") l += 30;
@@ -6373,7 +6831,7 @@ function stratSandbox(cfg) {
       { key: "rev", title: "审核群负载", label: rev.label, cls: rev.cls, desc: rev.desc },
       { key: "leg", title: "合规 / 法律风险", label: leg.label, cls: leg.cls, desc: leg.desc },
     ],
-    sentence: `应用后：本地资源【${res.label}】，Token【${tok.label}】，审核群【${rev.label}】，合规风险【${leg.label}】。请确认你是否还打算做人。`,
+    sentence: `按当前选择估算：本地资源【${res.label}】，Token【${tok.label}】，审核群【${rev.label}】，合规风险【${leg.label}】。以上只是参考，请确认是否套用这组策略。`,
   };
 }
 
@@ -6531,8 +6989,14 @@ document.addEventListener("DOMContentLoaded", () => {
       } catch (e) { toast("导入失败", "err", e.message); }
     };
   }
-  $("btn-fold-all").onclick = () => foldAllSections(true);
-  $("btn-unfold-all").onclick = () => foldAllSections(false);
+  // 2026-12-23：顶部两个按钮改成「开关」——点一下切换全部收起/展开。
+  $("btn-fold-all").onclick = () => {
+    const secs = [...document.querySelectorAll("#sections .section")];
+    const allClosed = secs.length > 0 && secs.every((s) => s.classList.contains("closed"));
+    foldAllSections(!allClosed);   // 全收起 → 展开全部；只要还有展开的 → 收起全部
+  };
+  const _btnNotes = $("btn-fold-notes");
+  if (_btnNotes) _btnNotes.onclick = () => foldAllNotes(!S.notesOpen);
   $("btn-disclaimer").onclick = () => showDisclaimer(false);
   const _btnGuide = $("btn-guide");
   if (_btnGuide) _btnGuide.onclick = () => showGuide();
@@ -6581,11 +7045,16 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   const _candSearch = $("cand-search");
   if (_candSearch) {
+    _candNav = makeSmNav({
+      root: $("cand-nav"), cnt: $("cand-hcnt"), prev: $("cand-prev"), next: $("cand-next"),
+    });
+    smBindKeys(_candSearch, _candNav);
     let _candTimer = null;
     _candSearch.oninput = () => {
       clearTimeout(_candTimer);
       _candTimer = setTimeout(() => {
         S.candQ = _candSearch.value.trim();
+        if (!S.candQ && _candNav) _candNav.clear();
         loadCands(true);
       }, 260);
     };
@@ -6597,6 +7066,13 @@ document.addEventListener("DOMContentLoaded", () => {
       _docBtn.disabled = true;
       const oldTxt = _docBtn.textContent;
       _docBtn.textContent = "体检中…";
+      // 先把弹窗打开显示「正在体检」，别让点击后像没反应一样干等接口（2026-12-23）
+      const _dm = $("doctor-modal"), _db = $("doctor-body");
+      if (_dm && _db) {
+        $("doctor-title").textContent = "参数体检";
+        _db.innerHTML = `<div class="empty-c">正在逐项体检…</div>`;
+        _dm.classList.add("show");
+      }
       try {
         const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "config_doctor" }) });
         showDoctor(r);
@@ -6622,6 +7098,22 @@ document.addEventListener("DOMContentLoaded", () => {
     updateCandSel();
   };
   $("c-destroy").onclick = destroyCands;
+  // 「更多」下拉：清理过期 / 按现门槛重判 / 补采历史（收起来给候选列表让高度）
+  const moreBtn = $("cand-more-btn"), moreMenu = $("cand-more-menu");
+  if (moreBtn && moreMenu) {
+    if (!S._candMoreBound) {
+      S._candMoreBound = true;
+      moreBtn.onclick = (e) => {
+        e.stopPropagation();
+        moreMenu.hidden = !moreMenu.hidden;
+      };
+      document.addEventListener("click", (e) => {
+        const inMenu = e.target && e.target.closest ? e.target.closest(".cand-more") : null;
+        if (!moreMenu.hidden && !inMenu) moreMenu.hidden = true;
+      });
+    }
+    moreBtn.onclick = (e) => { e.stopPropagation(); moreMenu.hidden = !moreMenu.hidden; };
+  }
   $("c-clean").onclick = cleanNow;
   $("c-regate").onclick = regateNow;
   // 浏览器可能还缓存着旧的 index.html：没有这个按钮时不能把整段绑定炸掉
@@ -6644,6 +7136,7 @@ document.addEventListener("DOMContentLoaded", () => {
     $("log").innerHTML = `<div class="empty">清屏了。新日志会继续刷。</div>`;
     $("log-cnt").textContent = "0 行";
     $("log-count").textContent = "0";
+    if (_logNav) _logNav.clear();
   };
   $("level-seg").onclick = (e) => {
     const b = e.target.closest("button");
@@ -6652,44 +7145,72 @@ document.addEventListener("DOMContentLoaded", () => {
     document.querySelectorAll("#level-seg button").forEach((x) => x.classList.toggle("on", x === b));
     applyLogFilter();
   };
+  _logNav = makeSmNav({
+    root: $("log-nav"), cnt: $("log-hcnt"), prev: $("log-prev"), next: $("log-next"),
+  });
+  let _logTimer = 0;
   $("log-search").oninput = (e) => {
     S.q = e.target.value.trim().toLowerCase();
-    applyLogFilter();
+    clearTimeout(_logTimer);
+    _logTimer = setTimeout(applyLogFilter, 70);
   };
+  smBindKeys($("log-search"), _logNav);
   // 定时攒批开关一动，下面的攒批参数立刻淡掉 / 恢复
   document.addEventListener("change", (e) => {
     const row = e.target && e.target.closest && e.target.closest("[data-path]");
     if (row && row.dataset.path === "publish.scheduled.enabled") syncBatchDim();
   });
 
-  $("search").oninput = (e) => {
-    const q = e.target.value.trim().toLowerCase();
+  // 左栏参数搜索：高亮 + 计数 + 上下条切换（2026-12-23 统一搜索逻辑）
+  const _paramNav = makeSmNav({
+    root: $("search-nav"), cnt: $("search-hcnt"), prev: $("search-prev"), next: $("search-next"),
+  });
+  const runParamSearch = () => {
+    const q = ($("search").value || "").trim().toLowerCase();
     $("search-wrap").classList.toggle("has", !!q);
     // 需求 14：分节默认懒渲染；开始搜索前把还没建字段的分节现场渲染出来，否则搜不到收起的段
+    const secs = Array.from(document.querySelectorAll("#sections .section"));
     if (q) {
-      document.querySelectorAll("#sections .section").forEach((sec) => {
-        if (typeof sec._fillFields === "function") sec._fillFields();
-      });
+      secs.forEach((sec) => { if (typeof sec._fillFields === "function") sec._fillFields(); });
     }
-    document.querySelectorAll(".section").forEach((sec) => {
+    secs.forEach((sec) => smClear(sec));
+    if (!q) {
+      secs.forEach((sec) => {
+        sec.style.display = "";
+        sec.querySelectorAll(".field").forEach((f) => { f.style.display = ""; });
+      });
+      _paramNav.clear();
+      return;
+    }
+    const marks = [];
+    secs.forEach((sec) => {
       let hits = 0;
       sec.querySelectorAll(".field").forEach((f) => {
         const txt = f.textContent.toLowerCase();
-        const show = !q || txt.includes(q) || (f.dataset.path || "").toLowerCase().includes(q);
+        const show = txt.includes(q) || (f.dataset.path || "").toLowerCase().includes(q);
         f.style.display = show ? "" : "none";
-        if (show) hits++;
+        if (show) {
+          hits++;
+          smMark(f, q).forEach((m) => marks.push(m));
+        }
       });
-      if (q) {
-        sec.style.display = hits ? "" : "none";
-        if (hits) sec.classList.remove("closed");
-      } else {
-        sec.style.display = "";
-      }
+      sec.style.display = hits ? "" : "none";
+      if (hits) sec.classList.remove("closed");
     });
+    _paramNav.set(marks, true);
   };
+  let _paramTimer = 0;
+  $("search").oninput = () => {
+    $("search-wrap").classList.toggle("has", !!($("search").value || "").trim());
+    clearTimeout(_paramTimer);
+    _paramTimer = setTimeout(runParamSearch, 90);
+  };
+  smBindKeys($("search"), _paramNav);
   $("search-clr").onclick = () => {
     $("search").value = "";
-    $("search").dispatchEvent(new Event("input"));
+    $("search-wrap").classList.remove("has");
+    clearTimeout(_paramTimer);
+    runParamSearch();
   };
   document.querySelectorAll(".tab").forEach((t) => {
     t.onclick = () => switchTabTo(t.dataset.tab);
