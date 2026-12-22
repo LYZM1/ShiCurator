@@ -122,8 +122,8 @@ chk("cand-search" in open(os.path.join(ROOT, "web", "index.html"), encoding="utf
     "前端：候选搜索框 + 滚动加载已接线")
 
 # ---- 7. 查真假链接写进依据
-chk("查证链接" in s_src and "links" in inspect.getsource(sc._fact_gate_run),
-    "查真假：结果携带查到的链接并写入依据")
+chk("来源链接" in s_src and "links" in inspect.getsource(sc._fact_gate_run),
+    "查真假：联网证据以可点击的「来源链接」发出，结果携带 links")
 
 # ---- 20. 视频封面：base64 图片片段可取到
 im = Image.new("RGB", (16, 16), (120, 30, 30))
@@ -213,7 +213,8 @@ chk("config_doctor" in s_src and "btn-doctor" in open(os.path.join(ROOT, "web", 
 import sc_local
 chk("二游社区" in sc_local.SYSTEM_PROMPT and "score <= 4" in sc_local.SYSTEM_PROMPT,
     "二游互喷：本地提示词已加原则式口径")
-chk("二游社区/圈子互喷" in sc.DEFAULT_PROMPT_TEMPLATE, "二游互喷：云端提示词已加口径")
+chk("二游社区" in sc.DEFAULT_PROMPT_TEMPLATE and "score ≤4" in sc.DEFAULT_PROMPT_TEMPLATE,
+    "二游互喷：云端提示词已加口径")
 
 print("\n%s（%d 项）" % ("全部通过" if not fail else "有失败：" + "；".join(fail), ok))
 sys.exit(1 if fail else 0)

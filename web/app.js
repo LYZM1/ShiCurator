@@ -275,8 +275,21 @@ function renderPills() {
   $("s-ws-b").className = "badge-sm " + (wsOk ? "ok" : "bad");
   $("s-ws-b").textContent = wsOk ? "在线" : "离线";
 
+  // 本地 VLM 预筛：按用户分配的角色（初分 / 安全预筛 / 图文兜底）累加显示
+  const lmRoles = (lm.roles && typeof lm.roles === "object") ? lm.roles : {};
+  const ROLE_TAG = { judge: "初分", safety: "安全", ocr_fallback: "兜底" };
+  const lmRoleTxt = ["judge", "safety", "ocr_fallback"]
+    .filter(k => String(lmRoles[k] || "").trim())
+    .map(k => ROLE_TAG[k]).join("·");
   const lmName = lm.ok ? (lm.text_model || lm.model || "") : (lm.error || "未运行");
-  $("s-lm").textContent = lm.ok ? `${shortModel(lmName)} · ${lm.latency_ms || 0}ms` : lmName;
+  $("s-lm").textContent = lm.ok
+    ? `${lmRoleTxt ? lmRoleTxt + " · " : ""}${shortModel(lmName)} · ${lm.latency_ms || 0}ms`
+    : lmName;
+  if ($("s-lm")) {
+    $("s-lm").title = lm.ok
+      ? `角色：${Object.keys(ROLE_TAG).filter(k => lmRoles[k]).map(k => `${ROLE_TAG[k]}=${lmRoles[k]}`).join("，") || "（老配置未写 roles）"}`
+      : (lm.error || "本地 VLM 未连上");
+  }
   $("s-lm-b").className = "badge-sm " + (lm.ok ? "ok" : "warn");
   $("s-lm-b").textContent = lm.ok ? "可用" : "降级";
 
@@ -309,14 +322,29 @@ function renderPills() {
   const prim = cloud.primary || {};
   const txtOk = !!cloud.text_key;
   if ($("s-cloud-txt")) {
-    $("s-cloud-txt").textContent =
-      (shortModel(cloud.text_model) || "—") + (txtOk ? "" : " · key未配");
+    // 2026-12-23 第 11 条：云端文本 + 看图兜底合并成「云端模型」一行，
+    // 内容按 QQ /状态 的口径：已配置 · 模型名 ＋ API 池备用情况。
+    const _items = cloud.items || [];
+    const _alive = _items.filter(it => it.ok === true).length;
+    const _dead = _items.filter(it => it.ok === false).length;
+    let _poolTxt = "";
+    if (_items.length) {
+      _poolTxt = _alive ? ` · 池${_items.length}条备用（可用）`
+        : (_dead === _items.length ? ` · 池${_items.length}条（全部不可用）` : ` · 池${_items.length}条（未探活）`);
+    }
+    $("s-cloud-txt").textContent = txtOk
+      ? `已配置 · ${shortModel(cloud.text_model) || "—"}${_poolTxt}`
+      : "未配 key（纯本地）";
+    $("s-cloud-txt").title = txtOk
+      ? `文本终审 / 看图兜底：${cloud.text_model || "自动挑"}${_poolTxt}`
+      : "云端 API 池里没有可用的 key";
     const b = $("s-cloud-txt-b");
     if (b) {
-      b.className = "badge-sm " + (txtOk ? "ok" : "warn");
+      b.className = "badge-sm " + (txtOk ? (_alive ? "ok" : "warn") : "warn");
       b.textContent = txtOk ? "已配置" : "纯本地";
     }
   }
+  if ($("row-cloud-img")) $("row-cloud-img").style.display = "none";
   if ($("s-cloud-img")) {
     const items = cloud.items || [];
     const alive = items.filter(it => it.ok === true);
@@ -458,6 +486,7 @@ function foldAllSections(closed) {
     const id = sec.dataset.sec;
     if (!id) return;
     ids.push(id);
+    if (!closed && typeof sec._fillFields === "function") sec._fillFields();
     sec.classList.toggle("closed", closed);
     const head = sec.querySelector(".section-head");
     if (head) head.title = closed ? "单击展开" : "单击收起";
@@ -507,33 +536,44 @@ function renderSections() {
       head.title = wrap.classList.contains("closed") ? "单击展开" : "单击收起";
     };
     syncTip();
+    // 需求 14（2026-12-22）：分节默认收起时**不建字段 DOM**（350+ 项全量渲染是打开面板卡顿的主因）；
+    // 点开哪段才现场渲染哪段，已渲染的加 data-filled 防重复。
+    const fields = el("div", "fields");
+    const fillFields = () => {
+      if (fields.dataset.filled === "1") return;
+      fields.dataset.filled = "1";
+      // 合并后的段里还有小组（比如「日常截图」分界面/影视）：插一行小标题，
+      // 用户才知道哪几个参数是一伙的，改的时候不用来回找。
+      // 一组里如果全是「卡片在管、左栏不露脸」的隐藏字段，就别留一个空的小组标题：
+      // 「必拦规则」那 4 项都是隐藏项，标题下面空白一片，看着像页面坏了。
+      const visGroup = new Set(
+        sec.fields.filter((f) => !f.hidden && f.group).map((f) => f.group));
+      let curGroup = null;
+      sec.fields.forEach((f) => {
+        // target_policy 不再渲染成原始 YAML 文本框：直接在原位置放可视化策略卡片
+        if (f.path === "target_policy") {
+          fields.appendChild(targetPolicyCard());
+          return;
+        }
+        if (f.group && f.group !== curGroup && visGroup.has(f.group)) {
+          fields.appendChild(el("div", "group-title", esc(f.group)));
+        }
+        curGroup = f.group || null;
+        fields.appendChild(renderField(f));
+      });
+      if (typeof syncBatchDim === "function") syncBatchDim(wrap);
+    };
+    wrap._fillFields = fillFields;
     head.onclick = () => {
+      const opening = wrap.classList.contains("closed");
       wrap.classList.toggle("closed");
+      if (opening) fillFields();
       persistClosed(sec.id, wrap.classList.contains("closed"));
       syncTip();
     };
     wrap.appendChild(head);
     if (sec.desc) wrap.appendChild(foldNote("section-desc", esc(sec.desc).replace(/\n/g, "<br>"), sec.desc, 140));
-    const fields = el("div", "fields");
-    // 合并后的段里还有小组（比如「日常截图」分界面/影视）：插一行小标题，
-    // 用户才知道哪几个参数是一伙的，改的时候不用来回找。
-    // 一组里如果全是「卡片在管、左栏不露脸」的隐藏字段，就别留一个空的小组标题：
-    // 「必拦规则」那 4 项都是隐藏项，标题下面空白一片，看着像页面坏了。
-    const visGroup = new Set(
-      sec.fields.filter((f) => !f.hidden && f.group).map((f) => f.group));
-    let curGroup = null;
-    sec.fields.forEach((f) => {
-      // target_policy 不再渲染成原始 YAML 文本框：直接在原位置放可视化策略卡片
-      if (f.path === "target_policy") {
-        fields.appendChild(targetPolicyCard());
-        return;
-      }
-      if (f.group && f.group !== curGroup && visGroup.has(f.group)) {
-        fields.appendChild(el("div", "group-title", esc(f.group)));
-      }
-      curGroup = f.group || null;
-      fields.appendChild(renderField(f));
-    });
+    if (!closed.has(sec.id)) fillFields();
     wrap.appendChild(fields);
     host.appendChild(wrap);
     // 云端模型这一段：把「探活」按钮和上一轮结果直接放在填 key 的下面。
@@ -548,6 +588,7 @@ function renderSections() {
       document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
       chip.classList.add("active");
       wrap.classList.remove("closed");
+      if (typeof wrap._fillFields === "function") wrap._fillFields();
       persistClosed(wrap.dataset.sec, false);
       syncTip();
       wrap.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -596,6 +637,7 @@ function renderSections() {
     wrap.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   chips.appendChild(chip);
+  if (!closed.has("categories")) renderCats();
 }
 
 function paintCloudProbe(box) {
@@ -699,9 +741,7 @@ function wakeConflict(c) {
       if (inp && typeof wake[p] === "string") inp.value = wake[p];
     });
   });
-  renderSections();
-  renderCats();
-  syncSaveBar();
+  renderSectionsKeepScroll();
   if (typeof applyConflicts === "function") applyConflicts();
 }
 function applyConflicts(scope) {
@@ -789,8 +829,115 @@ function renderField(f) {
   return row;
 }
 
+// 需求 15（2026-12-22）：需要手填的结构化清单改成卡片行编辑（类似目标群策略卡片），
+// 不用死记「名称 | 地址 | 模型 | key」这种行格式。适配 vlm_api.items / fact_check.search_apis。
+function _apiLooksKey(s) {
+  const t = String(s || "").trim();
+  return /^(sk-|tvly-|Bearer\s)/i.test(t) || /^[a-f0-9]{16,}\./i.test(t)
+    || (t.length >= 20 && /^[A-Za-z0-9._-]+$/.test(t)
+        && !/^(gpt|claude|gemini|glm|deepseek|qwen|moonshot|doubao)/i.test(t));
+}
+function _apiParseLine(line, hasModel) {
+  const raw = String(line || "").trim();
+  if (!raw || raw.startsWith("#")) return null;
+  let parts = raw.split(/[|｜]/).map((x) => x.trim());
+  if (parts.length === 1) {
+    const seg = raw.split(/\s+/).filter(Boolean);
+    if (seg.length >= 2 && /^https?:\/\//i.test(seg[0])) parts = seg;
+  }
+  if (!parts.length || !parts[0]) return null;
+  let name = "", base = "", model = "", key = "";
+  if (/^https?:\/\//i.test(parts[0])) {
+    base = parts[0];
+    if (parts.length === 2) {
+      if (hasModel && _apiLooksKey(parts[1])) key = parts[1]; else if (hasModel) model = parts[1]; else key = parts[1];
+    } else if (parts.length >= 3) { model = parts[1] || ""; key = parts[2] || ""; }
+  } else {
+    name = parts[0] || ""; base = parts[1] || "";
+    if (hasModel) { model = parts[2] || ""; key = parts[3] || ""; }
+    else {
+      // 搜索 API：名称 | 地址 | key
+      key = parts[2] || "";
+    }
+  }
+  return { name, base, model: hasModel ? model : "", key };
+}
+function _apiSerializeRow(row, hasModel) {
+  const name = String(row.name || "").trim(), base = String(row.base || "").trim();
+  const model = hasModel ? String(row.model || "").trim() : "", key = String(row.key || "").trim();
+  if (!name && !base && !model && !key) return "";
+  if (name) {
+    const arr = hasModel ? [name, base, model, key] : [name, base, key];
+    while (arr.length > 2 && !arr[arr.length - 1]) arr.pop();
+    return arr.join(" | ");
+  }
+  if (hasModel) {
+    if (key) return [base, model, key].join(" | ");
+    if (model) return [base, model].join(" | ");
+    return base;
+  }
+  return key ? [base, key].join(" | ") : base;
+}
+function apiListEditor(f, val) {
+  const isSearch = f.path === "fact_check.search_apis";
+  const hasModel = !isSearch;
+  const box = el("div", "api-editor");
+  const rows = [];
+  const lines = Array.isArray(val) ? val : String(val || "").split(/\n+/);
+  lines.forEach((ln) => { const r = _apiParseLine(ln, hasModel); if (r && (r.base || r.name || r.key)) rows.push(r); });
+  const commit = () => {
+    const out = [];
+    rows.forEach((r) => { const s = _apiSerializeRow(r, hasModel); if (s) out.push(s); });
+    setValue(f, out);
+  };
+  const draw = () => {
+    box.innerHTML = "";
+    if (rows.length) {
+      const head = el("div", "api-head" + (hasModel ? " four" : ""));
+      head.innerHTML = hasModel
+        ? "<span>名称（可选）</span><span>地址（到 /v1）</span><span>模型（可空）</span><span>Key</span><span></span>"
+        : "<span>名称（可选）</span><span>接口地址</span><span>Key</span><span></span>";
+      box.appendChild(head);
+    }
+    rows.forEach((r, idx) => {
+      const rowEl = el("div", "api-row" + (hasModel ? " four" : ""));
+      const mk = (k, ph, cls) => {
+        const inp = el("input", cls || "api-in");
+        inp.type = "text";
+        inp.value = r[k] || ""; inp.placeholder = ph;
+        inp.oninput = () => { r[k] = inp.value; commit(); };
+        inp.onblur = () => { inp.value = String(r[k] || "").trim(); r[k] = inp.value; commit(); };
+        return inp;
+      };
+      rowEl.appendChild(mk("name", "如 deepseek", "api-in api-name"));
+      rowEl.appendChild(mk("base", isSearch ? "https://api.bochaai.com/v1/web-search" : "https://api.deepseek.com", "api-in api-base"));
+      if (hasModel) rowEl.appendChild(mk("model", "留空自动选", "api-in api-model"));
+      rowEl.appendChild(mk("key", "sk-… / tvly-… / 可留空", "api-in api-key"));
+      const del = el("button", "btn sm ghost", "×");
+      del.type = "button"; del.title = "删掉这一行";
+      del.onclick = () => { rows.splice(idx, 1); commit(); draw(); };
+      rowEl.appendChild(del);
+      box.appendChild(rowEl);
+    });
+    const add = el("button", "btn sm", "+ 添加一行");
+    add.type = "button";
+    add.onclick = () => { rows.push({ name: "", base: "", model: "", key: "" }); draw(); };
+    box.appendChild(add);
+    const hint = el("div", "hint api-hint");
+    hint.textContent = isSearch
+      ? "顺序 = 优先级；按地址域名自动识别服务（博查 / Tavily / Serper / Brave / Bing / SearXNG）。"
+      : "顺序 = 优先级；地址末尾不要带 /chat/completions，模型名留空会自动问服务商要列表。";
+    box.appendChild(hint);
+  };
+  draw();
+  return box;
+}
 function buildControl(f) {
   const val = S.cfg[f.path];
+  // 需求 15：API 池 / 搜索 API 用卡片行编辑，不再让用户手写竖线分隔的行
+  if ((f.path === "vlm_api.items" || f.path === "fact_check.search_apis") && f.type === "strlist") {
+    return apiListEditor(f, val);
+  }
   if (f.type === "bool") {
     const lab = el("label", "switch");
     const inp = el("input");
@@ -1015,6 +1162,27 @@ function syncSaveBar() {
   }
   $("save-state").textContent = n === 0 ? "配置已同步" : "有未保存修改";
   $("save-state").className = "badge-sm " + (n === 0 ? "" : "warn");
+}
+
+/* 2026-12-23 第 21 条：保存后整页重画会把左栏滚动位置打回顶部（页面出现上下位移）。
+   凡是「保存 / 同步 / 重新读取 / 提示词回来」触发的重画都走这里：
+   重画前记住左栏与右栏当前滚动位置，重画后原样恢复。 */
+function _keepScroll(fn) {
+  const left = $("sections");
+  const leftTop = left ? left.scrollTop : 0;
+  const scrollers = [];
+  document.querySelectorAll(".log,.cands,.models,.strat-page,.usage-doc,.usage-toc,.pane").forEach((n) => {
+    if (n && n.scrollTop) scrollers.push([n, n.scrollTop]);
+  });
+  try {
+    if (typeof fn === "function") fn();
+  } finally {
+    if (left) left.scrollTop = leftTop;
+    scrollers.forEach(([n, t]) => { if (n && n.scrollTop !== t) n.scrollTop = t; });
+  }
+}
+function renderSectionsKeepScroll() {
+  _keepScroll(() => { renderSections(); renderCats(); syncSaveBar(); });
 }
 
 /* ------------------------------------------------------------------ 分类表 */
@@ -1504,7 +1672,7 @@ async function _saveNow() {
     S.savedCfg = JSON.parse(JSON.stringify(S.cfg || {}));
     S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
     // 保存后按服务端归一化后的值重画一遍：越界值被夹回、多行列表被清洗等都会立刻显示真实生效值。
-    try { renderSections(); renderCats(); syncSaveBar(); } catch (e) {}
+    try { renderSectionsKeepScroll(); } catch (e) {}
     if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
     if (body.categories) {
       // 分类的含义 / 判定口径改了，右边「内置提示词」里那两段是按分类拼出来的，
@@ -1523,7 +1691,7 @@ async function _saveNow() {
           if (d.categories) S.cats = d.categories;
           S.savedCfg = JSON.parse(JSON.stringify(S.cfg || {}));
           S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
-          renderSections(); renderCats(); syncSaveBar();
+          renderSectionsKeepScroll();
         }
       } catch (e) { /* 静默 */ }
     }
@@ -1582,7 +1750,7 @@ async function reloadConfig() {
     S.cfg = r.config; S.cats = r.categories; S.dirty = {}; S.catDirty = {};
     S.savedCfg = JSON.parse(JSON.stringify(S.cfg || {}));
     S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
-    renderSections(); renderCats(); syncSaveBar();
+    renderSectionsKeepScroll();
     if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
     if (r.status) { S.status = r.status; renderPills(); }
     toast("已从 config.yaml 重新读取", "ok");
@@ -1666,8 +1834,7 @@ async function refreshStats() {
         S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
         S.catMeta = (b.schema && b.schema.category_meta) || S.catMeta;
         S.cfgHash = b.cfg_hash || S.cfgHash;
-        renderSections();
-        renderCats();
+        renderSectionsKeepScroll();
         if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
         if (typeof renderTokenPage === "function" && $("token-page")) renderTokenPage();
         if (typeof renderLex === "function") { try { renderLex(); } catch (e) {} }
@@ -1964,7 +2131,7 @@ function syncConfigFromServer(d) {
       S.savedCats = JSON.parse(JSON.stringify(d.categories));
       S.cats = cats;
     }
-    try { renderSections(); renderCats(); syncSaveBar(); } catch (e) { /* 面板还没画先跳过 */ }
+    try { renderSectionsKeepScroll(); } catch (e) { /* 面板还没画先跳过 */ }
     if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
     toast("配置已自动同步", "ok",
       `已应用外部修改的 ${n || "若干"} 项，你未保存的 ${dirtyN} 项原样保留（不用手动刷新）`, 4500);
@@ -1979,7 +2146,7 @@ function syncConfigFromServer(d) {
   }
   S.savedCfg = JSON.parse(JSON.stringify(S.cfg));
   S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
-  try { renderSections(); renderCats(); syncSaveBar(); } catch (e) { /* 面板还没画先跳过 */ }
+  try { renderSectionsKeepScroll(); } catch (e) { /* 面板还没画先跳过 */ }
   if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
   if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
   if (typeof renderLex === "function") { try { renderLex(); } catch (e) {} }
@@ -2270,6 +2437,11 @@ function candCard(c) {
   const splitBadge = Number(split.total || 0) > 1
     ? `<span class="badge-sm agg" title="${esc(`这条里图片太多，已按每组 ${agg.images || 0} 张拆开判：第 ${split.of}/${split.total} 组。九张挤成一条时模型只会给「内容杂乱、OCR 文字零散」`)}">拆 ${split.of}/${split.total}</span>`
     : "";
+  // 需求 7：同一次连发拆出的 A/B/C 独立内容，各自 cid、各自判定
+  const batch = agg.batch || {};
+  const batchBadge = Number(batch.total || 0) > 1
+    ? `<span class="badge-sm agg" title="${esc(`同一次连发拆出的 ${batch.total} 条独立内容之一（各自 cid、各自评分/隔离/投放）：本条是第 ${batch.of} 条`)}">同批 ${batch.of}/${batch.total}</span>`
+    : "";
   // 影视截图：放行的说明台词有分享性，压分的说明是过场对白
   const ss = c.screenshot || {};
   const ssBadge = ss.hit
@@ -2340,7 +2512,7 @@ function candCard(c) {
         ${(c.tags || []).length ? `<span class="badge-sm tagmore" title="这条内容同时也像：${esc((c.tags || []).join("、"))}；主分类够不着门槛时会以它们之一的名义发">+${esc((c.tags || []).join(" +"))}</span>` : ""}
         <span class="share-mini" title="这一条要过的门槛 ${Number(floor).toFixed(1)} 分；${score >= floor ? "已超线" : "还差"} ${Math.abs(score - floor).toFixed(1)} 分">门槛 ${Number(floor).toFixed(1)}｜${score >= floor ? "+" : "−"}${Math.abs(score - floor).toFixed(1)}</span>
         <span class="badge-sm" title="${esc(c.status || "")}">${esc(disp)}</span>
-        ${sfBadge}${nrBadge}${aggBadge}${splitBadge}${ssBadge}${puBadge}${guessBadge}
+        ${sfBadge}${nrBadge}${aggBadge}${batchBadge}${splitBadge}${ssBadge}${puBadge}${guessBadge}
       </div>
       <div class="rr" title="${esc(reasonTxt)}">${esc(reasonTxt)}</div>
       ${kws.length ? `<div class="kws" title="关键词：${esc(kwAll)}">${kws.map((k) => `<span class="kw">${esc(k)}</span>`).join("")}</div>` : ""}
@@ -4628,6 +4800,9 @@ function updateTokenKpis() {
 function renderTokenPage() {
   const host = $("token-page");
   if (!host) return;
+  // 需求 14：这页由 100+ 项字段组成，隐藏时（别的页签开着）不重建 DOM；
+  // 切到 token 页签时 switchTabTo 会调本函数。避免保存/同步/策略套用时白建一遍。
+  if (S.tab !== "token") return;
   host.innerHTML = "";
 
   const intro = el("div", "lexcard tk-intro");
@@ -4979,6 +5154,7 @@ function onboardMissing() {
 function gotoSection(id) {
   const sec = document.querySelector(`.section[data-sec="${id}"]`);
   if (!sec) return;
+  if (typeof sec._fillFields === "function") sec._fillFields();
   sec.classList.remove("closed");
   try { persistClosed(id, false); } catch (e) { /* 忽略 */ }
   sec.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -5098,7 +5274,7 @@ async function refreshCfgQuiet() {
     S.savedCfg = JSON.parse(JSON.stringify(S.cfg));
     S.savedCats = JSON.parse(JSON.stringify(S.cats));
     S.dirty = {}; S.catDirty = {};
-    renderSections(); renderCats(); syncSaveBar();
+    renderSectionsKeepScroll();
     if (r.status) { S.status = r.status; renderPills(); }
   } catch (e) { /* 忽略：SSE 的 config 事件还会再同步一次 */ }
 }
@@ -5309,113 +5485,144 @@ function showDisclaimer(force) {
    复用免责声明那个弹窗，但去掉「我已同意」的卡口：
    使用说明是给你查的参考，不是一份要签字的东西。
    改成「左侧分级目录 + 搜索，右侧正文」，方便当工具书查：点目录跳转、搜标题/正文过滤目录、滚动高亮当前章节。 */
-let _usageCleanup = null;
+let _usageEl = null, _usageMd = "", _usageApi = null;
 async function showUsage() {
   const box = $("modal-body");
   const dlg = $("modal").querySelector(".modal-box");
-  if (_usageCleanup) { _usageCleanup(); _usageCleanup = null; }
   dlg.classList.add("usage-mode");
   $("modal-head-title").textContent = "使用说明（项目百科）";
-  box.innerHTML = `<div class="callout" style="margin:16px 20px">正在读取使用说明…</div>`;
   $("modal").classList.add("show");
-  try {
-    const r = await api("/api/docs?name=usage");
-    _renderUsage(box, r.text || "");
-  } catch (e) {
-    box.innerHTML = `<div class="callout" style="margin:16px 20px">读取失败：${esc(e.message)}<br>`
-      + `本目录下应该有个「使用说明.md」文件。</div>`;
-  }
   // 底部那套「同意才能用」在这个场景下没有意义，藏起来
   $("agree-row").style.display = "none";
   $("scrollhint").style.display = "none";
   $("btn-agree").style.display = "none";
   $("modal-x").onclick = () => {
     $("modal").classList.remove("show");
-    if (_usageCleanup) { _usageCleanup(); _usageCleanup = null; }
     dlg.classList.remove("usage-mode");
     // 复原成免责声明的样子，下次打开声明还是原来的流程
     $("agree-row").style.display = "";
     $("btn-agree").style.display = "";
     $("modal-head-title").textContent = "使用须知与免责声明";
   };
+  // 需求 14：157KB 使用说明第一次构建完整 DOM 后缓存；再次打开直接搬回来（秒开），
+  // 不重复解析 Markdown、不重复绑事件。
+  if (_usageEl && _usageApi) {
+    if (box.firstChild !== _usageEl) { box.innerHTML = ""; box.appendChild(_usageEl); }
+    _usageApi.relayout();
+    return;
+  }
+  box.innerHTML = `<div class="callout" style="margin:16px 20px">正在读取使用说明…</div>`;
+  try {
+    const r = await api("/api/docs?name=usage");
+    const md = r.text || "";
+    if (!_usageEl || _usageMd !== md) { _usageMd = md; _buildUsage(md); }
+    box.innerHTML = "";
+    box.appendChild(_usageEl);
+    _usageApi.relayout();
+  } catch (e) {
+    box.innerHTML = `<div class="callout" style="margin:16px 20px">读取失败：${esc(e.message)}<br>`
+      + `本目录下应该有个「使用说明.md」文件。</div>`;
+  }
 }
 
-/* 使用说明弹窗内部：左目录 + 搜索，右正文 */
-function _renderUsage(box, md) {
-  box.innerHTML = `<div class="usage-wrap">
-    <aside class="usage-nav">
-      <input class="usage-search" id="usage-search" type="search" placeholder="搜索标题或正文…" title="搜索使用说明：章节标题 / 正文关键词" autocomplete="off">
-      <div class="usage-toc" id="usage-toc"></div>
-    </aside>
-    <div class="usage-doc" id="usage-doc">${mdRender(md)}</div>
-  </div>`;
-  const doc = $("usage-doc"), toc = $("usage-toc"), inp = $("usage-search");
+/* 使用说明弹窗内部：左目录 + 搜索，右正文（构建一次，之后复用） */
+function _buildUsage(md) {
+  const el = document.createElement("div");
+  el.className = "usage-wrap";
+  const nav = document.createElement("aside"); nav.className = "usage-nav";
+  const inp = document.createElement("input");
+  inp.className = "usage-search"; inp.type = "search"; inp.id = "usage-search";
+  inp.placeholder = "搜索标题或正文…";
+  inp.title = "搜索使用说明：章节标题 / 正文关键词";
+  inp.autocomplete = "off";
+  const toc = document.createElement("div"); toc.className = "usage-toc"; toc.id = "usage-toc";
+  nav.appendChild(inp); nav.appendChild(toc);
+  const doc = document.createElement("div"); doc.className = "usage-doc"; doc.id = "usage-doc";
+  doc.innerHTML = mdRender(md);
+  el.appendChild(nav); el.appendChild(doc);
+
   const heads = Array.from(doc.querySelectorAll("h1, h2, h3"));
   heads.forEach((h, i) => { h.id = `usage-h-${i}`; });
-  // 每个标题到下一个标题之间的正文，供搜索用
+  // 每个标题到下一个标题之间的正文，供搜索用；top 缓存起来，滚动高亮不再逐帧读 offsetTop（强制回流）
   const items = [];
   for (let i = 0; i < heads.length; i++) {
     const h = heads[i];
     if (h.tagName === "H1") continue;               // 文档大标题不进目录
-    let txt = h.textContent || "";
+    const parts = [h.textContent || ""];
     let n = h.nextElementSibling;
-    while (n && !/^H[123]$/.test(n.tagName)) { txt += " " + (n.textContent || ""); n = n.nextElementSibling; }
-    items.push({ el: h, lv: h.tagName === "H2" ? 1 : 2, title: h.textContent || "", text: txt.toLowerCase() });
+    while (n && !/^H[123]$/.test(n.tagName)) { parts.push(n.textContent || ""); n = n.nextElementSibling; }
+    items.push({ el: h, lv: h.tagName === "H2" ? 1 : 2, title: h.textContent || "",
+                 text: parts.join(" ").toLowerCase(), top: 0 });
   }
-  toc.innerHTML = items.map((it, i) =>
-    `<button type="button" class="usage-toc-item lv${it.lv}" data-i="${i}">${esc(it.title)}</button>`
-  ).join("");
-  let btns = Array.from(toc.querySelectorAll(".usage-toc-item"));
-  const collectBtns = () => { btns = Array.from(toc.querySelectorAll(".usage-toc-item")); };
+  let cur = -1;
+  const renderToc = (list, q) => {
+    toc.innerHTML = list.map(([i, it]) => {
+      let label = esc(it.title);
+      if (q) {
+        const low = it.title.toLowerCase(), at = low.indexOf(q);
+        if (at >= 0) label = esc(it.title.slice(0, at)) + "<mark>"
+          + esc(it.title.slice(at, at + q.length)) + "</mark>" + esc(it.title.slice(at + q.length));
+      }
+      return `<button type="button" class="usage-toc-item lv${it.lv}" data-i="${i}">${label}</button>`;
+    }).join("") || `<div class="usage-toc-empty">没搜到「${esc(q || "")}」<br>换个短一点的词试试</div>`;
+    cur = -1;
+  };
+  const allList = items.map((it, i) => [i, it]);
+  renderToc(allList, "");
+  let firstHit = -1;
+  let sTimer = 0;
+  inp.oninput = () => {
+    clearTimeout(sTimer);
+    sTimer = setTimeout(() => {
+      const q = inp.value.trim().toLowerCase();
+      firstHit = -1;
+      if (!q) { renderToc(allList, ""); return; }
+      const hits = [];
+      items.forEach((it, i) => {
+        if (it.text.indexOf(q) >= 0) { if (firstHit < 0) firstHit = i; hits.push([i, it]); }
+      });
+      renderToc(hits, q);
+    }, 120);
+  };
+  const markActive = (i) => {
+    if (i === cur) return;
+    cur = i;
+    const prev = toc.querySelector(".usage-toc-item.active");
+    if (prev) prev.classList.remove("active");
+    const b = toc.querySelector(`.usage-toc-item[data-i="${i}"]`);
+    if (b) b.classList.add("active");
+  };
   const jump = (i) => {
     const it = items[i]; if (!it) return;
-    doc.scrollTo({ top: Math.max(0, it.el.offsetTop - 8), behavior: "smooth" });
-    btns.forEach((b) => b.classList.toggle("active", Number(b.dataset.i) === i));
+    doc.scrollTo({ top: Math.max(0, it.top - 8), behavior: "smooth" });
+    markActive(i);
   };
   toc.onclick = (e) => { const b = e.target.closest(".usage-toc-item"); if (b) jump(Number(b.dataset.i)); };
-  // 搜索：标题或正文包含关键词的章节保留，命中的标题词高亮
-  let firstHit = -1;
-  inp.oninput = () => {
-    const q = inp.value.trim().toLowerCase();
-    firstHit = -1;
-    if (!q) {
-      toc.innerHTML = items.map((it, i) =>
-        `<button type="button" class="usage-toc-item lv${it.lv}" data-i="${i}">${esc(it.title)}</button>`).join("");
-      collectBtns();
-      return;
-    }
-    let html = "";
-    items.forEach((it, i) => {
-      if (it.text.indexOf(q) < 0) return;
-      if (firstHit < 0) firstHit = i;
-      const low = it.title.toLowerCase(), at = low.indexOf(q);
-      let label = esc(it.title);
-      if (at >= 0) label = esc(it.title.slice(0, at)) + "<mark>" + esc(it.title.slice(at, at + q.length)) + "</mark>" + esc(it.title.slice(at + q.length));
-      html += `<button type="button" class="usage-toc-item lv${it.lv}" data-i="${i}">${label}</button>`;
-    });
-    toc.innerHTML = html || `<div class="usage-toc-empty">没搜到「${esc(inp.value.trim())}」<br>换个短一点的词试试</div>`;
-    collectBtns();
-  };
   inp.onkeydown = (e) => { if (e.key === "Enter" && firstHit >= 0) jump(firstHit); };
-  // 滚动时高亮当前所在章节
+  // 滚动高亮：用缓存的 top 做二分，只动上一个/当前按钮两个 class，不在滚动帧里触发回流
   let raf = 0;
   const onScroll = () => {
     if (raf) return;
     raf = requestAnimationFrame(() => {
       raf = 0;
       const top = doc.scrollTop + 40;
-      let cur = 0;
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        if (!it.el.offsetParent) continue;
-        if (it.el.offsetTop <= top) cur = i; else break;
+      let lo = 0, hi = items.length - 1, hit = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (items[mid].top <= top) { hit = mid; lo = mid + 1; } else hi = mid - 1;
       }
-      btns.forEach((b) => b.classList.toggle("active", Number(b.dataset.i) === cur));
+      if (items.length) markActive(hit);
     });
   };
   doc.addEventListener("scroll", onScroll, { passive: true });
-  _usageCleanup = () => doc.removeEventListener("scroll", onScroll);
-  setTimeout(() => { if (items.length) btns[0].classList.add("active"); }, 50);
+  const relayout = () => {
+    // 一次性读 offsetTop（只在打开/尺寸变化时做一次）
+    items.forEach((it) => { it.top = it.el.offsetTop; });
+    cur = -1;
+  };
+  _usageEl = el;
+  _usageApi = { relayout };
+  setTimeout(() => { if (items.length) markActive(0); }, 50);
 }
 
 function mdRender(md) {
@@ -5652,10 +5859,7 @@ function _stratSetCat(cat, field, val) {
 }
 
 function stratAfterDraftChange() {
-  const body = $("sections");
-  const top = body ? body.scrollTop : 0;
-  try { renderSections(); renderCats(); } finally { if (body) body.scrollTop = top; }
-  syncSaveBar();
+  renderSectionsKeepScroll();
   if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
   refreshStrategyConflicts();
 }
@@ -6277,10 +6481,7 @@ function stratApplyResolved(resolved, pick, nChanged) {
   S.stratState.pick = { main: pick.main, subs: [...(pick.subs || [])] };
   S.stratPick = { main: pick.main, subs: [...(pick.subs || [])] };
   stratSaveState();
-  const body = $("sections");
-  const top = body ? body.scrollTop : 0;
-  try { renderSections(); renderCats(); } finally { if (body) body.scrollTop = top; }
-  syncSaveBar();
+  renderSectionsKeepScroll();
   if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
   refreshStrategyConflicts();
   if (S.tab === "strategy") renderStrategyPage();
@@ -6464,6 +6665,12 @@ document.addEventListener("DOMContentLoaded", () => {
   $("search").oninput = (e) => {
     const q = e.target.value.trim().toLowerCase();
     $("search-wrap").classList.toggle("has", !!q);
+    // 需求 14：分节默认懒渲染；开始搜索前把还没建字段的分节现场渲染出来，否则搜不到收起的段
+    if (q) {
+      document.querySelectorAll("#sections .section").forEach((sec) => {
+        if (typeof sec._fillFields === "function") sec._fillFields();
+      });
+    }
     document.querySelectorAll(".section").forEach((sec) => {
       let hits = 0;
       sec.querySelectorAll(".field").forEach((f) => {

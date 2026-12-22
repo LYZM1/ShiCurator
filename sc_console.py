@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from datetime import datetime
@@ -109,7 +110,7 @@ def _mask_items(val) -> str:
 
 def _mask(val, field: dict) -> str:
     # vlm_api.items 是 strlist，但每行末尾可能带 key（sk-xxx）——这种必须打码
-    if field.get("path") == "vlm_api.items":
+    if field.get("path") in ("vlm_api.items", "fact_check.search_apis"):
         return _mask_items(val)
     if field.get("type") in _SECRET_AUTO or field.get("path") in _MASK_PATHS:
         return _mask_secret(val)
@@ -308,13 +309,22 @@ def _apply(field: dict, value, apply_cb) -> dict:
         bad = sc_config.validate_keywords(value)
         if bad:
             raise ValueError("关键词含违法/敏感词，已拒绝：" + "、".join(bad[:8]))
+    if field["path"] == "target_policy":
+        # 2026-12-22 需求 8：控制台改目标群策略时先校验结构，错在哪一行/字段直接回给用户
+        _tpd, _tpe = sc_config.parse_target_policy(value)
+        if _tpe:
+            raise ValueError("目标群投放策略校验失败：" + "；".join(_tpe[:3]))
     sc_config.save(new)
     res = {}
     if apply_cb is not None:
         res = apply_cb(new) or {}
     saved = res.get("applied", True)
     restart = field.get("restart") or field["path"] in (res.get("restart") or [])
-    msg = f"✅ 已保存：{field['label']} = {_show(value, field)}"
+    if field["path"] == "target_policy":
+        _tpd2, _ = sc_config.parse_target_policy(value)
+        msg = f"✅ 已保存：{field['label']}（已配 {len(_tpd2)} 个目标）"
+    else:
+        msg = f"✅ 已保存：{field['label']} = {_show(value, field)}"
     if restart:
         msg += "\n（这个参数需要重启搬屎才生效）"
     if res.get("error"):
@@ -352,6 +362,9 @@ def _list_section(evt: dict, cfg: dict, sec_idx: int) -> str:
 
 def _show_field(evt: dict, f: dict) -> str:
     cfg = _cfg()
+    if f.get("path") == "target_policy":
+        # 需求 8：目标群策略是结构化 YAML，不让用户在 QQ 里手敲缩进；进分步菜单
+        return _tp_menu_text(evt, cfg, _tp_doc_now(cfg))
     val = sc_config.get_path(cfg, f["path"], f.get("default"))
     lines = [f"🔧 {f['label']}",
              f"当前值：{_mask(val, f)}",
@@ -375,7 +388,156 @@ def _list_matches(evt: dict, hits: list, cfg: dict, title: str) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-22 需求 8：目标群投放策略（target_policy）的分步编辑
+# QQ 里让用户手敲多行 YAML 缩进不现实（截图里用户看到当前值就只好 /取消）。
+# 这里给一套「目标 → 字段 → 新值」的中文菜单；高级用户仍可 /源码 直接贴 YAML/JSON。
+# ---------------------------------------------------------------------------
+_TP_EDIT_FIELDS = [
+    ("min_score", "最低分门槛（0–10；填「清空」= 用全局门槛）"),
+    ("categories", "只收这些分类（逗号分隔；填「清空」= 不限）"),
+    ("deny_categories", "排除这些分类（逗号分隔；填「清空」= 不排除）"),
+    ("block_words", "屏蔽词（命中直接不投）"),
+    ("avoid_strict_words", "硬避开词（命中不投）"),
+    ("prefer_words", "偏好词（命中加权）"),
+    ("soft_allow_words", "软放行词（命中软放行）"),
+    ("allow_words", "放行词"),
+    ("avoid_words", "避开词（命中降权）"),
+]
+
+
+def _tp_field_obj() -> dict:
+    for sec in _sections():
+        for f in _visible_fields(sec):
+            if f.get("path") == "target_policy":
+                return f
+    return {"path": "target_policy", "label": "按目标群定制投放策略", "type": "text"}
+
+
+def _tp_doc_now(cfg: dict | None = None) -> dict:
+    cfg = cfg if cfg is not None else _cfg()
+    doc, _errs = sc_config.parse_target_policy((cfg or {}).get("target_policy") or "")
+    return dict(doc or {})
+
+
+def _tp_target_keys(cfg: dict, doc: dict) -> list:
+    keys = []
+    for t in (cfg or {}).get("targets") or []:
+        if isinstance(t, dict):
+            k = f"private:{t.get('id')}" if str(t.get("kind") or "group") == "private" else str(t.get("id") or "")
+        else:
+            k = str(t or "").strip()
+        if k and k not in keys:
+            keys.append(k)
+    for k in (doc or {}).keys():
+        if k not in keys:
+            keys.append(str(k))
+    return keys
+
+
+def _tp_target_label(key: str, cfg: dict) -> str:
+    key = str(key)
+    if key.startswith("private:"):
+        return f"私聊 {key}"
+    nm = ""
+    try:
+        S = _engine()
+        ob = getattr(S, "OB", None) if S is not None else None
+        if ob is not None:
+            nm = str(ob.get_group_name(int(key)) or "")
+    except Exception:  # noqa: BLE001
+        nm = ""
+    if nm and nm != key:
+        return f"目标群 {key}（{nm}）"
+    return f"目标群 {key}"
+
+
+def _tp_summary(rule: dict) -> str:
+    parts = []
+    if (rule or {}).get("min_score") not in (None, ""):
+        parts.append(f"最低分 {rule.get('min_score')}")
+    for f, lab in (("categories", "只收"), ("deny_categories", "排除"),
+                   ("block_words", "屏蔽词"), ("avoid_strict_words", "硬避开词"),
+                   ("prefer_words", "偏好词"), ("soft_allow_words", "软放行词"),
+                   ("allow_words", "放行词"), ("avoid_words", "避开词")):
+        v = (rule or {}).get(f) or []
+        if v:
+            shown = "/".join(str(x) for x in v[:3]) + ("…" if len(v) > 3 else "")
+            parts.append(f"{lab} {shown}")
+    if (rule or {}).get("semantic_rules"):
+        parts.append(f"语义规则 {len(rule['semantic_rules'])} 条")
+    return " · ".join(parts) or "已配置（空）"
+
+
+def _tp_save(doc: dict, apply_cb) -> dict:
+    raw = json.dumps(doc, ensure_ascii=False, indent=2) if doc else ""
+    return _apply(_tp_field_obj(), raw, apply_cb)
+
+
+def _tp_menu_text(evt: dict, cfg: dict, doc: dict, note: str = "") -> str:
+    keys = _tp_target_keys(cfg, doc)
+    lines = ["🔧 按目标群定制投放策略"]
+    if note:
+        lines.append(note)
+    if not keys:
+        lines.append("还没有投放目标（先用 /改 targets 填投放目标群）。")
+    for i, k in enumerate(keys, 1):
+        rule = (doc or {}).get(k)
+        lines.append(f"{i}. {_tp_target_label(k, cfg)}：" +
+                     (_tp_summary(rule) if rule is not None else "未配置（用全局策略）"))
+    lines.append("回复序号编辑该目标；/新增 群号 新建；/源码 原文 YAML；/清空 清空全部；/取消 退出。")
+    _set_state(evt, stage="tp_list", tp_doc=dict(doc or {}), tp_keys=keys)
+    return "\n".join(lines)
+
+
+def _tp_fields_text(evt: dict, cfg: dict, doc: dict, key: str, note: str = "") -> str:
+    rule = (doc or {}).get(key) or {}
+    lines = [f"📂 {_tp_target_label(key, cfg)} 的投放策略"]
+    if note:
+        lines.append(note)
+    for i, (f, lab) in enumerate(_TP_EDIT_FIELDS, 1):
+        v = rule.get(f)
+        if f == "min_score":
+            cur = "未设（用全局）" if v in (None, "") else str(v)
+        else:
+            cur = "、".join(str(x) for x in v) if v else "未设"
+        lines.append(f"{i}. {lab}：{cur}")
+    if rule.get("semantic_rules"):
+        lines.append(f"（另配了语义规则 {len(rule['semantic_rules'])} 条：请在面板编辑或 /源码）")
+    lines.append("回复序号修改；/清空 清空此目标；/返回 目标列表；/取消 退出。")
+    _set_state(evt, stage="tp_fields", tp_doc=dict(doc or {}), tp_key=str(key))
+    return "\n".join(lines)
+
+
+def _tp_norm_key(raw: str) -> str:
+    s = str(raw or "").strip().strip('"\'')
+    if s.startswith("private:"):
+        s = "private:" + s[8:].strip()
+    return s
+
+
+def _tp_split_words(raw: str) -> list:
+    return [x.strip() for x in re.split(r"[,，、;；\n]+", str(raw or "")) if x.strip()]
+
+
+def _enforcement_desc(val: str) -> str:
+    """执法档位的短说明（/状态 用，手机上也读得完）。"""
+    v = str(val or "").strip().lower()
+    table = {
+        "quarantine": "quarantine（敏感内容只留本机，一个群都不发）",
+        "staging": "staging（敏感内容发中转群，不进目标群）",
+        "allow": "allow（附带内容可直投目标群 ⚠️风险档，建议 quarantine）",
+        "review": "review（未判内容推审核群，不直投目标群）",
+    }
+    return table.get(v, v or "（未设置）")
+
+
 def _status_text() -> str:
+    """QQ 控制台 /状态 的整段文案（2026-12-23 第 11 条：按用户给的模板重排）。
+
+    手机和电脑都看：每条信息单独一行，链路项「标题：状态」+ 下一行副信息，
+    不再把五六段信息挤在一行里。云端文本 + 云端视觉合并成「云端模型」一行。
+    """
     try:
         with _engine().db() as conn:
             pending = conn.execute(
@@ -389,61 +551,108 @@ def _status_text() -> str:
     except Exception as exc:  # noqa: BLE001
         return f"状态读取失败：{exc}"
     cfg = _cfg()
-    link_lines = []
+    eng = str((cfg.get("mode") or {}).get("engine") or "搬史模式")
+    enf = str((cfg.get("sensitive") or {}).get("enforcement") or "")
+
+    # 链路状态：每项 = (标题行, [副行...])
+    link = []
+    q_txt = "—"
     try:
         import sc_panel
         st = sc_panel._status_payload()
         hb = st.get("engine") or {}
+        q = int(hb.get("queue") or 0)
+        q_txt = f"{'积压' if q > 30 else '通畅'}（待打分 {q} · 挂起 {int(hb.get('deferred') or 0)}）"
+
+        # ---- 协议端
         if hb.get("mode") == "panel-only":
-            ws_txt = "仅面板模式（未连协议端）"
+            link.append(("协议端：仅面板模式", ["未连接协议端（只开面板改配置）"]))
         elif hb.get("ws"):
-            ws_txt = f"在线 · {hb.get('ws_name') or '协议端'} · {hb.get('groups', 0)} 个源群"
+            link.append(("协议端：在线", [f"{hb.get('ws_name') or '协议端'} · {int(hb.get('groups') or 0)} 个源群"]))
         else:
-            ws_txt = "未连接（后台重连中）"
+            link.append(("协议端：未连接", ["后台重连中"]))
+
+        # ---- 本地 VLM 预筛：按用户分配的角色累加显示
         lm = st.get("local_model") or {}
-        lm_txt = (f"可用 · {lm.get('text_model') or lm.get('model') or '本地 VLM'}"
-                  f" · {lm.get('latency_ms') or 0}ms") if lm.get("ok") else (lm.get("error") or "未连上")
-        vt = st.get("vision") or {}
-        if vt.get("enabled"):
-            parts = []
-            if vt.get("style"):
-                parts.append("风格")
-            try:
-                import sc_person
-                pe = sc_person.available(cfg)
-                if pe.get("exists") and (cfg.get("vision_triage") or {}).get("person_enabled", True):
-                    parts.append("人形检测")
-            except Exception:  # noqa: BLE001
-                pass
-            if (vt.get("organ") or {}).get("enabled"):
-                parts.append("器官检测")
-            vt_txt = ("+".join(parts) or "待命") + (f" · {int(vt.get('worker', {}).get('rss_mb') or 0)}MB"
-                                                   if (vt.get("worker") or {}).get("rss_mb") else "")
+        role_names = {"judge": "初分", "safety": "安全预筛", "ocr_fallback": "图文兜底"}
+        roles = lm.get("roles") if isinstance(lm.get("roles"), dict) else {}
+        rparts = [role_names.get(k, k) for k in ("judge", "safety", "ocr_fallback")
+                  if str(roles.get(k) or "").strip()]
+        if str(lm.get("text_model") or lm.get("model") or "").strip() and "初分" not in rparts:
+            rparts.insert(0, "初分")   # 老配置没有 roles 明细时至少标出它在做初分
+        rtag = "·".join(rparts) if rparts else "未分配角色"
+        if lm.get("ok"):
+            link.append((f"本地 VLM 预筛（{rtag}）：可用",
+                         [f"{lm.get('text_model') or lm.get('model') or '本地 VLM'} · "
+                          f"{int(lm.get('latency_ms') or 0)}ms"]))
         else:
-            vt_txt = "已关闭"
+            link.append((f"本地 VLM 预筛（{rtag}）：降级",
+                         [str(lm.get("error") or "未连上")]))
+
+        # ---- 本地鉴图官：待命 / 在跑 / 已关闭
+        vt = st.get("vision") or {}
+        vparts = []
+        if vt.get("style"):
+            vparts.append("风格")
+        if (vt.get("person") or {}).get("enabled", True) and (vt.get("person") or {}).get("exists"):
+            vparts.append("人形检测")
+        if (vt.get("organ") or {}).get("enabled"):
+            vparts.append("器官检测")
+        if not vt.get("enabled"):
+            link.append(("本地鉴图官：已关闭", []))
+        elif not vparts:
+            link.append(("本地鉴图官：模型没配全", ["风格 / 人形检测 / 器官检测都没就绪"]))
+        else:
+            _w = vt.get("worker") or {}
+            _state = "在跑" if _w.get("pid") else "待命"
+            _sub = " + ".join(vparts)
+            if _w.get("rss_mb"):
+                _sub += f" · {int(_w.get('rss_mb'))}MB"
+            link.append((f"本地鉴图官：{_state}", [_sub]))
+
+        # ---- 云端模型（文本终审 + 看图兜底合并成一项）
         cl = st.get("cloud") or {}
-        cl_txt = (f"{cl.get('text_model') or '已配置'}" if cl.get("text_key") else "未配 key")
+        if cl.get("text_key"):
+            _m = cl.get("text_model") or (cl.get("primary") or {}).get("model") or "已配置"
+            item = f"云端模型：已配置 · {_m}"
+        else:
+            item = "云端模型：未配 key（纯本地）"
+        items = cl.get("items") or []
+        alive = [it for it in items if it.get("ok") is True]
+        dead = [it for it in items if it.get("ok") is False]
+        if items:
+            if alive:
+                psub = f"API 池 {len(items)} 条备用（可用）"
+            elif len(dead) == len(items):
+                psub = f"API 池 {len(items)} 条备用（全部不可用）"
+            else:
+                psub = f"API 池 {len(items)} 条备用（未探活）"
+        else:
+            psub = "未配置 API 池"
+        if cl.get("local_ok"):
+            psub = "看图优先本地 VLM；" + psub
+        link.append((item, [psub]))
+
+        # ---- OCR
         ocr = st.get("ocr") or {}
-        ocr_txt = ((ocr.get("loaded") or (ocr.get("usable") or ["可用"])[0])
-                   if (ocr.get("usable") or ocr.get("loaded")) else (ocr.get("error") or "未安装"))
-        link_lines = [
-            f"协议端：{ws_txt}",
-            f"本地 VLM：{lm_txt}",
-            f"本地鉴图官：{vt_txt}",
-            f"云端文本：{cl_txt}",
-            f"OCR：{ocr_txt}",
-            f"队列：待打分 {int(hb.get('queue') or 0)} · 挂起 {int(hb.get('deferred') or 0)}",
-        ]
+        ocr_ok = bool((ocr.get("usable") or []) or ocr.get("loaded"))
+        ocr_txt = (ocr.get("loaded") or (ocr.get("usable") or ["可用"])[0]) if ocr_ok else (ocr.get("error") or "未安装")
+        link.append((f"OCR：{'可用 · ' if ocr_ok else '不可用 · '}{ocr_txt}", []))
+
+        link_lines = []
+        for head, subs in link:
+            link_lines.append(head)
+            link_lines.extend(subs)
     except Exception as exc:  # noqa: BLE001
         link_lines = [f"链路状态读取失败：{exc}"]
+
     return (f"📊 搬屎状态\n"
             f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"今日已发：{today} 条\n"
-            f"待处理：{pending} 条\n"
-            f"隔离区：{quar} 条\n"
-            f"搬运模式：{(cfg.get('mode') or {}).get('engine')}\n"
-            f"执法档位：{(cfg.get('sensitive') or {}).get('enforcement')}\n"
-            + "\n🔗 链路状态\n" + "\n".join("· " + x for x in link_lines))
+            f"今日已发：{today} 条 ｜ 待处理：{pending} 条\n"
+            f"隔离区：{quar} 条 ｜ 队列：{q_txt}\n"
+            f"搬运模式：{eng}\n"
+            f"执法档位：{_enforcement_desc(enf)}\n"
+            f"🔗 链路状态\n" + "\n".join(link_lines))
 
 
 def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: str = "full") -> bool:
@@ -591,7 +800,14 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             return True
         m = re.match(r"^(\S+)\s+(.+)$", rest, re.S)
         if not m:
-            _reply(ob, evt, "用法：/改 参数名 新值（参数名含空格请用 /查找 选中后再改）")
+            # 需求 8：/改 target_policy（不带值）直接进分步菜单，而不是回一句「用法」
+            _tpf, _tph = _find_field(rest)
+            if _tpf and _tpf.get("path") == "target_policy":
+                _reply(ob, evt, _tp_menu_text(evt, cfg, _tp_doc_now(cfg)))
+            elif rest == "target_policy":
+                _reply(ob, evt, _tp_menu_text(evt, cfg, _tp_doc_now(cfg)))
+            else:
+                _reply(ob, evt, "用法：/改 参数名 新值（参数名含空格请用 /查找 选中后再改）")
             return True
         name, val = m.group(1), m.group(2).strip()
         f, hits = _find_field(name)
@@ -652,6 +868,129 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
                 _reply(ob, evt, _show_field(evt, f))
                 return True
         _reply(ob, evt, "请回复候选序号，或 /取消。")
+        return True
+    # ---- 需求 8：目标群投放策略分步编辑（目标 → 字段 → 新值）----
+    if stage == "tp_list":
+        doc = dict(st.get("tp_doc") or {})
+        keys = list(st.get("tp_keys") or [])
+        if plain.startswith("新增"):
+            k = _tp_norm_key(plain[2:].strip())
+            if not re.match(r"^(private:)?\d+$", k):
+                _reply(ob, evt, "用法：/新增 群号（或 private:QQ号）")
+                return True
+            doc.setdefault(k, {})
+            _reply(ob, evt, _tp_fields_text(evt, _cfg(), doc, k))
+            return True
+        if plain.startswith("源码"):
+            f = _tp_field_obj()
+            _set_state(evt, stage="raw_tp", field=f)
+            _reply(ob, evt, "请发送完整的目标群策略（YAML 或 JSON，顶层是「目标号 → 策略」）；/取消 放弃。")
+            return True
+        if plain in ("清空", "清空全部"):
+            if not doc:
+                _reply(ob, evt, "当前本来就没有目标群策略。")
+                _STATE.pop(_key(evt), None)
+                return True
+            try:
+                r = _tp_save({}, apply_cb)
+            except Exception as exc:  # noqa: BLE001
+                _reply(ob, evt, f"⚠ {exc}")
+                return True
+            _STATE.pop(_key(evt), None)
+            _reply(ob, evt, r["message"] + "\n已清空全部目标群策略（回到全局统一策略）。")
+            return True
+        if re.fullmatch(r"\d+", plain):
+            j = int(plain)
+            if 1 <= j <= len(keys):
+                _reply(ob, evt, _tp_fields_text(evt, _cfg(), doc, keys[j - 1]))
+                return True
+        _reply(ob, evt, "请回复目标序号（例如 1），或 /新增 群号、/源码、/清空、/取消。")
+        return True
+    if stage == "tp_fields":
+        doc = dict(st.get("tp_doc") or {})
+        key = str(st.get("tp_key") or "")
+        if plain in ("返回", "上一步"):
+            _reply(ob, evt, _tp_menu_text(evt, _cfg(), doc))
+            return True
+        if plain in ("清空", "清除"):
+            doc.pop(key, None)
+            try:
+                r = _tp_save(doc, apply_cb)
+            except Exception as exc:  # noqa: BLE001
+                _reply(ob, evt, f"⚠ {exc}")
+                return True
+            _reply(ob, evt, r["message"] + "\n" + _tp_menu_text(evt, _cfg(), doc))
+            return True
+        if re.fullmatch(r"\d+", plain):
+            j = int(plain)
+            if 1 <= j <= len(_TP_EDIT_FIELDS):
+                fld, lab = _TP_EDIT_FIELDS[j - 1]
+                _set_state(evt, stage="tp_value", tp_doc=doc, tp_key=key, tp_field=fld)
+                cur = (doc.get(key) or {}).get(fld)
+                cur_txt = "未设"
+                if cur not in (None, "", []):
+                    cur_txt = str(cur) if fld == "min_score" else "、".join(str(x) for x in cur)
+                extra = ""
+                if fld in ("categories", "deny_categories"):
+                    opts = [str(x) for x in (_cfg().get("categories") or {}).keys()
+                            if not str(x).startswith("_")]
+                    extra = "\n可选分类：" + " / ".join(opts[:14])
+                _reply(ob, evt, f"🔧 {_tp_target_label(key, _cfg())} · {lab}\n当前值：{cur_txt}{extra}\n"
+                                "请输入新值（多个用逗号分隔；填「清空」= 删除这项）；/取消 放弃。")
+                return True
+        _reply(ob, evt, "请回复序号（1–9）修改，或 /清空、/返回、/取消。")
+        return True
+    if stage == "tp_value":
+        doc = dict(st.get("tp_doc") or {})
+        key = str(st.get("tp_key") or "")
+        fld = str(st.get("tp_field") or "")
+        try:
+            if fld not in dict(_TP_EDIT_FIELDS):
+                raise ValueError("未知字段")
+            rule = dict(doc.get(key) or {})
+            if plain in ("清空", "清除", "删除", "无", "-"):
+                rule.pop(fld, None)
+            elif fld == "min_score":
+                try:
+                    num = float(plain)
+                except Exception:
+                    raise ValueError("最低分需要一个数字（0–10）")
+                if not (0 <= num <= 10):
+                    raise ValueError("最低分范围 0–10")
+                rule[fld] = num
+            else:
+                parts = _tp_split_words(plain)
+                if not parts:
+                    raise ValueError("请至少填一个值")
+                if fld in ("categories", "deny_categories"):
+                    opts = [str(x) for x in (_cfg().get("categories") or {}).keys()
+                            if not str(x).startswith("_")]
+                    bad = [p for p in parts if p not in opts]
+                    if bad:
+                        raise ValueError("不在可选分类里：" + "、".join(bad)
+                                         + "。可选：" + " / ".join(opts[:12]))
+                rule[fld] = parts
+            if rule:
+                doc[key] = rule
+            else:
+                doc.pop(key, None)
+            r = _tp_save(doc, apply_cb)
+        except Exception as exc:  # noqa: BLE001
+            _reply(ob, evt, f"⚠ {exc}\n请重新输入，/取消 放弃。")
+            return True
+        _reply(ob, evt, r["message"] + "\n" + _tp_fields_text(evt, _cfg(), doc, key))
+        return True
+    if stage == "raw_tp":
+        try:
+            _doc, _errs = sc_config.parse_target_policy(plain)
+            if _errs:
+                raise ValueError("；".join(_errs[:3]))
+            r = _apply(st.get("field") or _tp_field_obj(), plain, apply_cb)
+        except Exception as exc:  # noqa: BLE001
+            _reply(ob, evt, f"⚠ {exc}\n请重新发送完整 YAML/JSON，/取消 放弃。")
+            return True
+        _STATE.pop(_key(evt), None)
+        _reply(ob, evt, r["message"])
         return True
     if stage == "value":
         f = st.get("field")

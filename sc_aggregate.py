@@ -260,7 +260,19 @@ def _series_same(evts: list, o: dict) -> bool:
 
 
 def _group_events(evts: list, o: dict) -> list:
-    """正常的拆包分组（沿用老规则）：图满 max_images / 上一条完整且配文不像就另起。"""
+    """正常的拆包分组：按「消息边界 / 内容独立性」拆成 A/B/C 各自的独立内容。
+
+    2026-12-22 需求 7（连发多条独立判定）：一包可能同时含
+      · A 多图内容（多条图凑成一条 / 一条消息多张图）
+      · B 单图或单条文字段（独立一条）
+      · C 图片 + 文字消息联合成套
+    这里只做**保守的本地边界切分**，每组自己产出一个事件 → 各自一个 cid；
+    判「是不是同一件事」仍交给判定端，但不允许再把互不相关的几条揉进同一 cid。
+    老规则：图满 max_images / 上一条完整且配文不像就另起。
+    新增：当前组已经是完整内容（图+配文）时，后面跟来的**够长的独立文字消息**
+    （≥ split_text_chars，且和组内文字不像重复）另起 B 组；
+    与图相邻的短配文（哈哈哈/绷不住了）仍并进 C 组。
+    """
     groups, cur, imgs_in = [], [], 0
     for e in evts:
         if cur:
@@ -276,6 +288,22 @@ def _group_events(evts: list, o: dict) -> list:
                     if not same:
                         start = True
                         break
+            # 需求 7：单独的成段文字（没有图）在「当前组已经完整」时自成一条 B。
+            # 放成一条独立 cid 才不会被前一条图的分类/分数连坐。
+            if (not start and o["split_complete"] and _n_media(e) == 0
+                    and _text_of(e) and len(_text_of(e)) >= o["split_text_chars"]):
+                _cur_done = any(_complete(p, o["split_text_chars"]) for p in cur)
+                if _cur_done:
+                    _ct = " ".join(_text_of(p) for p in cur)
+                    _same_txt = (o["split_similar_max"] > 0
+                                 and _similar(_text_of(e), _ct) >= o["split_similar_max"])
+                    if not _same_txt:
+                        start = True
+            # 需求 7：当前组只有独立文字（B，没有任何图），后面来的带图消息自成一条
+            # （C / A），不能把文字段和下一张图焊在一起。
+            if (not start and _n_media(e) > 0
+                    and not any(_n_media(p) > 0 for p in cur)):
+                start = True
             if start:
                 groups.append(cur)
                 cur, imgs_in = [], 0
@@ -525,10 +553,10 @@ class Aggregator:
                 segs.append(s)
 
         base = dict(evts[0])
-        # 整包每一条的原始段与文本：拆成多个子项后，任意一项被隔离/拦截时
-        # 要能把「这一整包」原样打包成卡片推到审核群（2026-12-16 第 2 条）。
-        base["_bundle_segs"] = [list(_segs_of(e)) for e in evts]
-        base["_bundle_texts"] = [_text_of(e) for e in evts]
+        # 2026-12-22 需求 7：不再往每个子事件里塞「整包所有段」。
+        # 以前 _bundle_segs 带着整包内容，任意一条被隔离时会把同批无关的 A/B/C
+        # 一起下载打包发审核群——那就是连坐。现在每条独立 cid 只带自己的内容
+        # （_emit_group 里按组重设；下游 _bundle_review_nodes 只看 evt["message"]）。
         parts = len(evts)
         agg = {
             "parts": parts,
@@ -589,14 +617,23 @@ class Aggregator:
                   f"整串只判一次、共用代表分")
             return [ev]
 
-        # ---- 正常拆包 ----
+        # ---- 正常拆包：A/B/C 各自独立成一个事件 → 各自一个 cid ----
+        # batch 记录「同一次连发里的第几条/共几条」，只用于转发时判断是否并入同一张卡
+        # 与界面展示；判定、隔离、投放全都按各自 cid 走，互不连坐（需求 7）。
         out = []
-        for g in _group_events(evts, o):
-            out.extend(self._emit_group(g, agg, o))
+        groups = _group_events(evts, o)
+        total = len(groups)
+        for gi, g in enumerate(groups, 1):
+            out.extend(self._emit_group(g, agg, o,
+                                        batch={"of": gi, "total": total} if total > 1 else None))
         return out
 
-    def _emit_group(self, evts: list, agg: dict, o: dict) -> list:
-        """把一组源消息按消息边界 / max_images 切成事件（老行为保持不变）。"""
+    def _emit_group(self, evts: list, agg: dict, o: dict, batch: dict | None = None) -> list:
+        """把一组源消息按消息边界 / max_images 切成「一条独立内容」的事件。
+
+        每个事件只携带自己的内容（message / _bundle_segs 不再跨组泄漏），
+        下游 process_source_event 会给它建独立 raw_messages + candidate_pool cid。
+        """
         segs, n_text, n_img = [], 0, 0
         for e in evts:
             for s in _segs_of(e):
@@ -618,6 +655,8 @@ class Aggregator:
             "forward": any(isinstance(s, dict) and s.get("type") in ("forward", "node")
                            for s in segs),
         })
+        if batch:
+            a["batch"] = dict(batch)
         cap = o["max_images"]
         if n_img > cap:
             # 按「消息边界」切，不按总图数硬切。
@@ -645,6 +684,7 @@ class Aggregator:
             for k, (e, ops, chunk) in enumerate(chunks, 1):
                 ev = dict(base)
                 ev["message"] = ops + chunk
+                ev["_bundle_segs"] = [list(ev["message"])]
                 # 每一页记下「自己来自哪条消息」。一个人连发三张聊天记录卡时，
                 # 三张卡拆出来的页必须各用各的 message_id，否则会被当成同一张卡、
                 # 一条出问题其余全被隔离（2026-12-14）。
@@ -658,6 +698,7 @@ class Aggregator:
             return out
 
         base["message"] = segs
+        base["_bundle_segs"] = [list(segs)]
         base["_agg"] = a
         return [base]
 

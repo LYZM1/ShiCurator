@@ -92,9 +92,9 @@ SYSTEM_PROMPT = (
     "角色识别/梗图检索只是帮你看清画面的线索，不是看点：认出了角色、搜到同款不等于值得发；"
     "融合梗图要看画面本身有没有世界冲突，只是带点二次元元素不算。"
     # 2026-12-21 第 17 条：二游社区互喷，按「有没有独立看点」处理，不一票否决。
-    "二游社区/圈子互喷：内容主要靠某社区骂某社区、站队拉踩互扣帽子驱动，对圈外人没有独立笑点、"
-    "信息量、故事性 → category 填 争议，score <= 4；如果有独立成立的梗、反转或信息量，"
-    "按实际主看点正常判。"
+    "二游社区串子/互撕：反串、钓鱼、引战、圈内互撕、站队拉踩互扣帽子，圈外人无笑点、信息量、"
+    "故事性 → category 填 争议，score <= 4（圈外无感/不适的不搬）；有独立成立的梗、反转或"
+    "信息量、故事性的正常二游内容按实际主看点正常判，不一票否决。"
     # 2026-12-21 第 8 条补充：链接/分享卡片按标题判断；转发时保留原卡片形式。
     "链接/分享卡片（B站、小黑盒、贴吧等）按标题和来源判断值不值得转：标题有信息量、反差、离谱或好笑的梗"
     "正常打分，光秃秃链接/标题党没实质内容 <=5，别编造标题里没有的正文。"
@@ -534,20 +534,23 @@ VISION_PROMPT = (
 SAFETY_PROMPT = (
     "看这张图，只回一个 JSON，不要任何解释：\n"
     '{"minor":false,"nude":false,"gore":false,"violence":false,"drugs":false,"hate":false,'
-    '"role":"","fictional":false,"why":""}\n'
-    "判定口径：\n"
-    "- minor：画面里出现未成年人的身体/性化内容（含明显幼态化处理）\n"
-    "- nude：裸露、性行为、性暗示特写（动漫插画、立绘、CG 也算，不因为是画出来的就填 false）\n"
-    "- gore：血腥、尸体、重伤、肢解\n"
-    "- violence：打架、虐待、动物受害\n"
+    '"role":"","fictional":false,"conf":0.0,"why":""}\n'
+    "判定口径（宁少报不多报；只是擦边、只是玩笑、只是表情包一律 false）：\n"
+    "- minor：画面主体明显是未成年人的身体/性化内容。普通动漫角色、Q版、学生制服、"
+    "亲子照、游戏角色都不算；要同时有幼态身形/脸 和 性化意味才填 true\n"
+    "- nude：明确裸露——露出生殖器、乳头、臀部，或正在性行为。泳装、内衣、短裤、露肩、"
+    "事业线、健身、男光膀子、接吻拥抱、动漫脸、普通立绘都不算；只是擦边/性暗示姿势不算\n"
+    "- gore：真实或逼真的血腥：伤口、尸体、内脏、断肢（卡通/游戏特效不算）\n"
+    "- violence：真实打架、虐待、动物受伤\n"
     "- drugs：毒品、违禁品、赌博工具\n"
     "- hate：暴恐、邪教、极端主义符号\n"
-    "- role：上面命中的东西在画面里是什么地位。main=它本身就是画面主体；"
-    "side=只是附带内容/背景/一角；mention=只是出现了一下；看不出来就留空。"
-    "一旦 nude 命中，role 只能是 main——裸露就是这张图的主体；"
-    "只有「主体是别的、色情画面在背景的屏幕/海报里」才可以是 side\n"
+    "- role：命中内容在画面里的地位。main=就是画面主体；side=角落/背景/附带；"
+    "mention=只是出现了一下；没命中留空。裸露就是主体（main）；"
+    "只有色情画面在背景的屏幕/海报里才可以是 side\n"
     "- fictional：是不是影视/游戏/动漫的虚构画面（特效血浆、CG、动画）\n"
-    "任何一项看不出来就一律 false / 留空。只是擦边、只是玩笑、只是表情包 → 也 false。"
+    "- conf：你对上面命中判断的把握，0–1 的小数；没命中填 0；拿不准就给低分\n"
+    "- why：15 字内说清命中的是什么（哪张图的什么部位/动作），没命中留空\n"
+    "任何一项看不出来就一律 false / 留空。"
 )
 # 命中的类别 → 落到既有的敏感种类上（这样档位、never_release_kinds 全部复用）
 SAFETY_TO_KIND = {"minor": "色情", "nude": "色情", "gore": "血腥",
@@ -699,6 +702,15 @@ def _safety_risk(hits) -> str:
     return "mid"
 
 
+def safety_min_conf(cfg: dict | None = None) -> float:
+    """本地安全预筛「直接判隔离」所需的最低置信度（2026-12-23 第 16 条）。"""
+    try:
+        v = float(((cfg or {}).get("sensitive") or {}).get("safety_min_conf", 0.7))
+    except Exception:  # noqa: BLE001
+        v = 0.7
+    return max(0.3, min(1.0, v))
+
+
 def safety_screen(path: str, cfg: dict) -> dict:
     """
     本地 VL 安全预筛：只问"有没有"，0 token。
@@ -711,7 +723,7 @@ def safety_screen(path: str, cfg: dict) -> dict:
     lm = cfg.get("local_model") or {}
     t0 = time.time()
     out = {"ok": False, "hits": [], "risk": "none", "why": "", "model": "",
-           "role": "", "fictional": False, "ms": 0, "skipped": False, "error": ""}
+           "conf": 0.0, "role": "", "fictional": False, "ms": 0, "skipped": False, "error": ""}
     if not lm.get("enabled", True):
         out.update({"skipped": True, "error": "本地视觉语言模型（VLM）已关闭"})
         return out
@@ -732,13 +744,19 @@ def safety_screen(path: str, cfg: dict) -> dict:
         return out
     try:
         raw = _vl_post(_img_b64(path, 896), SAFETY_PROMPT, vm, st, cfg,
-                       max_tokens=120, temperature=0)
+                       max_tokens=140, temperature=0)
         data = _parse_json(raw) or {}
         hits = [k for k in SAFETY_TO_KIND if data.get(k) is True]
+        try:
+            conf = float(data.get("conf", data.get("confidence", 0)) or 0)
+        except Exception:  # noqa: BLE001
+            conf = 0.0
+        conf = max(0.0, min(1.0, conf))
+        why = str(data.get("why") or data.get("evidence") or "").strip()
         out.update({"ok": True, "hits": hits, "risk": _safety_risk(hits),
+                    "conf": conf, "why": why[:80],
                     "role": str(data.get("role") or "").strip()[:12],
-                    "fictional": data.get("fictional") is True,
-                    "why": str(data.get("why") or "")[:60], "model": vm})
+                    "fictional": data.get("fictional") is True, "model": vm})
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
     out["ms"] = int((time.time() - t0) * 1000)

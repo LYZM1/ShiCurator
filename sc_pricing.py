@@ -254,8 +254,16 @@ def decide(share: float, cfg: dict, needs_vision: bool = False, now: datetime | 
     # 这两条线是「花不花算力」的分档，不是投放门槛，所以不进面板、也不该从
     # cfg["share"] 里读——那个段里从来没有 api_floor / reject_floor 这两个键，
     # 以前的写法等于永远读默认值，看着像可配、其实改不动。写死在这里，一目了然。
-    api_floor = API_FLOOR
+    # 2026-12-23 第 17 条：最低送云端分做成可配置（offpeak.api_floor）。
+    # 没写/写坏就退回出厂 4.5；下限钳到死亡线之上，避免「比死亡线还低」的无效配置。
     reject_floor = REJECT_FLOOR
+    try:
+        api_floor = float(ov.get("api_floor", API_FLOOR))
+    except Exception:  # noqa: BLE001
+        api_floor = API_FLOOR
+    if api_floor <= 0:
+        api_floor = API_FLOOR
+    api_floor = max(reject_floor, api_floor)
 
     def _r(route: str, reason: str, **kw) -> dict:
         d = {"route": route, "phase": p["phase"], "min_share": p.get("segment_min_share", 0.0),

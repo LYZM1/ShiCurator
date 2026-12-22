@@ -258,7 +258,7 @@ import sc_text
 # 9.1 多行字符串（target_policy / system_prompt）保存-读取回环不能折叠换行
 cfg0 = sc_config.load()
 NL = chr(10)
-tp_raw = '"923902308":' + NL + '  deny_categories: ["色情"]' + NL + '  semantic_rules:' + NL + '    - text: 二游互喷' + NL + '      action: review' + NL + '      allow_if_independent: true'
+tp_raw = '"100003":' + NL + '  deny_categories: ["色情"]' + NL + '  semantic_rules:' + NL + '    - text: 二游互喷' + NL + '      action: review' + NL + '      allow_if_independent: true'
 cfg0["target_policy"] = tp_raw
 cfg0.setdefault("llm", {})["system_prompt"] = "第一行" + NL + "  缩进行" + NL + NL + "末行" + NL
 p_tmp = os.path.join(tempfile.gettempdir(), "sc_rt_%d.yaml" % os.getpid())
@@ -269,7 +269,7 @@ try:
     chk(back.get("llm", {}).get("system_prompt") == cfg0["llm"]["system_prompt"],
         "配置回环：system_prompt 多行原样保存/读回")
     doc_rt, err_rt = sc_config.parse_target_policy(back.get("target_policy"))
-    chk(not err_rt and doc_rt.get("923902308", {}).get("deny_categories") == ["色情"],
+    chk(not err_rt and doc_rt.get("100003", {}).get("deny_categories") == ["色情"],
         "配置回环：读回后的 target_policy 可正常解析")
 finally:
     try:
