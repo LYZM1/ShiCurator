@@ -156,8 +156,13 @@ chk("fast = _EMERGENCY.is_set() or _PAGE_CLOSE.is_set()" in s_src and "跳过停
     "快速退出：页面已关时跳过 2.5 秒遮罩动画")
 chk("BYE_GRACE = 3" in p_src and "time.sleep(1.0)" in p_src,
     "快速退出：关页宽限 3 秒、轮询间隔 1 秒")
-chk("页面关掉约 3 秒后" in io.open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read(),
+chk("真正关掉标签页/浏览器后约 3 秒" in io.open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read(),
     "快速退出：exit_on_close 说明同步")
+chk("只清记录、不停引擎" in p_src and "唯一会触发引擎退出的信号" in p_src,
+    "掉线修复：心跳超时只清标签页记录，不停引擎")
+_js0 = io.open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8").read()
+chk('addEventListener("beforeunload"' in _js0 and 'addEventListener("pagehide"' not in _js0,
+    "掉线修复：只有 beforeunload 发 bye，pagehide 不再误发告别")
 
 # ---- 前端静态检查（需求 4/7/8）
 page = io.open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8").read()
@@ -238,9 +243,12 @@ _paths = [f["path"] for _, f in sc_config.all_fields()]
 chk("local_model.decide" in _paths and "offpeak.api_floor" in _paths
     and _paths.index("offpeak.api_floor") == _paths.index("local_model.decide") + 1,
     "字段：最低送云端分紧跟在「谁来定稿」下方（本地模型分节）")
-chk("aggregate.max_window" not in _paths and "aggregate.max_parts" not in _paths,
-    "聚合：schema 已删除 max_window / max_parts（不设条数、时长上限）")
-chk("max_window" not in page and "max_parts" not in page, "聚合：前端单位表同步清理上限项")
+chk("aggregate.max_window" in _paths and "aggregate.max_parts" in _paths,
+    "聚合：保留 max_window / max_parts 两个独立可配参数（0=不设上限）")
+chk("max_window" in page and "max_parts" in page, "聚合：前端单位表含上限两项（秒/条）")
+_f_max_w = next(f for _, f in sc_config.all_fields() if f["path"] == "aggregate.max_window")
+_f_max_p = next(f for _, f in sc_config.all_fields() if f["path"] == "aggregate.max_parts")
+chk(_f_max_w["default"] == 0 and _f_max_p["default"] == 0, "聚合：两个上限默认 0（不限制）")
 _agg_cfg = {"aggregate": {"enabled": True, "gap_done": 8, "image_wait_gap": 10, "join_gap": 90}}
 _agg = sc_aggregate.Aggregator(lambda: _agg_cfg)
 def _mk(i):
@@ -254,9 +262,9 @@ _agg._bufs[(1, 7)]["last_ts"] = time.time() - 30
 _out = _agg.tick()
 chk(_out and _out[0]["_agg"]["parts"] == 15 and "静默" in _out[0]["_agg"]["why"],
     "聚合：静默到期整包结清，不因时长上限硬拆")
-chk("max_parts" not in _ST.get("agg_aggressive")["values"] and "max_window" not in _ST.get("agg_aggressive")["values"]
-    and "max_parts" not in _ST.get("agg_conservative")["values"],
-    "策略：聚合两条策略不再带已删除的上限参数")
+chk(_ST.get("agg_aggressive")["values"].get("aggregate.max_parts") == 0
+    and _ST.get("agg_aggressive")["values"].get("aggregate.max_window") == 0,
+    "策略：连发激进聚合保留上限参数且默认 0（不设上限）；保守策略不设上限")
 chk("不设条数 / 时长上限" in _ST.get("agg_aggressive")["detail"], "策略：连发激进聚合文案说明不设上限")
 chk("不设条数和时长上限" in rd and "180 秒/12 条" not in rd and "兜底上限" not in rd,
     "README：连发聚合改为不设条数/时长上限")
@@ -272,7 +280,7 @@ chk(not (_rd8 < _rg < _rd_arch) and not (_rd8 < _qq < _rd_arch), "README：演�
 _faq = rd.split("**Q：如何备份或迁移？**", 1)[1].split("**Q：", 1)[0]
 chk("导出配置" in _faq and "导入配置" in _faq and "打码" in _faq, "README FAQ：备份/迁移提到导出配置与导入配置")
 _ex = io.open(os.path.join(ROOT, "config.example.yaml"), encoding="utf-8").read()
-chk("max_window:" not in _ex and "max_parts:" not in _ex, "示例配置：已移除聚合上限项")
+chk("max_window:" in _ex and "max_parts:" in _ex, "示例配置：保留聚合上限两项（0=不限制）")
 _us = io.open(os.path.join(ROOT, "使用说明.md"), encoding="utf-8").read()
 chk("攒到 12 条或窗口到期" not in _us and "不设条数 / 时长上限" in _us, "使用说明：两道闸说明改为不设上限")
 chk("只是先集中到你自己的审核群，由你看过再决定要不要发，不是判违规" in _us, "使用说明：真人图成批改为中性说明")
@@ -287,11 +295,10 @@ _outs = []
 for _i in range(4):
     _outs += _agg2.feed(_mkimg(_i))
 _outs += _agg2.flush_all()
-chk(len(_outs) == 4 and all(len(e["message"]) == 1 for e in _outs),
-    "#1694：连续 4 条纯图无配文消息各成一条候选（不再硬并成同一 cid）")
-chk(len({(e["_agg"].get("batch") or {}).get("of") for e in _outs}) == 4
-    and all(e["_agg"].get("batch", {}).get("total") == 4 for e in _outs),
-    "#1694：拆出的 4 条带独立 batch 页号 1/4..4/4")
+chk(len(_outs) == 1 and len(_outs[0]["message"]) == 4,
+    "第 20 条：同一梭子 4 条纯图无配文消息并成 1 个候选/同一 cid（联合判定判分）")
+chk(_outs[0]["_agg"]["parts"] == 4 and _outs[0]["_agg"]["images"] == 4,
+    "第 20 条：合并后的 agg 记 4 条 4 图，交给判定端联合判分")
 # 同一条消息自带多图仍算一套，不拆
 _agg3 = sc_aggregate.Aggregator(lambda: _agg_cfg)
 def _mkset():
@@ -308,7 +315,8 @@ _o4 = _agg4.feed({"post_type": "message", "message_type": "group", "group_id": 1
                   "message": [{"type": "text", "data": {"text": "哈哈哈哈"}}]}) + _agg4.flush_all()
 chk(len(_o4) == 1 and any(s.get("type") == "text" for s in _o4[0]["message"]),
     "聚合：图 + 短配文仍并成一条")
-chk("纯图连发不硬并" in rd and "纯图" in _us, "文档：连发聚合补充「纯图连发不硬并」规则")
+chk("纯图连发并成" in rd and "同一 cid" in rd and "纯图" in _us,
+    "文档：连发聚合补充「纯图连发并成同一 cid 联合判定」规则")
 
 print("")
 if _fail:

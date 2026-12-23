@@ -241,6 +241,9 @@ async function api(path, opt) {
 const NO_LIVE = new URLSearchParams(location.search).get("nolive") === "1";
 
 async function boot() {
+  // 一打开就先报到：刷新时旧页面刚发完 bye，服务端只留 3 秒宽限，
+  // 新页面必须在拉 /api/bootstrap 之前就把心跳发出去，不能等整页初始化完。
+  heartbeatOnce();
   try {
     const b = await api("/api/bootstrap");
     S.schema = b.schema;
@@ -326,10 +329,11 @@ function countFields() {
 
    现在改成三层：
    ① 每个标签页有自己的 id，每 10 秒报一次到，带上「前台/后台」。
-      前台 3 分钟没动静才认为这个标签页没了；后台给足 6 小时（浏览器节流 + 电脑休眠）。
-   ② 真正关页面时 pagehide 会触发，用 sendBeacon 发一个 bye，服务端立刻摘掉这个
-      标签页；只剩 0 个标签页才退出。刷新也算 pagehide，但新页面 2 秒内就报到，
-      服务端只留 3 秒缓冲（2026-12-23 从 10 秒压下来），所以刷新不会误杀、关页几秒内就退出。
+      心跳超时只清服务端的标签页记录，**不再据此停引擎**（2026-12-23 掉线修复：
+      Edge 的睡眠标签页/内存节省会把页面冻结卸载，JS 停掉、心跳自然断，但人并没关页面）。
+   ② 只有真正关标签页/关浏览器时，beforeunload 才用 sendBeacon 发 bye，服务端摘掉
+      这个标签页；只剩 0 个标签页才退出。pagehide 不发 bye（睡眠/冻结/进 bfcache 也会
+      触发 pagehide，发 bye 就会误杀）；刷新时新页面一打开就立刻报到，3 秒宽限够用。
    ③ sendBeacon 优先：页面正在卸载时 fetch 会被浏览器掐掉，beacon 专为此设计。 */
 const HEARTBEAT = {
   timer: 0,
@@ -735,6 +739,12 @@ function renderSections() {
           fields.appendChild(targetPolicyCard());
           return;
         }
+        // 第 15 条：「可进审核群」审核通知模式卡片（代替 review.default_mode / review.modes.* 的平铺字段）
+        if (f.path === "review.default_mode") {
+          fields.appendChild(reviewModesCard());
+          return;
+        }
+        if (String(f.path || "").indexOf("review.modes.") === 0) return;
         if (f.group && f.group !== curGroup && visGroup.has(f.group)) {
           fields.appendChild(el("div", "group-title", esc(f.group)));
         }
@@ -1461,7 +1471,8 @@ function unitOf(path) {
     "ocr.max_images": "张", "ocr.max_side": "px", "ocr.min_chars": "字", "keywords.top": "个",
     "text_only.min_chars": "字", "text_only.cloud_min_share": "分",
     "aggregate.gap_done": "秒", "aggregate.image_wait_gap": "秒",
-    "aggregate.join_gap": "秒", "aggregate.max_images": "张",
+    "aggregate.join_gap": "秒", "aggregate.max_window": "秒",
+    "aggregate.max_parts": "条", "aggregate.max_images": "张",
     "aggregate.context_max_msgs": "条", "aggregate.context_chars": "字",
     "forward.batch_min_merge": "条",
     "screenshot.ocr_chars_below": "字", "screenshot.ocr_boxes_max": "个",
@@ -2636,8 +2647,13 @@ function renderCands(force = false) {
   if (desc) {
     const loaded = S.cands.length;
     const total = Math.max(S.candTotal || 0, loaded);
+    // 第 13 条：去重索引条数、体积、最近查询耗时与状态
+    const ih = (S.stats && S.stats.index_health) || {};
+    const itail = (ih.rows != null)
+      ? ` · 去重索引 ${ih.rows} 条 / ${ih.size_mb}MB · 最近查询 ${ih.last_query_ms}ms（${ih.status || "—"}）`
+      : "";
     const tail = ` · 未投放的超过 ${rt.candidate_days || 30} 天自动删（连图）`
-      + ` · 每天 ${rt.cleanup_at || "04:00"} 清一次`;
+      + ` · 每天 ${rt.cleanup_at || "04:00"} 清一次` + itail;
     desc.textContent = S.candQ
       ? `搜索「${S.candQ}」：共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : "（继续向下滚动加载）"}${tail}`
       : `共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : " · 向下滚动加载更早的候选"}${tail}`;
@@ -2878,6 +2894,18 @@ function candCard(c) {
   const batchBadge = Number(batch.total || 0) > 1
     ? `<span class="badge-sm agg" title="${esc(`同一次连发拆出的 ${batch.total} 条独立内容之一（各自 cid、各自评分/隔离/投放）：本条是第 ${batch.of} 条`)}">同批 ${batch.of}/${batch.total}</span>`
     : "";
+  // 查真假旁证：判定 + 依据 + 辅证链接 + 来源类型（免费搜索/API 搜索/云端搜索）
+  // 统一在这里展示，与审核群、日志、引用回复用的是同一份 extra.fact。
+  const fc = c.fact || {};
+  const fcLinks = Array.isArray(fc.links) && fc.links.length ? fc.links : [];
+  const fcMode = fc.mode || "";
+  const fcBadge = fc.verdict
+    ? `<span class="badge-sm fact${String(fc.verdict).includes("假") || String(fc.verdict).includes("不实") ? " bad" : ""}" title="${esc(
+        `查真假判定：${fc.verdict}`
+        + (fc.basis ? `\n依据：${fc.basis}` : "")
+        + (fcMode ? `\n来源类型：${fcMode}${fc.via ? "（" + fc.via + "）" : ""}` : "")
+        + (fcLinks.length ? `\n辅证链接：\n${fcLinks.join("\n")}` : "\n辅证链接：未找到可验证链接"))}">查真假·${esc(fc.verdict)}${fcMode ? "·" + esc(fcMode) : ""}</span>`
+    : "";
   // 影视截图：放行的说明台词有分享性，压分的说明是过场对白
   const ss = c.screenshot || {};
   const ssBadge = ss.hit
@@ -2948,7 +2976,7 @@ function candCard(c) {
         ${(c.tags || []).length ? `<span class="badge-sm tagmore" title="这条内容同时也像：${esc((c.tags || []).join("、"))}；主分类够不着门槛时会以它们之一的名义发">+${esc((c.tags || []).join(" +"))}</span>` : ""}
         <span class="share-mini" title="这一条要过的门槛 ${Number(floor).toFixed(1)} 分；${score >= floor ? "已超线" : "还差"} ${Math.abs(score - floor).toFixed(1)} 分">门槛 ${Number(floor).toFixed(1)}｜${score >= floor ? "+" : "−"}${Math.abs(score - floor).toFixed(1)}</span>
         <span class="badge-sm" title="${esc(c.status || "")}">${esc(disp)}</span>
-        ${sfBadge}${nrBadge}${aggBadge}${batchBadge}${splitBadge}${ssBadge}${puBadge}${guessBadge}
+        ${sfBadge}${nrBadge}${aggBadge}${batchBadge}${splitBadge}${ssBadge}${puBadge}${guessBadge}${fcBadge}
       </div>
       <div class="rr" title="${esc(reasonTxt)}">${esc(reasonTxt)}</div>
       ${kws.length ? `<div class="kws" title="关键词：${esc(kwAll)}">${kws.map((k) => `<span class="kw">${esc(k)}</span>`).join("")}</div>` : ""}
@@ -2987,7 +3015,10 @@ function candCard(c) {
     };
   }
   // 搜索态：把命中的关键词在卡片上直接标黄（含隐藏的原文 pre，跳到时会自动展开）
-  if (S.candQ) smMark(card, S.candQ);
+  // 2026-12-23 第 11 条：支持空格分隔多个关键词，逐个高亮（与后端联合查找口径一致）
+  if (S.candQ) {
+    String(S.candQ).split(/\s+/).filter(Boolean).forEach((kw) => smMark(card, kw));
+  }
   return card;
 }
 
@@ -5070,6 +5101,193 @@ function tpOpenEditor(host, key, rule, onDone) {
   box.appendChild(el("div", "hint", "保存后底部「保存」才会写进配置并热更新；日志会显示生效的策略。"));
   host.appendChild(box);
 }
+
+/* 2026-12-23 第 15 条：「可进审核群」规则卡片（按类型三选一通知模式）
+   🚫 静默拦截（不发） / 🔔 消息提醒（无指令无原内容） / 📋 审核消息（带指令带原内容）
+   每类型可单独选，默认跟随全局；旧开关（推审核群时带原图 / 视频跳过提醒）自动映射并提示。 */
+const RM_TYPES = [
+  { key: "sensitive", name: "敏感内容", group: "敏感",
+    desc: "政治 / 色情 / 暴力 / 血腥 / 毒品 / 赌博 / 邪教 / 涉未成年性化（细分勾选在上方）" },
+  { key: "video", name: "视频", group: "内容类型", desc: "视频无法自动搬运，跳过时的提醒" },
+  { key: "pack", name: "外链资源包", group: "内容类型", desc: "磁力 / 网盘 / 番号 / 提取码等" },
+  { key: "real_batch", name: "真人图成批", group: "内容类型", desc: "多图全是真人且都拍到人（默认 3 张起）" },
+  { key: "multi_image", name: "多图转审", group: "内容类型", desc: "合并记录 / 单条多图超过张数阈值" },
+  { key: "link", name: "链接审查", group: "内容类型", desc: "链接审查判为需要人工复核" },
+  { key: "policy", name: "目标群策略送审", group: "其他", desc: "目标群投放策略要求人工复核" },
+  { key: "other", name: "其他", group: "其他", desc: "不属于以上类型的审核推送（兜底）" },
+];
+const RM_LABELS = { full: "📋 审核消息", ping: "🔔 消息提醒", silent: "🚫 静默拦截", inherit: "↪ 跟随全局默认" };
+const RM_ICON = { full: "📋", ping: "🔔", silent: "🚫" };
+const RM_SENS_KINDS = ["政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教", "涉未成年"];
+
+function _rmDefMode() {
+  const v = String(S.cfg["review.default_mode"] || "full");
+  return (v === "full" || v === "ping" || v === "silent") ? v : "full";
+}
+function _rmRaw(key) {
+  const v = String(S.cfg["review.modes." + key] || "inherit");
+  return v || "inherit";
+}
+function _rmResolved(key) {
+  const v = _rmRaw(key);
+  if (v === "full" || v === "ping" || v === "silent") return v;
+  // 旧开关映射（与后端 _review_mode 保持一致）：只用于卡片展示
+  const sens = S.cfg || {};
+  if (key === "video" && sens["sensitive.review_video"] === false) return "silent";
+  if (["sensitive", "pack", "real_batch", "multi_image"].includes(key)
+      && sens["sensitive.review_images"] === false) return "ping";
+  return _rmDefMode();
+}
+function _rmSet(path, v, redraw) {
+  setValue({ path: path }, v);
+  if (typeof redraw === "function") redraw();
+}
+
+function reviewModesCard() {
+  const wrap = el("div", "tp-card rm-card");
+  wrap.id = "review-mode-card";
+  const draw = () => {
+    wrap.innerHTML = "";
+    const def = _rmDefMode();
+    // 顶部统计：按「最终生效模式」统计（跟随默认的已折算）
+    const cnt = { full: 0, ping: 0, silent: 0 };
+    RM_TYPES.forEach((t) => { cnt[_rmResolved(t.key)] += 1; });
+    const head = el("div", "tp-head");
+    head.innerHTML = `<h4>审核通知模式 <span class="badge-sm">可进审核群规则</span></h4>
+      <span class="rm-stats" title="按最终生效模式统计（跟随全局默认的已折算）">
+        <span class="rm-st full">📋 ${cnt.full}</span> · <span class="rm-st ping">🔔 ${cnt.ping}</span> · <span class="rm-st silent">🚫 ${cnt.silent}</span>
+      </span>`;
+    wrap.appendChild(head);
+    const note = el("div", "rm-note");
+    note.innerHTML = "每个类型可单独选三种模式之一：<b>🚫 静默拦截</b>（不发，只留日志/面板记录）、"
+      + "<b>🔔 消息提醒</b>（一行提醒，不带指令、不带原内容）、<b>📋 审核消息</b>（完整推送：指令 + 原图原文 + 查真假旁证）。"
+      + "没单独选就跟随全局默认；旧开关会自动映射。";
+    wrap.appendChild(note);
+
+    // 全局默认
+    const defRow = el("div", "rm-row rm-def");
+    defRow.innerHTML = `<div class="rm-info"><div class="rm-name">全局默认模式 <span class="rm-tag">未单独选模式的类型都跟随这里</span></div></div>`;
+    const defSel = el("select", "rm-sel");
+    [["full", "📋 审核消息（带指令带原内容）"], ["ping", "🔔 消息提醒（无指令无原内容）"], ["silent", "🚫 静默拦截（不发）"]]
+      .forEach(([v, l]) => {
+        const o = el("option", "", l); o.value = v; if (v === def) o.selected = true; defSel.appendChild(o);
+      });
+    defSel.onchange = () => _rmSet("review.default_mode", defSel.value, draw);
+    defRow.appendChild(defSel);
+    wrap.appendChild(defRow);
+
+    // 旧开关映射提示
+    const legacy = [];
+    if (S.cfg["sensitive.review_video"] === false) {
+      legacy.push("原「视频跳过提醒（推送审核群）」开关已关闭 → 映射为 视频 🚫 静默拦截");
+    }
+    if (S.cfg["sensitive.review_images"] === false) {
+      legacy.push("原「推审核群时带上原图」开关已关闭 → 映射为 敏感/外链资源包/真人图成批/多图转审 🔔 消息提醒");
+    }
+    if (legacy.length) {
+      const box = el("div", "rm-legacy");
+      box.innerHTML = "⚠ <b>旧开关映射提示：</b>" + legacy.map((x) => `<div>· ${esc(x)}</div>`).join("")
+        + `<div class="hint">下方类型里显式选过模式的以显式模式为准；点按钮可把旧开关的映射固化为显式模式。</div>`;
+      const mig = el("button", "btn sm", "把映射固化为显式模式");
+      mig.type = "button";
+      mig.onclick = () => {
+        if (S.cfg["sensitive.review_video"] === false) setValue({ path: "review.modes.video" }, "silent");
+        if (S.cfg["sensitive.review_images"] === false) {
+          ["sensitive", "pack", "real_batch", "multi_image"].forEach((k) => {
+            if (!_rmRaw(k) || _rmRaw(k) === "inherit") setValue({ path: "review.modes." + k }, "ping");
+          });
+        }
+        draw();
+      };
+      box.appendChild(mig);
+      wrap.appendChild(box);
+    }
+
+    // 敏感细分（可进审核群）
+    const sensRow = el("div", "rm-kinds");
+    sensRow.innerHTML = `<div class="rm-name">可进审核群的敏感细分 <span class="rm-tag">不勾的细分只留日志/面板记录、不推审核群</span></div>`;
+    const kbox = el("div", "chips-pick");
+    const curKinds = new Set((S.cfg["review.sensitive_kinds"] || RM_SENS_KINDS).map(String));
+    RM_SENS_KINDS.forEach((k) => {
+      const b = el("button", "pick" + (curKinds.has(k) ? " on" : ""), k);
+      b.type = "button";
+      b.onclick = () => {
+        if (curKinds.has(k)) curKinds.delete(k); else curKinds.add(k);
+        _rmSet("review.sensitive_kinds", RM_SENS_KINDS.filter((x) => curKinds.has(x)), draw);
+      };
+      kbox.appendChild(b);
+    });
+    sensRow.appendChild(kbox);
+    wrap.appendChild(sensRow);
+
+    // 分组批量 + 类型行
+    const groups = [];
+    RM_TYPES.forEach((t) => {
+      let g = groups.find((x) => x.name === t.group);
+      if (!g) { g = { name: t.group, items: [] }; groups.push(g); }
+      g.items.push(t);
+    });
+    groups.forEach((g) => {
+      const gh = el("div", "rm-group-head");
+      gh.innerHTML = `<span class="rm-group-name">${esc(g.name)}</span>`;
+      const batch = el("span", "rm-batch");
+      [["full", "📋 全部审核消息"], ["ping", "🔔 全部提醒"], ["silent", "🚫 全部静默"], ["inherit", "↪ 全部跟随默认"]]
+        .forEach(([v, l]) => {
+          const b = el("button", "rm-pill", l);
+          b.type = "button";
+          b.title = "把这一组的类型都设为：" + l;
+          b.onclick = () => {
+            g.items.forEach((t) => setValue({ path: "review.modes." + t.key }, v));
+            draw();
+          };
+          batch.appendChild(b);
+        });
+      gh.appendChild(batch);
+      wrap.appendChild(gh);
+
+      g.items.forEach((t) => {
+        const raw = _rmRaw(t.key);
+        const res = _rmResolved(t.key);
+        const row = el("div", "rm-row");
+        row.dataset.key = t.key;
+        const chk = el("input");
+        chk.type = "checkbox";
+        chk.className = "rm-chk";
+        chk.checked = res !== "silent";
+        chk.title = "勾上 = 可进审核群；取消 = 🚫 静默拦截（不发）";
+        chk.onchange = () => {
+          setValue({ path: "review.modes." + t.key }, chk.checked ? "full" : "silent");
+          draw();
+        };
+        row.appendChild(chk);
+        const info = el("div", "rm-info");
+        const cur = raw === "inherit"
+          ? `跟随全局（${RM_ICON[res]} ${RM_LABELS[res].slice(2)}）`
+          : `${RM_ICON[res]} ${RM_LABELS[res].slice(2)}`;
+        info.innerHTML = `<div class="rm-name">${esc(t.name)} <span class="rm-cur ${res}">${esc(cur)}</span></div>
+          <div class="rm-desc">${esc(t.desc)}</div>`;
+        row.appendChild(info);
+        const sel = el("select", "rm-sel");
+        [["inherit", "↪ 跟随全局默认"], ["full", "📋 审核消息"], ["ping", "🔔 消息提醒"], ["silent", "🚫 静默拦截"]]
+          .forEach(([v, l]) => {
+            const o = el("option", "", l); o.value = v; if (v === raw) o.selected = true; sel.appendChild(o);
+          });
+        sel.onchange = () => _rmSet("review.modes." + t.key, sel.value, draw);
+        row.appendChild(sel);
+        wrap.appendChild(row);
+      });
+    });
+    const tip = el("div", "hint rm-tip");
+    tip.innerHTML = `💡 改完点页面底部「保存并热更新」生效；每次修改都会在日志留痕：`
+      + `「<code>[review] … 修改 审核通知模式·&lt;类型&gt;：旧 → 新</code>」。`
+      + ` 敏感细分不复用时可在上方「可进审核群」取消勾选。`;
+    wrap.appendChild(tip);
+  };
+  S._rmRedraw = draw;
+  draw();
+  return wrap;
+}
+
 function targetPolicyCard() {
   const wrap = el("div", "tp-card"); wrap.id = "tp-card";
   let mode = S.tpMode || "card";
@@ -7214,12 +7432,12 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".tab").forEach((t) => {
     t.onclick = () => switchTabTo(t.dataset.tab);
   });
-  // 页面真的要没了：用 bye 明确告诉服务端「我这个标签页关了」。
-  // 服务端只摘掉这一个标签页，剩 0 个才收工；刷新时新页面会马上重新报到，不会误杀。
-  window.addEventListener("pagehide", () => {
+  // 页面真的要没了（关标签页/关浏览器/刷新）：用 bye 明确告诉服务端「我这个标签页走了」。
+  // 只挂 beforeunload——pagehide 在睡眠标签页/冻结/进 bfcache 时也会触发，拿它发 bye
+  // 会把「浏览器把标签页休眠了」误判成「用户关了页面」，引擎每天掉线一次（2026-12-23）。
+  // 服务端只摘掉这一个标签页，剩 0 个才收工；刷新时新页面在 boot() 第一行就重新报到。
+  window.addEventListener("beforeunload", () => {
     heartbeatOnce({ bye: 1 });
-    HEARTBEAT.on = false;
-    stopHeartbeat();
   });
   // 切前台/后台都报一次：让服务端知道人还在，只是页面被切到后台了
   document.addEventListener("visibilitychange", () => {

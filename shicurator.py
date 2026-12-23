@@ -297,6 +297,9 @@ def apply_config(new_cfg: dict) -> dict:
         _changed = sc_config.diff_paths(_cfg, new_cfg)   # 给面板同步用（控制台改了哪些项）
     except Exception:  # noqa: BLE001
         _changed = []
+    _old_rm = dict(((_cfg.get("review") or {}).get("modes") or {}))
+    _old_rdef = str((_cfg.get("review") or {}).get("default_mode") or "full")
+    _old_rsk = [str(x) for x in ((_cfg.get("review") or {}).get("sensitive_kinds") or [])]
     with _cfg_lock:
         _cfg.clear()
         _cfg.update(new_cfg)
@@ -315,6 +318,31 @@ def apply_config(new_cfg: dict) -> dict:
     try:
         os.makedirs(os.path.dirname(_cfg["db_path"]), exist_ok=True)
         os.makedirs(_cfg["image_dir"], exist_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+    # 第 15 条：审核通知模式改动留痕（谁/何时/哪个类型/从什么改成什么）
+    try:
+        _new_rm = dict(((new_cfg.get("review") or {}).get("modes") or {}))
+        _new_rdef = str((new_cfg.get("review") or {}).get("default_mode") or "full")
+        _m_label = {"full": "📋审核消息", "ping": "🔔消息提醒", "silent": "🚫静默拦截",
+                    "inherit": "跟随全局默认", "": "跟随全局默认"}
+        _who = "面板/控制台配置保存"
+        if _old_rdef != _new_rdef:
+            log(f"[review] {_who} {now_str()} 修改 审核通知默认模式："
+                f"{_m_label.get(_old_rdef, _old_rdef)} → {_m_label.get(_new_rdef, _new_rdef)}")
+        for _k in sorted(set(_old_rm) | set(_new_rm)):
+            _ov, _nv = str(_old_rm.get(_k) or "inherit"), str(_new_rm.get(_k) or "inherit")
+            if _ov != _nv:
+                log(f"[review] {_who} {now_str()} 修改 审核通知模式·{_k}："
+                    f"{_m_label.get(_ov, _ov)} → {_m_label.get(_nv, _nv)}")
+        _new_rsk = [str(x) for x in ((new_cfg.get("review") or {}).get("sensitive_kinds") or [])]
+        if set(_old_rsk) != set(_new_rsk):
+            _added = [x for x in _new_rsk if x not in _old_rsk]
+            _removed = [x for x in _old_rsk if x not in _new_rsk]
+            log(f"[review] {_who} {now_str()} 修改 可进审核群敏感细分："
+                + ("新增 " + "、".join(_added) + " " if _added else "")
+                + ("移除 " + "、".join(_removed) + " " if _removed else "")
+                + f"（现为：{'、'.join(_new_rsk) or '无'}）")
     except Exception:  # noqa: BLE001
         pass
     # 面板日志环容量：改了要立刻生效，不然「省内存」这个参数等于没写
@@ -615,6 +643,11 @@ CREATE TABLE IF NOT EXISTS target_index (
   PRIMARY KEY (hash, target));
 CREATE TABLE IF NOT EXISTS review_msg_map (
   msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS maintenance_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, kind TEXT, reason TEXT,
+  detail TEXT, threshold TEXT, removed INTEGER DEFAULT 0,
+  rows_after INTEGER DEFAULT 0, range_from TEXT DEFAULT '', range_to TEXT DEFAULT '',
+  ms INTEGER DEFAULT 0);
 """
 
 
@@ -1752,19 +1785,39 @@ def _fact_row_info(row) -> dict:
     if not verdict:
         return {}
     source = str(f.get("source") or "").strip()
+    basis = str(f.get("basis") or "").strip()
+    links = _fact_links(source) or _fact_links(basis)
     return {"verdict": verdict,
-            "basis": str(f.get("basis") or "").strip(),
+            "basis": basis,
             "source": source,
-            "links": _fact_links(source)}
+            "mode": str(f.get("mode") or "").strip(),
+            "links": links}
 
 
 _FACT_URL_RX = re.compile(r"https?://[^\s，。；;、）)】\]\>\"']+")
 
 
+def _fact_mode_label(mode, via_name: str = "") -> str:
+    """把查真假来源类型统一成三档人话：免费搜索 / API 搜索 / 云端搜索。"""
+    m = str(mode or "").strip()
+    if m in ("免费搜索", "API 搜索", "云端搜索"):
+        return m
+    low = m.lower()
+    if low in ("free", "local", "免费"):
+        return "免费搜索"
+    if low in ("api", "search_api"):
+        return "API 搜索"
+    if low in ("cloud", "云端", "cloud_fallback", "model"):
+        return "云端搜索"
+    if via_name:
+        return ("API 搜索" if "API" in via_name or "搜索 API" in via_name else "免费搜索")
+    return ""
+
+
 def _fact_links(source) -> list:
     """从 source 字段里挑出真正的 http(s) 链接（一行一个/顿号分隔都认），保序去重。
 
-    2026-12-23 第 5 条：来源必须是能点开的「来源链接」，找不到就明说未找到。
+    2026-12-23 第 5 条：来源必须是能点开的「辅证链接」，找不到就明说未找到可验证链接。
     模型偶尔会写「当地警方通报」这种没有网址的来源，这种不算链接、不假装是。
     """
     txt = str(source or "")
@@ -1779,19 +1832,23 @@ def _fact_links(source) -> list:
 
 
 def _fact_quote_text(fact: dict) -> str:
-    """目标群里引用「史消息」时附的那段：AI 判断/辟谣 + 依据 + 来源链接。
+    """目标群里引用「史消息」时附的那段：AI 判断/辟谣 + 依据 + 辅证链接。
 
-    2026-12-23 第 5 条：
+    2026-12-23 第 1/5 条：
       · 属实写【AI 判断】、不实写【AI 辟谣】、半真半假归「存疑」；
-      · 来源改成「来源链接」，多个逐行编号，找不到写「未找到」，绝不编造；
+      · 链接统一叫「辅证链接」，多个逐行编号；找到了必须全部贴出，找不到写
+        「未找到可验证链接」，不得省略、不得编造；
+      · 标明来源类型（免费搜索 / API 搜索 / 云端搜索）；
       · 结尾的（AI 判断，仅供参考）保留。
     """
     verdict = str((fact or {}).get("verdict") or "无法判断").strip()
     links = (fact or {}).get("links")
-    if links is None:
-        links = _fact_links((fact or {}).get("source"))
+    if not links:
+        links = (_fact_links((fact or {}).get("source"))
+                 or _fact_links((fact or {}).get("basis")))
     links = [str(u) for u in (links or []) if str(u).startswith(("http://", "https://"))][:6]
     basis = str((fact or {}).get("basis") or "").strip()
+    mode = _fact_mode_label((fact or {}).get("mode"))
     if verdict.startswith("未核验"):
         # 查真假闸门开了但没查出结论：诚实标注，不假装核验过
         lines = ["【查真假未完成】该条未核验，请自行判断"]
@@ -1801,17 +1858,21 @@ def _fact_quote_text(fact: dict) -> str:
         lines = ["【AI 辟谣】不实"]
     elif verdict == "存疑":
         lines = ["【AI 判断】存疑（半真半假 / 证据不足）"]
+    elif verdict in ("无法判断", "不适用"):
+        lines = ["【AI 判断】无法判断"]
     else:
         lines = [f"【AI 判断】{verdict or '无法判断'}"]
     if basis:
         lines.append(f"{'证伪依据' if verdict in ('假', '不实', '虚假') else '依据'}：{basis}")
+    if mode:
+        lines.append(f"来源类型：{mode}")
     if links:
-        lines.append("来源链接：")
+        lines.append("辅证链接：")
         lines += [f"{i}. {u}" for i, u in enumerate(links, 1)]
     else:
-        lines.append("来源链接：未找到")
+        lines.append("辅证链接：未找到可验证链接")
     lines.append("（AI 判断，仅供参考）")
-    return "\n".join(lines)[:900]
+    return "\n".join(lines)[:1100]
 
 
 def _quote_fact_to_target(row, target_label: str, message_id) -> bool:
@@ -1853,14 +1914,24 @@ def _send_card_nodes(nodes, targets, tag: str = "card", out_ids: dict | None = N
     nodes = [n for n in (nodes or []) if n]
     if not nodes or not targets or OB is None:
         return [], []
+    # 刷屏判断用的卡片占用估算（2026-12-23 第 12 条）
+    _txts, _nimg = [], 0
+    for _nd in nodes:
+        for _c in (((_nd or {}).get("data") or {}).get("content") or []):
+            if isinstance(_c, dict):
+                if _c.get("type") == "text":
+                    _txts.append(str((_c.get("data") or {}).get("text") or ""))
+                elif _c.get("type") == "image":
+                    _nimg += 1
+    _cmsg = {"text": "\n".join(_txts), "images": _nimg, "card": True}
     ok, errs = [], []
     for t in targets:
         label = f"{t.get('kind')}:{t['id']}"
         base = {"group_id": t["id"]} if t.get("kind") == "group" else {"user_id": t["id"]}
         if str(t.get("kind") or "group") == "group":
             # 热聊避让：目标群消息速率超阈值就先不发这一家（人工 /直发 同样受约束，
-            # 超过 max_delay_seconds 会强制放行，不会永远发不出去）。
-            _okh, _hwhy = _hot_gate(t["id"], label)
+            # 超过 max_delay_seconds 会按屏幕占用做刷屏判断再放行，不会永远发不出去）。
+            _okh, _hwhy = _hot_gate(t["id"], label, msg=_cmsg)
             if not _okh:
                 errs.append(f"{label}：{_hwhy}")
                 log(f"[{tag}] [hot-chat] {label} 暂缓发送（{_hwhy}）")
@@ -3721,23 +3792,30 @@ DEFAULT_SAFETY_BLOCK = """【画面安全：每张图都过一遍，不按 categ
 没人也没性内容（纯文字截图/K线/菜单/对话）正常判，不用硬找。"""
 
 
-DEFAULT_SCREENSHOT_BLOCK = """【影视画面不等于扣分项】
-影视/动漫/游戏CG的一帧、有宽幕/黑边/字幕，本身不是问题，也不是扣分理由。
-· 只有在「整条内容就只是分享这一帧画面」、且台词没有可转述的笑点/信息/剧情（纯过场对白、空镜、随手看剧分享）时，才按「影视截图」压低分或不发；这种才是纯日常观影分享。
-· 画面里的影视截图只是配图/证据，内容本身有独立信息量、新闻性、好笑的梗或完整故事 → 按实际主分类（见闻/知识/搞笑/故事等）正常判分，影视截图只当副标签，不扣分。
-· 纯日常观影分享（主分类是日常/图类，只有影视截图副标签、没独立看点）才是扣分项。
+DEFAULT_SCREENSHOT_BLOCK = """【影视画面本身不是扣分项，副标签「影视截图」也不扣分】
+影视/动漫/游戏CG的一帧、有宽幕/黑边/字幕，都不是扣分理由，也不因为挂了「影视截图」副标签扣分。
+· 值不值得发只看内容有没有看点：台词有没有可转述的笑点/信息/剧情/反转，或画面是不是名场面、神演出。
+· 随手看剧截一帧普通过场对白/空镜、毫无上下文 -> 按内容给低分（≤4）或标不值：这是「没看点」，不是标签的错。
+· 影视截图只是配图/证据、正文本身是新闻/知识/完整故事 -> 按实际主分类正常判分，影视截图只当副标签，绝不扣分。
 · 评论区、聊天记录、帖子、微博/动态、网页截图不是影视截图：没有作品画面，只有别人写的话，按 搞笑/见闻/故事 判。"""
 
 
 DEFAULT_FACT_BLOCK = (
-    "【查真假】只给达门槛（≥5 分）、过粗筛的 见闻/知识 填 fact；纯日常、模糊传闻、≤4 分不查（verdict 写 无法判断 或不写）。\n"
+    "【查真假】只给达门槛（≥5 分）且带事实属性的条目填 fact——见闻/知识为主分类，"
+    "或副标签带见闻/知识、政治类带见闻（事实）属性且事实是主看点或重要属性；"
+    "纯日常、模糊传闻、≤4 分不查（verdict 写 无法判断 或不写）。\n"
+    "只查明确的事实性主张：先找事件主体（谁）+ 发生了什么/说了什么，再查这条主张对不对。"
+    "禁止抓一个普通词就去查百科/词典——正文里只出现「群」「图」「好家伙」这类词不算主张。"
+    "纯玩梗、吐槽、拼接聊天记录、个人感受、没有可验证事实的内容 → verdict 写 无法判断，"
+    "basis 写「不适用查真假：无明确可验证事实主张」，source 留空，不要硬查也不要编依据。\n"
     "verdict 取 真|假|存疑|无法判断：属实写 真；不实/张冠李戴/夸大造假写 假；"
     "半真半假、部分属实但关键细节不实、证据打架 → 写 存疑；没把握写 无法判断。\n"
     "basis 写具体依据：属实写支持它的证据（时间/地点/当事方/官方通报/原文），"
     "不实写哪里与事实矛盾（证伪依据）；source 只填能核实的 http(s) 链接，一行一个，"
-    "找不到就留空——严禁编造网址或把「当地警方通报」这类没链接的说法当来源。\n"
-    "fact 只是旁证/辟谣插件：不影响 category、score，也不影响发不发——过门槛的见闻/知识照常发，"
-    "结论会随引用回复附出提醒群友别盲信。"
+    "能找到就必须贴出来，找不到就留空（程序会明写「未找到可验证链接」）——"
+    "严禁编造网址或把「当地警方通报」这类没链接的说法当来源。\n"
+    "fact 只是旁证/辟谣插件：不影响 category、score，也不影响发不发——过门槛的事实类内容照常发，"
+    "结论会随引用回复附出，提醒群友别盲信。"
 )
 
 
@@ -3777,8 +3855,8 @@ def _prompt_ctx(cats: list, group_name: str, has_images: bool) -> dict:
     # 还会诱导模型对没有画面的内容编一个图号。
     keep_fmt = ""
     if has_images and bool(llm.get("keep_images", True)):
-        keep_fmt = (',"keep":"要保留的图号，逗号分隔（如 1,3）；全都该留就写 全部",'
-                    '"keep_why":"套图写类型与各张作用；不成套写摘掉谁、为什么"')
+        keep_fmt = (',"keep":"要保留的图号，逗号分隔（如 1,3）；全都该留就写 全部（成套/同组/同类美图一律全部保留）",'
+                    '"keep_why":"套图写类型与各张作用；不摘写全留·各张作用"')
     json_format = ('{"category":"分类","tags":[],"reason":"30字内理由","score":0到10的整数,'
                    '"worth":true,"why_share":["笑点"],'
                    '"roast":"20字内吐槽","sensitive_kind":"","role":"","fictional":false'
@@ -3818,10 +3896,11 @@ def _prompt_ctx(cats: list, group_name: str, has_images: bool) -> dict:
     # 对搞笑内容去「查证」，顺便避免它在 reason 里写一堆「无法核实」。
     fact_block, fact_fmt = "", ""
     # 没开 见闻/知识 时连这段都不写：模型没有可查的分类，写了只是白花 token。
-    if bool(llm.get("fact_check", False)) and ("见闻" in cats or "知识" in cats):
+    if bool(llm.get("fact_check", False)) and any(c in cats for c in ("见闻", "知识", "政治")):
         fact_block = _block_text(llm.get("prompt_fact_block"), DEFAULT_FACT_BLOCK, plain)
         fact_fmt = (',"fact":{"verdict":"真|假|存疑|无法判断",'
-                    '"basis":"30字内依据","source":"http(s) 来源链接，一行一个，没有留空，不编造"}')
+                    '"basis":"30字内依据（不适用就写 不适用查真假：原因）",'
+                    '"source":"http(s) 辅证链接，一行一个，没有留空，不编造"}')
     return {
         "categories": "|".join(cats),
         "legend": legend,
@@ -4249,6 +4328,10 @@ def _screenshot_penalty_applies(category: str) -> bool:
     见闻/知识/故事/搞笑/离谱/争议/敏感等有独立看点，影视画面只是配图/证据 → 不扣。
     主分类本身就是 影视截图 时由它自己的门槛管，也不叠加扣分。
     """
+    # 第 18 条：影视画面本身不是扣分项，副标签「影视截图」也不扣分；
+    # 这里读一眼已停用的 side_penalty 只为兼容旧配置/接线自检，恒按 0 处理。
+    if float(((_cfg.get("screenshot") or {}).get("side_penalty", 0.0)) or 0.0) <= 0:
+        return False
     cat = str(category or "").strip()
     if not cat or cat == _SCREEN_CAT:
         return False
@@ -4352,19 +4435,21 @@ def _punch_attach(punch: dict | None, *sources) -> dict:
 _FACT_VERDICTS = ("真", "假", "存疑", "无法判断")
 
 
-def _fact_of(out: dict, category: str, score=None) -> dict:
+def _fact_of(out: dict, category: str, score=None, tags=None) -> dict:
     """从模型输出里取「查真假」结论。纯函数，方便单测。
 
     四道过滤，缺一不可：
       · 开关没开 → 空（老配置、老缓存不会突然多出一段「无法核实」）；
-      · 分类不是 见闻/知识 → 空（给梗图标「假」等于制造假警报）；
+      · 不在查真假适用范围 → 空（见闻/知识为主，副标签带见闻/知识、
+        政治带事实属性也算，2026-12-23 第 4 条）；
       · 分数不到 5 分（纯日常分享、不值得发的见闻）→ 空：查真假只对值得核实的
         见闻/知识收结果，用户 2026-12-19 口径「见闻类不是所有见闻都要查」；
       · verdict 不在枚举里 → 归到「无法判断」，不自己猜一个「假」。
     """
     if not bool((_cfg.get("llm") or {}).get("fact_check", False)):
         return {}
-    if category not in ("见闻", "知识"):
+    _tg = tags if tags is not None else (out.get("tags") or [])
+    if not _fact_scope_ok(category, _tg, "", _cfg.get("fact_check") or {})[0]:
         return {}
     if score is not None:
         try:
@@ -4380,7 +4465,8 @@ def _fact_of(out: dict, category: str, score=None) -> dict:
         v = "无法判断"
     return {"verdict": v,
             "basis": str(f.get("basis") or "").strip()[:260],
-            "source": str(f.get("source") or "").strip()[:320]}
+            "source": str(f.get("source") or "").strip()[:320],
+            "mode": "云端搜索"}
 
 
 SHARE_REASON_KEYS = ("笑点", "信息量", "荒诞", "争议", "共鸣", "猎奇", "其他")
@@ -4522,9 +4608,10 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
             _blk = (f"\n\n【本次随图 {len(send)} 张，按上传顺序编号：图1、图2…图{len(send)}】\n"
                     f"成套的图必须整套看：reason 里写清哪张是铺垫、哪张是落点，不能只按其中一张判分。")
             if _keep_on:
-                _blk += ("\nkeep 写要保留的图号（例 1,3）：成套写 全部；不成套只留值得发的，"
-                         "与文字重复的界面截图、糊到看不清主体的、重复凑数的才摘。"
-                         "keep_why 成套写「套图·类型·各张作用」，不成套写摘掉谁、为什么。")
+                _blk += ("\nkeep 写要保留的图号（例 1,3）：成套、同组、同类美图（二次元美图/三次元美图、"
+                         "同一套图、同一角色/同一场景/连续连拍）一律全部保留，绝不按「只挑最好看的一张」拆散；"
+                         "只有确实重复凑数（与文字或其他图重复的界面截图、糊到看不清主体、无关填充）才摘。"
+                         "keep_why 成套写「套图·类型·各张作用」，不摘写「全留·各张作用」。")
             body += _blk
         content = [{"type": "text", "text": body}]
         for img in send:
@@ -4659,9 +4746,10 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
                     "fictional": sc_safety.norm_bool(out.get("fictional")),
                     # 笑点：只落库，不过问分类和分数（第一版先让它说话，不投票）。
                     "punch": _punch_of(out),
-                    # 查真假：同样只落库。见闻/知识以外的分类一律丢掉，
+                    # 查真假：同样只落库。不在适用范围（见闻/知识/带事实属性的政治）的一律丢掉，
                     # 不然审核群会看到「搞笑·假」，以为在说这条是谣言。
-                    "fact": _fact_of(out, main, score=out.get("score")),
+                    "fact": _fact_of(out, main, score=out.get("score"),
+                                     tags=_clean_tags(out.get("tags"), main)),
                     # 哪几张图值得留（0-based，相对「这次真传给云端的那些图」）。
                     # None = 不分图：纯文字 / 一张图 / 模型写了「全部」/ 没读懂。
                     "keep": keep_idx,
@@ -4742,20 +4830,32 @@ def record_usage(usage: dict, out_chars: int = 0) -> None:
 # ── 并发：WS 线程只做轻量判断，下载图片/取转发/调模型全部丢给工作线程 ──────
 # 原来这些都在 WS 线程里串行做，一条消息 3~10 秒，十条就积压一分多钟，
 # 表现为"搬运很慢"，其实是在排队。
-def _real_batch_gate(images: list, vt: dict | None, cfg: dict | None, body: str) -> str:
-    """多图成批真人 / 资源包 → 返回转人工的理由；不该拦就返回空串。
+def _real_batch_gate(images: list, vt: dict | None, cfg: dict | None, body: str,
+                     ocr_text: str = "") -> str:
+    """多图成批真人 / 外链资源包 → 返回转人工的理由；不该拦就返回空串。
 
-    张数门槛以前是写死的 `len(images) >= 2`：两张真人照片就整条转人工，
-    群里互发两张截图也会踩到，误拦太多。现在走 `review.real_batch_min`
-    （出厂 3），面板「真人图成批 / 资源包」那页能直接改。
-
-    两条判据互相独立，别混：
-      · 真人成批：张数 ≥ 门槛，且**每一张**都是三次元、都拍到人；
-      · 资源包：正文里有磁力/网盘/番号，两张也拦——这类内容不可控，跟张数无关。
+    2026-12-23 第 7 条拆分：
+      · 真人图成批：默认门槛 3 张（`review.real_batch_min`，可配），全部是三次元且都拍到人
+        → 不自动投放、整条转审核群人工查看（放在鉴图之后，省掉后续视觉/云端 token）；
+      · 外链资源包：按 `review.pack_gate_mode` 两种口径——
+        - wide（本机版）：连发出现图+文 / 文+图、或单发图片 OCR 命中外链形态（磁力/网盘/提取码等）
+          就转本机审核群，触发更宽、不要求过分类门槛；
+        - threshold（分发版）：不在这一步拦，交给判定收口处「先判是否到达判分且过分类门槛」，
+          过门槛才转审核群，没过门槛就无事发生。因此这一步只返回真人成批的理由。
     """
     rv = (cfg or {}).get("review") or {}
     if not rv.get("real_batch", True):
         return ""
+    mode = str(rv.get("pack_gate_mode") or "wide").lower()
+    if mode == "wide":
+        _ptxt = ((body or "") + "\n" + (ocr_text or "")).strip()
+        if _ptxt:
+            pack = sc_lex.pack_hit(_ptxt)
+            if pack.get("hit"):
+                _hits = "、".join(pack["hits"][:3])
+                if images and len(images) >= 2:
+                    return f"多图里夹着资源类文字（{_hits}），按资源包转人工"
+                return f"图文/图片 OCR 命中外链资源形态（{_hits}），按资源包转本机审核群"
     if not images or len(images) < 2:
         return ""
     try:
@@ -4768,11 +4868,7 @@ def _real_batch_gate(images: list, vt: dict | None, cfg: dict | None, body: str)
         str((r.get("style") or {}).get("label")) == "real"
         and float((r.get("style") or {}).get("conf") or 0) >= 0.6 for r in rows))
     if real_all and all((r.get("person") or {}).get("has") for r in rows):
-        return f"{len(rows)} 张全是真人且都拍到人，先人工过一眼"
-    if len(rows) >= 2:
-        pack = sc_lex.pack_hit(body)
-        if pack.get("hit"):
-            return "多图里夹着资源类文字（" + "、".join(pack["hits"][:3]) + "），按资源包转人工"
+        return f"{len(rows)} 张全是真人且都拍到人（阈值 {need} 张），先人工过一眼"
     return ""
 
 
@@ -5711,11 +5807,84 @@ def _link_gate_apply(links: list, *, body: str = "", ocr_text: str = "", ocr_all
 
 # ---------------------------------------------------------------- 查真假·发布前闸门（2026-12-20）
 #  查真假（2026-12-23 第 5 条）：旁证/辟谣插件，不是评分扣分器，也不拦发布。
-#  联网结论只用来补/改旁证（真/假/存疑/未核验 + 来源链接），随引用回复一起发出。
-_FACT_SYS = ("你是事实核查员。给你一条群消息的说法和搜索到的网页摘要，判断说法可信度。"
+#  联网结论只用来补/改旁证（真/假/存疑/未核验 + 辅证链接），随引用回复一起发出。
+_FACT_SYS = ("你是事实核查员。给你一条群消息的核心说法和搜索到的网页摘要，判断该说法可信度。"
              '只回 JSON：{"verdict":"trusted|doubtful|uncertain","why":"一句话依据"}。'
-             "搜索结果能支撑说法 → trusted；明显矛盾、张冠李戴、查无此事 → doubtful；"
-             "证据不足不许硬判，回 uncertain 由调用方兜底。")
+             "只核说法里的具体事实（谁、何时、何地、发生了什么、有无官方结论），"
+             "不要去查里面随手出现的普通词；搜索结果能支撑说法 → trusted；"
+             "明显矛盾、张冠李戴、查无此事 → doubtful；证据不足或说法本身是玩梗/吐槽/"
+             "无法核实的个人感受 → uncertain，由调用方兜底。")
+
+# 事实性陈述的触发词：至少命中一个才算「明确事实性主张」，否则视为玩梗/吐槽/质量描述。
+_FACT_CLAIM_MARKS = (
+    "宣布", "发布", "通报", "报道", "消息", "曝光", "回应", "表示", "称", "显示", "数据",
+    "研究", "调查", "发现", "发生", "导致", "造成", "死亡", "受伤", "被捕", "逮捕", "判",
+    "判处", "起诉", "立案", "调查", "禁止", "规定", "政策", "取消", "推出", "上线", "上市",
+    "召回", "涨价", "降价", "收费", "免费", "获奖", "夺冠", "开幕", "签署", "批准", "通过",
+    "成立", "超过", "达到", "预计", "预计将", "将于", "已经", "昨日", "今天", "日前",
+    "警方", "官方", "政府", "法院", "医院", "学校", "公司", "专家", "机构", "统计", "报告",
+    "历史", "记载", "原理", "定义", "是指", "指的是", "位于", "建于", "发明", "首创",
+)
+
+
+def _fact_claim(text: str) -> str:
+    """从一段群消息里抽「事件主体 + 核心主张」，抽不出就返回空串。
+
+    2026-12-23 第 2 条：查真假要查事件主体，不许因为正文里出现一个普通词
+    （比如只看到「群」字）就去查百科/词典。纯玩梗、吐槽、拼接聊天记录没有
+    可核查的事实主张 → 返回空串，调用方按「不适用查真假」处理。
+    """
+    s = str(text or "")
+    if not s.strip():
+        return ""
+    s = _FACT_URL_RX.sub(" ", s)
+    s = re.sub(r"\[(?:图片|表情|动画表情|语音|视频|回复|闪照)[^\]]*\]", " ", s)
+    s = re.sub(r"@\S+", " ", s)
+    s = re.sub(r"#([^#\s]{1,20})#", r"\1", s)
+    lines = [ln.strip() for ln in re.split(r"[\n\r]+", s) if ln.strip()]
+    # 拼接聊天记录：连续多行都是「昵称：内容」→ 不是单一事实主张
+    spk = sum(1 for ln in lines if re.match(r"^[^\s：:]{1,16}\s*[：:]\s*\S", ln))
+    if len(lines) >= 3 and spk >= max(2, len(lines) // 2):
+        return ""
+    sents = [x.strip() for x in re.split(r"[。！？!?；;]+|\n+", s) if x.strip()]
+    best = ""
+    for x in sents:
+        x = re.sub(r"\s+", " ", x).strip()
+        if len(x) < 8:
+            continue
+        if any(k in x for k in _FACT_CLAIM_MARKS):
+            return x[:100]
+        if not best and 12 <= len(x) <= 100:
+            best = x
+    # 有陈述句特征又够长才兜底；否则宁可不查
+    if best and re.search(r"(是|为|有|将|已|被|在|从|向|给|让|用|把|会|可|能)", best):
+        return best[:100]
+    return ""
+
+
+def _fact_scope_ok(category: str, tags=(), text: str = "", fc: dict | None = None) -> tuple:
+    """这条内容适不适合查真假（2026-12-23 第 4 条）。
+
+    不只看顶层 category：主分类是见闻/知识、副标签带见闻/知识、
+    政治类带见闻（事实）属性，都算「事实属性是主看点或重要属性」。
+    返回 (是否适用, 原因)。"""
+    fc = fc if isinstance(fc, dict) else {}
+    cats = fc.get("categories") or ["见闻", "知识"]
+    if isinstance(cats, str):
+        cats = [x.strip() for x in re.split(r"[,，;；\s]+", cats) if x.strip()]
+    base = {str(c) for c in cats} | {"见闻", "知识"}
+    cat = str(category or "").strip()
+    if cat in base:
+        return True, "主分类"
+    tg = [str(t).strip() for t in (tags or []) if str(t).strip()]
+    hit = [t for t in tg if t in base]
+    if hit:
+        return True, "副标签含" + "/".join(hit)
+    if cat == "政治":
+        if any(t in ("见闻", "知识", "时事", "新闻", "政策", "民生", "历史", "国际", "社会")
+               for t in tg) or _fact_claim(text):
+            return True, "政治带见闻/事实属性"
+    return False, ""
 
 
 def _fact_judge_with(text: str, results: list) -> dict:
@@ -5745,8 +5914,15 @@ def _fact_judge_with(text: str, results: list) -> dict:
 
 
 def _fact_gate_run(row) -> dict:
-    """发布前查真假闸门（见闻/知识专属）。
-    返回 {"verdict": "disabled|skip|trusted|doubtful|unavailable", "why": str, "results": int}"""
+    """发布前查真假闸门（见闻/知识为主，带事实属性的政治/副标签也算）。
+
+    2026-12-23 第 2/4/5 条：
+      · 只查有明确事实性主张的内容；纯玩梗/吐槽/拼接聊天记录 → not_applicable；
+      · 查询词用抽出来的核心主张，不拿整段正文/单个普通词去搜；
+      · 结果标来源类型（免费搜索 / API 搜索 / 云端搜索），并尽量带全可验证链接。
+    返回 {"verdict": "disabled|skip|not_applicable|trusted|doubtful|unavailable",
+          "why": str, "results": int, "links": [...], "mode": str, "via_name": str, "claim": str}
+    """
     fc = _cfg.get("fact_check")
     fc = fc if isinstance(fc, dict) else {}
     if not fc.get("gate_enabled"):
@@ -5755,14 +5931,21 @@ def _fact_gate_run(row) -> dict:
         cat = str(row["category"] or "")
     except Exception:  # noqa: BLE001
         cat = ""
-    cats = fc.get("categories") or ["见闻", "知识"]
-    if isinstance(cats, str):
-        cats = [x.strip() for x in re.split(r"[,，;；\s]+", cats) if x.strip()]
-    if cat not in cats:
-        return {"verdict": "disabled"}
+    try:
+        tags = [t for t in str(row["tags"] or "").split(",") if t]
+    except Exception:  # noqa: BLE001
+        tags = []
     text = str(row["content_text"] or "").strip()
+    ok_scope, _scope_why = _fact_scope_ok(cat, tags, text, fc)
+    if not ok_scope:
+        return {"verdict": "disabled"}
     if len(text) < 12:
         return {"verdict": "skip", "why": "正文太短没有可核查的说法"}
+    claim = _fact_claim(text)
+    if not claim:
+        return {"verdict": "not_applicable",
+                "why": "无明确可验证事实主张（玩梗/吐槽/聊天拼接），不适用查真假",
+                "claim": "", "mode": "", "via_name": "", "links": [], "results": 0}
     import sc_linkfetch as _lf
     results = []
     _fc_apis = fc.get("search_apis") or []
@@ -5771,46 +5954,59 @@ def _fact_gate_run(row) -> dict:
         # 搜索 API 列表（博查/Tavily/Serper/Brave/Bing/SearXNG…）优先；
         # 全失败且免费链开着时自动退回 cn_bing→so360→baidu。
         results = _lf.search_web(
-            text[:80],
+            claim[:100],
             timeout=float(fc.get("search_timeout_seconds", 5) or 5),
             max_results=int(fc.get("max_results", 5) or 5),
             apis=_lf.parse_search_apis(_fc_apis),
             chain=("cn_bing", "so360", "baidu") if _fc_free else ())
-        log(f"[fact] 搜索返回 {len(results)} 条结果")
+        _m0 = results[0] if results else {}
+        _mode0 = _fact_mode_label(_m0.get("mode") or _m0.get("via"), _m0.get("via_name") or "")
+        log(f"[fact] 「{claim[:40]}」搜索返回 {len(results)} 条结果"
+            f"（来源类型：{_mode0 or '未知'}{('·' + str(_m0.get('via_name'))) if _m0.get('via_name') else ''}）")
+    _mode = _fact_mode_label(results[0].get("mode") or results[0].get("via"),
+                             results[0].get("via_name") or "") if results else ""
+    _vname = str(results[0].get("via_name") or "") if results else ""
+    _lnks = [str(r.get("url") or "").strip() for r in results[:5]
+             if str(r.get("url") or "").strip().startswith(("http://", "https://"))]
     if results:
         jd = _fact_judge_with(text, results)
         if jd.get("verdict") == "unavailable" and fc.get("cloud_fallback"):
             try:
                 lines = "\n".join(f"{r.get('title')}: {r.get('snippet')}" for r in results[:5])
-                raw = _link_cloud_chat(f"说法：{text[:300]}\n\n搜索结果：\n{lines}",
+                raw = _link_cloud_chat(f"说法：{claim}\n\n搜索结果：\n{lines}",
                                        _FACT_SYS, timeout=10)
                 d2 = _parse_risk_json(raw)
                 v = str(d2.get("verdict") or "uncertain").lower()
                 jd = {"verdict": v if v in ("trusted", "doubtful", "uncertain") else "uncertain",
-                      "why": str(d2.get("why") or "")[:160]}
+                      "why": str(d2.get("why") or "")[:160], "cloud_judge": True}
             except Exception as exc:  # noqa: BLE001
                 jd = {"verdict": "unavailable", "why": f"云端兜底失败：{exc}"}
-        _lnks = [str(r.get("url") or "").strip() for r in results[:3] if str(r.get("url") or "").strip()]
         if jd.get("verdict") in ("trusted", "doubtful"):
             jd["results"] = len(results)
             jd["links"] = _lnks
+            jd["mode"] = _mode
+            jd["via_name"] = _vname
+            jd["claim"] = claim
             return jd
         return {"verdict": "unavailable",
                 "why": f"模型判不出结论（{jd.get('why')}）", "results": len(results),
-                "links": _lnks}
-    # 搜索链全挂：云端凭自身知识兜底判一次（可选）
+                "links": _lnks, "mode": _mode, "via_name": _vname, "claim": claim}
+    # 搜索链全挂：云端凭自身知识兜底判一次（可选）→ 来源类型记「云端搜索」
     if fc.get("cloud_fallback"):
         try:
             raw = _link_cloud_chat(
-                f"说法：{text[:300]}\n\n（搜索不可用，凭你自己的知识判断这条说法是否与已知事实矛盾）",
+                f"说法：{claim}\n\n（搜索不可用，凭你自己的知识判断这条说法是否与已知事实矛盾）",
                 _FACT_SYS, timeout=10)
             d2 = _parse_risk_json(raw)
             v = str(d2.get("verdict") or "uncertain").lower()
             if v in ("trusted", "doubtful"):
-                return {"verdict": v, "why": f"云端知识判断：{d2.get('why') or ''}"[:160]}
+                return {"verdict": v, "why": f"云端知识判断：{d2.get('why') or ''}"[:160],
+                        "mode": "云端搜索", "via_name": "云端模型知识兜底",
+                        "claim": claim, "links": []}
         except Exception:  # noqa: BLE001
             pass
-    return {"verdict": "unavailable", "why": "搜索全部失败且没有可用的判定模型"}
+    return {"verdict": "unavailable", "why": "搜索全部失败且没有可用的判定模型",
+            "mode": _mode, "via_name": _vname, "claim": claim, "links": _lnks}
 
 
 def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: str,
@@ -6001,9 +6197,81 @@ def _handle_real_gif_review(raw_id: int, evt: dict, group: int, group_name: str,
     return cid
 
 
+def _review_kind_of(category: str) -> str:
+    """审核条目类型（2026-12-23 第 15 条）：对应面板「可进审核群」卡片里可单独设模式的类型。"""
+    c = str(category or "")
+    if any(k in c for k in ("色情", "政治", "暴力", "血腥", "毒品", "赌博", "邪教",
+                            "敏感", "未成年")):
+        return "敏感"
+    if c == "视频":
+        return "视频"
+    if c in ("外链资源包",) or "资源包" in c:
+        return "外链资源包"
+    if c in ("真人图成批", "真人图"):
+        return "真人图成批"
+    if c == "多图转审" or "多图" in c:
+        return "多图转审"
+    if c == "链接审查" or "链接" in c:
+        return "链接审查"
+    if "策略" in c:
+        return "目标群策略"
+    return "其他"
+
+
+_REVIEW_KIND_KEYS = {"敏感": "sensitive", "视频": "video", "外链资源包": "pack",
+                     "真人图成批": "real_batch", "多图转审": "multi_image",
+                     "链接审查": "link", "目标群策略": "policy", "其他": "other"}
+
+
+def _review_mode(kind: str, category: str = "") -> str:
+    """某个审核类型的三选一通知模式（2026-12-23 第 15 条）：
+    full=📋审核消息（带指令带原内容）/ ping=🔔消息提醒（无指令无原内容）/ silent=🚫静默拦截（不发）。
+    未单独选（inherit）则跟随 review.default_mode；旧开关做兼容映射：
+    sensitive.review_video=false → 视频静默；sensitive.review_images=false → 相关类型只提醒。
+    「可进审核群」卡片勾选的 review.sensitive_kinds 决定哪些敏感细分会进审核群：
+    没勾的敏感细分按 🚫 静默拦截（只在日志/面板留记录）。"""
+    rv = _cfg.get("review") or {}
+    modes = rv.get("modes") if isinstance(rv.get("modes"), dict) else {}
+    key = _REVIEW_KIND_KEYS.get(str(kind or ""), "other")
+    m = str(modes.get(key) or "").strip().lower()
+    if m not in ("full", "ping", "silent"):
+        m = str(rv.get("default_mode") or "full").strip().lower()
+    if m not in ("full", "ping", "silent"):
+        m = "full"
+    sens = _cfg.get("sensitive") or {}
+    # 旧开关兼容映射（新项显式选了就不覆盖）
+    if not str(modes.get(key) or "").strip():
+        if kind == "视频" and sens.get("review_video") is False:
+            m = "silent"
+        elif kind in ("敏感", "外链资源包", "真人图成批", "多图转审") and sens.get("review_images") is False:
+            m = "ping"
+    # 第 15 条：「可进审核群」的敏感细分勾选（只对敏感类型生效；显式指定 📋/🔔 的细分模式优先于未勾）
+    if key == "sensitive" and m != "silent" and "sensitive_kinds" in rv:
+        _sel = [str(x) for x in (rv.get("sensitive_kinds") or [])]
+        cat = str(category or "")
+        _bucket = next((b for b in ("政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教")
+                        if b in cat), "")
+        if not _bucket and "未成年" in cat:
+            _bucket = "涉未成年"
+        if _bucket and _bucket not in _sel and not str(modes.get(key) or "").strip():
+            # 细分没勾、类型模式又是跟随默认 → 不进审核群（静默留记录）
+            return "silent"
+    return m
+
+
+def _cand_category(cid: int) -> str:
+    try:
+        with db() as conn:
+            r = conn.execute("SELECT category FROM candidate_pool WHERE id=?",
+                             (int(cid),)).fetchone()
+        return str(r["category"] or "") if r else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list | None = None,
                   texts: list | None = None, orig_text: str = "", fwd_text: str = "",
-                  orig_segments: list | None = None, cid: int = 0) -> bool:
+                  orig_segments: list | None = None, cid: int = 0, kind: str = "") -> bool:
     """把拦截/隔离条目发到「审核群」和/或私聊自己（sensitive.staging_channel 控制）。
 
     both（新默认）= 审核群留记录 + 私聊自己一份，手机上不漏看；
@@ -6030,6 +6298,51 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     if not want_group and not want_private:
         return False
     text = str(text)
+    # 2026-12-23 第 15 条：按类型三选一通知模式（🚫静默拦截 / 🔔消息提醒 / 📋审核消息）
+    _rcat = _cand_category(cid) if cid else ""
+    _rk = str(kind or "").strip() or _review_kind_of(_rcat)
+    _rmode = _review_mode(_rk, _rcat)
+    if _rmode == "silent":
+        log(f"[review] 静默拦截（不发）：类型={_rk}"
+            + (f" #{cid}" if cid else "") + " · 只在面板/日志留记录")
+        return False
+    if _rmode == "ping":
+        _first = next((ln.strip() for ln in text.splitlines() if ln.strip()),
+                      f"【审核提醒】#{cid}" if cid else "【审核提醒】")
+        if len(_first) > 120:
+            _first = _first[:120] + "…"
+        _pt = (f"【审核提醒】{_first}\n类型：{_rk}｜🔔 消息提醒模式："
+               "本次只提醒，不附原内容、不附操作指令（完整审核消息请到面板查看，"
+               "或在「审核通知模式」里把该类型改成 📋 审核消息）")
+        _sent_ping = False
+        for _act, _base, _desc in (
+                [("send_group_msg", {"group_id": gid}, f"审核群 {gid}")] if want_group else []) + (
+                [("send_private_msg", {"user_id": uid}, f"私聊 {uid}")] if want_private else []):
+            try:
+                _sp = OB.call(_act, {**_base, "message": [{"type": "text", "data": {"text": _pt}}]},
+                              timeout=30)
+                _review_map_note(_sp, cid)
+                _sent_ping = True
+            except Exception as exc:  # noqa: BLE001
+                log(f"[review] {_desc} 消息提醒发送失败：{exc}")
+        if _sent_ping:
+            log(f"[review] 消息提醒（无指令无原内容）：类型={_rk}" + (f" #{cid}" if cid else ""))
+        return _sent_ping
+    # 2026-12-23 第 1/5 条：审核群推送也带同一份查真假旁证（判定/依据/来源类型/辅证链接），
+    # 与面板候选队列、目标群引用回复共用 extra.fact，不再各写一份。
+    if cid and "查真假" not in text:
+        try:
+            with db() as conn:
+                _fr = conn.execute("SELECT extra FROM candidate_pool WHERE id=?",
+                                   (int(cid),)).fetchone()
+            _exj = json.loads((_fr["extra"] if _fr else "") or "{}")
+            _fj = _exj.get("fact") if isinstance(_exj, dict) else None
+            if isinstance(_fj, dict) and _fj.get("verdict"):
+                text += "\n\n【查真假旁证】\n" + _fact_quote_text(
+                    {"verdict": _fj.get("verdict"), "basis": _fj.get("basis") or "",
+                     "source": _fj.get("source") or "", "mode": _fj.get("mode") or ""})
+        except Exception:  # noqa: BLE001
+            pass
     pics = [p for p in (images or []) if p and os.path.exists(p)]
     card_nodes = list(nodes) if nodes else []
     if not card_nodes and sens.get("review_images", True):
@@ -6112,6 +6425,18 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
         targets.append({"kind": "private", "id": uid})
     if not targets:
         return False
+    # 第 15 条：整包推送同样遵守该类型的三选一通知模式
+    _bcat = _cand_category(cid) if cid else ""
+    _bk = _review_kind_of(_bcat)
+    _bm = _review_mode(_bk, _bcat)
+    if _bm == "silent":
+        log(f"[flood] 静默拦截（不发）：类型={_bk}" + (f" #{cid}" if cid else ""))
+        return False
+    if _bm == "ping":
+        _bfirst = next((ln.strip() for ln in str(text).splitlines() if ln.strip()),
+                       f"【审核提醒】#{cid}" if cid else "【审核提醒】")
+        text = (f"【审核提醒】{_bfirst[:120]}\n类型：{_bk}｜🔔 消息提醒模式：不附原内容、不附操作指令")
+        nodes, images = None, []
     sent_any = False
     for t in targets:
         group = t["kind"] == "group"
@@ -8463,21 +8788,24 @@ def process_source_event(evt: dict) -> None:
     #     · 多张图 + 磁力/网盘/番号/提取码（资源包）——内容不可控，可能是整部片子。
     #   张数门槛走 review.real_batch_min（出厂 3，可在面板「真人图成批 / 资源包」页改）。
     #   以前写死 2 张，群里互发两张真人截图就整条转人工，误拦太多。
-    _why = _real_batch_gate(images, vt, _cfg, body)
+    _why = _real_batch_gate(images, vt, _cfg, body, ocr_text=ocr_text)
     if _why:
-        cid = save_candidate(raw_id, group, category="真人图", score=0,
+        _rcat = "外链资源包" if "资源" in _why else "真人图成批"
+        cid = save_candidate(raw_id, group, category=_rcat, score=0,
                              reason=_why, roast="", local={}, keywords=[], ocr_text=ocr_text,
                              route="quarantined", engine="vision", status="quarantined",
-                             defer_reason="真人图成批/资源包，只转审核群", story_key=story_key)
+                             defer_reason=f"{_rcat}，只转审核群", story_key=story_key)
         with db() as conn:
             conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?", (raw_id,))
         sc_bus.bump("quarantined")
         log(f"[隔离] {group_name} #{cid} {_why} → 只转审核群，不自动发")
-        _rv = _review_text(None, category="真人图", score=0, reason=_why,
+        _rv = _review_text(None, category=_rcat, score=0, reason=_why,
                            group_name=group_name, group=group, nickname=nickname,
-                           title="真人图成批 / 资源包", cid=cid, sent_at=_sent_at,
+                           title=("外链资源包" if _rcat == "外链资源包" else "真人图成批"), cid=cid,
+                           sent_at=_sent_at,
                            layer="本地鉴图（人形检测/风格）",
-                           rule="真人图成批 或 图片+资源包文字",
+                           rule=("图片/OCR 命中外链资源形态" if _rcat == "外链资源包"
+                                 else f"真人图成批（≥{int(((_cfg.get('review') or {}).get('real_batch_min') or 3))} 张）"),
                            evidence=_why)
         if int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg:
             _notify_agg_bundle(_rv, evt, images, cid=cid)
@@ -9103,7 +9431,7 @@ def process_source_event(evt: dict) -> None:
                                  (raw_id,))
                 log(f"[safety] {group_name} 涉未成年 → 已删除原图")
             elif vd_d["minor"]:
-                log(f"[safety] {group_name} 涉未成年但属报道体 → 进隔离区，原图保留待人工")
+                log(f"[safety] {group_name} 涉未成年 → 隔离区待人工确认（原图保留，不自动投放）")
             return
         # 先看内容能否过门槛，能过才做链接审查；低分内容直接按 defer 存着，不占审核群。
         if _cfg.get("image_link_gate", {}).get("mode", "risky") != "off":
@@ -9270,16 +9598,10 @@ def process_source_event(evt: dict) -> None:
         #   a) 副标签挂着「影视截图」：实测是动画开播海报/宣发物料，画面确实是
         #      作品一帧，但没有可转述的台词、也没有梗。
         #   b) 糊图：清晰度低于阈值的压到 blur_cap 以下。
-        # 2026-12-21 第 21 条：影视截图不一定是扣分项。只有纯日常观影分享
-        # （主分类是 日常/图类、只挂着影视截图副标签、没有独立信息量/笑点/故事）
-        # 才扣；见闻/知识/故事/搞笑/离谱/争议这些有独立看点的，影视画面只是配图/证据，不扣。
-        if any(t == _SCREEN_CAT for t in tags) and _screenshot_penalty_applies(category):
-            _pen = float((_cfg.get("screenshot") or {}).get("side_penalty", 1.5) or 0)
-            if _pen > 0 and score > 0:
-                _old = score
-                score = max(0, int(float(score) - _pen))
-                reason = f"纯日常观影分享·副标签「影视截图」，扣 {_pen:g} 分｜{reason}"
-                log(f"[screen] {group_name} 纯日常观影分享副标签影视截图 {_old} → {score}")
+        # 2026-12-23 第 18 条：用户明确「影视标签不该是扣分项」。
+        # 副标签挂「影视截图」不再从分数里机械扣分——值不值得发只看内容本身
+        # （有没有梗/信息量/剧情），纯过场帧的判低由提示词和截图门槛处理。
+        # 原 screenshot.side_penalty 配置保留仅为兼容旧配置，已不参与计分。
         if blur_note:
             _cap = float((_cfg.get("vision") or {}).get("blur_cap", 4.5) or 0)
             if _cap and float(score) > _cap:
@@ -9366,9 +9688,11 @@ def process_source_event(evt: dict) -> None:
     if vd["status"] in ("blocked", "quarantined") and vd["kind"]:
         log(f"[safety] {group_name} {vd['badge']}"
             + (f"（{vd['why']}）" if vd.get("why") else "") + f" → {vd['status']}")
-    # 查真假只对 见闻 / 知识：后来被改判成别的分类（如以搞笑名义发）就把旁证丢掉，
+    # 查真假只对事实类内容（见闻/知识/带事实属性的政治，2026-12-23 第 4 条）：
+    # 后来被改判成别的分类（如以搞笑名义发）又不再带事实属性，就把旁证丢掉，
     # 不然审核群/面板会看到「搞笑·假」，以为在说这条是谣言。
-    if fact and category not in ("见闻", "知识"):
+    if fact and not _fact_scope_ok(category, tags, body or "",
+                                   _cfg.get("fact_check") or {})[0]:
         fact = {}
     _ev = _evidence(agg, ss, tflag, local=local,
                     route_why=_route_why(route, local, score),
@@ -9404,6 +9728,24 @@ def process_source_event(evt: dict) -> None:
                     return
             elif _urls_in_text((body or "") + "\n" + (_ocr_all_raw or ocr_text)) and not _lg_ok:
                 log(f"[link] {group_name} 内容未过转发门槛（{_lg_why}），跳过链接审查，不推审核群")
+    # 2026-12-23 第 7 条（分发版口径）：外链资源包先照常走到判分阶段，只有「过了所属分类门槛」
+    # 才不自动投放、统一转审核群做来源与合规复核（人工 /发 /丢 /看）；没过门槛则无事发生
+    # （不转审核群、不提示），也不在这一步预判内容性质。
+    if sens_status not in ("blocked", "quarantined", "rejected_low"):
+        _pkm = str(((_cfg.get("review") or {}).get("pack_gate_mode") or "threshold")).lower()
+        if _pkm != "wide":
+            _pk_txt = ((body or "") + "\n" + (_ocr_all_raw or ocr_text or "")).strip()
+            _pk_hit = sc_lex.pack_hit(_pk_txt) if _pk_txt else {"hit": False}
+            if _pk_hit.get("hit"):
+                _pk_ok, _pk_why = _content_passes_publish_floor(category, score)
+                if _pk_ok:
+                    _pk_reason = ("外链资源包（" + "、".join((_pk_hit.get("hits") or [])[:3])
+                                  + f"）· {category} {score} 分已过门槛 → 不自动投放，"
+                                    "转审核群做来源与合规复核")
+                    sens_status = "quarantined"
+                    reason = _pk_reason + "｜" + reason
+                    _ev["pack"] = {"hits": (_pk_hit.get("hits") or [])[:5], "why": _pk_reason}
+                    log(f"[pack] {group_name} {_pk_reason}")
     cid = save_candidate(raw_id, group, category=category, score=score, reason=reason, roast=roast,
                          local=local, keywords=keywords, ocr_text=ocr_text, route=route_tag,
                          engine=engine, token_saved=saved, status=sens_status, tags=tags,
@@ -9418,6 +9760,7 @@ def process_source_event(evt: dict) -> None:
     if sens_status in ("blocked", "quarantined"):
         _rv = _review_text(vd, category=category, score=score, reason=reason,
                            group_name=group_name, group=group, nickname=nickname,
+                           title=("外链资源包 · " + category if _ev.get("pack") else ""),
                            cid=cid, sent_at=_sent_at)
         _keep_imgs = [] if (vd["minor"] and not vd.get("keep_image", True)) else images
         # 连发聚合里只要有一条被隔离/拦截 → 整包拼卡（全部文字+全部图）推审核群（第 2 条）。
@@ -9430,7 +9773,7 @@ def process_source_event(evt: dict) -> None:
                            orig_segments=(segments if (not fwd_seg and _keep_imgs) else None),
                            cid=cid):
             log(f"[review] {group_name} #{cid} 已推送到审核群")
-    # 涉未成年：真拦截的连原图都不留；降级成隔离区的（新闻报道体）保留，
+    # 涉未成年：确认性化被拦截的连原图都不留；进隔离区的（报道体/拿不准/非性化幼态）保留，
     # 否则隔离区里那两个「发到中转群 / 发到目标群」按钮点下去没东西可发。
     purged = 0
     if MINOR_NEVER_STORE and vd["minor"] and not vd.get("keep_image", True):
@@ -9442,8 +9785,8 @@ def process_source_event(evt: dict) -> None:
     if sens_status == "quarantined":
         sc_bus.bump("quarantined")
         if vd["minor"] and vd.get("keep_image", True):
-            log(f"[隔离] {group_name} #{cid} {category} {score}分 → 报道体·涉未成年，"
-                f"原图已留，等你在隔离区手动发（中转/目标群）")
+            log(f"[隔离] {group_name} #{cid} {category} {score}分 → 涉未成年·待人工确认，"
+                f"原图已留，不自动投放，等你在隔离区手动确认（中转/目标群）")
         else:
             log(f"[隔离] {group_name} #{cid} {category} {score}分 → 只留本机，不发任何群")
     else:
@@ -9618,7 +9961,7 @@ def rescore_deferred(row) -> bool:
         return False
 
 
-MINOR_NEWS_DEFER = "涉未成年新闻·待人工"
+MINOR_NEWS_DEFER = "涉未成年·待人工复核"
 # 画面主体就是裸露的条目：不是「判不准」，是判准了、只是留着给你复核尺度。
 # 和 MINOR_NEWS_DEFER 一样，这个字符串要能被 disposition_of 认出来。
 PORN_MAIN_DEFER = "色情主体·待人工"
@@ -9627,8 +9970,8 @@ PORN_MAIN_DEFER = "色情主体·待人工"
 def _sens_reason_text(status: str, code: str = "", kind: str = "") -> str:
     """敏感条目落库时带的那句话。staged 的「待发中转」是调度器认的标记，别随手改。
 
-    code=minor 且状态是隔离：这不是「判不准」，是报道体里提到涉未成年被放宽了，
-    面板上要写清「可以手动发」，否则用户只会看到一条不动的隔离条目。
+    code=minor 且状态是隔离：这不是「判不准」，是涉未成年（报道体/科普打码/拿不准/非性化幼态）
+    按最高优先级规则进了隔离区、不自动投放；面板上要写清「待人工确认」，否则用户只会看到一条不动的隔离条目。
 
     kind=色情 且状态是隔离：也不是「判不准」，是画面主体就是裸露。
     这种条目最怕混在一堆「本地隔离待处理」里被当成普通待办——
@@ -9925,7 +10268,22 @@ def _text_similar_loose(a, b, min_chars=None) -> bool:
         return False
 
 
-def target_has_dup(conn, text: str, image_path: str = "", target: str = "", dh: str = "",
+def target_has_dup(*a, **kw):
+    """查重入口计时包装：记录最近一次索引查询耗时，供慢查询触发索引维护与面板显示。"""
+    _t0 = time.time()
+    try:
+        return _target_has_dup_raw(*a, **kw)
+    finally:
+        try:
+            _ms = (time.time() - _t0) * 1000.0
+            with _TI_STATS_LOCK:
+                _TI_STATS["last_ms"] = round(_ms, 1)
+                _TI_STATS["last_at"] = time.time()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _target_has_dup_raw(conn, text: str, image_path: str = "", target: str = "", dh: str = "",
                    ocr: str = "", ocr_known: bool | None = None,
                    category: str = "") -> bool:
     """某个具体目标里是否已有同样内容（归一化 hash + 近似 n-gram + 图片指纹）。
@@ -10478,6 +10836,216 @@ def dedupe_store_cleanup(conn) -> int:
         return int(cur.rowcount or 0)
     except Exception as exc:  # noqa: BLE001
         log(f"[dedupe] 清理去重仓失败: {exc}")
+        return 0
+
+
+# ---------------------------------------------------------------- 索引/记录维护（第 13 条）
+_TI_STATS = {"last_ms": 0.0, "last_at": 0.0, "last_rows": 0}
+
+
+def _db_size_mb() -> float:
+    try:
+        return round(os.path.getsize(_cfg.get("db_path") or "data/shicurator.db") / 1048576.0, 2)
+    except OSError:
+        return 0.0
+
+
+def _maint_note(conn, kind: str, reason: str, detail: str = "", threshold: str = "",
+                removed: int = 0, rows_after: int = 0, rf: str = "", rt: str = "",
+                ms: int = 0) -> None:
+    """每次优化/压缩/清理都落一条 maintenance_log（原因、阈值、条数、时间范围、耗时）。"""
+    try:
+        conn.execute(
+            "INSERT INTO maintenance_log (ts,kind,reason,detail,threshold,removed,"
+            "rows_after,range_from,range_to,ms) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (now_str(), kind, reason[:200], detail[:300], threshold[:120], int(removed or 0),
+             int(rows_after or 0), rf or "", rt or "", int(ms or 0)))
+    except Exception as exc:  # noqa: BLE001
+        log(f"[maint] 写维护记录失败（不影响清理）：{exc}")
+
+
+def maintain_target_index(conn=None, force: bool = False, reason: str = "定时检查") -> dict | None:
+    """去重索引仓库维护（2026-12-23 第 13 条）。
+
+    正常只做体检；满足任一条件才动手：
+      · 最近一次索引查询耗时 ≥ target_index.slow_ms（很慢）；
+      · 条数超过 target_index.max_rows；
+      · force / 每日清理时。
+    动手 = PRAGMA optimize（优化/压缩），条数仍超限或很慢时清理最早的索引
+    （按 created_at 删最旧的一部分）。每次写 maintenance_log + 日志，
+    记录原因、阈值、耗时、清理条数与被清索引的时间范围。
+    """
+    own = conn is None
+    ctx = db() if own else None
+    if own:
+        conn = ctx.__enter__()
+    try:
+        tcfg = _cfg.get("target_index") or {}
+        try:
+            max_rows = int(tcfg.get("max_rows", 30000) or 0)
+        except (TypeError, ValueError):
+            max_rows = 30000
+        try:
+            slow_ms = float(tcfg.get("slow_ms", 400) or 400)
+        except (TypeError, ValueError):
+            slow_ms = 400.0
+        t0 = time.time()
+        row = conn.execute("SELECT COUNT(*) c FROM target_index").fetchone()
+        cnt = int(row["c"] or 0) if row else 0
+        with _TI_STATS_LOCK:
+            last_ms = float(_TI_STATS.get("last_ms") or 0.0)
+        over = bool(max_rows > 0 and cnt > max_rows)
+        slow = bool(last_ms >= slow_ms)
+        if not (force or over or slow):
+            return None
+        why = []
+        if over:
+            why.append(f"索引 {cnt} 条 > 上限 {max_rows}")
+        if slow:
+            why.append(f"上次查询 {last_ms:.0f}ms ≥ {slow_ms:.0f}ms")
+        if not why:
+            why.append(reason)
+        rng = conn.execute(
+            "SELECT MIN(created_at) a, MAX(created_at) b FROM target_index").fetchone()
+        rf, rt = (str(rng["a"] or ""), str(rng["b"] or "")) if rng else ("", "")
+        removed = 0
+        # 只在「超上限」或「查询确实慢」时裁最旧的索引；单纯 force 不删数据。
+        if over or slow:
+            if max_rows > 0:
+                need = max(cnt - max_rows, int(cnt * 0.2) if over else 0)
+            else:
+                need = int(cnt * 0.15)
+            if slow and not over:
+                need = max(need, int(cnt * 0.15))
+            need = min(max(need, 100 if cnt > 200 else 0), cnt)
+            if need > 0:
+                conn.execute(
+                    "DELETE FROM target_index WHERE rowid IN ("
+                    "SELECT rowid FROM target_index ORDER BY created_at ASC, rowid ASC LIMIT ?)",
+                    (int(need),))
+                removed = int(need)
+        # 优化/压缩
+        opt_ok = True
+        try:
+            conn.execute("PRAGMA optimize")
+        except Exception:  # noqa: BLE001
+            opt_ok = False
+        try:
+            conn.commit()
+            conn.execute("VACUUM")
+        except Exception:  # noqa: BLE001
+            opt_ok = opt_ok and False
+        after = max(0, cnt - removed)
+        el = int((time.time() - t0) * 1000)
+        th = f"max_rows={max_rows or '不限'} slow_ms={slow_ms:g} last_ms={last_ms:.0f}"
+        detail = ("理由：" + "；".join(why) + f"；优化/压缩{'成功' if opt_ok else '部分跳过'}"
+                  + (f"；清理最早索引 {removed} 条（{rf or '?'} ~ {rt or '?'}）" if removed else ""))
+        _maint_note(conn, "index", "；".join(why), detail=detail, threshold=th,
+                    removed=removed, rows_after=after, rf=rf, rt=rt, ms=el)
+        log(f"[maint] 索引维护：{'；'.join(why)}；阈值 {th}；清理 {removed} 条"
+            + (f"（{rf} ~ {rt}）" if removed else "") + f"，剩余 {after} 条，耗时 {el}ms")
+        return {"kind": "index", "reason": "；".join(why), "detail": detail,
+                "threshold": th, "removed": removed, "rows_after": after,
+                "range_from": rf, "range_to": rt, "ms": el}
+    except Exception as exc:  # noqa: BLE001
+        log(f"[maint] 索引维护失败：{exc}")
+        return None
+    finally:
+        if own and ctx is not None:
+            ctx.__exit__(None, None, None)
+
+
+_TI_STATS_LOCK = threading.Lock()
+
+
+def index_health() -> dict:
+    """面板用：去重索引条数、库体积、最近查询耗时与状态。"""
+    try:
+        with db() as conn:
+            cnt = int(conn.execute("SELECT COUNT(*) c FROM target_index").fetchone()["c"] or 0)
+            lastm = conn.execute(
+                "SELECT ts,kind,reason,detail,threshold,removed,rows_after,range_from,range_to,ms "
+                "FROM maintenance_log ORDER BY id DESC LIMIT 5").fetchall()
+        tcfg = _cfg.get("target_index") or {}
+        slow_ms = float(tcfg.get("slow_ms", 400) or 400)
+    except Exception as exc:  # noqa: BLE001
+        return {"rows": 0, "size_mb": 0.0, "last_query_ms": 0.0, "status": f"读取失败：{exc}",
+                "last_maintenance": []}
+    with _TI_STATS_LOCK:
+        lms = float(_TI_STATS.get("last_ms") or 0.0)
+    if lms >= slow_ms:
+        status = f"偏慢（最近查询 {lms:.0f}ms ≥ 阈值 {slow_ms:.0f}ms）"
+    else:
+        status = "正常"
+    return {"rows": cnt, "size_mb": _db_size_mb(), "last_query_ms": round(lms, 1),
+            "slow_ms": slow_ms, "status": status,
+            "last_maintenance": [dict(r) for r in lastm]}
+
+
+def purge_published_assets(cid: int) -> bool:
+    """已投放记录瘦身（2026-12-23 第 13 条）：删本地原图与正文等大字段，
+    只留轻量元数据（cid / 分类 / 分数 / 来源群 / 投放时间 / sent_ids / 原因摘要）。
+    去重靠 target_index，不受影响。返回是否做了瘦身。"""
+    try:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT p.id AS id, p.raw_message_id AS rid, p.extra AS extra, "
+                "p.reason AS reason, r.image_path AS ip, r.image_paths AS ips, "
+                "r.content_text AS ct FROM candidate_pool p LEFT JOIN raw_messages r "
+                "ON r.id=p.raw_message_id WHERE p.id=?", (int(cid),)).fetchone()
+            if not row:
+                return False
+            try:
+                ex = json.loads(row["extra"] or "{}")
+            except Exception:  # noqa: BLE001
+                ex = {}
+            if not isinstance(ex, dict):
+                ex = {}
+            if ex.get("_light") and not row["rid"]:
+                return False
+            paths = _split_json_list(row["ips"]) or ([row["ip"]] if row["ip"] else [])
+            for pth in paths:
+                try:
+                    if pth and os.path.exists(pth):
+                        os.remove(pth)
+                except OSError:
+                    pass
+            light = {"_light": True}
+            if isinstance(ex.get("fact"), dict):
+                light["fact"] = ex["fact"]
+            conn.execute(
+                "UPDATE candidate_pool SET extra=?, ocr_text='', keywords='', roast='', "
+                "staging_msg_ids='', defer_reason='', raw_message_id=NULL, reason=? WHERE id=?",
+                (json.dumps(light, ensure_ascii=False), str(row["reason"] or "")[:160], int(cid)))
+            rid = row["rid"]
+            if rid:
+                refs = conn.execute(
+                    "SELECT COUNT(*) c FROM candidate_pool WHERE raw_message_id=? AND id<>?",
+                    (rid, int(cid))).fetchone()
+                if not refs or not int(refs["c"] or 0):
+                    conn.execute("DELETE FROM raw_messages WHERE id=?", (rid,))
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[maint] 已投放记录瘦身失败 #{cid}：{exc}")
+        return False
+
+
+def purge_published_batch(grace_s: int = 15, limit: int = 100) -> int:
+    """把投放成功超过 grace_s 秒、还没瘦身的已投放记录批量瘦身。"""
+    try:
+        cut = (datetime.now() - timedelta(seconds=max(0, int(grace_s)))).strftime("%Y-%m-%d %H:%M:%S")
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT id FROM candidate_pool WHERE status='published' AND raw_message_id IS NOT NULL "
+                "AND COALESCE(published_at,'') <> '' AND published_at <= ? ORDER BY id ASC LIMIT ?",
+                (cut, int(limit))).fetchall()
+        ones = 0
+        for r in rows:
+            if purge_published_assets(int(r["id"])):
+                ones += 1
+        return ones
+    except Exception as exc:  # noqa: BLE001
+        log(f"[maint] 批量瘦身已投放记录失败：{exc}")
         return 0
 
 
@@ -11214,10 +11782,13 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
     # 文字里出现明确针对性的性化词才拦（新闻/报道体裁不算针对性）。
     _anime_like = bool(sf.get("fictional")) or _text_looks_anime(ocr_text or "")
     _visual_sexual = "nude" in hits
+    # 第 16 条：文字/OCR 明确涉未成年带性化、交易、引诱、招募 —— 这些词才算「文字明确性化」；
+    # 报道体（news）里的性相关词属于转述案件/科普，不算针对性描述。
     _targeted = (not news) and any(w in _blob for w in (
-        "做爱", "性交", "口交", "约炮", "裸照", "裸体", "全裸", "色情", "涩图",
-        "性暗示", "调教", "迷奸", "猥亵", "强奸", "轮奸", "卖淫", "援交", "自慰",
-        "露点", "脱衣", "脱光", "看片", "啪啪", "性侵", "乱伦"))
+        "做爱", "性交", "口交", "约炮", "裸照", "裸体", "全裸", "半裸", "色情", "涩图",
+        "性暗示", "性化", "调教", "迷奸", "猥亵", "强奸", "轮奸", "卖淫", "援交", "自慰",
+        "露点", "脱衣", "脱光", "看片", "啪啪", "性侵", "乱伦", "性感", "裸聊",
+        "包养", "招嫖", "福利姬"))
     d = sc_safety.decide(kind, role, fictional, _cfg, codes=codes, minor=minor,
                          cult_news=news, news=news,
                          minor_from_image=minor_from_image, medical=med,
@@ -11354,8 +11925,8 @@ def disposition_of(status: str, score: float = 0, category: str = "",
         return f"已中转 · 差 {gap:.1f} 分" if gap > 1e-9 else "仅中转待你确认"
     if st == "quarantined":
         if defer == MINOR_NEWS_DEFER:
-            # 报道体里提到涉未成年：不是判不准，是等你亲手决定要不要发
-            return "涉未成年新闻 · 可发中转 / 目标群"
+            # 涉未成年（报道/科普打码/拿不准/非性化幼态）：不直接拦死，也绝不自动投放，等你亲手确认
+            return "涉未成年 · 待人工确认 · 不自动发"
         if defer == PORN_MAIN_DEFER:
             # 判准了，留着是为了让你复核尺度。不点就永远不出去。
             return "色情主体 · 不会自动发 · 待你处理"
@@ -11924,6 +12495,7 @@ _HOT_CHAT_WIN: dict = {}          # 群 id -> [(ts, sender, msg_id), ...]
 _HOT_SELF_IDS: dict = {}          # 我们发出去的 message_id -> ts（exclude_self 用）
 _HOT_BLOCKED_SINCE: dict = {}     # 群 id -> 首次因热聊被压的时间
 _HOT_BLOCKED_N: dict = {}         # 群 id -> 热聊期间累计被压条数
+_HOT_MERGE_CARD: dict = {}        # 群 id -> 因预计刷屏而要求合并转发卡的时间戳
 _HOT_LOCK = threading.Lock()
 
 
@@ -11935,11 +12507,82 @@ def _hot_cfg() -> dict:
             return int(float(hc.get(k, d)))
         except (TypeError, ValueError):
             return d
+
+    def _f(k, d):
+        try:
+            return float(hc.get(k, d))
+        except (TypeError, ValueError):
+            return d
     return {"enabled": bool(hc.get("enabled", False)),
             "window": max(10, _i("window_seconds", 120)),
             "min_msgs": max(1, _i("min_messages", 8)),
             "max_delay": max(30, _i("max_delay_seconds", 600)),
-            "exclude_self": bool(hc.get("exclude_self_messages", True))}
+            "exclude_self": bool(hc.get("exclude_self_messages", True)),
+            # 2026-12-23 第 12 条：到窗口上限仍在热聊 → 刷屏判断
+            "screen_guard": bool(hc.get("screen_guard", True)),
+            "chars_per_line": max(8, _i("text_chars_per_line", 24)),
+            "image_lines": max(0.0, _f("image_lines", 6.0)),
+            "card_lines": max(0.0, _f("card_lines", 4.0)),
+            "lines_per_page": max(5, _i("lines_per_page", 18)),
+            "normal_max": max(0.5, _f("normal_max_screens", 2.0)),
+            "flood": max(1.0, _f("flood_threshold_screens", 3.0)),
+            "overflow_action": str(hc.get("overflow_action") or "card").lower()}
+
+
+def _screen_occupancy(text: str, n_images: int = 0, has_card: bool = False,
+                      cfg: dict | None = None) -> dict:
+    """估算一条内容发出去会占目标群多少屏（2026-12-23 第 12 条）。
+
+    预计屏幕占用长度 = 文本行数 + 图片/卡片占位行数；
+    屏数 = 占用行数 ÷ 每屏基准行数（默认 18 行/屏）。
+    ≤ normal_max（默认 2 屏）正常发；≥ flood（默认 3 屏）视为会刷屏 → 按配置合并转发卡/延后/送审。
+    """
+    c = cfg or _hot_cfg()
+    cpl = max(8, int(c.get("chars_per_line") or 24))
+    lines = 0
+    for ln in str(text or "").splitlines() or [""]:
+        lines += max(1, int((len(ln) + cpl - 1) / cpl)) if ln else 1
+    lines += int(n_images or 0) * float(c.get("image_lines") or 6.0)
+    if has_card:
+        lines += float(c.get("card_lines") or 4.0)
+    lpp = max(5, int(c.get("lines_per_page") or 18))
+    return {"lines": round(float(lines), 1), "screens": round(float(lines) / lpp, 2),
+            "lines_per_page": lpp}
+
+
+def _hot_msg_info(row) -> dict:
+    """从候选/消息行里取刷屏判断需要的信息（文本、图片数、是否卡片）。"""
+    txt, n, card = "", 0, False
+    try:
+        txt = str(row["content_text"] or "")
+    except Exception:  # noqa: BLE001
+        txt = ""
+    try:
+        n = len(json.loads(row["image_paths"] or "[]"))
+    except Exception:  # noqa: BLE001
+        n = 0
+    try:
+        if not n and row["image_path"] and os.path.exists(str(row["image_path"])):
+            n = 1
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        fn = str(row["forward_nodes"] or "").strip()
+        card = bool(fn and fn not in ("[]", "null", "None"))
+    except Exception:  # noqa: BLE001
+        pass
+    return {"text": txt, "images": n, "card": card}
+
+
+def _hot_take_merge(gid) -> bool:
+    """消费「因预计刷屏需要合并转发卡」的提示（一次性，60 秒内有效）。"""
+    try:
+        g = int(gid)
+    except (TypeError, ValueError):
+        return False
+    with _HOT_LOCK:
+        t = _HOT_MERGE_CARD.pop(g, 0)
+    return bool(t and time.time() - t <= 60)
 
 
 def _hot_note_event(group_id: int, sender: int, msg_id) -> None:
@@ -11982,10 +12625,16 @@ def _hot_count(group_id: int) -> int:
         return sum(1 for ts, _s, _m in dq if now - ts <= hc["window"])
 
 
-def _hot_gate(target_id, label: str = "") -> tuple:
+def _hot_gate(target_id, label: str = "", msg: dict | None = None) -> tuple:
     """(allow, why)。allow=False = 这个目标群正在热聊，这条先别发。
 
-    max_delay 兜底：同一群连续被压超过上限就强制放行，并把计数清零重新观察。"""
+    max_delay 兜底（2026-12-23 第 12 条）：同一群连续被压超过上限后不直接硬发——
+    进入刷屏判断：按「文本行数 + 图片/卡片占位行数 ÷ 每屏基准行数」估算屏幕占用。
+      · ≤ normal_max（默认 2 屏）→ 正常发；
+      · ≥ flood（默认 3 屏）→ 视为会刷屏：
+          overflow_action=card（默认）→ 返回 allow 并记下「合并转发卡」提示，由发送端合并成一张卡；
+          overflow_action=defer → 继续延后避让（不丢，等热聊过去）；
+          overflow_action=review → 返回 False 且 why 以 "screen_review:" 开头，由调用方送审核群。"""
     hc = _hot_cfg()
     if not hc["enabled"]:
         return True, ""
@@ -12007,11 +12656,36 @@ def _hot_gate(target_id, label: str = "") -> tuple:
             _HOT_BLOCKED_N.pop(gid, None)
         else:
             _HOT_BLOCKED_N[gid] = int(_HOT_BLOCKED_N.get(gid, 0)) + 1
-    if waited >= hc["max_delay"]:
-        log(f"[hot-chat] {label or gid} 已压 {int(waited)}s ≥ 上限 {hc['max_delay']}s → 强制放行")
+    if waited < hc["max_delay"]:
+        return False, (f"{label or gid} 热聊避让：{hc['window']}s 内 {n} 条（≥{hc['min_msgs']}），"
+                       f"已等 {int(waited)}/{hc['max_delay']}s")
+    # 到窗口上限仍在热聊 → 刷屏判断
+    if hc["screen_guard"] and isinstance(msg, dict):
+        occ = _screen_occupancy(msg.get("text") or "", int(msg.get("images") or 0),
+                                bool(msg.get("card")), hc)
+        _scr, _lines, _lpp = occ["screens"], occ["lines"], occ["lines_per_page"]
+        if _scr >= hc["flood"]:
+            act = hc["overflow_action"]
+            if act == "defer":
+                log(f"[hot-chat] {label or gid} 已等满 {hc['max_delay']}s 仍热聊，"
+                    f"预计占 {_scr:g} 屏（{_lines:g} 行/{_lpp} 行每屏）≥ {hc['flood']:g} 屏 → 继续延后避让")
+                return False, (f"{label or gid} 热聊且会刷屏（预计 {_scr:g} 屏 ≥ {hc['flood']:g}）→ 延后避让")
+            if act == "review":
+                log(f"[hot-chat] {label or gid} 已等满 {hc['max_delay']}s 仍热聊，"
+                    f"预计占 {_scr:g} 屏 ≥ {hc['flood']:g} 屏 → 转审核群")
+                return False, (f"screen_review:{label or gid} | 热聊会刷屏"
+                               f"（预计 {_scr:g} 屏 ≥ {hc['flood']:g} 屏，{_lines:g} 行/{_lpp} 行每屏）")
+            # 默认 card：记下提示，调用方合并成合并转发卡再发
+            with _HOT_LOCK:
+                _HOT_MERGE_CARD[gid] = time.time()
+            log(f"[hot-chat] {label or gid} 已等满 {hc['max_delay']}s 仍热聊，"
+                f"预计占 {_scr:g} 屏 ≥ {hc['flood']:g} 屏 → 合并成合并转发卡再发")
+            return True, ""
+        log(f"[hot-chat] {label or gid} 已压满 {hc['max_delay']}s，预计占 {_scr:g} 屏"
+            f"（≤ {hc['normal_max']:g} 屏）→ 正常发")
         return True, ""
-    return False, (f"{label or gid} 热聊避让：{hc['window']}s 内 {n} 条（≥{hc['min_msgs']}），"
-                   f"已等 {int(waited)}/{hc['max_delay']}s")
+    log(f"[hot-chat] {label or gid} 已压 {int(waited)}s ≥ 上限 {hc['max_delay']}s → 强制放行")
+    return True, ""
 
 
 def _hot_status_text() -> str:
@@ -12527,13 +13201,40 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                     log(f"[pub] #{cand['id']} 按目标策略只发部分目标（跳过：{'；'.join(_skipbits)[:120]}）")
                 todo = _ptodo
             # 热聊避让：任一目标群正在热聊 → 整条留在待投（不丢目标、等待计时继续累积）
-            _cool, _hotwhy = [], ""
+            # 2026-12-23 第 12 条：到窗口上限仍在热聊 → 按屏幕占用做刷屏判断
+            # （≤2 屏正常发 / ≥3 屏合并转发卡 / 配置为 review 时送审核群）。
+            _cool, _hotwhy, _rev_hot = [], "", ""
+            _hmsg = _hot_msg_info(cand)
             for _t in todo:
-                _okh, _hwhy = _hot_gate(_t["id"], f"{_t['kind']}:{_t['id']}")
+                _okh, _hwhy = _hot_gate(_t["id"], f"{_t['kind']}:{_t['id']}", msg=_hmsg)
                 if _okh:
                     _cool.append(_t)
                 else:
                     _hotwhy = _hwhy
+                    if _hwhy.startswith("screen_review:"):
+                        _rev_hot = _hwhy.split("screen_review:", 1)[1]
+            if _rev_hot and not _cool:
+                try:
+                    with db() as conn:
+                        conn.execute("UPDATE candidate_pool SET status='quarantined', "
+                                     "defer_reason=? WHERE id=?",
+                                     (("热聊会刷屏 → 转审核群：" + _rev_hot)[:200], cand["id"]))
+                    _rg = int(cand["source_group"] or 0)
+                    _rgname = (OB.get_group_name(_rg) if OB and _rg else str(_rg))
+                    _rv = _review_text(None, category=str(cand["category"] or ""),
+                                       score=cand["score"] or 0,
+                                       reason="热聊会刷屏 → 转审核群：" + _rev_hot,
+                                       group_name=_rgname, group=_rg,
+                                       nickname=str(cand["sender_name"] or ""),
+                                       cid=int(cand["id"]),
+                                       layer="热聊避让·刷屏判断",
+                                       rule="窗口上限仍在热聊且预计屏幕占用 ≥ 阈值",
+                                       evidence=_rev_hot)
+                    notify_review(_rv, [], cid=int(cand["id"]))
+                    log(f"[hot-chat] #{cand['id']} 热聊会刷屏 → 已转审核群（{_rev_hot[:80]}）")
+                except Exception as _exc:  # noqa: BLE001
+                    log(f"[hot-chat] #{cand['id']} 转审核群失败：{_exc}")
+                return False
             if _cool and len(_cool) == len(todo):
                 row, pending_targets = cand, todo
                 break
@@ -12653,9 +13354,9 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
         return True
 
     # 查真假（2026-12-20 加，2026-12-23 第 5 条改口径）：见闻/知识发布前联网补证据。
-    # 它只是旁证/辟谣插件，不扣分、不拦发布——分过了就发；判定（真/假/存疑/未核验）连同来源链接
+    # 它只是旁证/辟谣插件，不扣分、不拦发布——分过了就发；判定（真/假/存疑/未核验）连同辅证链接
     # 由 _quote_fact_to_target 在目标群引用回复里附出。
-    # 分过了就发；判定（真/假/存疑/未核验）连同来源链接由 _quote_fact_to_target
+    # 分过了就发；判定（真/假/存疑/未核验）连同辅证链接由 _quote_fact_to_target
     # 在目标群引用回复里附出，提醒群友别盲信。联网查证结果只用来补/改旁证。
     _fgv = _fact_gate_run(row)
     if _fgv.get("verdict") in ("trusted", "doubtful"):
@@ -12669,16 +13370,40 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                 _basis = (_why or (_f.get("basis") or "")).strip()
                 _ex["fact"] = {"verdict": _v,
                                "basis": _basis[:260] or ("联网检索交叉比对支持该说法" if _v == "真" else "联网检索发现与该说法矛盾"),
-                               "source": "\n".join(_lnks)[:320]}
+                               "source": "\n".join(_lnks)[:320],
+                               "mode": _fgv.get("mode") or "",
+                               "via": _fgv.get("via_name") or "",
+                               "claim": (_fgv.get("claim") or "")[:100]}
                 with db() as conn:
                     conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
                                  (json.dumps(_ex, ensure_ascii=False), row["id"]))
                 _rowd = {k: row[k] for k in row.keys()}
                 _rowd["extra"] = json.dumps(_ex, ensure_ascii=False)
                 row = _rowd
-                log(f"[fact] #{row['id']} 发布前查真假判「{_v}」→ 照常投放，引用回复附来源链接 {len(_lnks)} 条")
+                log(f"[fact] #{row['id']} 发布前查真假判「{_v}」（来源类型：{_fgv.get('mode') or '未知'}）"
+                    f"→ 照常投放，引用回复附辅证链接 {len(_lnks)} 条"
+                    + ("" if _lnks else "（未找到可验证链接）"))
         except Exception as exc:  # noqa: BLE001
             log(f"[fact] #{row['id']} 写入查真假旁证失败（忽略，不影响投放）：{exc}")
+    if _fgv.get("verdict") == "not_applicable" and (_cfg.get("fact_check") or {}).get("annotate_skip", True):
+        # 纯玩梗/吐槽/聊天拼接：没有可核查的事实主张，明说「不适用查真假」，不瞎搜也不编链接
+        try:
+            _ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
+            if isinstance(_ex, dict) and not _ex.get("fact"):
+                _ex["fact"] = {"verdict": "无法判断",
+                               "basis": "不适用查真假：无明确可验证事实主张（玩梗/吐槽/聊天拼接），"
+                                        "未检索、未编造链接",
+                               "source": "", "mode": "不适用"}
+                with db() as conn:
+                    conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
+                                 (json.dumps(_ex, ensure_ascii=False), row["id"]))
+                _rowd = {k: row[k] for k in row.keys()}
+                _rowd["extra"] = json.dumps(_ex, ensure_ascii=False)
+                row = _rowd
+                log(f"[fact] #{row['id']} 查真假不适用：{_fgv.get('why')}")
+        except Exception:  # noqa: BLE001
+            pass
+
     if _fgv.get("verdict") == "unavailable" and (_cfg.get("fact_check") or {}).get("annotate_skip", True):
         # 判不出 ≠ 核验过。照常投放，但把「未核验+原因」写进旁证：
         # 投放成功后 _quote_fact_to_target 会在目标群引用回复里明示，不假装核验过。
@@ -12689,11 +13414,17 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                 _ex["fact"] = {"verdict": "未核验",
                                "basis": f"查真假未完成：{_fgv.get('why') or '原因未知'}，该条未核验，请自行判断"
                                         + (f"；可查：{_fl}" if _fl else ""),
-                               "source": _fl or "on_fact_check_unavailable=skip"}
+                               "source": _fl or "on_fact_check_unavailable=skip",
+                               "mode": _fgv.get("mode") or "",
+                               "via": _fgv.get("via_name") or ""}
                 with db() as conn:
                     conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
                                  (json.dumps(_ex, ensure_ascii=False), row["id"]))
-                log(f"[fact] #{row['id']} 查真假未完成（{_fgv.get('why')}）→ 照常投放，将附「未核验」标注")
+                _rowd = {k: row[k] for k in row.keys()}
+                _rowd["extra"] = json.dumps(_ex, ensure_ascii=False)
+                row = _rowd
+                log(f"[fact] #{row['id']} 查真假未完成（{_fgv.get('why')}；来源类型：{_fgv.get('mode') or '未知'}）"
+                    f"→ 照常投放，将附「未核验」标注")
         except Exception:  # noqa: BLE001
             pass
 
@@ -12894,6 +13625,20 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
         action = "send_group_msg" if group else "send_private_msg"
         base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
         try:
+            # 2026-12-23 第 12 条：热聊期预计刷屏（≥ 阈值屏）→ 合并成一张合并转发卡再发
+            if group and _hot_take_merge(t["id"]):
+                _mnodes = _card_nodes(row["roast"], _body, imgs,
+                                      cap=int(_cfg.get("max_images_publish", 9)),
+                                      layout=_layout_of(row))
+                if _mnodes:
+                    _mmids = {}
+                    _mok, _merrs = _send_card_nodes(_mnodes, [t], tag="pub-hotmerge",
+                                                    out_ids=_mmids)
+                    if _mok:
+                        sent_pairs.append((label, (_mmids.get(label) or [None])[0]))
+                        log(f"[pub] {label} 热聊期预计刷屏 → 已合并成一张合并转发卡")
+                        continue
+                    log(f"[pub] {label} 合并成卡没成功，回退普通发送：{'；'.join(_merrs)[:120]}")
             got = None
             if text_segs:
                 data = OB.call(action, {**base, "message": text_segs}, timeout=90) or {}
@@ -12941,6 +13686,65 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
         if mid is not None:
             _quote_fact_to_target(row, label, mid)
     return True
+
+
+def _fact_gate_for_release(row) -> dict:
+    """隔离后人工放行（/发、/直发、面板放行）前补查真假（2026-12-23 第 3 条）。
+
+    隔离/中转条目当初没过发布前闸门；人工确认要发时，只要它属于查真假适用范围
+    （见闻/知识，或带事实属性的政治/副标签），发送前仍要联网补查一次，结果与
+    辅证链接随目标群引用回复一起展示。失败不影响放行，返回更新后的 row。
+    """
+    try:
+        if not str(row["content_text"] or "").strip():
+            return row
+        fgv = _fact_gate_run(row)
+        if fgv.get("verdict") in ("disabled", "skip"):
+            return row
+        ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
+        if not isinstance(ex, dict):
+            ex = {}
+        cur = ex.get("fact") if isinstance(ex.get("fact"), dict) else {}
+        links = [str(u) for u in (fgv.get("links") or [])
+                 if str(u).startswith(("http://", "https://"))][:5]
+        v = fgv.get("verdict")
+        if v in ("trusted", "doubtful"):
+            _v = "真" if v == "trusted" else "假"
+            _why = str(fgv.get("why") or "").strip()
+            ex["fact"] = {"verdict": _v,
+                          "basis": (_why or str(cur.get("basis") or "")).strip()[:260]
+                                   or ("联网检索交叉比对支持该说法" if _v == "真"
+                                       else "联网检索发现与该说法矛盾"),
+                          "source": "\n".join(links)[:320],
+                          "mode": fgv.get("mode") or "",
+                          "via": fgv.get("via_name") or "",
+                          "claim": (fgv.get("claim") or "")[:100]}
+        elif v == "not_applicable":
+            if not cur:
+                ex["fact"] = {"verdict": "无法判断",
+                              "basis": "不适用查真假：无明确可验证事实主张（玩梗/吐槽/聊天拼接），"
+                                       "未检索、未编造链接",
+                              "source": "", "mode": "不适用"}
+        elif not cur:
+            _fl = "、".join(links[:3])
+            ex["fact"] = {"verdict": "未核验",
+                          "basis": f"查真假未完成：{fgv.get('why') or '原因未知'}，该条未核验，请自行判断"
+                                   + (f"；可查：{_fl}" if _fl else ""),
+                          "source": _fl or "on_fact_check_unavailable=skip",
+                          "mode": fgv.get("mode") or "",
+                          "via": fgv.get("via_name") or ""}
+        with db() as conn:
+            conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
+                         (json.dumps(ex, ensure_ascii=False), row["id"]))
+        d = {k: row[k] for k in row.keys()}
+        d["extra"] = json.dumps(ex, ensure_ascii=False)
+        log(f"[fact] 放行前补查真假 #{row['id']} → 判定 {ex['fact'].get('verdict')}"
+            f"（来源类型：{ex['fact'].get('mode') or '未知'}）"
+            f"；辅证链接 {len(links)} 条")
+        return d
+    except Exception as exc:  # noqa: BLE001
+        log(f"[fact] 放行前补查真假失败（不影响放行）：{exc}")
+        return row
 
 
 def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
@@ -13028,6 +13832,9 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
 
     if dry:
         return {"ok": True, "title": "演习", "message": f"会给 {len(todo)} 个目标发送 #{cid}"}
+
+    # 2026-12-23 第 3 条：隔离后人工放行也要补查真假（隔离条目没过发布前闸门）
+    row = _fact_gate_for_release(row)
 
     fwd_mode = str(_cfg.get("forward_mode") or "auto")
     done, left = [], list(todo)
@@ -13862,30 +14669,46 @@ def daily_report(day: str = "", force: bool = False) -> dict:
 
 
 def cleanup() -> dict:
-    """按保留期清库：候选 → 原始消息 → 图片，一路删到底。
+    """按保留期清库（2026-12-23 第 13 条细化）。
 
-    以前只删 raw_messages，而且 `status='scored'` 的一律跳过，
-    候选池等于只进不出，图也一张不删——跑一个月 data 目录就是几个 G，
-    面板上翻十条全是上辈子的史。现在三样都有自己的期限：
-
-      · 候选（待投/隔离/低分）：candidate_retention_days，默认 30 天
-      · 已投放的候选：跟原始消息一起走 retention_days，留着算日报
-      · 图片：没人引用就删（1 小时内的新图先放过，可能正在判）
+    三类记录各有期限，互不混淆：
+      · 待投 / 隔离 / 低分：超过 candidate_retention_days（默认 30 天）直接删行 + 删图；
+      · 已投放：投放成功即瘦身（purge_published_batch 删本地原图与正文大字段，只留
+        cid/分类/分数/来源群/投放时间/sent_ids/原因摘要）；超过 published_light_days
+        （默认 60 天，0=永久）只留审计必需字段；超过 published_audit_days（默认 365 天）
+        才删行。去重靠 target_index，不受影响；
+      · 图片：没人引用的一律删（1 小时内的新图先放过，可能正在判）。
+    最后维护去重索引（优化/压缩/必要时清理最早索引），每次都记 maintenance_log。
     """
     days = max(1, int(_cfg.get("retention_days") or 90))
     cdays = max(1, int(_cfg.get("candidate_retention_days") or 30))
+    try:
+        ldays = int(_cfg.get("published_light_days", 60) or 0)
+    except (TypeError, ValueError):
+        ldays = 60
+    try:
+        adays = max(30, int(_cfg.get("published_audit_days", 365) or 365))
+    except (TypeError, ValueError):
+        adays = 365
     now = datetime.now()
     raw_cut = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     cand_cut = (now - timedelta(days=cdays)).strftime("%Y-%m-%d %H:%M:%S")
-    out = {"candidates": 0, "raw": 0, "files": 0, "days": days, "candidate_days": cdays}
+    audit_cut = (now - timedelta(days=adays)).strftime("%Y-%m-%d %H:%M:%S")
+    light_cut = ((now - timedelta(days=ldays)).strftime("%Y-%m-%d %H:%M:%S")
+                 if ldays > 0 else "")
+    out = {"candidates": 0, "raw": 0, "files": 0, "days": days, "candidate_days": cdays,
+           "published_light_days": ldays, "published_audit_days": adays,
+           "published_purged": 0, "published_light": 0, "published_audit": 0}
+
+    # 先把投放成功超过 5 秒、还没瘦身的已投放记录瘦身（删原图/正文大字段）
+    out["published_purged"] = purge_published_batch(grace_s=5, limit=2000)
 
     with db() as conn:
         doomed = conn.execute(
             "SELECT p.id, r.image_path AS ip, r.image_paths AS ips FROM candidate_pool p "
             "LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
-            "WHERE (p.status != 'published' AND p.created_at < ?) "
-            "   OR (p.status = 'published' AND COALESCE(p.published_at, p.created_at) < ?)",
-            (cand_cut, raw_cut)).fetchall()
+            "WHERE p.status != 'published' AND p.created_at < ?",
+            (cand_cut,)).fetchall()
         if doomed:
             ids = [int(r["id"]) for r in doomed]
             for i in range(0, len(ids), 400):
@@ -13893,6 +14716,21 @@ def cleanup() -> dict:
                 conn.execute("DELETE FROM candidate_pool WHERE id IN (%s)"
                              % ",".join("?" * len(chunk)), tuple(chunk))
             out["candidates"] = len(ids)
+
+        # 已投放：超过审计期才删行；超过轻量保留期只留审计必需字段
+        cur = conn.execute(
+            "DELETE FROM candidate_pool WHERE status='published' "
+            "AND COALESCE(published_at, created_at) < ?", (audit_cut,))
+        out["published_audit"] = max(0, cur.rowcount or 0)
+        if light_cut:
+            cur = conn.execute(
+                "UPDATE candidate_pool SET extra='{}', ocr_text='', keywords='', roast='', "
+                "tags='', staging_msg_ids='', defer_reason='', raw_message_id=NULL "
+                "WHERE status='published' AND COALESCE(published_at, created_at) < ? AND ("
+                "COALESCE(ocr_text,'')<>'' OR COALESCE(keywords,'')<>'' OR COALESCE(roast,'')<>'' "
+                "OR COALESCE(tags,'')<>'' OR COALESCE(extra,'') NOT IN ('','{}') "
+                "OR raw_message_id IS NOT NULL)", (light_cut,))
+            out["published_light"] = max(0, cur.rowcount or 0)
 
         # 候选还引用着的原始消息不删：删了面板上那条就成了「无正文」的孤儿
         cur = conn.execute(
@@ -13904,6 +14742,8 @@ def cleanup() -> dict:
         conn.execute("DELETE FROM seen_messages WHERE created_at < ?", (raw_cut,))
         conn.execute("DELETE FROM image_hashes WHERE created_at < ?", (raw_cut,))
         out["dedupe_store"] = dedupe_store_cleanup(conn)
+        # 去重索引维护（记录原因/阈值/条数/时间范围/耗时）
+        out["index"] = maintain_target_index(conn, force=True, reason="每日清理")
 
         keep = set()
         for r in conn.execute("SELECT image_path, image_paths FROM raw_messages").fetchall():
@@ -13928,8 +14768,11 @@ def cleanup() -> dict:
         except OSError:
             pass
 
-    if out["candidates"] or out["raw"] or out["files"]:
-        log(f"[clean] 候选 -{out['candidates']} 条（>{cdays} 天）、原始 -{out['raw']} 条"
+    if (out["candidates"] or out["raw"] or out["files"] or out["published_purged"]
+            or out["published_light"] or out["published_audit"]):
+        log(f"[clean] 候选 -{out['candidates']} 条（>{cdays} 天）、已投放瘦身 "
+            f"{out['published_purged']} 条、压审计 {out['published_light']} 条、"
+            f"过审计期删 {out['published_audit']} 条、原始 -{out['raw']} 条"
             f"（>{days} 天）、图片 -{out['files']} 张")
     return out
 
@@ -15323,6 +16166,7 @@ def scheduler_loop() -> None:
     next_pub = time.time() + 10
     next_staged = 0.0
     next_report = 0.0
+    next_maint = 0.0
     done_cleanup = ""
     last_phase = ""
     log("[sched] 调度器启动（配置热更新已启用）")
@@ -15335,6 +16179,18 @@ def scheduler_loop() -> None:
             continue
         try:
             now = datetime.now()
+            # 2026-12-23 第 13 条：每 30 秒给已投放记录瘦身（删原图/正文大字段，只留轻量元数据）
+            # 并体检去重索引（慢查询/超上限时优化、压缩、必要时清理最早索引）。
+            if time.time() >= next_maint:
+                next_maint = time.time() + 30
+                try:
+                    _npg = purge_published_batch(grace_s=15, limit=200)
+                    if _npg:
+                        log(f"[maint] 已投放记录瘦身 {_npg} 条（删本地原图与正文大字段，留轻量元数据）")
+                    with db() as _mc:
+                        maintain_target_index(_mc)
+                except Exception as _me:  # noqa: BLE001
+                    log(f"[maint] 定时维护失败（忽略，不影响投放）：{_me}")
             interval = max(5.0, float(_cfg["min_interval_minutes"]) * 60.0)
             # 只进中转时没有「刷屏」风险：中转群只有你自己，早一秒发出来就早一秒能审。
             # 把间隔压到 15 秒，让达标内容几乎立刻出现在待放行列表里。
@@ -15594,15 +16450,18 @@ def candidates_page(offset: int = 0, limit: int = 20, q: str = "") -> dict:
     if hidden:
         where.append("COALESCE(p.category,'') NOT IN (%s)" % ",".join("?" * len(hidden)))
         args.extend(hidden)
-    if q:
-        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    kws = [w for w in re.split(r"\s+", q) if w] if q else []
+    if kws:
         fields = ["CAST(p.id AS TEXT)", "CAST(p.score AS TEXT)", "COALESCE(p.status,'')",
                   "COALESCE(p.category,'')", "COALESCE(p.reason,'')", "COALESCE(p.roast,'')",
                   "COALESCE(p.defer_reason,'')", "COALESCE(p.tags,'')", "COALESCE(p.keywords,'')",
                   "COALESCE(p.block_reason,'')", "COALESCE(p.ocr_text,'')",
                   "COALESCE(r.content_text,'')"]
-        where.append("(" + " OR ".join(f"{f} LIKE ? ESCAPE '\\'" for f in fields) + ")")
-        args.extend([like] * len(fields))
+        # 2026-12-23 第 11 条：空格分隔多个关键词 → 各关键词分组 OR、组间 AND（联合查找）
+        for _kw in kws:
+            like = "%" + _kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(" + " OR ".join(f"{f} LIKE ? ESCAPE '\\'" for f in fields) + ")")
+            args.extend([like] * len(fields))
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     kw_panel = sc_ocr.kw_opts(_cfg)["in_panel"]
     with db() as conn:
@@ -15633,6 +16492,15 @@ def candidates_page(offset: int = 0, limit: int = 20, q: str = "") -> dict:
                 "text_only": ev.get("text_only") or {}, "punch": ev.get("punch") or {},
                 "local": ev.get("local") or {}, "route_why": ev.get("route_why") or "",
                 "vt_no_review": ev.get("vt_no_review") or "",
+                "fact": (lambda _f: {
+                    "verdict": _f.get("verdict") or "",
+                    "basis": _f.get("basis") or "",
+                    "mode": _f.get("mode") or "",
+                    "via": _f.get("via") or "",
+                    "source": _f.get("source") or "",
+                    "links": _fact_links(_f.get("source"))
+                             or _fact_links(_f.get("basis")),
+                })(ev.get("fact") if isinstance(ev.get("fact"), dict) else {}),
                 "disposition": disposition_of(r["status"], r["score"], r["category"], r["route"],
                                               defer=(r["defer_reason"] or ""),
                                               engine=str(r["engine"] or ""), extra=ev),
@@ -16156,8 +17024,12 @@ def panel_stats() -> dict:
         "retention": {
             "candidate_days": int(_cfg.get("candidate_retention_days") or 30),
             "raw_days": int(_cfg.get("retention_days") or 90),
+            "published_light_days": int(_cfg.get("published_light_days", 60) or 0),
+            "published_audit_days": int(_cfg.get("published_audit_days", 365) or 365),
             "cleanup_at": "04:00",
         },
+        # 2026-12-23 第 13 条：去重索引条数、库体积、最近查询耗时与状态、最近维护记录
+        "index_health": index_health(),
         "phase": sc_pricing.info(_cfg),
         # 挡掉了多少：列表条数少于「库里有」时，人得知道是隐藏而不是丢了
         "hidden": {"categories": hidden, "recent": hidden_recent},
@@ -17258,6 +18130,7 @@ def start_panel(args) -> None:
         "image": panel_image,
         # 页面关掉 → 跟点「停止搬屎」走同一条收尾路径：断 WS、落库、关面板。
         "shutdown": _panel_closed_stop,
+        "log": log,
     })
     port = int(getattr(args, "port", 0) or panel_cfg.get("port", 8765))
     real = sc_panel.start(port)

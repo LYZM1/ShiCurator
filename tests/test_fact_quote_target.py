@@ -92,15 +92,15 @@ def seed(extra="", text="某地突发新闻，配图一张", img_dir=None):
 def test_fact_quote_text():
     txt = S._fact_quote_text(FACT)
     assert "【AI 辟谣】不实" in txt and "证伪依据：时间地点与官方通报矛盾" in txt, txt
-    assert "来源链接：" in txt and "1. https://example.com/police/1" in txt \
+    assert "辅证链接：" in txt and "1. https://example.com/police/1" in txt \
         and "2. https://example.com/news/2" in txt, txt
     assert "（AI 判断，仅供参考）" in txt, txt
     # 真 → 【AI 判断】属实；找不到链接 → 明说未找到，不编造
     t2 = S._fact_quote_text({"verdict": "真", "basis": "官方原文", "source": "当地通报"})
-    assert "【AI 判断】属实" in t2 and "来源链接：未找到" in t2, t2
+    assert "【AI 判断】属实" in t2 and "辅证链接：未找到" in t2, t2
     t3 = S._fact_quote_text({"verdict": "存疑", "basis": "半真半假", "source": ""})
-    assert "存疑" in t3 and "来源链接：未找到" in t3, t3
-    print("  ok 文案：AI 判断/辟谣 + 依据 + 来源链接（找不到写未找到）")
+    assert "存疑" in t3 and "辅证链接：未找到" in t3, t3
+    print("  ok 文案：AI 判断/辟谣 + 依据 + 辅证链接（找不到写未找到可验证链接）")
 
 
 def test_quote_only_group_with_id_and_fact():

@@ -49,9 +49,9 @@ def case_validate():
 def case_catalog_shape():
     print("\n[2] 目录形状与文案完整性")
     cat = ST.catalog()
-    assert len(cat["main"]) == 4 and len(cat["subs"]) == 14, (len(cat["main"]), len(cat["subs"]))
-    assert len(cat["conflict_pairs"]) == 14, len(cat["conflict_pairs"])
-    for nid in ("meme_scholar", "link_paranoid", "fact_gate"):
+    assert len(cat["main"]) == 4 and len(cat["subs"]) == 17, (len(cat["main"]), len(cat["subs"]))
+    assert len(cat["conflict_pairs"]) == 16, len(cat["conflict_pairs"])
+    for nid in ("meme_scholar", "link_paranoid", "fact_gate", "review_quiet", "hot_chat_guard", "storage_slim"):
         assert nid in ST.ALL_BY_ID, nid
     assert ST.get("meme_scholar")["values"]["vision.meme_search"] is True
     assert ST.get("link_paranoid")["values"]["link_policy.cloud_review_enabled"] is True

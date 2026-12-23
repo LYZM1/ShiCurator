@@ -246,8 +246,9 @@ chk('function foldNote' in page and '.note-fold .note-body' in css and '展开�
     "长说明：默认折叠两行 + 点击展开说明")
 chk('"brand brand" "pills actions"' in css and 'border-top' not in css.split('grid-template-areas: "brand brand"')[1][:900],
     "顶栏：品牌独占第一行，状态与操作同行，两行间无分隔线")
-chk('placeholder="搜索候选：关键词/分类/编号…"' in html and 'title="搜索全部候选：' in html,
-    "候选搜索框：占位缩短 + 悬浮显示完整说明")
+chk('placeholder="搜索候选：关键词/分类/编号…（空格分隔多词联合查找）"' in html
+    and '支持空格分隔多个关键词联合查找' in html,
+    "候选搜索框：占位缩短 + 多词联合查找说明 + 悬浮显示完整说明")
 chk('F("target_policy", "按目标群定制投放策略"' in open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read(),
     "策略字段说明已改短且不再罗列字段表")
 

@@ -387,7 +387,12 @@ def search_web(query: str, timeout: float = 5.0,
     """搜证据：先按顺序试配置的搜索 API（apis / bocha_key），全失败或没配时
     走免费搜索链（cn_bing → so360 → baidu，0 元），谁先出结果用谁；
     全部失败返回 []（调用方按「未完成」处理）。
-    返回 [{"title","snippet","url"}, ...]，最多 max_results 条。"""
+    返回 [{"title","snippet","url","via","via_name","mode"}, ...] 最多 max_results 条。
+
+    2026-12-23 第 5 条：每条结果自带来源类型——
+      via="api"  mode="API 搜索"  via_name=博查/Tavily/...
+      via="free" mode="免费搜索"  via_name=Bing/360搜索/百度
+    审核群、面板、日志、候选队列、引用回复统一用这对字段说明「证据怎么来的」。"""
     q = str(query or "").strip()
     if not q:
         return []
@@ -405,9 +410,15 @@ def search_web(query: str, timeout: float = 5.0,
         try:
             res = _ws_call(api, q, timeout, max_results)
             if res:
+                _vname = str(api.get("name") or _WS_NAMES.get(api.get("provider"), "搜索 API"))
+                for _it in res:
+                    _it["via"] = "api"
+                    _it["via_name"] = _vname
+                    _it["mode"] = "API 搜索"
                 return res[:max_results]
         except Exception:  # noqa: BLE001
             continue
+    _FREE_NAMES = {"cn_bing": "Bing 免费搜索", "so360": "360 搜索", "baidu": "百度搜索"}
     for name in chain or ():
         try:
             if name == "cn_bing":
@@ -419,6 +430,10 @@ def search_web(query: str, timeout: float = 5.0,
             else:
                 res = []
             if res:
+                for _it in res:
+                    _it["via"] = "free"
+                    _it["via_name"] = _FREE_NAMES.get(name, name)
+                    _it["mode"] = "免费搜索"
                 return res
         except Exception:  # noqa: BLE001
             continue

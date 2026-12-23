@@ -72,19 +72,27 @@ chk(h and h[0]["code"] == "minor", "未成年硬规则：真实组合仍命中")
 cfg = sc_config.load()
 d1 = sc_safety.decide("色情", "main", True, cfg, codes=["minor"], minor=True,
                       anime=True, visual_sexual=False, text_targeted=False)
-chk(d1["status"] == "pending", "未成年：二次元美图无性化 → 正常判分放行")
+chk(d1["status"] == "quarantined" and "审核群" not in d1["why"],
+    "未成年：二次元无性化 → 隔离区人工确认（不自动投放，不再直接放行）")
 d2 = sc_safety.decide("色情", "main", True, cfg, codes=["minor"], minor=True,
                       anime=True, visual_sexual=True, text_targeted=False)
-chk(d2["status"] == "quarantined", "未成年：画面性化 → 隔离区推审核群（不删图）")
+chk(d2["status"] == "blocked" and d2["code"] == "minor",
+    "未成年：画面性化 → 最高优先级拦截（不保存原图）")
 d3 = sc_safety.decide("色情", "main", False, cfg, codes=["minor"], minor=True,
                       anime=False, visual_sexual=False, text_targeted=True)
-chk(d3["status"] == "quarantined", "未成年：文字有针对性描述 → 审核群")
+chk(d3["status"] == "blocked" and d3["code"] == "minor",
+    "未成年：文字明确性化 → 最高优先级拦截（不保存原图）")
 d4 = sc_safety.decide("色情", "main", False, cfg, codes=["minor"], minor=True,
                       anime=False, visual_sexual=False, text_targeted=False, news=True)
-chk(d4["status"] == "pending", "未成年：新闻报道非针对性 → 按见闻判分")
-chk(not sc_safety.decide("色情", "main", True, {**cfg, "sensitive": {**(cfg.get("sensitive") or {}),
-    "minor_soft_review": False}}, codes=["minor"], minor=True)["status"] == "pending",
-    "未成年放宽有总开关（关掉回旧严判）")
+chk(d4["status"] == "quarantined" and "报道" in d4["why"],
+    "未成年：新闻报道/科普打码 → 隔离区人工确认（不直接拦死、不自动发）")
+d5 = sc_safety.decide("色情", "main", True, cfg, codes=["minor"], minor=True,
+                      minor_from_image=True)
+chk(d5["status"] == "blocked" and "不保存原图" in d5["why"],
+    "未成年：画面本身性化（minor_from_image）→ 拦截不存原图")
+chk(sc_safety.decide("色情", "main", True, {**cfg, "sensitive": {**(cfg.get("sensitive") or {}),
+    "minor_soft_review": False}}, codes=["minor"], minor=True)["status"] == "blocked",
+    "未成年拿不准有总开关（关掉回一刀切拦截）")
 
 # ---- 10. 表情包尺寸参数化
 mm = dict((cfg.get("images") or {}))
@@ -106,12 +114,13 @@ chk("所有目标都发送失败，保持原状态" in s_src and "失败原因" 
     "发送失败：release_candidate 汇总并贴出具体失败原因")
 
 # ---- 21. 影视截图扣分只在纯日常观影分享
-chk(sc._screenshot_penalty_applies("日常") and sc._screenshot_penalty_applies("二次元图"),
-    "截图扣分：日常/图类仍扣")
-chk(not sc._screenshot_penalty_applies("见闻") and not sc._screenshot_penalty_applies("知识")
+chk(not sc._screenshot_penalty_applies("日常") and not sc._screenshot_penalty_applies("二次元图")
+    and not sc._screenshot_penalty_applies("见闻") and not sc._screenshot_penalty_applies("知识")
     and not sc._screenshot_penalty_applies("搞笑") and not sc._screenshot_penalty_applies("影视截图"),
-    "截图扣分：见闻/知识/搞笑/影视截图本身不扣")
-chk("影视画面不等于扣分项" in sc.DEFAULT_SCREENSHOT_BLOCK, "截图提示词：说明影视截图不一定是扣分项")
+    "截图扣分：第 18 条影视截图/副标签一律不扣分（已停用）")
+chk("影视画面本身不是扣分项" in sc.DEFAULT_SCREENSHOT_BLOCK
+    and "副标签「影视截图」也不扣分" in sc.DEFAULT_SCREENSHOT_BLOCK,
+    "截图提示词：说明影视画面本身与副标签都不扣分")
 
 # ---- 16. 候选分页函数存在 & SQL 参数
 chk(callable(getattr(sc, "candidates_page", None)), "候选队列：candidates_page 存在")
@@ -122,8 +131,8 @@ chk("cand-search" in open(os.path.join(ROOT, "web", "index.html"), encoding="utf
     "前端：候选搜索框 + 滚动加载已接线")
 
 # ---- 7. 查真假链接写进依据
-chk("来源链接" in s_src and "links" in inspect.getsource(sc._fact_gate_run),
-    "查真假：联网证据以可点击的「来源链接」发出，结果携带 links")
+chk("辅证链接" in s_src and "links" in inspect.getsource(sc._fact_gate_run),
+    "查真假：联网证据以可点击的「辅证链接」发出，结果携带 links")
 
 # ---- 20. 视频封面：base64 图片片段可取到
 im = Image.new("RGB", (16, 16), (120, 30, 30))

@@ -13,16 +13,17 @@
 窗口只按「这一条现在完不完整」定，不猜这个人是搬运还是原创（2026-12-14 取消）：
   · 有图有配文 = 已经能独立成立 → 静默 gap_done（8 秒）就发，别拖着；
   · 只有图、没有配文 = 明显还在等解释 → image_wait_gap（10 秒）到期才发。
-不设条数和时长上限：等这个人这一梭子发完（静默到期、或两条间隔超过 join_gap）再整包结清。
+条数上限（max_parts）/ 时间上限（max_window）是两个独立可配参数，默认 0 = 不限制：
+等这个人这一梭子发完（静默到期、或两条间隔超过 join_gap）再整包结清；用户设了上限就按上限提前结清。
 
 「两条还算不算同一梭子」由 join_gap（90 秒）封顶：隔一分半以上的两条，
 即使同一个人，也已经是另一件事了。
 
 一包到底是不是「一条史」，由判定端看画面与配文的关系决定（提示词里的成套判据）。
 聚合器只把「可能有关」的先放在一起：有图才开窗、只合同一个人、
-相邻两条各自完整且配文不像就拆开；纯图没配文的连发不同消息也各成一条、
-不硬并（本地没有视觉模型，判不出几张无关的图是不是一套）。本地没有视觉模型，判不出真关系——
-宁可交给判定端，也不在这里替它下结论。
+相邻两条各自完整且配文不像就拆开；纯图没配文的连发（同一梭子，例如两张二次元美图中间隔一张）
+不再硬拆，直接并成同一包／同一 cid 交给判定端联合判定判分（第 20 条）——
+本地没有视觉模型，判不出真关系，宁可交给判定端，也不在这里替它下结论。
 """
 from __future__ import annotations
 
@@ -53,6 +54,10 @@ def _opts(cfg: dict | None) -> dict:
         "image_wait_gap": max(2.0, float(a.get("image_wait_gap", 10) or 10)),
         # 两条之间最长还算同一梭子。隔一分半以上，同一个人也是另一件事了。
         "join_gap": max(10.0, float(a.get("join_gap", 90) or 90)),
+        # 2026-12-23 第 5 条：条数上限 / 时间上限恢复成两个独立可配参数，代码层不写死。
+        # 0 = 不限制（默认，等这一梭子发完再结清）；>0 由用户自己设置上限。
+        "max_parts": max(0, int(a.get("max_parts", 0) or 0)),
+        "max_window": max(0.0, float(a.get("max_window", 0) or 0)),
         # 一包最多几张图：一个人甩九张「史」，九张挤成一条会被判成「内容杂乱」。
         # 拆开各自判，分数才准；一个史本来也很少超过 4 张。
         "max_images": max(1, int(a.get("max_images", 4) or 4)),
@@ -302,15 +307,11 @@ def _group_events(evts: list, o: dict) -> list:
             if (not start and _n_media(e) > 0
                     and not any(_n_media(p) > 0 for p in cur)):
                 start = True
-            # 2026-12-23：连续两条「纯图、没配文」的不同消息不硬并成一条史。
-            # 本地看不见画面、没配文也没相似度可比，硬并会把几张互不相干的图
-            # 塞进同一个 cid（一张色图整组被隔离、分类也变「日常」）。
-            # 一条消息自带多图仍算一套、不拆；纯图单发各自成条，各判各的。
-            if (not start and _n_media(e) > 0 and not _text_of(e)
-                    and not _evt_forward(e)
-                    and all(_n_media(p) > 0 and not _text_of(p) and not _evt_forward(p)
-                            for p in cur)):
-                start = True
+            # 2026-12-23 第 20 条：连续多张纯图（二次元美图/三次元美图连发）不再按
+            # 「没配文就各成一条」硬拆——本地看不见画面，硬拆会把同一套/同类的多张图
+            # 拆成好几个 cid，各自判分、互不相关。现在整梭子纯图并成一包（受 max_images
+            # 上限约束），由判定端看画面后联合判定、一起打分。
+            # 一条消息自带多图仍算一套、不拆；不同类别的多图如何分 cid 交给判定端。
             if start:
                 groups.append(cur)
                 cur, imgs_in = [], 0
@@ -455,6 +456,8 @@ class Aggregator:
                 buf["evts"].append(evt)
                 buf["last_ts"] = now
                 self._persist(buf)
+                if o["max_parts"] and len(buf["evts"]) >= o["max_parts"]:
+                    out.extend(self._flush(buf, f"已满 {o['max_parts']} 条"))
                 return out
 
             # ---- 带图：开窗 / 并入 ----
@@ -484,6 +487,8 @@ class Aggregator:
             buf["evts"].append(evt)
             buf["last_ts"] = now
             self._persist(buf)
+            if o["max_parts"] and len(buf["evts"]) >= o["max_parts"]:
+                out.extend(self._flush(buf, f"已满 {o['max_parts']} 条"))
             return out
 
     def tick(self) -> list:
@@ -502,6 +507,7 @@ class Aggregator:
                 if not buf:
                     continue
                 idle = now - buf["last_ts"]
+                age = now - buf["first_ts"]
                 # 包内有没有配文——这是唯一判据（图 + 文 = 一条完整内容）。
                 # 纯文字不自己开窗，所以这里为空一定是「只有图」。
                 has_text = any(_text_of(e) for e in buf["evts"])
@@ -509,6 +515,8 @@ class Aggregator:
                 if idle >= wait:
                     out.extend(self._flush(
                         buf, f"{'图文齐' if has_text else '纯图'}静默 {idle:.0f}s"))
+                elif o["max_window"] and age >= o["max_window"]:
+                    out.extend(self._flush(buf, f"到上限 {age:.0f}s"))
         return out
 
     def flush_all(self, why: str = "退出前结清") -> list:

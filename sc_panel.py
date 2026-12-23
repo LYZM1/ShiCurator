@@ -47,7 +47,19 @@ HOOKS: dict = {
     "image": None,            # (raw_message_id, 索引) -> {"path": 绝对路径}
     "shutdown": None,         # (reason) -> None  页面关掉后优雅退出
     "staged_count": None,     # () -> int         还在中转群等确认的条数
+    "log": None,              # (msg) -> None     写引擎日志（标签页上下线/告别留痕）
 }
+
+
+def _log(msg: str) -> None:
+    """往引擎日志写一行（没挂钩子就静默，面板单跑时不能因为日志报错）。"""
+    fn = HOOKS.get("log")
+    if not fn:
+        return
+    try:
+        fn(msg)
+    except Exception:  # noqa: BLE001
+        pass
 _SERVER = None
 _STARTED_AT = time.time()
 SAVED_PATHS: list = []
@@ -60,12 +72,15 @@ SAVED_PATHS: list = []
 #
 # 所以改成按标签页记账：
 #   · 每个标签页有自己的 id，每 10 秒报一次到，带上「前台/后台」；
-#   · 前台 3 分钟没动静、后台 6 小时没动静，才认为这个标签页已经不存在了
+#   · 前台 3 分钟没动静、后台 6 小时没动静，只是把这个标签页记录清掉
 #     （后台给足时间，是因为浏览器节流 + 电脑休眠都会让心跳变慢）；
-#   · 真正关页面时前端会发一个 bye，服务端立刻摘掉那个标签页；
-#   · 只有「一个标签页都不剩」且过了 BYE_GRACE 秒，才让引擎优雅退出——
-#     刷新时新页面 2 秒内就会重新报到，所以不会误杀（2026-12-23：宽限从 10 秒
-#     压到 3 秒、轮询从 3 秒压到 1 秒，关页面后几秒内完成收尾退出）。
+#   · **唯一会退出引擎的信号是「标签页主动告别（bye）」**，而且只剩 0 个标签页、
+#     过了 BYE_GRACE 秒才退。心跳超时永远不杀进程——浏览器的「睡眠标签页 / 内存
+#     节省」会把标签页冻结卸载，JS 直接停掉（可能连 pagehide 都不发），以前按超时
+#     判死 + 按 pagehide 发 bye，结果每天掉线一次（2026-12-23 14:10）。现在：
+#       - 前端只在 beforeunload（真正关标签页/关浏览器）发 bye；pagehide 不发；
+#       - 睡眠/冻结/崩溃/被强杀 → 没有 bye → 引擎继续跑，页面恢复后心跳自动续上；
+#       - 正常关页仍有约 3 秒快速退出（宽限留给刷新：新页面一打开就立刻报到）。
 # 用 monotonic 而不是 time.time()：Windows 上它不含休眠时间，
 # 合盖一晚上再打开不会因为「15 小时没心跳」把进程误杀。
 HB = {"seen": False, "tabs": {}, "empty_since": 0.0}
@@ -131,7 +146,28 @@ _EXPORT_BLANK_PATHS = {
     "review_group": 0, "target_group": 0, "target_privates": [],
     "sensitive.self_qq": 0,
 }
-_EXPORT_SCRUB_NOTE = "已隐去 QQ 号、群号、WS 地址/令牌与 API key；导入时留空项保留本机当前值。"
+# 2026-12-23 第 10 条：这些是「本机环境相关」的路径/目录，导出时不带走、导入时以当前环境为准。
+# 按字段名后缀自动识别（以后新增路径字段也会被带上），不再靠手工维护漏项。
+_PATH_KEY_RE = re.compile(
+    r"(?:^|_)(?:path|paths|dir|dirs|file|files|root|folder|exe|cmd|script|bat)$", re.I)
+
+
+def _walk_path_keys(obj, prefix: str = "") -> dict:
+    """递归找出所有路径类字段：{完整路径: 当前值}。只收 str/list 值。"""
+    out = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = f"{prefix}.{k}" if prefix else str(k)
+            if _PATH_KEY_RE.search(str(k)) and isinstance(v, (str, list, type(None))):
+                out[p] = v
+            elif isinstance(v, dict):
+                out.update(_walk_path_keys(v, p))
+    return out
+
+
+_EXPORT_SCRUB_NOTE = ("已隐去 QQ 号、群号、WS 地址/令牌、API key，以及本机路径类字段"
+                      "（数据库/图片/日志路径、模型库目录、外部模型文件、协议端安装目录等）；"
+                      "导入时留空项保留本机当前值。")
 
 
 def _scrub_vlm_items(items):
@@ -165,6 +201,13 @@ def export_config_scrubbed(cfg: dict | None = None) -> dict:
                 sc_config.set_path(cfg, f["path"], "")
             except Exception:  # noqa: BLE001
                 pass
+    # 第 10 条：路径/目录类字段一律清空（数据库、图片目录、日志、模型库目录、
+    # 外部模型文件、协议端安装目录等）——每台机器环境不同，导出配置不该带过去。
+    for _p, _v in _walk_path_keys(cfg).items():
+        try:
+            sc_config.set_path(cfg, _p, [] if isinstance(_v, list) else "")
+        except Exception:  # noqa: BLE001
+            pass
     try:
         sc_config.set_path(cfg, "vlm_api.items",
                            _scrub_vlm_items(sc_config.get_path(cfg, "vlm_api.items", []) or []))
@@ -205,6 +248,16 @@ def merge_import_config(old: dict, incoming: dict) -> dict:
         if got is None or got == blank or got == [] or got == "" or got == 0:
             try:
                 sc_config.set_path(new, path, copy.deepcopy(sc_config.get_path(old, path)))
+            except Exception:  # noqa: BLE001
+                pass
+    # 第 10 条：导入文件里空着/被隐去的路径类字段 → 保留本机当前环境配置
+    # （数据库/图片/日志/模型库/外部模型文件/协议端安装目录等，导入后以当前环境为准）。
+    for _p, _v in _walk_path_keys(new).items():
+        if _v in (None, "", []):
+            try:
+                _oldv = sc_config.get_path(old, _p, None)
+                if _oldv not in (None, "", []):
+                    sc_config.set_path(new, _p, copy.deepcopy(_oldv))
             except Exception:  # noqa: BLE001
                 pass
     # 视觉 API 池：导入行的 key 若为空，按同名行把本机旧 key 拼回去
@@ -901,10 +954,19 @@ class Handler(BaseHTTPRequestHandler):
                 tid = str(info.get("id") or "default")[:64]
                 HB["seen"] = True
                 if info.get("bye"):
-                    HB["tabs"].pop(tid, None)
+                    # 唯一会触发引擎退出的信号：前端 beforeunload 发出的正式告别。
+                    was = HB["tabs"].pop(tid, None)
+                    if was is not None:
+                        _log(f"[panel] 控制台标签页告别（{tid[:8]}…），"
+                             f"还剩 {len(HB['tabs'])} 个")
                     if not HB["tabs"]:
                         HB["empty_since"] = now
+                    else:
+                        HB["empty_since"] = 0.0
                 else:
+                    if tid not in HB["tabs"]:
+                        _log(f"[panel] 控制台标签页上线（{tid[:8]}…，"
+                             f"{'后台' if info.get('hidden') else '前台'}）")
                     HB["tabs"][tid] = {"last": now, "hidden": bool(info.get("hidden"))}
                     HB["empty_since"] = 0.0
                 cfg = _cfg()
@@ -1297,8 +1359,10 @@ def _watch_close() -> None:
 
     四道闸：① 配置开关关着就什么都不做；② 从没收到过心跳（例如 --panel-only
     跑测试、或者浏览器根本没打开）不触发——否则一启动就自杀；
-    ③ 先把过期的标签页清掉（前台 3 分钟 / 后台 6 小时），再判断是否一个不剩；
-    ④ 只触发一次，避免和面板「停止搬屎」按钮抢着收尾。
+    ③ 先把过期的标签页清掉（前台 3 分钟 / 后台 6 小时），但**只清记录、不退出**：
+    浏览器睡眠标签页/冻结/崩溃不会发 bye，心跳停了不代表用户关了页面；
+    ④ 只有收到过显式告别（empty_since 由 bye 置上）、且过了 BYE_GRACE 才退出；
+    只触发一次，避免和面板「停止搬屎」按钮抢着收尾。
     """
     while True:
         time.sleep(1.0)
@@ -1313,11 +1377,14 @@ def _watch_close() -> None:
                 grace = EXIT_GRACE_HIDDEN if t.get("hidden") else EXIT_GRACE_VISIBLE
                 if now - float(t.get("last") or 0) > grace:
                     HB["tabs"].pop(tid, None)
+                    _log(f"[panel] 标签页 {tid[:8]}… 心跳超时（{grace}s），"
+                         f"只清记录、不停引擎")
             if HB["tabs"]:
                 HB["empty_since"] = 0.0
                 continue
             if not HB["empty_since"]:
-                HB["empty_since"] = now
+                # 没有任何标签页、但也没收到告别：说明只是睡眠/冻结/崩溃，
+                # 引擎必须继续跑；页面回来后会重新报到。
                 continue
             idle = now - HB["empty_since"]
             if idle < BYE_GRACE:

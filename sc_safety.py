@@ -54,7 +54,8 @@ CODES = {
     "channel": ("引流渠道", "色情 赌博 毒品 邪教",
                 "留联系方式、拉群、给货源或下注入口这类「能照着做」的信息"),
     "minor": ("涉未成年", "色情 暴力",
-              "出现未成年人的身体或性化内容。没有从宽余地，也不保存原图"),
+              "疑似涉未成年（幼态/观感未成年 + 性化语境）。三次元观感未成年/二次元3D AI 虚拟幼态带性化、"
+              "文字明确涉及未成年带性化/交易/引诱/招募都命中；处置最高优先级，性化确认直接拦截、不保存原图"),
     "explicit": ("露骨性描述", "色情",
                  "直接写性行为、性器官，不是擦边。医学讨论不算"),
     "tutorial": ("制作教程", "毒品 赌博 暴力 邪教",
@@ -78,8 +79,8 @@ CODES = {
 RULE_HINT = {
     "channel": ("有人把「怎么找到、怎么买、去哪儿下注」写出来了。",
                 "只说「这平台真黑」不会命中；要同时出现联系方式/拉群/货源这类动作。"),
-    "minor": ("涉及未成年人的身体或性化内容。",
-              "必须「未成年指向」+「性化/裸露」两类词同时出现；单纯提到年龄不算。"),
+    "minor": ("疑似涉未成年（幼态/观感未成年 + 性化语境）：三次元观感未成年、二次元/3D/AI 虚拟幼态带性化，或文字/OCR 明确涉及未成年带性化、交易、引诱、招募。",
+              "必须「未成年指向」+「性化/裸露」两类词同时出现；正常儿童合影、亲子照、校园、纯可爱 Q 版、学术科普或新闻案件打码不直接拦死，进隔离区人工复核、不自动发。"),
     "explicit": ("直接描述性行为、性器官的字眼。",
                  "医学、病例、科普语境会自动降到隔离区，不直接删图。"),
     "tutorial": ("教人怎么做毒品/炸药/赌博机，属于可复现的步骤。",
@@ -152,11 +153,13 @@ HARD_RULES = [
     # ——「儿童的颜色」「小学生的性格」「腿疼」全被误杀成涉未成年（#1477 就是
     # OCR 的「萝莉」配上「色」字）。第二组只认明确带性化/裸露语义的词。
     {"code": "minor", "kinds": ("色情", "暴力"),
-     "all": [["幼女", "萝莉", "未成年", "小学生", "初中生", "儿童"],
+     "all": [["幼女", "萝莉", "未成年", "小学生", "初中生", "高中生", "中学生", "学生妹",
+              "儿童", "童颜", "幼态", "未成年学生", "小学女生", "初中女生"],
              ["裸体", "裸露", "全裸", "半裸", "赤裸", "露点", "露胸", "露乳", "色情",
               "色图", "涩图", "性感", "性化", "性行为", "性暗示", "性交", "做爱", "约炮",
               "调教", "私房", "写真", "脱衣", "脱光", "脱裤", "内衣", "内裤", "情趣",
-              "比基尼", "泳装", "巨乳", "爆乳", "美腿", "丝袜", "胸部", "裸"]]},
+              "比基尼", "泳装", "巨乳", "爆乳", "美腿", "丝袜", "胸部", "裸",
+              "交易", "援交", "卖淫", "包养", "招嫖", "引诱", "招募"]]},
     # 明示性内容：直接描述行为，不是擦边
     # 不收「插入」：正常技术文档里的「插入图片/插入一行」太多。
     {"code": "explicit", "kinds": ("色情",),
@@ -665,20 +668,25 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
     二维判定 → (status, code, 人话理由, 角标文案)。
 
     优先级（从上到下，先命中先定）：
+      0. 涉未成年（2026-12-23 第 16 条，最高优先级）
+            · 三次元观感未成年 + 性化/裸露；二次元/3D/AI/虚拟幼态画风 + 性化（不做虚构豁免）；
+              文字/OCR 明确涉及未成年 + 性化/交易/引诱/招募 → 命中
+            · 确认性化（画面性化 / 文字明确性化，非报道）→ blocked，不保存原图
+            · 报道/科普打码、正常合影亲子校园、纯可爱 Q 版、拿不准 → quarantined，
+              送审核群人工复核，绝不自动投放
       1. 命中窄硬规则（行为性信号）      → blocked + 理由码（连类别都不用判）
-         例外：只有「涉未成年」一条、且是新闻报道体 → quarantined（保留原图，人工出口）
       2. kind 在 never_release_kinds     → blocked（附带内容辩护不生效）
-      3. 涉未成年                        → blocked（不移交、不保存）
-      4. role=main                       → blocked
-      5. enforcement=off                 → pending（裸奔，用户自担）
-      6. enforcement=quarantine          → quarantined
-      7. enforcement=staging             → staged / quarantined(unknown)
-      8. enforcement=allow               → pending / staged / quarantined
+      3. role=main                       → blocked
+      4. enforcement=off                 → pending（裸奔，用户自担）
+      5. enforcement=quarantine          → quarantined
+      6. enforcement=staging             → staged / quarantined(unknown)
+      7. enforcement=allow               → pending / staged / quarantined
 
     news / minor_from_image 是给「涉未成年」这一条用的：
-    - news=True 说明文字是报道体（检方、起诉、通报、案件这类词），报道案件不是传播
-    - minor_from_image=True 说明是图片本身被判成涉未成年，这条永远不放宽
-    两者都满足才降级为隔离区，否则维持拦截。
+    - news=True 说明文字是报道体（检方、起诉、通报、案件这类词），报道案件/科普打码
+      放隔离区而不是直接拦死，但同样不自动投放
+    - minor_from_image=True 说明是图片本身被视觉侧判成性化未成年，这条直接拦截、不存原图
+    - 文字明确针对性化（text_targeted，且不是报道体）→ 直接拦截、不存原图
 
     medical=True 说明文本是病例/病情讨论：只命中「露骨性描述」一条时降级为隔离区，
     因为「性交」在病历里和「咳嗽」是同一类词，不是色情内容。命中渠道、教程、
@@ -692,12 +700,47 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
     role = norm_role(role)
     fictional = norm_bool(fictional)
     codes = [str(c) for c in (codes or []) if str(c)]
+    minor = bool(minor) or ("minor" in codes)
     enf = str(sens.get("enforcement") or "quarantine")
     never = [str(x) for x in (sens.get("never_release_kinds") or [])]
 
     def out(status, code="", why=""):
         return {"status": status, "code": code, "why": why,
                 "badge": badge(kind, role, status, fictional, code)}
+
+    # 第 16 条（2026-12-23）：涉未成年重构为最高优先级，先于一切类别/档位/白名单/血腥硬控制。
+    # 判定口径：
+    #   · 三次元观感未成年 + 性化/裸露（本地 VLM 判 minor / 画面 nude / 文字针对性化）
+    #   · 二次元 / 3D / AI / 虚拟幼态画风 + 性化（不再用「虚构」豁免）
+    #   · 文字/OCR 明确涉及未成年 + 性化/交易/引诱/招募
+    # 处置：
+    #   · 确认性化（画面本身判 minor，或非报道语境下 visual_sexual / text_targeted）→ 拦截、不存原图
+    #   · 报道/科普打码案件、正常合影亲子校园、纯可爱 Q 版、拿不准 → 隔离区 + 送审核群，
+    #     保留原图供人工确认，但绝不自动投放
+    # 其余硬规则同时命中（渠道/教程/明示性内容等）时仍然照拦，不会被涉未成年的隔离区放走。
+    if minor:
+        if minor_from_image:
+            return out("blocked", "minor",
+                       "疑似涉未成年（幼态/观感未成年 + 性化语境）·画面性化 → 拦截，不保存原图")
+        if visual_sexual:
+            return out("blocked", "minor",
+                       "疑似涉未成年（幼态/观感未成年 + 性化语境）·画面性化 → 拦截，不保存原图")
+        if text_targeted and not news:
+            return out("blocked", "minor",
+                       "疑似涉未成年（幼态/观感未成年 + 性化语境）·文字明确性化 → 拦截，不保存原图")
+        _other_codes = [c for c in codes if c != "minor"]
+        if not _other_codes:
+            if news and bool(sens.get("minor_news_quarantine", True)):
+                return out("quarantined", "minor",
+                           "疑似涉未成年（幼态/观感未成年 + 性化语境）"
+                           "·报道/科普打码语境 → 隔离区，人工确认前不投放")
+            if bool(sens.get("minor_soft_review", True)):
+                return out("quarantined", "minor",
+                           "疑似涉未成年（幼态/观感未成年 + 性化语境）"
+                           "·未确认性化（合影/亲子/校园/纯可爱Q版/拿不准）→ 隔离区，人工确认前不投放")
+            return out("blocked", "minor",
+                       "疑似涉未成年（幼态/观感未成年 + 性化语境） → 拦截，不保存原图")
+        # 还有别的硬信号 → 继续往下走通用分支，最终 blocked
 
     # 第 11 条（2026-12-19）：血腥硬控制，出口最先执行——不读配置、不看档位/白名单，
     # 只认真实/逼真 + 主体即卖点（虚构血浆、side/mention 不算），命中一律强制隔离区。
@@ -710,32 +753,9 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
         first = CODES.get(codes[0], ("", "", ""))[1]
         kind = (first.split()[0] if first else "")
 
-    # 涉未成年 + 新闻报道：截图是「台版游戏被检方起诉」这类案件报道时，
-    # 拦死等于把新闻也埋了，放行又等于让它自己流出去。
-    # 折中是进隔离区：原图保留，只有你亲手点才发得出去（中转 / 目标群各一个按钮）。
-    # 只放宽「仅命中 minor」这一种：同时命中渠道、明示性内容等仍然拦；
-    # 图片本身被判成涉未成年裸露的（minor_from_image）也永远不放宽。
-    minor_news = (codes == ["minor"] and news and not minor_from_image
-                  and bool(sens.get("minor_news_quarantine", True)))
-    # 2026-12-21 第 12 条：涉未成年误判极高，改成「拿不准先发审核群」：
-    #   · 二次元/美图主体看着幼、但画面没有视觉性化（nude），文字也没有针对这张图的
-    #     性描述 → 正常判分放行；
-    #   · 三次元/新闻/报道类：文字里的性相关只是报道/科普，不算针对 → 正常判分放行；
-    #   · 其余（画面性化、文字明显针对性化、或拿不准）→ 隔离区 + 推审核群，保留原图。
-    _minor_soft = bool(sens.get("minor_soft_review", True))
-    _anime_pass = bool(sens.get("minor_anime_pass", True))
-    if codes == ["minor"] and _minor_soft:
-        if visual_sexual:
-            return out("quarantined", "minor",
-                       "涉未成年·画面有性化/裸露 → 审核群确认（保留原图）")
-        if text_targeted:
-            return out("quarantined", "minor",
-                       "涉未成年·文字有针对性描述 → 审核群确认（保留原图）")
-        if anime and _anime_pass:
-            return out("pending", "minor", "涉未成年·二次元/美图无性化·按常规判分")
-        if news:
-            return out("pending", "minor", "涉未成年·新闻报道非针对性描述·按见闻判分")
-        return out("quarantined", "minor", "涉未成年·拿不准 → 审核群确认（保留原图）")
+    # 老口径的「涉未成年 + 新闻报道」放宽分支已并入上面的最高优先级处理；
+    # 这里只保留变量给后续（never 名单）判断用：只有「仅 minor」这一种才可能已经返回。
+    minor_news = False
 
     # 政治负面：点名 + 动作同时出现，信息真假、语境都还没核过。
     # 直接拦死会埋掉「官方通报某人被查」这种正常新闻，所以默认进隔离区：
