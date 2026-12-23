@@ -231,7 +231,7 @@ chk("赛博诗人修图.jpeg" in rd and "失控机仆大肥鱼" in rd, "README�
 for _img in ("panel-candidates.png", "panel-strategy.png", "panel-prompt.png", "panel-models.png",
              "panel-token.png", "review-group.png", "qq-console.png", "赛博诗人修图.jpeg"):
     chk(os.path.exists(os.path.join(ROOT, "docs", "screenshots", _img)), f"README 图片存在：{_img}")
-chk("### 8. 词库与云端 AI 提示词" in rd and "个性化配置策略" in rd, "README：补充词库提示词与个性化策略说明")
+chk("### 8. 词库与 AI 提示词" in rd and "个性化配置策略" in rd, "README：补充词库提示词与个性化策略说明")
 chk("A[源群消息]" in rd and "-->" in rd.split("```mermaid", 1)[1].split("```", 1)[0]
     and "|\"" not in rd.split("```mermaid", 1)[1].split("```", 1)[0],
     "README：流程图改为最简无引号语法（修复 GitHub mermaid 渲染报错）")
@@ -272,7 +272,7 @@ chk("不能传播的敏感内容" in rd, "README：简介补上不能传播的�
 chk("先集中转审核群由你自己看过再决定" in rd, "README：真人图成批/资源包改为中性说明（集中给自己过目）")
 chk("动图不止一帧" in rd and "逐帧全判成本高又容易漏" in rd, "README：三次元动图补充原因")
 _rd5 = rd.index("### 5. 中转、审核与人工指令"); _rd6 = rd.index("### 6. 不静默丢弃")
-_rd8 = rd.index("### 8. 词库与云端 AI 提示词"); _rd_arch = rd.index("## 三、架构与数据流")
+_rd8 = rd.index("### 8. 词库与 AI 提示词"); _rd_arch = rd.index("## 三、架构与数据流")
 _rg = rd.index("docs/screenshots/review-group.png"); _qq = rd.index("docs/screenshots/qq-console.png")
 chk(_rd5 < _rg < _rd6, "README：审核群演示图放在「中转、审核与人工指令」之后")
 chk(rd.index("### QQ 控制台") < _qq < rd.index("### 目标群反馈"), "README：QQ 控制台演示图放在控制台小节之后")

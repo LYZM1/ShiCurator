@@ -26,7 +26,7 @@ vision.anime_role_dir 指到别处）。不装也能跑：这一步会自动跳�
   python tools/fetch_anime_tagger.py --model swinv2
   python tools/fetch_anime_tagger.py --jobs 4   # 限速/限连接
   python tools/fetch_anime_tagger.py --source hf  # 直连 huggingface.co
-  python tools/fetch_anime_tagger.py --dest D:/Ai/Models/wd-vit-tagger-v3
+  python tools/fetch_anime_tagger.py --dest D:/Models/wd-vit-tagger-v3
   python tools/fetch_anime_tagger.py --check    # 只检查已装文件是否完整
 
 断点续传：每个分片按 Range 续，下完校验字节数后合并，失败的分片自动重试。

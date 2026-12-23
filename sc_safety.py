@@ -804,7 +804,7 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
 
     # 3.4 敏感分类开关（第 11 条 + 第 7 条 2026-12-17）：
     # 分类关着 = 一刀切（最高优先级）。只要内容识别为相关，哪怕只是擦边、
-    # 哪怕云端提示词/追加规则里写了从宽口径，也一律拦截、不自动转发；
+    # 哪怕 AI 提示词/追加规则里写了从宽口径，也一律拦截、不自动转发；
     # 拦截前仍会推审核群留痕（notify_review），人想看还能从审核群捞。
     # 开着才继续往下走：allow 档下擦边项且过了硬信号检查才放行按主看点打分。
     if _sens_category_enabled(kind, cfg) is False:

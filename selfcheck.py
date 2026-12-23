@@ -364,7 +364,14 @@ def check_share_logic() -> None:
             S._cfg = keep
 
         enf = (cfg.get("sensitive") or {}).get("enforcement", "quarantine")
-        st_color = S.sensitive_status("色情", cfg)
+        # 2026-12-24：色情分类默认关着（分类关 = 一刀切拦截，优先于档位）；这里验的是
+        # 「分类开着时」档位 → 分流的映射，所以用一份临时把色情打开的配置副本测，不改默认值。
+        _c_cfg = dict(cfg)
+        _c_cats = {k: dict(v) for k, v in (cfg.get("categories") or {}).items()}
+        if "色情" in _c_cats:
+            _c_cats["色情"]["enabled"] = True
+        _c_cfg["categories"] = _c_cats
+        st_color = S.sensitive_status("色情", _c_cfg)
         st_cult = S.sensitive_status("邪教", cfg)
         st_normal = S.sensitive_status("搞笑", cfg)
         if st_cult == "blocked":

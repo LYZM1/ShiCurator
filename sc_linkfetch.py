@@ -211,7 +211,7 @@ def _strip_html(html: str) -> str:
 # 自建 SearXNG），统一成 [{"title","snippet","url"}]；全部失败或没配时退回
 # 免费搜索链（cn_bing → so360 → baidu）。
 # 搜索是**程序直接调用接口**，不是模型调工具（抓取/调用都在程序侧做），
-# 云端提示词不需要任何改动——搜到的标题摘要只作为证据交给本地模型交叉比对。
+# AI 提示词不需要任何改动——搜到的标题摘要只作为证据交给模型交叉比对。
 _DEFAULT_WS = {
     "bocha": "https://api.bochaai.com/v1/web-search",
     "tavily": "https://api.tavily.com/search",

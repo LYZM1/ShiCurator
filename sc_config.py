@@ -57,7 +57,7 @@ LEX_TABLE_KINDS = [
 
 def _lex_fields() -> list:
     """词库 + 提示词字段。生成而不是手写 29 条，免得七张表越写越不一致。"""
-    out = [F("llm.system_prompt", "云端补充提示词", "text", "",
+    out = [F("llm.system_prompt", "补充提示词", "text", "",
              "追加在系统提示词「判定口径」之后的一段话，用来纠正模型的偏好；"
              "和内置口径/自动段落（含画面安全段）冲突时，以这里手写的为准。"
              "支持变量 {categories}（当前分类列表）、{today}（今天日期）、{source_group}（来源群名）。",
@@ -275,7 +275,7 @@ SECTIONS = [
               "  · Brave  https://api.search.brave.com | xxx\n"
               "  · Bing Web Search  https://api.bing.microsoft.com | xxx\n"
               "  · 自建 SearXNG  https://你的searx域名 | 可留空（需开启 format=json）\n"
-              "搜索是程序直接调接口（不是让模型调工具），所以云端提示词不用改；"
+              "搜索是程序直接调接口（不是让模型调工具），所以提示词不用改；"
               "搜到的标题和摘要只作为证据交给本地模型交叉比对。",
               "留空就行：只走上面的免费搜索链也能用。加了 API 更稳、更少被反爬拦。"),
             F("fact_check.cloud_fallback", "本地判不了时用云端兜底", "bool", False,
@@ -904,7 +904,7 @@ SECTIONS = [
                 "文字太薄时再看一眼画面，然后拿画面描述 / 角色名 / 配文去免费搜梗考据，"
                 "把结果当「画面证据」交给裁判。\n"
                 "不装 WD14 角色模型也能用，只是少一路角色证据；关掉任何一项都只影响有图的短内容，不影响搬运。\n"
-                "融合梗图怎么判分的口径随内置提示词走（不单独露字段）；要追加或改写，在右侧「词库与提示词」页的「云端补充提示词」里写。",
+                "融合梗图怎么判分的口径随内置提示词走（不单独露字段）；要追加或改写，在右侧「词库与提示词」页的「补充提示词」里写。",
         "fields": [
             F("vision.vl_when_short_text", "文字太薄时本地看图补描述（图文结合型）", "bool", True,
               "OCR 读得出字、但文字很薄（图内文字 <60 字且配文 <80 字）的梗图/短配文图，"
@@ -979,7 +979,7 @@ SECTIONS = [
               "本地裁判靠关键词命中「新鲜度词表 / 信息量词表」拿分。关掉后只剩正则与字数信号。",
               "建议开着。这几乎不影响成本，只影响本地估分准不准。"),
             F("keywords.to_cloud", "把关键词写进 AI 提示词（本地/云端共用）", "bool", True,
-              "本地裁判的判分输入和云端提示词里那段「本地侦察兵战报」都会带上关键词。"
+              "本地裁判的判分输入和 AI 提示词里那段「本地侦察兵战报」都会带上关键词。"
               "关掉后仍保留 OCR 原文，只去掉标签。",
               "关键词和 OCR 原文高度重复，关掉能省一点 token；不差这点就开着。"),
             F("keywords.in_log", "日志里显示关键词", "bool", True,
@@ -1904,7 +1904,7 @@ SECTIONS = [
               "没勾的细分只留日志和面板记录，不推审核群（除非该类型被单独设成非静默——以类型模式为准）。\n"
               "全勾 = 所有敏感细分都进审核群（默认）。",
               "建议全勾。想减少审核群刷屏可只关掉不常看的细分。",
-              options=["政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教", "涉未成年"]),
+              options=["政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教", "涉未成年"], hidden=True),
             F("review.modes.sensitive", "模式 · 敏感内容（政治/色情/暴力/血腥/毒品/赌博/邪教/涉未成年性化）", "str", "inherit",
               "命中敏感规则、需要人工复核的内容走哪种审核群通知模式。",
               "跟随默认；想拦得最严就选 📋 审核消息。",
@@ -2180,6 +2180,7 @@ _GROUPS = {
         ("sensitive.staging_channel", "执法档位"),
         ("sensitive.self_qq", "执法档位"),
         ("sensitive.staging_group_max_members", "执法档位"),
+        ("review.default_mode", "执法档位"),
         ("sensitive.review_", "隔离与审核"),
         ("sensitive.never_release_kinds", "隔离与审核"),
         ("sensitive.cult_news_ok", "隔离与审核"),
@@ -2199,6 +2200,9 @@ _GROUPS = {
 
 # 从原段搬到别处的字段：隐私不该躲在「投放行为」里
 _MOVE = {
+    # 2026-12-24：审核通知模式卡片（reviewModesCard）挪到「敏感内容与隐私」→「执法档位」下，
+    # 不再挤在「图片本地预处理」页。前端在遇到 review.default_mode 字段的位置渲染整张卡片。
+    "review.default_mode": "safety",
     "privacy.anonymize_sender": "safety",
     "privacy.strip_qq_number": "safety",
     "privacy.keep_raw_source_text": "safety",
