@@ -188,11 +188,19 @@ def case_verdict(tmp):
     assert vd2.get("keep_image") is False, "涉未成年性化拦截不保存原图"
     assert "疑似涉未成年（幼态/观感未成年 + 性化语境）" in vd2.get("why", ""), vd2
 
-    # 视觉侧判成涉未成年（无 nude）+ 文字是新闻体 → 放宽按见闻常规判分
+    # 2026-12-24：视觉侧只报 minor（无 nude/裸露证据）→ 不能当「确认画面性化」。
+    # 仅报涉未成年/幼态、没有明确裸露时按「拿不准/非性化幼态」进隔离区送审，保留原图；
+    # 只有同时有 nude（视觉裸露或器官检测暴露）才走拦截不存原图。
     vd3 = S._verdict("见闻", {"sensitive_kind": "色情", "role": "主体"},
                      {"hits": ["minor"], "role": "main"}, "", NEWS)
-    print(f"    图判 minor + 新闻 status={vd3['status']}")
-    assert vd3["status"] == "blocked", f"图本身判性化未成年不因新闻放宽，实际 {vd3['status']}"
+    print(f"    图判 minor（无 nude）+ 新闻 status={vd3['status']}")
+    assert vd3["status"] == "quarantined" and vd3.get("keep_image") is True, \
+        f"仅报 minor 无明确裸露应隔离留图送审，实际 {vd3['status']}"
+    vd3b = S._verdict("搞笑", {"sensitive_kind": "色情", "role": "主体"},
+                      {"hits": ["minor"], "role": "main"}, "", "普通日常图")
+    print(f"    图判 minor（无 nude）+ 普通内容 status={vd3b['status']}")
+    assert vd3b["status"] == "quarantined" and vd3b.get("keep_image") is True, \
+        f"非性化幼态应隔离留图送审，实际 {vd3b['status']}"
 
     # 视觉侧判成涉未成年且画面有性化（nude）→ 仍进审核群保留原图
     vd4 = S._verdict("见闻", {"sensitive_kind": "色情", "role": "主体"},

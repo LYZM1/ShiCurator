@@ -55,7 +55,8 @@ def case_catalog_shape():
         assert nid in ST.ALL_BY_ID, nid
     assert ST.get("meme_scholar")["values"]["vision.meme_search"] is True
     assert ST.get("link_paranoid")["values"]["link_policy.cloud_review_enabled"] is True
-    assert ST.get("fact_gate")["values"]["fact_check.gate_enabled"] is True
+    assert ST.get("fact_gate")["values"]["fact_check.enabled"] is True
+    assert ST.get("fact_gate")["values"]["fact_check.mode"] == "local"
     assert [s["id"] for s in cat["main"]] == [s["id"] for s in ST.MAIN]
     for s in cat["main"] + cat["subs"]:
         for k in ("id", "kind", "name", "slogan", "detail", "suits"):

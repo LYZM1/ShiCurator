@@ -102,7 +102,7 @@ chk(any(p["path"] == "images.meme_ratio_pct" for _, p in None) if False else
 
 # ---- 13. 审核群/嵌套/视频模板：源码检查
 s_src = open(os.path.join(ROOT, "shicurator.py"), encoding="utf-8").read()
-chk("_video_cover_thumb" in s_src and "【🚨 发现视频内容】" in s_src,
+chk("_video_cover_thumb" in s_src and "发现视频内容" in s_src,
     "视频提醒：模板 + 封面函数存在")
 chk("去重拦截" in s_src and "dedup" in s_src, "日报：去重拦截计数已接入")
 chk("原消息ID" in s_src and "nested_xml_action" in s_src, "嵌套合并记录：通知带原消息ID与替代做法")

@@ -887,12 +887,6 @@ input::placeholder { color: #4e5b6d; }
 .qbadge.has-code {
   color: var(--red); background: rgba(229,86,86,.10); border-color: rgba(229,86,86,.30);
 }
-.qremember {
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: 11.5px; color: var(--text-2); cursor: pointer; user-select: none;
-}
-.qremember input { accent-color: var(--accent); width: 13px; height: 13px; cursor: pointer; }
-
 /* 词库页 */
 .lexcard {
   border: 1px solid var(--line-soft); border-radius: 9px; padding: 9px 11px; background: #0f1520;

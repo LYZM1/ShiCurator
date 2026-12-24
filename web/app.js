@@ -1478,7 +1478,6 @@ function unitOf(path) {
     "screenshot.ocr_chars_below": "字", "screenshot.ocr_boxes_max": "个",
     "screenshot.min_hits": "条", "screenshot.low_cap": "分",
     "screenshot.no_cloud_min_hits": "条",
-    "vision_triage.sample_max": "张", "vision_triage.sample_similar": "px",
     "vision_triage.idle_release_s": "秒", "vision_triage.timeout_s": "秒",
     "vision.max_images": "张", "vision.token_estimate": "token/图",
     "offpeak.defer_max_hours": "小时", "offpeak.defer_batch_per_tick": "条/轮",
@@ -2899,12 +2898,17 @@ function candCard(c) {
   const fc = c.fact || {};
   const fcLinks = Array.isArray(fc.links) && fc.links.length ? fc.links : [];
   const fcMode = fc.mode || "";
+  const fcSup = Array.isArray(fc.supported_parts) ? fc.supported_parts : [];
+  const fcUns = Array.isArray(fc.unsupported_parts) ? fc.unsupported_parts : [];
   const fcBadge = fc.verdict
-    ? `<span class="badge-sm fact${String(fc.verdict).includes("假") || String(fc.verdict).includes("不实") ? " bad" : ""}" title="${esc(
+    ? `<span class="badge-sm fact${String(fc.verdict).includes("假") || String(fc.verdict).includes("不实") ? " bad" : ""}${fc.silent ? " muted" : ""}" title="${esc(
         `查真假判定：${fc.verdict}`
+        + (fc.claim ? `\n核心主张：${fc.claim}` : "")
+        + (fcSup.length ? `\n成立部分：${fcSup.join("；")}` : "")
+        + (fcUns.length ? `\n不实/存疑部分：${fcUns.join("；")}` : "")
         + (fc.basis ? `\n依据：${fc.basis}` : "")
         + (fcMode ? `\n来源类型：${fcMode}${fc.via ? "（" + fc.via + "）" : ""}` : "")
-        + (fcLinks.length ? `\n辅证链接：\n${fcLinks.join("\n")}` : "\n辅证链接：未找到可验证链接"))}">查真假·${esc(fc.verdict)}${fcMode ? "·" + esc(fcMode) : ""}</span>`
+        + (fcLinks.length ? `\n辅证链接：\n${fcLinks.join("\n")}` : "\n辅证链接：未找到可验证链接"))}">查真假·${esc(fc.verdict)}${fcMode && fcMode !== "不适用" ? "·" + esc(fcMode) : ""}</span>`
     : "";
   // 影视截图：放行的说明台词有分享性，压分的说明是过场对白
   const ss = c.screenshot || {};
@@ -4672,9 +4676,9 @@ function renderModels(host) {
       : (m.size_mb != null ? Number(m.size_mb) / 1024 : null);
     const isActive = !!srv.running && (srv.model || "") === (m.name || "");
     // 角色：优先用服务端解析结果（auto 也能知道最终落到谁头上），否则回落到配置
-    const rj = roles.judge || S.cfg["local_model.model"] || "";
+    const rj = roles.judge || "";
     const rs = roles.safety || "";
-    const ro = roles.ocr_fallback || S.cfg["local_model.vision_model"] || "";
+    const ro = roles.ocr_fallback || "";
     const row = el("div", "model-row" + (isActive ? " active" : ""));
 
     const chips = [];
@@ -5104,7 +5108,8 @@ function tpOpenEditor(host, key, rule, onDone) {
 
 /* 2026-12-23 第 15 条：「可进审核群」规则卡片（按类型三选一通知模式）
    🚫 静默拦截（不发） / 🔔 消息提醒（无指令无原内容） / 📋 审核消息（带指令带原内容）
-   每类型可单独选，默认跟随全局；旧开关（推审核群时带原图 / 视频跳过提醒）自动映射并提示。 */
+   2026-12-24：每类通知三选一互斥，未单独选则跟随 review.default_mode；
+   不再有旧开关兼容映射（旧的推图/视频开关已删除）。 */
 const RM_TYPES = [
   { key: "sensitive", name: "敏感内容", group: "敏感",
     desc: "政治 / 色情 / 暴力 / 血腥 / 毒品 / 赌博 / 邪教 / 涉未成年性化（细分勾选在上方）" },
@@ -5131,11 +5136,6 @@ function _rmRaw(key) {
 function _rmResolved(key) {
   const v = _rmRaw(key);
   if (v === "full" || v === "ping" || v === "silent") return v;
-  // 旧开关映射（与后端 _review_mode 保持一致）：只用于卡片展示
-  const sens = S.cfg || {};
-  if (key === "video" && sens["sensitive.review_video"] === false) return "silent";
-  if (["sensitive", "pack", "real_batch", "multi_image"].includes(key)
-      && sens["sensitive.review_images"] === false) return "ping";
   return _rmDefMode();
 }
 function _rmSet(path, v, redraw) {
@@ -5161,7 +5161,7 @@ function reviewModesCard() {
     const note = el("div", "rm-note");
     note.innerHTML = "每个类型可单独选三种模式之一：<b>🚫 静默拦截</b>（不发，只留日志/面板记录）、"
       + "<b>🔔 消息提醒</b>（一行提醒，不带指令、不带原内容）、<b>📋 审核消息</b>（完整推送：指令 + 原图原文 + 查真假旁证）。"
-      + "没单独选就跟随全局默认；旧开关会自动映射。";
+      + "没单独选就跟随全局默认。";
     wrap.appendChild(note);
 
     // 全局默认
@@ -5175,33 +5175,6 @@ function reviewModesCard() {
     defSel.onchange = () => _rmSet("review.default_mode", defSel.value, draw);
     defRow.appendChild(defSel);
     wrap.appendChild(defRow);
-
-    // 旧开关映射提示
-    const legacy = [];
-    if (S.cfg["sensitive.review_video"] === false) {
-      legacy.push("原「视频跳过提醒（推送审核群）」开关已关闭 → 映射为 视频 🚫 静默拦截");
-    }
-    if (S.cfg["sensitive.review_images"] === false) {
-      legacy.push("原「推审核群时带上原图」开关已关闭 → 映射为 敏感/外链资源包/真人图成批/多图转审 🔔 消息提醒");
-    }
-    if (legacy.length) {
-      const box = el("div", "rm-legacy");
-      box.innerHTML = "⚠ <b>旧开关映射提示：</b>" + legacy.map((x) => `<div>· ${esc(x)}</div>`).join("")
-        + `<div class="hint">下方类型里显式选过模式的以显式模式为准；点按钮可把旧开关的映射固化为显式模式。</div>`;
-      const mig = el("button", "btn sm", "把映射固化为显式模式");
-      mig.type = "button";
-      mig.onclick = () => {
-        if (S.cfg["sensitive.review_video"] === false) setValue({ path: "review.modes.video" }, "silent");
-        if (S.cfg["sensitive.review_images"] === false) {
-          ["sensitive", "pack", "real_batch", "multi_image"].forEach((k) => {
-            if (!_rmRaw(k) || _rmRaw(k) === "inherit") setValue({ path: "review.modes." + k }, "ping");
-          });
-        }
-        draw();
-      };
-      box.appendChild(mig);
-      wrap.appendChild(box);
-    }
 
     // 敏感细分（可进审核群）
     const sensRow = el("div", "rm-kinds");
@@ -5620,14 +5593,16 @@ function qCard(it) {
   const time = it.created_at || "";
   const full = String(it.text || "");
   const isBlocked = !!it.blocked || it.status === "blocked";
-  // 已拦截的条目：原文和图在拦截那一刻就没落地（下载图片之前就返回了），
-  // 所以这里只能给记录本身——但至少让人看得见「确实拦了、为什么拦」
-  const shownText = full || (isBlocked ? "（原文未保存 · 命中敏感词）" : "（无文字）");
+  // 已拦截的条目：原文和图在拦截那一刻就没落地（下载图片之前就返回），
+  // 涉未成年的只留脱敏记录（原图按处置要求删除）；至少让人看得见「确实拦了、为什么拦」
+  const shownText = full || (isBlocked
+    ? (it.block_reason === "minor" ? "（原文未保存 · 涉未成年拦截，原图已删）" : "（原文未保存 · 敏感拦截）")
+    : "（无文字）");
   const rs = String(it.reason || "");
   const tail = rs.includes("｜") ? rs.split("｜").slice(1).join("｜").trim() : "";
   const why = it.block_label ? `因【${it.block_label}】被拦` : (rs || "命中敏感规则");
   const note = isBlocked
-    ? `<div class="qnote">已拦截：${esc(why)}${tail ? "　" + esc(tail) : ""}　原文与图片没有落地，只能看记录、不能放行；要清理用「销毁」。</div>`
+    ? `<div class="qnote">已拦截：${esc(why)}${tail ? "　" + esc(tail) : ""}　原文/图片按处置要求未保存（或原图已删），只能看记录、不能放行；要清理用「销毁」。</div>`
     : "";
 
   row.innerHTML = `
@@ -5710,7 +5685,6 @@ async function quarantineBulk(action, confirmText) {
   if (confirmText && !window.confirm(`${confirmText}\n\n共 ${ids.length} 条`)) return;
   try {
     const payload = { ids };
-    if (action === "quarantine_release" && $("q-remember")?.checked) payload.remember = true;
     const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action, payload }) });
     if (r.ok === false) return toast("操作失败", "err", r.error || "", 7000);
     toast(r.title || "完成", "ok", r.message || "", 5000);
@@ -6958,8 +6932,7 @@ function stratSandbox(cfg) {
   if (localOn) load += 1;
   if (on("vision.use_local_vl")) load += 1;
   if (triageOn) {
-    load += 1;
-    if (on("vision_triage.scan_all")) load += 1;
+    load += 2;   // 固定全量逐张鉴图（采样已删）
     const heavy = ["vision_triage.style_enabled", "vision_triage.person_enabled",
       "vision_triage.organ_enabled"].filter((p) => on(p)).length;
     if (heavy >= 3) load += 1;
@@ -6968,7 +6941,7 @@ function stratSandbox(cfg) {
     if (on("vision_triage.release_after")) load -= 0.4;
   }
   if (localOn && on("local_model.lazy")) load -= 0.5;
-  const triDesc = triageOn ? (on("vision_triage.scan_all") ? "全量" : "抽样") : "关";
+  const triDesc = triageOn ? "全量" : "关";
   let res;
   if (!localOn && !triageOn) {
     res = { label: "躺平 · 0 显存", cls: "ok", desc: "本地 VLM 与本地鉴图都关着，显卡表示今天不上班。" };
@@ -6995,24 +6968,24 @@ function stratSandbox(cfg) {
   t += n(cfg["vision.max_images"], 1) * 6;
   t += Math.max(0, n(cfg["llm_max_images"], 3) - 2) * 3;
   if (on("llm.roast_enabled")) t += 6;
-  if (on("llm.fact_check")) t += 7;
+  if (on("fact_check.enabled")) t += (cfg["fact_check.mode"] === "cloud" ? 7 : 2);
   if (on("text_only.enabled")) t += 5;
   if (on("offpeak.defer_to_offpeak")) t -= 6;
   t += Math.round((7.5 - n(cfg["offpeak.peak_api_min_share"], 7.5)) * 4);
   t += Math.round((5.0 - n(cfg["offpeak.api_floor"], 4.5)) * 5);
-  if (triageOn && on("vision_triage.publish_checked_only")) t -= 6;
+  if (triageOn) t -= 6;   // 没鉴过的图不投放固定开（配置开关已删）
   if (on("dedupe_store_enabled")) t -= 2;
   t = Math.max(0, Math.min(100, t));
   const tok = t >= 65 ? { label: "烧 · 给赛博女友刷火箭", cls: "bad" }
     : t >= 38 ? { label: "中 · 细水长流", cls: "warn" }
     : { label: "省 · 铁公鸡转世", cls: "ok" };
-  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 最低送云 ${n(cfg["offpeak.api_floor"], 4.5)} 分 · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("llm.fact_check") ? "开" : "关"}`;
+  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 最低送云 ${n(cfg["offpeak.api_floor"], 4.5)} 分 · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("fact_check.enabled") ? (cfg["fact_check.mode"] === "cloud" ? "云端复核" : "本地预检") : "关"}`;
 
   const enf = cfg["sensitive.enforcement"] || "quarantine";
   const ENF = { quarantine: "隔离（一个群都不发）", staging: "发中转群", allow: "擦边项可直投目标群", review: "全部发审核群（原不判定）" };
   let r = enf === "quarantine" ? 42 : enf === "review" ? 70 : enf === "staging" ? 45 : 18;
-  if (on("sensitive.review_images")) r += 6;
-  if (on("sensitive.review_video")) r += 4;
+  const rmFull = RM_TYPES.filter((t) => _rmResolved(t.key) === "full").length;
+  r += Math.min(10, Math.round(rmFull / RM_TYPES.length * 10));
   if (on("review.real_batch")) r += 6;
   if (on("aggregate.flood_enabled")) r += 4;
   const band = n(cfg["share.border_band"], 0);
@@ -7024,7 +6997,7 @@ function stratSandbox(cfg) {
   const rev = r >= 62 ? { label: "滴滴滴 · 群友陪审团加班", cls: "bad" }
     : r >= 34 ? { label: "正常营业 · 偶尔响一下", cls: "warn" }
     : { label: "清静 · 基本不打扰", cls: "ok" };
-  rev.desc = `执法档位：${ENF[enf] || enf} · 审核群带图${on("sensitive.review_images") ? "✓" : "✗"} / 视频${on("sensitive.review_video") ? "✓" : "✗"} · 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 连发密集转审${on("aggregate.flood_enabled") ? "开" : "关"} · 擦线复核带 ${band} 分 · 直投白名单 ${white} 类`;
+  rev.desc = `执法档位：${ENF[enf] || enf} · 审核消息类型 ${rmFull}/${RM_TYPES.length}（${RM_TYPES.filter((t) => _rmResolved(t.key) === "full").map((t) => RM_LABELS[t.key] || t.label).join("、") || "无"}）· 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 连发密集转审${on("aggregate.flood_enabled") ? "开" : "关"} · 擦线复核带 ${band} 分 · 直投白名单 ${white} 类`;
 
   let l = 12;
   if (enf === "allow") l += 30;

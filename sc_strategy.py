@@ -40,7 +40,6 @@ _BALANCED_BASE = {
     "vision.policy": "auto",
     "vision.max_images": 1,
     "vision_triage.enabled": True,
-    "vision_triage.publish_checked_only": True,
     "offpeak.enabled": True,
     "offpeak.cloud_policy": "offpeak_only",
     "offpeak.peak_api_min_share": 7.5,
@@ -49,7 +48,8 @@ _BALANCED_BASE = {
     "offpeak.defer_max_hours": 12.0,
     "llm_max_images": 3,
     "llm.roast_enabled": True,
-    "llm.fact_check": False,
+    "fact_check.enabled": False,
+    "fact_check.mode": "local",
     "score_threshold": 5,
     "funny.min_delight": 2.0,
     "share.border_band": 0.0,
@@ -62,10 +62,7 @@ _BALANCED_BASE = {
     "link_policy.unknown_action": "review",
     "link_policy.on_unreachable": "review",
     "image_link_gate.mode": "risky",
-    "fact_check.gate_enabled": False,
     "fact_check.local_search": True,
-    "fact_check.cloud_fallback": False,
-    "fact_check.annotate_skip": True,
     "review_under_threshold": False,
     # 2026-12-23：最低送云端分移入「本地模型」分节配置；新增连发两道省 token 闸与短配文本地补描述
     "offpeak.api_floor": 4.5,
@@ -96,9 +93,6 @@ _STRICT_CORE = {
     "sensitive.minor_news_quarantine": True,
     "sensitive.porn_main_quarantine": True,
     "sensitive.cult_news_ok": True,
-    "sensitive.review_images": True,
-    "sensitive.review_video": True,
-    "sensitive.allowlist": True,
     "sensitive.hard_block_codes": [
         "channel", "contraband", "minor", "explicit", "tutorial",
         "incitement", "gore", "cult_recruit", "political_negative",
@@ -149,7 +143,6 @@ MAIN = [
             "llm_max_images": 3,
             "llm.roast_enabled": True,
             "vision_triage.enabled": True,
-            "vision_triage.publish_checked_only": True,
             "score_threshold": 5,
             "funny.min_delight": 2.0,
             "share.border_band": 0.0,
@@ -187,19 +180,14 @@ MAIN = [
             "vision.max_images": 1,
             "llm_max_images": 1,
             "vision_triage.enabled": True,
-            "vision_triage.scan_all": True,
-            "vision_triage.publish_checked_only": True,
             "vision_triage.style_enabled": True,
             "vision_triage.person_enabled": True,
             "vision_triage.organ_enabled": True,
-            "vision_triage.fold_same_series": True,
             "vision.meme_search": True,
             "vision.meme_search_use_api": False,
             "link_policy.cloud_review_enabled": False,
             "vision_triage.fold_min": 10,
             "vision_triage.fold_similar": 10,
-            "vision_triage.max_images": 6,
-            "vision_triage.sample_max": 6,
             "vision_triage.idle_release_s": 120.0,
             "offpeak.enabled": True,
             "offpeak.cloud_policy": "offpeak_only",
@@ -209,7 +197,8 @@ MAIN = [
             "offpeak.defer_to_offpeak": True,
             "vision_triage.release_after": False,
             "llm.roast_enabled": False,
-            "llm.fact_check": False,
+            "fact_check.enabled": False,
+            "fact_check.mode": "local",
             "score_threshold": 5,
             "funny.min_delight": 2.0,
             "share.border_band": 0.0,
@@ -320,8 +309,8 @@ SUBS = [
         "name": "本地深度鉴图 · 显存燃烧",
         "slogan": "图图必查，显存嗷嗷叫，电脑变成赛博火炉。",
         "detail": (
-            "每张图都不采样、逐张过本地鉴图：风格、人形、双轨器官检测（含第二意见、送检前裁纯色边）全开，"
-            "同套图折叠后每批最多精读 6 张；梗图识别也开着（本地描述 + 免费搜索考据）；"
+            "每张图都逐张过本地鉴图（固定全量、不采样）：风格、人形、双轨器官检测（含第二意见、送检前裁纯色边）全开，"
+            "同套图/同史判定必做（折叠只精读代表图，器官检测仍逐张）；梗图识别也开着（本地描述 + 免费搜索考据）；"
             "GIF 动图中段取 3 帧逐帧看，三次元动图有把握直接转审。"
         ),
         "suits": (
@@ -331,18 +320,15 @@ SUBS = [
         ),
         "values": {
             "vision_triage.enabled": True,
-            "vision_triage.scan_all": True,
-            "vision_triage.publish_checked_only": True,
             "vision_triage.style_enabled": True,
             "vision_triage.person_enabled": True,
             "vision_triage.organ_enabled": True,
-            "vision_triage.max_images": 6,
             "vision.meme_search": True,
         },
         "cats": {},
         "guards": [
-            {"path": "vision_triage.scan_all", "bad": [False],
-             "why": "「本地深度鉴图」要求每张图都过一遍，改成抽样就会漏图，还叫什么深度。"},
+            {"path": "vision_triage.organ_enabled", "bad": [False],
+             "why": "「本地深度鉴图」靠双轨器官检测逐张把关，关掉它就不叫深度鉴图了。"},
         ],
     },
     {
@@ -351,8 +337,9 @@ SUBS = [
         "name": "极简省资源 · 风扇静音",
         "slogan": "电脑是拿来用的，不是拿来烤红薯的；能少跑一个模型，风扇就少嚎一声。",
         "detail": (
-            "本地鉴图改成抽样看 3 张、同套图折叠只精读一张、人形/器官检测线程各降到 1、"
-            "空闲 30 秒退进程、每批结束立刻释放模型；梗图联网检索关掉（少一次搜索等待），本地模型懒加载。"
+            "本地鉴图仍是逐张全量（采样已删），但同套图折叠门槛降到 4 张只精读一张、"
+            "人形/器官检测线程各降到 1、空闲 30 秒退进程、每批结束立刻释放模型；"
+            "梗图联网检索关掉（少一次搜索等待），本地模型懒加载。"
         ),
         "suits": (
             "核显 / 轻薄本 / 老伙计，风扇一转整个宿舍都知道你在干嘛的苦主；"
@@ -360,10 +347,7 @@ SUBS = [
             "适合「能跑就行，别卡我」的节能环保型赛博市民，主打一个安静如鸡。"
         ),
         "values": {
-            "vision_triage.scan_all": False,
-            "vision_triage.sample_max": 3,
-            "vision_triage.fold_same_series": True,
-            "vision_triage.fold_min": 6,
+            "vision_triage.fold_min": 4,
             "vision_triage.person_threads": 1,
             "vision_triage.organ_threads": 1,
             "vision_triage.idle_release_s": 30.0,
@@ -373,8 +357,8 @@ SUBS = [
         },
         "cats": {},
         "guards": [
-            {"path": "vision_triage.scan_all", "bad": [True],
-             "why": "「极简省资源·风扇静音」靠抽样省资源，你又改成每张图都过一遍，风扇又要起飞了。"},
+            {"path": "vision_triage.release_after", "bad": [False],
+             "why": "「极简省资源·风扇静音」靠每批结束立刻释放模型省显存，关掉它风扇又要起飞了。"},
         ],
     },
     {
@@ -574,8 +558,9 @@ SUBS = [
         "name": "AI 嘴替 · 吐槽+查真假",
         "slogan": "搬屎配解说，赛博嘴替在线锐评；顺便帮你查查这瓜保不保真。",
         "detail": (
-            "云端写吐槽文案开着，见闻/知识达门槛时让云端顺手判一次真假（第 5 条：结论只当旁证，不影响发不发）；"
-            "多花一点输出 token，换一条自带弹幕效果的史；不联网搜证据——要辅证链接请选「查真假旁证」。"
+            "云端写吐槽文案开着，查真假总开关打开并选「云端复核（增加 Token）」：见闻/知识达门槛时让云端顺手判一次真假"
+            "（结论只当旁证，不影响发不发）；多花一点输出 token，换一条自带弹幕效果的史；"
+            "不联网搜证据——要辅证链接请选「查真假旁证」。"
         ),
         "suits": (
             "只搬不评觉得少点味、想让每条史都自带弹幕的带梗搬屎工；"
@@ -584,17 +569,18 @@ SUBS = [
         ),
         "values": {
             "llm.roast_enabled": True,
-            "llm.fact_check": True,
-            "fact_check.gate_enabled": False,
+            "fact_check.enabled": True,
+            "fact_check.mode": "cloud",
             "fact_check.local_search": True,
-            "fact_check.cloud_fallback": False,
         },
         "cats": {},
         "guards": [
             {"path": "llm.roast_enabled", "bad": [False],
              "why": "「AI 嘴替」被你闭麦了，吐槽和锐评都没了。"},
-            {"path": "llm.fact_check", "bad": [False],
+            {"path": "fact_check.enabled", "bad": [False],
              "why": "「AI 嘴替」顺带查真假，你把查证关了，吃瓜只吃一半？"},
+            {"path": "fact_check.mode", "bad": ["local"],
+             "why": "「AI 嘴替」要的是云端顺手判真假（云端复核）；改成本地预检就不是顺手锐评那回事了。"},
         ],
     },
     {
@@ -610,17 +596,15 @@ SUBS = [
         ),
         "values": {
             "llm.roast_enabled": False,
-            "llm.fact_check": False,
+            "fact_check.enabled": False,
             "llm.keep_images": False,
-            "fact_check.gate_enabled": False,
             "fact_check.local_search": False,
-            "fact_check.cloud_fallback": False,
         },
         "cats": {},
         "guards": [
             {"path": "llm.roast_enabled", "bad": [True],
              "why": "「静音省钱·闭嘴模式」要求闭嘴，你却把吐槽又打开了。"},
-            {"path": "llm.fact_check", "bad": [True],
+            {"path": "fact_check.enabled", "bad": [True],
              "why": "「静音省钱」要求少说两句，查真假一开又得多花 Token。"},
         ],
     },
@@ -689,13 +673,14 @@ SUBS = [
         "name": "查真假旁证 · 吃瓜先求真",
         "slogan": "见闻知识先联网搜一圈证据再下结论；判不实只附证据辟谣，不拦路也不装懂。",
         "detail": (
+            "查真假总开关打开，子模式选「本地免费预检（0 Token）」："
             "见闻/知识（含政治带见闻属性、主副标签组合、知识与其他分类并存等事实属性是主看点或重要属性）"
-            "过门槛后自动查一次真假（默认免费搜索链 cn.bing → 360 → 百度，0 元；本地判不了不强行上云）；"
-            "只抓事件主体/核心主张，禁止抓普通词硬查；纯玩梗/吐槽/聊天拼接无明确主张判「无法判断/不适用查真假」；"
+            "过门槛后自动用免费搜索链（cn.bing → 360 → 百度，0 元）搜证据并交本地模型交叉比对；"
+            "只抓事件主体/核心主张，禁止抓普通词硬查；纯玩梗/吐槽/聊天拼接无明确主张判「不适用查真假」只记日志不引用回复；"
             "结论只当旁证，判可信/判不实都照常发，不扣分、不转审；"
-            "统一标来源类型（免费搜索/API 搜索/云端搜索），辅证链接随候选、审核群、日志与目标群引用回复一起发出，"
+            "统一标来源类型（免费搜索/API 搜索），辅证链接随候选、审核群、日志与目标群引用回复一起发出，"
             "找不到写「未找到可验证链接」；隔离后人工放行前也会补查一次；"
-            "查不出结果时标注「未核验 + 原因」，不编造来源；搞笑/离谱/美图永不触发。"
+            "查不出/无法判断固定标「未核验 + 原因」和「未找到可验证链接」，不拦发布、不假装核验过；搞笑/离谱/美图永不触发。"
         ),
         "suits": (
             "群里多半是「据说/网传」资讯、搬出去第二天怕被打脸的资讯型搬运工；"
@@ -703,19 +688,16 @@ SUBS = [
             "适合「吃瓜先求真」的赛博鉴谣官——只多花几秒，不会拦你的内容。"
         ),
         "values": {
-            "llm.fact_check": True,
-            "fact_check.gate_enabled": True,
-            "fact_check.categories": ["见闻", "知识"],
+            "fact_check.enabled": True,
+            "fact_check.mode": "local",
             "fact_check.local_search": True,
-            "fact_check.cloud_fallback": False,
-            "fact_check.annotate_skip": True,
         },
         "cats": {},
         "guards": [
-            {"path": "fact_check.gate_enabled", "bad": [False],
+            {"path": "fact_check.enabled", "bad": [False],
              "why": "「查真假旁证」靠的就是这道联网查真假闸门；关掉它，结论和辅证链接都不会出现。"},
-            {"path": "llm.fact_check", "bad": [False],
-             "why": "「查真假旁证」连云端判真假一并打开；关掉它，见闻/知识连最初的真假判断都没有。"},
+            {"path": "fact_check.mode", "bad": ["cloud"],
+             "why": "「查真假旁证」主打免费搜索链 0 Token 本地预检；改成云端复核就会多花 Token。"},
         ],
     },
     {
@@ -874,7 +856,7 @@ _FORBIDDEN_EXACT = {
     "source_groups", "ignore_senders", "targets", "staging_group", "review_group",
     "review_admin", "admin_qq", "db_path", "image_dir", "log_file",
     "sensitive.self_qq", "sensitive.staging_channel", "sensitive.staging_group_max_members",
-    "local_model.base", "local_model.model", "local_model.vision_model",
+    "local_model.base",
     "local_model.models_root", "local_model.port", "local_model.override_file",
     "sensitive.political_terms", "sensitive.political_domestic_terms",
     "mode.keywords", "sensitive.hard_words_extra", "sensitive.hard_words_drop",

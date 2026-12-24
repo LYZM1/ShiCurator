@@ -362,10 +362,11 @@ def case_pre_verdict():
     # 涉未成年（2026-12-21 第 12 条新口径）：仅命中 minor 时不再直接删图拦截，
     # 拿不准 → 隔离区（保留原图、推审核群人工确认）；只有图内文字等明确性化才拦。
     vd2 = S._pre_verdict(local, {"hits": ["minor"], "role": "side"}, "二次元图", "", "", 1)
-    # 2026-12-23 第 16 条新口径：预筛报 minor = 幼态/观感未成年 + 性化语境，最高优先级拦截且不存原图
-    assert vd2 and vd2["status"] == "blocked" and vd2["minor"] is True, vd2
+    # 2026-12-24 新口径：仅报 minor（无明确裸露/性化证据）→ 按非性化幼态/拿不准进隔离区，
+    # 保留原图推审核群人工确认，不再一刀切拦截删图
+    assert vd2 and vd2["status"] == "quarantined" and vd2["minor"] is True, vd2
     assert "疑似涉未成年" in vd2.get("why", ""), vd2
-    assert vd2.get("keep_image") is False, "确认性化涉未成年必须拦截且不保留原图"
+    assert vd2.get("keep_image") is True, "仅 minor 无裸露不能拦截删原图"
     # 正常图（预筛什么都没报）：该上的云照上，不能被这条省成「本地粗判」
     assert S._pre_verdict(local, {"hits": [], "role": ""}, "二次元图", "", "", 1) is None
     # 「只是提到」级别的敏感字眼仍可发 → 不跳过，让云端看一眼分类

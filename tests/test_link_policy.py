@@ -182,35 +182,43 @@ def main():
             print("  ok mode=off 彻底关；mode=all 白名单也过模型但仍分级（none→pass / low→review / high→block）")
 
             # ---------- 查真假闸门 ----------
-            cfg["fact_check"] = {"gate_enabled": False}
+            cfg["fact_check"] = {"enabled": False, "mode": "local"}
             row = {"category": "见闻", "content_text": "某地今天发布了新规，周一 bắt đầu 实施",
                    "score": 7, "source_group": 1, "image_paths": "[]", "image_path": "", "extra": ""}
             r = S._fact_gate_run(row)
             assert r["verdict"] == "disabled", r
-            cfg["fact_check"] = {"gate_enabled": True, "categories": ["见闻", "知识"],
+            cfg["fact_check"] = {"enabled": True, "mode": "local",
                                  "local_search": True, "search_timeout_seconds": 3}
             row["category"] = "搞笑"
             assert S._fact_gate_run(row)["verdict"] == "disabled"
             row["category"] = "见闻"
             row["content_text"] = "短"
             assert S._fact_gate_run(row)["verdict"] == "skip"
-            print("  ok 查真假闸门：开关 / 分类范围 / 太短不查")
+            print("  ok 查真假闸门：总开关 / 固定见闻知识范围 / 太短不查")
 
-            # 判存疑 → doubtful
+            # 判存疑（新流程：先抽主张/子问题，再按子问题检索，最后模型判定）
             _StubLocal.ok = True  # 上面的兜底测试把本地模型关了，这里重新打开
             row["content_text"] = "据传某市下周起限行所有燃油车，已内部发文"
             _lf.search_web = lambda q, **kw: [{"title": "官方辟谣", "snippet": "该市否认限行传闻",
                                                "url": "https://gov.example"}]
-            _StubLocal.replies = ['{"verdict":"doubtful","why":"官方已辟谣，与搜索结果矛盾"}']
+            _EXTRACT = ('{"checkable":true,"claim":"某市下周起限行所有燃油车",'
+                        '"claim_type":"政策","key_entities":["某市","燃油车"],'
+                        '"query_goals":["某市是否发布限行燃油车规定"],'
+                        '"queries":[{"goal":"某市是否发布限行燃油车规定","query":"某市 限行 燃油车"}]}')
+            _StubLocal.replies = [_EXTRACT,
+                                  '{"verdict":"存疑","supported_parts":[],"unsupported_parts":["限行传闻"],'
+                                  '"reason":"官方已辟谣，与搜索结果矛盾","unsupported_links":["1"]}']
             r = S._fact_gate_run(row)
-            assert r["verdict"] == "doubtful" and "辟谣" in r["why"], r
-            print("  ok 查真假：搜索结果+本地模型判存疑 → 暂停投放转人工复核")
+            assert r["verdict"] == "存疑" and "辟谣" in str(r.get("basis") or r.get("why")), r
+            print("  ok 查真假：按子问题检索 + 模型判存疑 → 只作旁证/辟谣，不拦发布")
 
-            # 判可信 → trusted
-            _StubLocal.replies = ['{"verdict":"trusted","why":"多家媒体一致"}']
+            # 判真
+            _StubLocal.replies = [_EXTRACT,
+                                  '{"verdict":"真","supported_parts":["限行规定"],'
+                                  '"reason":"多家媒体一致","supported_links":["1"]}']
             r = S._fact_gate_run(row)
-            assert r["verdict"] == "trusted", r
-            print("  ok 查真假：判可信 → 照常投放流程")
+            assert r["verdict"] == "真", r
+            print("  ok 查真假：判真 → 照常投放流程")
 
             # 搜索全挂 + 本地模型也不在 → unavailable（照常投+标注未核验）
             _lf.search_web = lambda q, **kw: []

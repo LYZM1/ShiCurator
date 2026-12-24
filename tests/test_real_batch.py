@@ -67,16 +67,13 @@ def main():
     nobody = [img("a.jpg", person=False), img("b.jpg", person=False), img("c.jpg", person=False)]
     check("没人", gate(nobody, nobody, cfg), "")
 
-    print("[6] 资源包：按 pack_gate_mode 分版本（第 7 条）")
+    print("[6] 资源包：2026-12-25 起删 pack_gate_mode，固定「先过分类门槛才转审」")
     body = "打包好了 magnet:?xt=urn:btih:deadbeef 提取码 4f2a"
-    # 分发版（threshold）：不在这道闸门里拦，交给判定收口「过分类门槛才转审」
-    check("分发版闸门放行", gate(two, two, cfg, body), "")
-    # 本机版（wide）：图文/图 OCR 命中外链形态即转本机审核群，不看张数
-    cw = dict(cfg); cw["review"] = {**(cfg.get("review") or {}), "pack_gate_mode": "wide"}
-    got = gate(two, two, cw, body)
-    check("本机版命中", got.startswith("多图里夹着资源类文字"), True)
-    print("     理由:", got)
-    check("本机版单图 OCR 命中", gate([img("a.jpg")], [img("a.jpg")], cw, "", "magnet:?xt=urn:btih:deadbeef").startswith("图文/图片 OCR 命中外链资源形态"), True)
+    # 这道真人成批闸门不再按图数/外链拦截资源包，统一交给判定收口「过分类门槛才转审」
+    check("闸门不拦资源包（图文）", gate(two, two, cfg, body), "")
+    check("闸门不拦资源包（单图 OCR）", gate([img("a.jpg")], [img("a.jpg")], cfg, "", "magnet:?xt=urn:btih:deadbeef"), "")
+    check("配置里已无 pack_gate_mode", "pack_gate_mode" in sc_config.defaults().get("review", {}), False)
+    check("源码不再读 pack_gate_mode", 'get("pack_gate_mode")' in open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "shicurator.py"), encoding="utf-8").read().split("def _real_batch_gate")[1].split("\ndef ")[0], False)
 
     print("[7] 真人成批整体关掉 → 3 张也不拦")
     c3 = dict(cfg); c3["review"] = {"real_batch": False, "real_batch_min": 3}

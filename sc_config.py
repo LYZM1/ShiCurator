@@ -166,11 +166,6 @@ SECTIONS = [
               "0 = 不推。",
               "用一个人少的内部群，只当复核台。别和中转群填同一个号：程序先认中转群，"
               "同号时你在群里发的指令会被忽略。涉未成年且「不留原图」的条目只推文字。", min=0),
-            F("review_under_threshold", "连发里未达门槛的单条也推审核群", "bool", False,
-              "默认关：搬运型连发里没过门槛的那一条只落库，不再推到审核群，避免低分条把审核群刷屏。"
-              "打开 = 保留旧行为，每条未达门槛的连发单条也推审核群人工看一眼（担心低于门槛其实是误判时用）。",
-              "只管「连发聚合里没达门槛的普通消息」这一种；真正拦截/隔离、链接审查、多图转审照常推。"
-              "默认关更清爽，确实要复核低分条再打开。"),
             F("review_admin", "管理员QQ（审核与群指令）", "int", 0,
               "控制台与审核指令只认这个 QQ 号：私聊、中转群、审核群，以及源群/目标群里的 "
               "/help、/状态、/急停、/恢复、/重启；审核群里的复核指令 /发 /撤 /丢 也只认它。"
@@ -188,7 +183,8 @@ SECTIONS = [
         "fields": [
             F("mode.engine", "搬运模式", "select", "搬史模式",
               "搬史模式 = AI/本地打分，达到门槛才发；关键词模式 = 只发命中关键词的消息，"
-              "不打分也不花云端钱；兼容模式 = 命中关键词直接发，没命中的继续打分。",
+              "命中的直接进队列、未命中的默认丢弃，不打分也不花云端钱；"
+              "兼容模式 = 命中关键词直接进队列，没命中的继续打分。",
               "先用搬史模式跑熟；想「指定话题必搬」时换兼容模式，别一上来就用纯关键词模式——"
               "它会把你没列到的乐子全挡掉。",
               options=["搬史模式", "关键词模式", "兼容模式"]),
@@ -197,15 +193,9 @@ SECTIONS = [
               "留空时关键词模式和兼容模式都不会触发。",
               "一行一个。词别太短：「猫」会命中「猫粮」「熊猫」，建议写「猫 翻车」这类组合"
               "（同一行里用空格分开表示「都要出现」）。"),
-            F("mode.keyword_score", "命中关键词给几分", "int", 8,
-              "关键词模式/兼容模式下，命中条目直接按这个分进队列（0–10）。",
-              "8 分足够排在普通内容前面；填 10 会盖过所有真·爆款。", min=0, max=10),
             F("mode.keyword_ocr", "关键词也匹配图内文字", "bool", True,
               "开启时会先跑本地 OCR（0 token，约 1 秒/图），再拿图里的字去匹配。",
               "表情包/截图搬运建议开启；纯文字群关掉能快一点。"),
-            F("mode.keyword_skip_other", "关键词模式下丢弃未命中的", "bool", True,
-              "只在关键词模式生效。关闭后未命中的消息会退回打分流程，等于「兼容模式」。",
-              "保持开启，否则关键词模式名存实亡。"),
         ],
     },
     # ------------------------------------------------------------------ 模型
@@ -224,16 +214,6 @@ SECTIONS = [
             F("llm.roast_enabled", "云端写吐槽文案", "bool", True,
               "开启时每条云端结果会带一句吐槽；关闭只留分类、分数、理由。",
               "关掉后输出 token 大约减半（max_tokens 300→160）。内容照常投，只是少一句俏皮话。"),
-            F("llm.fact_check", "查真假（只查见闻 / 知识）", "bool", False,
-              "开启后，云端对达门槛（≥5 分）、通过粗筛的「见闻」「知识」额外判一次真假，"
-              "返回 verdict（真/假/存疑/无法判断）和依据/辅证链接，附在候选旁证里，审核群和面板都能看到；"
-              "发到目标群时，还会在目标群**引用刚发的那条史**追一条「【AI 判断】/【AI 辟谣】+ 依据 + 辅证链接」，"
-              "群友也看得见（拿不到消息号、私聊目标或没查出结论时不追）。\n"
-              "纯日常分享、模糊传闻、被压分（≤4）的内容不查；结果不影响发不发——过门槛的见闻/知识照常发，"
-              "只是附带一条真假判断（判不出就写「无法判断 / 信息不足」）和证据。",
-              "⚠ 会增加 token：提示词多一段、输出多一个 fact 字段，"
-              "每条见闻/知识大约多 60–120 个 token（按 0.001 元/千 token 算不到 0.0002 元）。\n"
-              "搞笑/离谱类不查——给梗图标「假」只会制造假警报。默认关。"),
             F("llm.keep_images", "多图时由云端挑该留哪几张", "bool", True,
               "一条内容带 2 张以上图时，把图按顺序编号交给云端，让它在 keep 里点名\n"
               "「哪几张值得转发」。它比按张数/清晰度一刀切更懂哪张才是这个史的看点：\n"
@@ -245,23 +225,27 @@ SECTIONS = [
               "关掉 = 有几张发几张。单图消息不受影响。\n"
               "⚠ 只对多图内容生效：提示词多一句编号说明 + 输出多一个 keep 字段。\n"
               "裁完一张不剩时反过来不裁——那是分数该管的事，不让投放端拿到一条只剩文字的残骸。"),
-            F("llm.prompt_fact_block", "查真假·判定段（自动段落）", "text", "",
-              "上面那个开关打开后，提示词里 {fact_block} 展开的正文。留空用内置的。",
-              "可以按你的群加口径，比如「本地突发一律标存疑，等官方通报」。\n"
-              "别写「必须判断真假」——模型不知道的事，逼它只会编一个来源。"),
-            F("fact_check.gate_enabled", "发布前联网查真假（只补证据，不拦发布）", "bool", False,
-              "见闻/知识过门槛后、发布前，用免费搜索链（必应中国→360→百度轮询，0 元）搜证据，"
-              "交本地模型交叉比对，把结论和辅证链接补进旁证（并标明来源类型：免费搜索 / API 搜索 / 云端搜索），随目标群引用回复一起发出。\n"
-              "它只是旁证/辟谣插件：判可信、判不实、判不出都照常投放，不扣分、不拦发布；"
-              "判不出时会标注「未核验+原因」，不假装核验过。",
-              "默认关：每条见闻/知识多一次搜索+一次本地判断，多花几秒。"
-              "搬运新闻多的群建议开——开了引用回复里才有真实可点的辅证链接。"),
-            F("fact_check.categories", "查真假适用分类", "multiselect", ["见闻", "知识"],
-              "只有这些分类过门槛后才触发查真假闸门；搞笑/离谱/美图等永不触发——给梗图标「假」只会制造假警报。",
-              "默认就行。自定义分类按名字加。"),
+            F("fact_check.enabled", "查真假（只做旁证，不拦发布）", "bool", False,
+              "总开关。开启后只对「明确可验证的事实主张 + 见闻/知识主副标签（含政治带见闻、知识属性主导等）」触发查真假；"
+              "无明确事实主张（玩梗/吐槽/纯情绪等）判「不适用」，只记日志、不引用回复。\n"
+              "查出的真假结论、依据与辅证链接只作为旁证附在候选/审核群/目标群引用回复里："
+              "判可信、判不实、查不出都照常投放，不扣分也不拦发布；不会假装核验过。\n"
+              "查不出/无法判断时固定标注「未核验 + 原因」和「未找到可验证链接」，不拦发布、不假装核验过。",
+              "默认关。搬运新闻/见闻多的群建议开；开之前先选下面的子模式。"),
+            F("fact_check.mode", "查真假模式（二选一，互斥）", "select", "local",
+              "只能二选一：\n"
+              "· 本地免费预检（0 Token）：过门槛后、发布前用免费搜索链（必应中国→360→百度轮询）搜证据，"
+              "交本地模型交叉比对，把结论/辅证链接补进旁证（来源类型标「免费搜索 / API 搜索」）；"
+              "不调云端模型，不花 Token，每条多花几秒。\n"
+              "· 云端复核（增加 Token）：交云端模型顺手复核真假（提示词多一段、输出多一个 fact 字段，"
+              "每条见闻/知识约多 60–120 Token），结论和辅证链接作为旁证附在结果里。",
+              "想 0 Token 就用「本地免费预检」（本地模型不在线时只能靠规则/搜索，判不出会标未核验）；"
+              "云端模型更懂事实但会多花一点 Token。子项互斥，改名/改写请只在这两档里选。",
+              options=["local", "cloud"],
+              labels={"local": "本地免费预检（0 Token）", "cloud": "云端复核（增加 Token）"}),
             F("fact_check.local_search", "免费搜索链（0 元）", "bool", True,
-              "cn_bing → so360 → baidu 顺序轮询，谁先出结果用谁。上面配了搜索 API 时先走 API，"
-              "API 全失败再退回这条免费链；关掉它 = 只用 API（没配 API 就不搜，按「未完成」处理）。"
+              "「本地免费预检」模式用的免费搜索链：cn_bing → so360 → baidu 顺序轮询，谁先出结果用谁。"
+              "上面配了搜索 API 时先走 API，API 全失败再退回这条免费链；关掉它 = 只用 API（没配 API 就不搜，按「未核验」处理）。"
               "全失败不硬判、不阻塞发布。",
               "保持开（白嫖的兜底，别关）。"),
             F("fact_check.search_apis", "搜索 API 列表（一行一个，可选）", "strlist", [],
@@ -278,14 +262,6 @@ SECTIONS = [
               "搜索是程序直接调接口（不是让模型调工具），所以提示词不用改；"
               "搜到的标题和摘要只作为证据交给本地模型交叉比对。",
               "留空就行：只走上面的免费搜索链也能用。加了 API 更稳、更少被反爬拦。"),
-            F("fact_check.cloud_fallback", "本地判不了时用云端兜底", "bool", False,
-              "本地模型不在线或判不出时，把搜索结果送云端再判一次（花一点 token）；"
-              "搜索链全挂时云端凭自身知识兜底判一次。默认关。",
-              "配置了云端 API 又在意准确率再开。"),
-            F("fact_check.annotate_skip", "查不出时标注「未核验」", "bool", True,
-              "判不出结论（搜索全败/模型不在）不拦发布，但投放成功后会在目标群引用回复"
-              "「查真假未完成 + 原因，该条未核验，请自行判断」——不静默跳过，不假装核验过。",
-              "保持开：诚实比好看重要。"),
             F("fact_check.search_timeout_seconds", "搜索超时（秒）", "int", 5,
               "单家搜索引擎的超时。三家全试最多十几秒，全失败不阻塞发布。",
               "5 秒够。"),
@@ -415,12 +391,6 @@ SECTIONS = [
             F("local_model.base", "本地模型地址", "str", "http://127.0.0.1:11434",
               "Ollama 默认 11434；LM Studio 默认 1234；llama.cpp 默认 8080。填根地址即可。",
               "写根地址就行，脚本自己拼 /api/chat 或 /v1/chat/completions。"),
-            F("local_model.model", "文本模型名（老字段）", "str", "auto",
-              "等价于「角色·裁判」；角色里不是 auto 时以角色为准。留着只为兼容老配置。",
-              "一般不用动这里，去下面三个「角色」里指派人更清楚。"),
-            F("local_model.vision_model", "视觉模型名（老字段）", "str", "auto",
-              "等价于「角色·图文兜底」；角色里不是 auto 时以角色为准。",
-              "同上：能手点就别手填，手填的名字打错会静默退回 auto。"),
             F("local_model.roles.judge", "角色·裁判（打初分、定分类）", "str", "auto",
               "每条内容都由它先判：读正文 + OCR 文字，给 0–10 初分和一个分类。"
               "它判的分就是峰谷调度里那个「门槛」要比的数。只读文字提示词（图不直接进裁判），不要求多模态。",
@@ -431,11 +401,20 @@ SECTIONS = [
               "12G+ 再拆成纯文本 + 视觉两个角色按需载入（vl_manual=true）。",
               placeholder="auto 或模型名"),
             F("local_model.roles.safety", "角色·安全预筛（看图查违禁）", "str", "auto",
-              "只看图：有没有未成年、裸露、血腥、暴恐，只回答「有没有」，不写描述。"
+              "只看图做安全复核：按下方「安全预筛范围」勾选的类型逐项回答「有没有」，写一句依据，不写画面描述。"
               "命中后按「敏感内容」那一页的执法档位处理（默认进隔离区）。必须多模态。",
               "可以不指派（留 auto 且扫不到多模态时会跳过预筛，不影响搬运）。"
               "和「图文兜底」用同一个模型最省显存。",
               placeholder="auto 或模型名"),
+            F("local_model.safety_scope", "安全预筛范围（多选）", "multiselect",
+              ["幼化/未成年", "血腥", "性暗示", "人体特写"],
+              "只让本地安全预筛复核勾选的类型：没勾的项不再写进提示词，也不据此拦截或隔离（其他检测层不受影响）。\n"
+              "· 幼化/未成年：幼态脸、幼童体型、学生感等疑似未成年特征\n"
+              "· 血腥：真实/逼真的伤口、尸体、断肢、大量流血\n"
+              "· 性暗示：性化姿势、情趣/内衣/泳装刻意强调、情色场景、配文明示性交易/招募\n"
+              "· 人体特写：人体/胸臀腿等占画面主体或大部分（单独看只是疑似线索，通常和性暗示一起勾）",
+              "默认全选最稳。只想让它盯一类就只留那一类，例如只勾「性暗示」——其余类型交给器官检测/文字规则等其他层。",
+              options=["幼化/未成年", "血腥", "性暗示", "人体特写"]),
             F("local_model.roles.ocr_fallback", "角色·图文兜底（OCR 读不出时看图）", "str", "auto",
               "只在「OCR 几乎没读到字」时才调用：让它描述画面、提取关键词，再交给裁判。"
               "不是每条都跑，所以慢一点可以接受。必须多模态。",
@@ -573,38 +552,18 @@ SECTIONS = [
             F("vision_triage.style_model", "风格模型目录", "str", "",
               "目录里要有 config.json + model.safetensors（timm 格式，标签 anime/real/rendered）。",
               "可选：换模型就改这里；留空或路径不对会自动跳过这一段，不影响其他步骤。"),
-            F("vision_triage.scan_all", "每张图都过一遍（不开采样）", "bool", True,
-              "开着时，一批图不做抽样，每一张都跑风格+人形+器官检测+安全预筛。\n"
-              "关掉才用下面的「最多看几张」做预算采样；那时没被采到的图不会投放，\n"
-              "所以要么全看、要么少发，不会出现「没看过也跟着发」。",
-              "默认开着。九图连发全看约 10–20 秒，但这是后台队列，慢一点换「不漏一张」。\n"
-              "机器很吃力时再关，关之前想清楚：漏掉的那张可能就是敏感图。"),
-            F("vision_triage.publish_checked_only", "没鉴过的图不投放", "bool", True,
-              "投放时只带「模型真的看过」的图。鉴图关着、或某张图因为出错没跑完时，\n"
-              "那张图会被排除在投放之外，而不是「不知道安不安全也一起发」。",
-              "默认开着。只有在「图比安全重要」的号上才关。"),
-            F("vision_triage.sample_max", "采样时最多看几张", "int", 6,
-              "只有关掉「每张图都过一遍」时才生效：前 max_images 张必看 + 尾张，"
-              "中间按 dHash 叙事断层等距补采，总共不超过这个数。\n"
-              "0 = 不设上限（等于全看）。",
-              "6 张。这个模式下没被采到的图不会投放，所以别指望「少看多投」。",
-              min=0, max=12),
-            F("vision_triage.sample_similar", "同套图判定阈值（dHash 距离）", "int", 12,
-              "相邻两张图的 dHash 距离 ≤ 这个数，就算「同一个史」，不再重复采样。\n"
-              "越小越容易判成「不同史」（看得更多）；越大越容易判成「同一套」（看得更少）。",
-              "12 是平衡点。「同一个角色换姿势」也会被判成同段，\n"
-              "所以别调到 20 以上，否则真换了内容也看不出来。", min=0, max=40),
-            # ---------------- 同史折叠（sc_vision.fold_*） ----------------
-            F("vision_triage.fold_same_series", "同史折叠：一套图只精读一张", "bool", True,
-              "合并聊天里图片一多，先用 dHash 把「同一个史」的连续帧聚成一组，\n"
-              "每组只精读一张（风格），组内其余只跑器官检测。\n"
-              "敢这么做的理由：同套图画风、题材、构图几乎一样，风格判定大概率同轨；\n"
-              "但器官检测必须逐张跑——「第 3 张才露」是最常见的情况。"),
-            F("vision_triage.fold_min", "多少张以上才折叠", "int", 10,
-              "图数 ≥ 这个值才启动折叠。两三轮图不值得折腾，直接逐张看。",
+            # 2026-12-25：采样与「每张图都过一遍」开关已删——默认每张图都过一遍；
+            # 图片过多时有「直接转审核」的闸门兜底，不会出现没鉴过的图直接投放。
+            # 同套图/同史判定（相关性判定相关）为必做，不再提供关闭开关：
+            # 本地 VLM 或云端模型谁先给出同套/同史判断就用谁；二者都做时以云端为准。
+            F("vision_triage.fold_min", "同史折叠：多少张以上才折叠", "int", 10,
+              "同套图（同史）判定是必做的，不再提供总开关；图片一多，先用 dHash 把「同一个史」的连续帧聚成一组，"
+              "每组只精读一张（风格），组内其余只跑器官检测（器官检测逐张跑，不省安全）。"
+              "图数 ≥ 这个值才启动折叠——两三轮图直接逐张看。",
               min=2, max=50),
-            F("vision_triage.fold_similar", "同组判定距离（dHash，0=关）", "int", 10,
-              "两张图的 dHash 距离 ≤ 这个值就算同一套图。0 = 不折叠（关掉这条）。",
+            F("vision_triage.fold_similar", "同史折叠：同组判定距离（dHash）", "int", 10,
+              "两张图的 dHash 距离 ≤ 这个值就算同一套图（同一个史）。"
+              "该判定由本地 VLM 或云端模型完成，二者都做时以云端结论为准。",
               min=0, max=32),
             # ---------------- 人形检测（sc_person） ----------------
             F("vision_triage.person_enabled", "人形检测（判断图里有没有人）", "bool", True,
@@ -707,9 +666,6 @@ SECTIONS = [
             F("vision_triage.organ_threads", "器官检测线程数", "int", 2,
               "onnxruntime 的 intra-op 线程。跟人形检测共用 CPU，开太大反而互相抢。",
               "2。CPU 核多、又没在跑别的模型时可以到 4。", min=1, max=8),
-            F("vision_triage.max_images", "每条最多看几张图", "int", 3,
-              "连发一梭子时只取前几张过漏斗，剩下的仍然按正常流程走。",
-              "3 张够用；9 图连发全跑 SigLIP 会慢，不建议超过 5。", min=1, max=9),
             F("vision_triage.release_after", "每批结束立刻释放模型", "bool", False,
               "开启后一批图处理完就卸掉模型。注意队列是连续的，每条消息都算一批，"
               "开了等于每条都重载 SigLIP（约 20 秒），一般不建议。",
@@ -1039,6 +995,11 @@ SECTIONS = [
             F("aggregate.enabled", "启用连发聚合", "bool", True,
               "关掉退回逐条模式（每条消息立刻处理，但会拆散成套内容）。",
               "开着。必须有图片消息才触发；纯文字、纯表情包不参与聚合。"),
+            F("review_under_threshold", "连发里未达门槛的单条也推审核群", "bool", False,
+              "默认关：搬运型连发里没过门槛的那一条只落库，不再推到审核群，避免低分条把审核群刷屏。"
+              "打开 = 保留旧行为，每条未达门槛的连发单条也推审核群人工看一眼（担心低于门槛其实是误判时用）。",
+              "只管「连发聚合里没达门槛的普通消息」这一种；真正拦截/隔离、链接审查、多图转审照常推。"
+              "默认关更清爽，确实要复核低分条再打开。"),
             F("aggregate.gap_done", "图文齐全后静默多久就发（秒）", "float", 8,
               "已经攒到的这条有图也有配文，能独立成立了，静默这么久就发，不再拖着等。\n"
               "调大能把「图发完过一会儿再补一句」也接进来，代价是每条都晚发这么久。",
@@ -1245,11 +1206,13 @@ SECTIONS = [
             F("hot_chat_deferral.lines_per_page", "每屏基准行数", "int", 18,
               "一屏按多少行算，用来把占用行数换算成屏数。", "18 行/屏。", min=5, max=60),
             F("hot_chat_deferral.normal_max_screens", "正常发上限（屏）", "float", 2.0,
-              "预计占用 ≤ 这个屏数 → 即使热聊也正常发（1–2 屏是正常的，不会刷屏）。",
-              "2.0 屏。", min=0.5, max=10.0, step=0.5),
+              "预计占用 ≤ 这个屏数 → 即使热聊也正常发（1–2 屏是正常的，不会刷屏）。\n"
+              "支持小数倍，例如 1.5、1.8 屏。",
+              "2.0 屏；想更稳可以设 1.5 / 1.8。", min=0.1, max=10.0, step=0.1),
             F("hot_chat_deferral.flood_threshold_screens", "会刷屏阈值（屏）", "float", 3.0,
-              "预计占用 ≥ 这个屏数 → 视为会刷屏，按「超阈值怎么处理」执行（默认合并成一张合并转发卡）。",
-              "3.0 屏（可按群习惯调到 3–4）。", min=1.0, max=10.0, step=0.5),
+              "预计占用 ≥ 这个屏数 → 视为会刷屏，按「超阈值怎么处理」执行（默认合并成一张合并转发卡）。\n"
+              "支持小数倍，例如 1.5、1.8 屏。",
+              "3.0 屏（可按群习惯调到 3–4）。", min=0.1, max=10.0, step=0.1),
             F("hot_chat_deferral.overflow_action", "会刷屏时怎么处理", "str", "card",
               "到窗口上限仍在热聊且预计占用 ≥ 会刷屏阈值时：\n"
               "· 合并成合并转发卡（默认）：把这条/这一批合成一张卡再发，一屏能展开，不刷屏；\n"
@@ -1640,12 +1603,6 @@ SECTIONS = [
             F("sensitive.self_qq", "私聊自己的 QQ 号", "int", 0,
               "敏感内容走「私聊」通道时发到这里。留空则敏感内容强制留在本机。",
               "填你自己（机器人登录的那个号或你的主号都行，只要能收到）。", min=0),
-            F("sensitive.review_images", "推审核群时带上原图", "bool", True,
-              "关闭后只推文字摘要（分类/分数/理由），不推图——省流量，也避免审核群被一堆图刷屏。",
-              "建议开启：看不到图就没法判断该不该捞。审核群号本身在「连接与群号」页。"),
-            F("sensitive.review_video", "视频跳过提醒（推送审核群）", "bool", True,
-              "视频没法自动搬。开启后按模板推一条提醒到审核群；关掉后只在日志留一行、不推送（免得刷屏）。",
-              "开着。私聊容易漏，群里有记录；嫌刷屏可关掉。"),
             F("sensitive.video_notify_thumb", "视频提醒尝试带封面/首帧", "bool", True,
               "协议端视频段里若带封面图字段（cover/thumb/pic），提醒时顺带下载那张小图；\n"
               "不下载原视频。很多协议端不给封面字段，拿不到就只发文字（不会为此去拉整段视频）。",
@@ -1805,9 +1762,6 @@ SECTIONS = [
               "其他档位（quarantine/staging/review）政治类仍全部隔离，不看这条。",
               "默认开。关掉 = 国内负面政治主体退回直接拦死（删图），慎用。",
               risk="关闭后，国内负面政治内容退回「直接拦截并删图」处理，不再进隔离区人工复核；删图后无法恢复，可能因此删掉你认为有价值的记录。请确认。"),
-            F("sensitive.allowlist", "记住放行过的内容", "bool", True,
-              "你在隔离区点「放行」时，可勾选「以后同一条不再隔离」；命中的内容按文字指纹记住。",
-              "建议开启，省得同一条梗图每次进来都要你再点一次。行为性硬规则永远不受白名单影响。"),
             F("sensitive.side_allow_kinds", "直投白名单", "multiselect", [],
               "allow 档下允许直投目标群的敏感类别（逐类多选）。空 = 一类都不放，仍只发中转。\n"
               "只对「主体之外的擦边项 / 只是提到」生效；主体本身照样拦截或隔离，"
@@ -1876,17 +1830,6 @@ SECTIONS = [
               "「资源包」那条不受这个数影响：正文出现磁力 / 网盘 / 番号时，两张也照拦。",
               "3 张。两张的私人照片太常见（群友互发两张截图也会踩到），设 3 能少掉一大半误拦；"
               "想更保守就设 2，想再松一点设 4–5。", min=2, max=9),
-            F("review.pack_gate_mode", "外链资源包怎么触发转审", "str", "threshold",
-              "外链资源包 = 磁力/网盘/番号/提取码等。两种口径（2026-12-23 第 7 条）：\n"
-              "· 分发版（先过门槛）：先照常走到判分阶段，只有「能到达判分且分数过了所属分类门槛」的，"
-              "才不自动投放、统一转审核群做来源与合规复核（人工 /发 /丢 /看）；没到门槛则无事发生，"
-              "不转审核群也不提示，不预判内容性质；\n"
-              "· 本机版（命中外链即转审）：连发聚合里出现图+文 / 文+图，文字命中外链形态就转本机审核群；"
-              "单发图片 OCR 命中外链形态同样转审——触发更宽，不要求先过分类门槛。",
-              "对外分发用「先过门槛」；自己本机折腾、想尽量多看一眼用「命中外链即转审」。",
-              options=["threshold", "wide"],
-              labels={"threshold": "分发版：过分类门槛才转审",
-                      "wide": "本机版：命中外链即转审"}),
             F("review.default_mode", "审核群通知默认模式", "str", "full",
               "每个「可进审核群」的类型可单独选三种模式之一，没单独选就跟随这里（2026-12-23 第 15 条）：\n"
               "🚫 静默拦截（不发）：只在日志/面板留记录，不往审核群/私聊发任何消息；\n"
@@ -1917,8 +1860,8 @@ SECTIONS = [
               labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
                       "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
             F("review.modes.pack", "模式 · 外链资源包", "str", "inherit",
-              "外链资源包（磁力/网盘/番号/提取码）转审时的通知模式（分发版本机版判定见上一条）。",
-              "跟随默认；本机版想静默过滤可设 🔔。", options=["inherit", "full", "ping", "silent"],
+              "外链资源包（磁力/网盘/番号/提取码）过分类门槛后转审时的通知模式。",
+              "跟随默认；想静默过滤可设 🔔。", options=["inherit", "full", "ping", "silent"],
               labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
                       "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
             F("review.modes.real_batch", "模式 · 真人图成批", "str", "inherit",
@@ -2187,7 +2130,6 @@ _GROUPS = {
         ("sensitive.minor_news_quarantine", "隔离与审核"),
         ("sensitive.minor_soft_review", "隔离与审核"),
         ("sensitive.porn_main_quarantine", "隔离与审核"),
-        ("sensitive.allowlist", "隔离与审核"),
         ("sensitive.side_allow", "隔离与审核"),
         ("sensitive.hard_", "必拦规则"),
         ("sensitive.variant_match", "必拦规则"),
@@ -2224,7 +2166,7 @@ _PLAN = [
      "这段决定「要不要花钱、花在哪个模型上」。一条 key 都不填也能跑：本地模型 + 规则会把活干完，"
      "只是遇到拿不准的内容没有第二意见。\n"
      "云端语言模型和视觉语言 API 都按用量计费，部分服务有免费额度，超出按量计费；"
-     "具体单价不用你填，程序自己算。", ["model", "vlmapi"], True),
+     "具体单价不用你填，程序自己算。", ["vlmapi", "model"], True),
     ("mode", None, None, ["mode"], True),
     ("share", "分数与及格线",
      "一条内容只有一个 0–10 分，说的是「值不值得发」，跟它像不像某个分类无关；"
@@ -2468,10 +2410,7 @@ TOKEN_GROUPS = [
                   "ocr.enabled", "ocr.max_images", "ocr.ad_filter",
                   "vision_triage.enabled", "vision_triage.style_enabled",
                   "vision_triage.person_enabled", "vision_triage.organ_enabled",
-                  "vision_triage.scan_all", "vision_triage.sample_max",
-                  "vision_triage.sample_similar",
-                  "vision_triage.publish_checked_only",
-                  "vision_triage.fold_same_series", "vision_triage.fold_min",
+                  "vision_triage.fold_min",
                   "vision_triage.fold_similar",
                   "screenshot.no_cloud", "screenshot.no_cloud_min_hits",
                   "text_only.enabled", "text_only.mode", "text_only.min_chars", "text_only.chat_block",
@@ -2500,9 +2439,9 @@ TOKEN_GROUPS = [
                  "查真假只对见闻/知识生效，每条会多一次判真假调用。\n"
                  "「补充提示词 / 内置提示词 / 各判定段」越长，每次请求的输入 Token 越多；"
                  "查真假默认走免费搜索链，填了搜索 API 才另计搜索费用。"),
-        "paths": ["disable_thinking", "llm.roast_enabled", "llm.fact_check",
-                  "fact_check.gate_enabled", "fact_check.categories", "fact_check.local_search",
-                  "fact_check.search_apis", "fact_check.cloud_fallback",
+        "paths": ["disable_thinking", "llm.roast_enabled", "fact_check.enabled",
+                  "fact_check.mode", "fact_check.local_search",
+                  "fact_check.search_apis",
                   "fact_check.search_timeout_seconds", "llm.system_prompt",
                   "llm.system_prompt_builtin", "llm.prompt_beauty_block",
                   "llm.prompt_safety_block", "llm.prompt_screenshot_block"],
@@ -2530,7 +2469,7 @@ TOKEN_GROUPS = [
                  "关掉「视觉语言 API 池」总开关后，文本终审和云端看图一起停，本地流程照常跑。"),
         "paths": ["max_publish_per_day", "max_per_source_per_day",
                   "dedupe_store_enabled", "dedupe_store_days", "dedupe_store_text_min",
-                  "mode.engine", "mode.keyword_ocr", "mode.keyword_skip_other",
+                  "mode.engine", "mode.keyword_ocr",
                   "vlm_api.enabled"],
     },
 ]
@@ -2913,6 +2852,50 @@ def normalize(raw: dict) -> dict:
     # 无条件迁移会把实际门槛从 5 悄悄抬到 6，那是另一种「改了不知道」。
     # 旧键迁移（2026-12-20）：fact_check.bocha_api_key（只认博查一家）→ 通用搜索 API 列表。
     _raw_fc = raw.get("fact_check") if isinstance(raw.get("fact_check"), dict) else {}
+    _raw_llm = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
+    _raw_lm = raw.get("local_model") if isinstance(raw.get("local_model"), dict) else {}
+    _notes: list = []
+    # 2026-12-25 旧键迁移：两个查真假开关（llm.fact_check / fact_check.gate_enabled）
+    # 合并成一个「查真假」总开关 + 两个互斥子模式（local 本地免费预检 / cloud 云端复核）。
+    # 旧配置任一打开 → 新总开关打开；原先只开云端 → cloud，否则 → local。
+    if "enabled" not in _raw_fc:
+        _old_gate = bool((_raw_fc or {}).get("gate_enabled"))
+        _old_llm_fc = bool((_raw_llm or {}).get("fact_check"))
+        if _old_gate or _old_llm_fc:
+            set_path(cfg, "fact_check.enabled", True)
+            set_path(cfg, "fact_check.mode", "cloud" if _old_llm_fc else "local")
+    for _k, _n in (("gate_enabled", "fact_check.gate_enabled"),
+                   ("categories", "fact_check.categories"),
+                   ("cloud_fallback", "fact_check.cloud_fallback"),
+                   ("annotate_skip", "fact_check.annotate_skip")):
+        if _k in (_raw_fc or {}):
+            _notes.append(f"{_n} 已废弃（旧配置自动忽略）：查真假规则已固定")
+    for _k, _n in (("fact_check", "llm.fact_check"), ("prompt_fact_block", "llm.prompt_fact_block")):
+        if _k in (_raw_llm or {}):
+            _notes.append(f"{_n} 已废弃（旧配置自动忽略）")
+    # 2026-12-25 旧键迁移：本地模型两个老兼容字段 → 角色配置。
+    _raw_roles = _raw_lm.get("roles") if isinstance(_raw_lm.get("roles"), dict) else {}
+    _old_m = str((_raw_lm or {}).get("model") or "").strip()
+    if _old_m and _old_m != "auto" and str((_raw_roles or {}).get("judge") or "").strip() in ("", "auto"):
+        set_path(cfg, "local_model.roles.judge", _old_m)
+    _old_vm = str((_raw_lm or {}).get("vision_model") or "").strip()
+    if _old_vm and _old_vm != "auto" and str((_raw_roles or {}).get("ocr_fallback") or "").strip() in ("", "auto"):
+        set_path(cfg, "local_model.roles.ocr_fallback", _old_vm)
+    if "model" in (_raw_lm or {}) or "vision_model" in (_raw_lm or {}):
+        _notes.append("local_model.model / vision_model 已删：旧值已自动迁移到角色配置（judge / ocr_fallback）")
+    if "pack_gate_mode" in ((raw.get("review") or {}) if isinstance(raw.get("review"), dict) else {}):
+        _notes.append("review.pack_gate_mode 已删：外链资源包统一按「过分类门槛才转审」处理")
+    for _k in ("keyword_score", "keyword_skip_other"):
+        if _k in ((raw.get("mode") or {}) if isinstance(raw.get("mode"), dict) else {}):
+            _notes.append(f"mode.{_k} 已删：关键词命中直接进队列、未命中默认丢弃")
+    _vt_raw = raw.get("vision_triage") if isinstance(raw.get("vision_triage"), dict) else {}
+    for _k in ("scan_all", "sample_max", "sample_similar", "publish_checked_only",
+               "fold_same_series", "max_images"):
+        if _k in (_vt_raw or {}):
+            _notes.append(f"vision_triage.{_k} 已删：图片逐张全量鉴图、同史判定必做、没鉴过的图不投放")
+            break
+    if _notes:
+        cfg["_legacy_notes"] = _notes
     _old_bk = str((_raw_fc or {}).get("bocha_api_key") or "").strip()
     if _old_bk and not [x for x in (get_path(raw, "fact_check.search_apis", []) or []) if str(x).strip()]:
         set_path(cfg, "fact_check.search_apis",
@@ -3455,10 +3438,6 @@ FIELD_CONFLICTS = [
         "publish.scheduled.max_wait_minutes", "publish.scheduled.urgent_freshness"],
      "reason": "定时攒批关着：这些「攒多少/等多久/合成卡」参数不会生效（可投时段仍生效）",
      "wake": {"publish.scheduled.enabled": True}},
-    {"if_path": "sensitive.review_video", "if_in": [False], "disables": [
-        "sensitive.video_notify_thumb"],
-     "reason": "视频跳过提醒已关闭：提醒都不会推，带封面/首帧也不会用",
-     "wake": {"sensitive.review_video": True}},
 ]
 
 

@@ -57,7 +57,8 @@ def check_config() -> bool:
         if not cfg.get("deepseek_api_key"):
             print(f"{WARN} 没有云端 Key，将运行在纯本地模式（省钱，但文案朴素）")
         lm = cfg.get("local_model") or {}
-        print(f"     本地模型：{lm.get('base')} · {lm.get('model')} / 视觉 {lm.get('vision_model')}")
+        _rl = lm.get("roles") or {}
+        print(f"     本地模型：{lm.get('base')} · 裁判 {_rl.get('judge')} / 视觉 {_rl.get('ocr_fallback')}")
         # 谷时段统一由 offpeak.windows / windows_text 决定，旧 start/end 已删。
         import sc_pricing
         _info = sc_pricing.info(cfg)
@@ -1014,7 +1015,7 @@ def check_modes() -> None:
         import shicurator as S
 
         cfg = sc_config.normalize({
-            "mode": {"engine": "兼容模式", "keywords": ["猫 翻车", "抽象"], "keyword_score": 9},
+            "mode": {"engine": "兼容模式", "keywords": ["猫 翻车", "抽象"]},
             "sensitive": {"enforcement": "quarantine", "cult_news_ok": True},
         })
         keep = S._cfg

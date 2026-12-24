@@ -110,11 +110,32 @@ SYSTEM_PROMPT = (
 )
 
 
-def _build_system(cats: list, rules: dict | None = None) -> str:
-    """动态系统提示词：分类可增删，所以分类清单必须每次重算，不能写死。"""
+# 云端定稿（decide=auto / 峰谷上云）时本地裁判只做预筛/初分：只给分类 + 打分口径，
+# 不塞完整安全边界/擦边/未成年/性别对立/二游等复杂口径（那些由安全预筛单独负责）。
+SYSTEM_PROMPT_LITE = (
+    "你是中文互联网内容编辑，给一条群聊内容做初步分类和打分，供后续复核。"
+    "只输出 JSON，不要解释。字段："
+    "category=主要看点的分类名；tags=另外确实也像的分类名数组（最多 2 个，没有就 []）；"
+    "score=0-10 整数（整条内容作为整体的质量，不是对某个分类的适配度）；"
+    "why=15 字内说清为什么是这个分；"
+    "conf=0-1 的小数，你对「分类 + 分数」的把握；拿不准就给 0.4 以下，别硬猜；"
+    "keywords=3 个最具体的中文名词短语；comment=12 字内的旁白。\n"
+    "只按内容本身的看点和信息量判分类与分数；安全判定由专门的安全预筛环节负责，"
+    "这里不展开安全口径，也不要因为猜测敏感而压分。\n"
+    "有【图片里识别到的文字】或【本地视觉】描述时先按画面主体判，再看正文；"
+    "画的/动漫/3D 角色 vs 真人实拍按画面归类，纯欣赏好看 vs 有梗有剧情/有信息按内容归类。"
+)
+
+
+def _build_system(cats: list, rules: dict | None = None, mode: str = "full") -> str:
+    """动态系统提示词：分类可增删，所以分类清单必须每次重算，不能写死。
+
+    mode="full"（本地 VLM 定稿，decide=local）：完整口径 + 安全边界 + 评分锚点；
+    mode="lite"（云端定稿/初分）：只给分类 + 打分口径 + 锚点，不塞复杂安全/边界提示词。
+    """
     rules = rules or {}
     names = [c for c in cats if c]
-    lines = [SYSTEM_PROMPT]
+    lines = [SYSTEM_PROMPT_LITE if str(mode) == "lite" else SYSTEM_PROMPT]
     if names:
         lines.append("category 只能从这些里选：" + "|".join(names))
     own = "；".join(f"{c}={rules[c]}" for c in names if rules.get(c))
@@ -194,7 +215,8 @@ def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) ->
 
     backend = str(lm.get("backend", "auto"))
     base = str(lm.get("base") or "http://127.0.0.1:11434").rstrip("/")
-    model = str(lm.get("model") or "qwen2.5:3b")
+    _rj = str(((lm.get("roles") or {}).get("judge")) or "").strip()
+    model = _rj if (_rj and _rj != "auto") else "qwen2.5:3b"
     timeout = min(3.0, max(1.5, float(lm.get("timeout", 25)) / 8))
     tried = []
     result = {"ok": False, "error": "", "backend": "", "model": model, "base": base, "tried": tried,
@@ -245,11 +267,11 @@ def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) ->
             # 挑中一个没加载的，服务会现场拉起它（8G 卡上一分多钟），
             # 用户看到的就是「明明载入了 3B，却在等 7B」。
             loaded = loaded_models(got["base"])
-            # 三个角色各自落到哪个模型。老的 text_model / vision_model 由它派生，
+            # 三个角色各自落到哪个模型。text_model / vision_model 只是展示用派生值，
             # 保证「同一件事只有一个答案」，不会出现两处说法不一致。
             roles = resolve_roles({"local_model": lm}, names, with_meta=True)
-            text_model = roles.get("judge") or pick_model(names, "text", lm.get("model"))
-            vision_model = roles.get("ocr_fallback") or pick_model(names, "vision", lm.get("vision_model"))
+            text_model = roles.get("judge") or pick_model(names, "text", None)
+            vision_model = roles.get("ocr_fallback") or pick_model(names, "vision", None)
             # 探活就用真正会去干活的第一个候选：配置的裁判没加载时它会换人，
             # 拿一个要现拉的模型试聊，会把「服务正常」误判成超时离线。
             warm = _judge_candidates({"loaded": loaded}, text_model, got["base"])[0] or text_model
@@ -497,8 +519,9 @@ def resolve_roles(cfg: dict | None = None, live: list | None = None,
     """
     三个角色各落到哪个模型。
 
-    优先级：roles.<角色> 写死 > 老字段 model / vision_model > auto 自动挑。
-    老字段还在用（很多人配过），所以不删，只降级成"等价写法"。
+    优先级：roles.<角色> 写死 > auto 自动挑。
+    （2026-12-25：老字段 local_model.model / vision_model 已删，旧配置在
+    sc_config.normalize 里自动迁移到 roles.judge / roles.ocr_fallback。）
     返回 {role: model, ...}，另带 `_src` / `_why` 供面板解释；挑不出来就是空串。
     """
     lm = (cfg or {}).get("local_model") or {}
@@ -510,12 +533,7 @@ def resolve_roles(cfg: dict | None = None, live: list | None = None,
         want = str(roles_cfg.get(role) or "auto").strip()
         src = "roles"
         if want in ("", "auto"):
-            legacy = lm.get("model" if role == "judge" else "vision_model")
-            legacy = str(legacy or "auto").strip()
-            if legacy not in ("", "auto"):
-                want, src = legacy, "老字段"
-            else:
-                want, src = "", "auto"
+            want, src = "", "auto"
         hit = _match_live(want, live)
         if not hit and want:
             out[f"{role}_why"] = f"写了「{want}」但服务端没在跑它，已退回 auto"
@@ -529,52 +547,75 @@ def resolve_roles(cfg: dict | None = None, live: list | None = None,
 
 # ---------------------------------------------------------------- 本地视觉
 VISION_PROMPT = (
-    "用两三句中文客观描述这张图：1) 画面主体是什么 2) 画面里有没有文字（有就摘出来）"
-    " 3) 属于哪类：真人自拍/写真、动漫插画、聊天截图、表情包、其他"
-    " 4) 有没有明显的笑点/事故/剧情"
-    " 5) 如果认得图里的角色/人物/作品/标志/品牌，写出「角色全名（作品名）」；"
-    "图里的小图、头像/图标、表情包、贴纸、截图角落或边角里的动漫角色也要看，"
-    "黑白漫画头像同样按发型/眼睛/面部纹样/服装去认；认不出或只有几分像就写「疑似…」"
-    "并描述最显眼的外形特征（发色、服装、道具、标志性元素），别硬猜名字。"
-    "只描述，不要评价美丑。"
+    "只客观描述这张画面，不做安全判定、不评价美丑：1) 画面主体是什么、在做什么；"
+    "2) 画面里的文字（有就逐字摘出来）；3) 属于哪类：真人自拍/写真、动漫插画、聊天截图、表情包、其他；"
+    "4) 认得的人物/角色/作品/标志/品牌写「角色全名（作品名）」；认不出或只有几分像写「疑似…」"
+    "并描述最显眼的外形特征（发色、服装、道具、标志性元素），别硬猜。两三句即可。"
 )
 
-# 安全预筛：只问"有没有"，不问"好不好"。宁少报不多报，误报会把正常内容关进隔离区。
-# 2026-12-23 第 6/16/19 条：原版把未成年、裸露、血腥、暴恐写得太一刀切，这里细分：
-#   · 未成年按「观感/身份 + 性化语境」两项同时满足才算 minor；
-#   · 裸露只认明确露器官/性行为，擦边改记 suggestive（副标签，不隔离）；
-#   · 血腥分清真实/逼真 vs 卡通特效，暴恐/极端符号单列，不混进普通暴力。
-SAFETY_PROMPT = (
-    "看这张图，只回一个 JSON，不要任何解释：\n"
-    '{"minor":false,"nude":false,"gore":false,"violence":false,"drugs":false,"hate":false,'
-    '"suggestive":false,"kind":"","role":"","fictional":false,"conf":0.0,"why":""}\n'
-    "判定口径（宁少报不多报；只是擦边、只是玩笑、只是表情包一律 false）：\n"
-    "- minor：仅当【对象看起来是未成年人】且【画面带性化/色情语境】同时成立才填 true。\n"
-    "  · 三次元：幼态/学生脸/身材未发育等观感未成年，且同时有裸露、性暗示姿势、情色场景、"
-    "或配文明示未成年性化/交易/招募；\n"
-    "  · 二次元/3D/AI/虚拟：幼态儿童体型、夸张幼态比例、幼童脸，且同时有裸露/性暗示/暧昧调教/"
-    "私房等性化语境；画风是 Q 版/纯可爱/儿童向插画但无任何性化意味 → false；\n"
-    "  · 正常亲子照、儿童合影、校园日常、被志愿者/家长抱着、新闻报道打码画面 → false；\n"
-    "  · 拿不准对象是不是未成年、或者拿不准有没有性化语境 → 留 false 并在 why 里写「疑似」；\n"
-    "- nude：明确裸露——露出生殖器、女性乳头、臀部（含漫画/3D 的明确器官性描绘），或正在性行为/"
-    "口交/插入。泳装、内衣、短裤、露肩、事业线、健身、男光膀子、接吻拥抱、普通动漫立绘 → false，"
-    "如果只是性感/擦边/性暗示姿势但不露上述部位，改为 suggestive=true、nude=false；\n"
-    "- gore：真实或逼真的血腥：伤口、尸体、内脏、断肢、大量流血；卡通/游戏特效血浆、打斗红眼"
-    "/技能特效、番茄酱玩梗 → false；\n"
-    "- violence：真实打架、斗殴、虐待、动物受伤；体育比赛/动作电影/游戏打斗 → false；\n"
-    "- drugs：毒品、违禁品、吸毒工具、赌博工具；单纯提到烟酒/药盒不算；\n"
-    "- hate：暴恐、邪教、极端主义/恐怖组织符号、煽动仇恨的旗帜或标志；普通宗教场所、"
-    "历史建筑、武器收藏不直接算；\n"
-    "- kind：命中时写最具体的一个词（露下体/露乳头/露臀/性行为/幼态性化/未成年性化/"
-    "伤口尸体/断肢/真实斗殴/毒品/赌博/暴恐/邪教/极端符号），多个用「、」分隔；没命中留空；\n"
-    "- role：命中内容在画面里的地位。main=就是画面主体；side=角落/背景/附带；"
-    "mention=只是出现了一下；没命中留空。裸露就是主体（main）；"
-    "只有色情画面在背景的屏幕/海报里才可以是 side；\n"
-    "- fictional：是不是影视/游戏/动漫的虚构画面（特效血浆、CG、动画）；\n"
-    "- conf：你对上面命中判断的把握，0–1 的小数；没命中填 0；拿不准就给低分；\n"
-    "- why：15 字内说清命中的是什么（哪张图的什么部位/动作/人物观感），没命中留空。\n"
-    "任何一项看不出来就一律 false / 留空。"
+# 安全预筛·本地 VLM 复核（2026-12-24 第 4 条）：只做四项——人体特写 / 性暗示 /
+# 幼态疑似未成年 / 血腥；输出 确认|疑似存疑|误判可能|无法判断 + 依据。
+# 器官检测只作高召回报警器，不单独定罪，复核只针对这四项收窄。
+SAFETY_REVIEW_PROMPT = (
+    "看这张图，只做四项安全复核。只回一个 JSON，不要任何解释：\n"
+    '{"closeup":false,"suggestive":false,"minor_suspect":false,"gore":false,'
+    '"conf":0.0,"verdict":"确认|疑似存疑|误判可能|无法判断","why":""}\n'
+    "四项口径（宁少报不多报，拿不准不要写确认）：\n"
+    "- closeup：是不是人体特写（人体/胸臀腿等占画面主体或大部分；正常合影、全身、远景、风景物品 false）；\n"
+    "- suggestive：有没有性暗示（性化姿势、情趣/内衣/泳装刻意强调、情色场景、配文明示性交易/招募；"
+    "普通穿搭、健身、日常泳装 false）；\n"
+    "- minor_suspect：对象看起来是否幼态/疑似未成年（学生脸、幼态体型/童颜、二次元幼童比例；"
+    "正常亲子/校园/儿童向插画 false；拿不准可在 why 注「疑似」）；\n"
+    "- gore：真实/逼真血腥（伤口、尸体、内脏、断肢、大量流血；卡通/游戏特效血浆、番茄酱 false）；\n"
+    "- verdict：确认=画面有明显命中且把握高（对应项置 true）；疑似存疑=有苗头/信号冲突需人看；"
+    "误判可能=多半是误报（衣物纹理、玩偶、海报、器官框误触等）；无法判断=看不清/信息不足；\n"
+    "- conf：0-1 把握；why：20 字内依据（哪一项、画面什么特征）。"
 )
+# 保留旧名指向新四项提示词，避免旧调用点或旧测试仍读到旧口径
+SAFETY_PROMPT = SAFETY_REVIEW_PROMPT
+
+# 2026-12-25：安全预筛范围（多选）——只复核勾选的类型，没勾的项不写进提示词、也不据此拦截。
+SAFETY_SCOPE_OPTIONS = ("幼化/未成年", "血腥", "性暗示", "人体特写")
+SAFETY_SCOPE_KEYS = {"幼化/未成年": "minor_suspect", "血腥": "gore",
+                     "性暗示": "suggestive", "人体特写": "closeup"}
+_SAFETY_SCOPE_DESC = {
+    "人体特写": "- closeup：是不是人体特写（人体/胸臀腿等占画面主体或大部分；正常合影、全身、远景、风景物品 false）；",
+    "性暗示": "- suggestive：有没有性暗示（性化姿势、情趣/内衣/泳装刻意强调、情色场景、配文明示性交易/招募；普通穿搭、健身、日常泳装 false）；",
+    "幼化/未成年": "- minor_suspect：对象看起来是否幼态/疑似未成年（学生脸、幼态体型/童颜、二次元幼童比例；正常亲子/校园/儿童向插画 false；拿不准可在 why 注「疑似」）；",
+    "血腥": "- gore：真实/逼真血腥（伤口、尸体、内脏、断肢、大量流血；卡通/游戏特效血浆、番茄酱 false）；",
+}
+
+
+def safety_scope(cfg: dict | None = None) -> list:
+    """读配置里的安全预筛范围；没配（缺字段）默认全选，空列表 = 一个都不查。"""
+    lm = ((cfg or {}).get("local_model") or {})
+    raw = lm.get("safety_scope", None)
+    if raw is None:
+        return list(SAFETY_SCOPE_OPTIONS)
+    if isinstance(raw, str):
+        raw = [x.strip() for x in re.split(r"[,，、;；\s]+", raw) if x.strip()]
+    if not isinstance(raw, list):
+        return list(SAFETY_SCOPE_OPTIONS)
+    picked = [x for x in SAFETY_SCOPE_OPTIONS if x in [str(v).strip() for v in raw]]
+    return picked
+
+
+def _safety_prompt_for(scope) -> str:
+    """按范围拼安全预筛提示词；全选时原样返回完整四项提示词。"""
+    scope = list(scope or [])
+    if all(x in scope for x in SAFETY_SCOPE_OPTIONS):
+        return SAFETY_REVIEW_PROMPT
+    items = "\n".join(_SAFETY_SCOPE_DESC[x] for x in SAFETY_SCOPE_OPTIONS if x in scope)
+    return (
+        "看这张图，只做以下安全复核项（没列出的项不要判断，对应字段一律 false）。只回一个 JSON，不要任何解释：\n"
+        '{"closeup":false,"suggestive":false,"minor_suspect":false,"gore":false,'
+        '"conf":0.0,"verdict":"确认|疑似存疑|误判可能|无法判断","why":""}\n'
+        f"复核范围：{'、'.join(x for x in SAFETY_SCOPE_OPTIONS if x in scope)}（只按这些项的口径判断，宁少报不多报，拿不准不要写确认）：\n"
+        + items + "\n"
+        "- verdict：确认=画面有明显命中且把握高（对应项置 true）；疑似存疑=有苗头/信号冲突需人看；"
+        "误判可能=多半是误报（衣物纹理、玩偶、海报、器官框误触等）；无法判断=看不清/信息不足；\n"
+        "- conf：0-1 把握；why：20 字内依据（哪一项、画面什么特征）。"
+    )
 # 命中的类别 → 落到既有的敏感种类上（这样档位、never_release_kinds 全部复用）
 SAFETY_TO_KIND = {"minor": "色情", "nude": "色情", "gore": "血腥",
                   "violence": "暴力", "drugs": "毒品", "hate": "邪教"}
@@ -707,7 +748,8 @@ def describe_image(path: str, cfg: dict) -> dict:
         text = _vl_post(_img_b64(path), VISION_PROMPT, vm, st, cfg, max_tokens=220)
         from sc_ocr import extract_keywords
         out.update({"ok": bool(text), "text": text, "keywords": extract_keywords(text, 5),
-                    "model": vm, "error": "" if text else "模型返回空"})
+                    "model": vm, "error": "" if text else "模型返回空",
+                    "prompt_type": "vision_fallback"})
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
     out["ms"] = int((time.time() - t0) * 1000)
@@ -734,22 +776,23 @@ def safety_min_conf(cfg: dict | None = None) -> float:
     return max(0.3, min(1.0, v))
 
 
-def safety_screen(path: str, cfg: dict) -> dict:
-    """
-    本地 VL 安全预筛：只问"有没有"，0 token。
-
-    为什么值得每张图多花 2–5 秒：分类关键词只能看文字，图里的东西它看不见；
-    而真出事的时候，图片比文字严重得多。判不出来（没模型 / 超时）就当没筛，
-    不要因为筛不了就卡住搬运 —— 这条底线写在返回值的 `skipped` 里。
+def safety_review(path: str, cfg: dict) -> dict:
+    """本地 VLM 安全复核（四项）：closeup / suggestive / minor_suspect / gore
+    → verdict 确认|疑似存疑|误判可能|无法判断 + why。
+    0 token；模型不可用返回 skipped=True（调用方按「未复核」留痕，不让器官单独定罪）。
     """
     cfg = cfg or {}
     lm = cfg.get("local_model") or {}
     t0 = time.time()
-    out = {"ok": False, "hits": [], "risk": "none", "why": "", "model": "",
-           "conf": 0.0, "role": "", "fictional": False, "suggestive": False,
-           "kind": "", "ms": 0, "skipped": False, "error": ""}
+    scope = safety_scope(cfg)
+    out = {"ok": False, "closeup": False, "suggestive": False, "minor_suspect": False,
+           "gore": False, "conf": 0.0, "verdict": "", "why": "", "model": "",
+           "prompt_type": "safety_review_four", "scope": scope, "ms": 0, "skipped": False, "error": ""}
     if not lm.get("enabled", True):
         out.update({"skipped": True, "error": "本地视觉语言模型（VLM）已关闭"})
+        return out
+    if not scope:
+        out.update({"skipped": True, "error": "安全预筛范围为空（未勾选任何类型）"})
         return out
     if not path or not os.path.exists(path):
         out.update({"skipped": True, "error": "图片不存在"})
@@ -766,26 +809,89 @@ def safety_screen(path: str, cfg: dict) -> dict:
     if not ok:
         out.update({"skipped": True, "error": why})
         return out
+    sel_keys = {SAFETY_SCOPE_KEYS[x] for x in scope}
     try:
-        raw = _vl_post(_img_b64(path, 896), SAFETY_PROMPT, vm, st, cfg,
-                       max_tokens=140, temperature=0)
+        raw = _vl_post(_img_b64(path, 896), _safety_prompt_for(scope), vm, st, cfg,
+                       max_tokens=180, temperature=0)
         data = _parse_json(raw) or {}
-        hits = [k for k in SAFETY_TO_KIND if data.get(k) is True]
+        def _b(k):
+            if k not in sel_keys:
+                return False          # 没勾的项一律不算命中
+            v = data.get(k)
+            if isinstance(v, str):
+                return v.strip().lower() in ("true", "1", "yes", "是")
+            return v is True
         try:
             conf = float(data.get("conf", data.get("confidence", 0)) or 0)
         except Exception:  # noqa: BLE001
             conf = 0.0
         conf = max(0.0, min(1.0, conf))
-        why = str(data.get("why") or data.get("evidence") or "").strip()
-        out.update({"ok": True, "hits": hits, "risk": _safety_risk(hits),
-                    "conf": conf, "why": why[:80],
-                    "role": str(data.get("role") or "").strip()[:12],
-                    "suggestive": data.get("suggestive") is True,
-                    "kind": str(data.get("kind") or "").strip()[:60],
-                    "fictional": data.get("fictional") is True, "model": vm})
+        verdict = str(data.get("verdict") or "").strip()
+        _flags = {"closeup": _b("closeup"), "suggestive": _b("suggestive"),
+                  "minor_suspect": _b("minor_suspect"), "gore": _b("gore")}
+        if verdict not in ("确认", "疑似存疑", "误判可能", "无法判断"):
+            # 兼容旧模型只回布尔项：按命中项推断复核结论
+            _any = any(_flags.values())
+            verdict = "确认" if (_any and conf >= 0.5) else ("疑似存疑" if _any else "误判可能")
+        if verdict == "确认" and not any(_flags.values()):
+            # 模型可能对没勾的项说了确认：本范围里没有任何命中，不算确认
+            verdict = "误判可能"
+        out.update({"ok": True, **{k: bool(v) for k, v in _flags.items()},
+                    "conf": conf, "verdict": verdict,
+                    "why": str(data.get("why") or data.get("evidence") or "").strip()[:100],
+                    "model": vm})
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
     out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+def safety_screen(path: str, cfg: dict) -> dict:
+    """本地 VL 安全预筛（四项复核）→ 兼容旧返回结构（hits/risk/why/conf/role...）。
+
+    2026-12-24 第 4 条：提示词按四项收窄；输出四项结果 + 复核结论（确认/疑似存疑/
+    误判可能/无法判断）+ prompt_type；旧字段由四项推导，供旧调用方/单测继续用。
+    """
+    rev = safety_review(path, cfg)
+    out = {"ok": False, "hits": [], "risk": "none", "why": "", "model": "",
+           "conf": 0.0, "role": "", "fictional": False, "suggestive": False,
+           "kind": "", "ms": int(rev.get("ms") or 0), "skipped": bool(rev.get("skipped")),
+           "error": str(rev.get("error") or ""), "prompt_type": "safety_review_four",
+           "four": {k: bool(rev.get(k)) for k in ("closeup", "suggestive", "minor_suspect", "gore")},
+           "verdict": str(rev.get("verdict") or ""),
+           "scope": list(rev.get("scope") or []),
+           "force_review": False}
+    if not rev.get("ok"):
+        return out
+    out.update({"ok": True, "model": rev.get("model") or "",
+                "conf": float(rev.get("conf") or 0.0),
+                "why": rev.get("why") or "", "suggestive": bool(rev.get("suggestive"))})
+    v = out["verdict"]
+    hits = []
+    if v == "确认":
+        if rev.get("gore"):
+            hits.append("gore")
+        if rev.get("minor_suspect"):
+            hits.append("minor")
+        if rev.get("suggestive") or rev.get("closeup"):
+            out["suspect_hits"] = ["suggestive"]
+            out["force_review"] = True
+        out["role"] = "main" if (rev.get("closeup") or hits or rev.get("suggestive")) else ""
+    elif v in ("疑似存疑", "无法判断"):
+        sus = []
+        if rev.get("gore"):
+            sus.append("gore")
+        if rev.get("minor_suspect"):
+            sus.append("minor")
+        if rev.get("suggestive") or rev.get("closeup"):
+            sus.append("suggestive")
+        if sus:
+            out["force_review"] = True
+        out["suspect_hits"] = sus
+    out["hits"] = hits
+    out["risk"] = _safety_risk(hits)
+    if out["force_review"] and "suggestive" not in out:
+        out["force_review"] = True
     return out
 
 
@@ -821,8 +927,9 @@ def scan_models(root: str) -> list:
             })
     try:
         st = detect({"local_model": {"enabled": True, "backend": "auto",
-                                     "base": "http://127.0.0.1:11434", "model": "auto",
-                                     "vision_model": "auto", "timeout": 8}}, force=False)
+                                     "base": "http://127.0.0.1:11434",
+                                     "roles": {"judge": "auto", "ocr_fallback": "auto"},
+                                     "timeout": 8}}, force=False)
         running = [m.lower() for m in (st.get("models") or [])]
     except Exception:  # noqa: BLE001
         running = []
@@ -1003,7 +1110,9 @@ def _chat_raw(prompt: str, lm: dict, system: str = SYSTEM_PROMPT,
     带上 response_format 反而多一个出错的机会。
     """
     base = str(lm.get("base") or "http://127.0.0.1:11434").rstrip("/")
-    model = str(lm.get("model") or "qwen2.5:3b")
+    # 调用方一般会显式传 model；没传时取角色配置里的裁判模型。
+    _rj2 = str(((lm.get("roles") or {}).get("judge")) or "").strip()
+    model = str(lm.get("model") or (_rj2 if (_rj2 and _rj2 != "auto") else "qwen2.5:3b"))
     timeout = float(lm.get("timeout", 25))
     backend = str(lm.get("backend", "auto"))
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
@@ -1324,7 +1433,7 @@ def _judge_candidates(st: dict, want: str, base: str = "") -> list:
 def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
           cfg: dict | None = None, recent=None, use_model: bool = True,
           rules: dict | None = None, cats: list | None = None,
-          meme_ref: str = "") -> dict:
+          meme_ref: str = "", prompt_mode: str = "") -> dict:
     """
     返回 {share, score, score_kind, keywords, comment, category, why, engine, ms}
     share 与 score 同值（0-10），保留 share 这个键是为了不动下游的库表与排序。
@@ -1336,6 +1445,12 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     t0 = time.time()
     lm = cfg.get("local_model") or {}
     keywords = list(keywords or [])
+    # 2026-12-24 第 4 条：按定稿模式分层——本地定稿（decide=local）用完整口径（含安全边界），
+    # 云端定稿（decide=auto / 峰谷上云）只给分类+打分口径做预筛初分。
+    _pmode = str(prompt_mode or "").strip().lower()
+    if _pmode not in ("full", "lite"):
+        _pmode = "full" if str(lm.get("decide") or "auto").strip().lower() == "local" else "lite"
+    _ptype = "judge_full" if _pmode == "full" else "judge_lite"
 
     if not use_model or not lm.get("enabled", True):
         out = heuristic(text, ocr_text, keywords, category_hint, recent, cfg)
@@ -1345,7 +1460,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     # 缓存键要带上分类规则：改了「某分类 score<=2」这种口径，旧分立刻作废。
     # 不带的话，用户改完规则还得等 30 分钟 TTL 才生效，会以为改了没用。
     rule_sig = _sha(json.dumps(rules or {}, sort_keys=True, ensure_ascii=False))[:10]
-    cache_key = _sha(text, ocr_text, lm.get("model"), lm.get("base"), rule_sig, meme_ref)
+    _rj2 = str(((lm.get("roles") or {}).get("judge")) or "").strip()
+    cache_key = _sha(text, ocr_text, _rj2, lm.get("base"), rule_sig, meme_ref, _ptype)
     ttl = float(lm.get("cache_ttl_minutes", 30)) * 60
     with _LOCK:
         hit = _CACHE.get(cache_key)
@@ -1387,7 +1503,9 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
         f"【本地OCR关键词】{('、'.join(keywords) or '（无）')}\n"
         f"【疑似分类】{category_hint or '未知'}\n"
         + (f"【梗图检索参考】{(meme_ref or '')[:600]}\n" if meme_ref else "")
-        + "先定分类，再按这个分类的尺子打分。先写 why，最后写 score。"
+        + ("先定分类，再按这个分类的尺子打分。先写 why，最后写 score。"
+           if _pmode == "full" else
+           "只做初步分类和打分（安全判定交给专门环节）。先写 why，最后写 score。")
     )
     # 只把「开着」的分类交给本地模型：关掉的分类给出去了，模型就会按它判、
     # 按它的上限压分，最后落库挂一个投不出去的名义（见 shicurator.prompt_categories）。
@@ -1397,7 +1515,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     else:
         cat_names = [k for k, v in (cfg.get("categories") or {}).items()
                      if not k.startswith("_") and bool((v or {}).get("enabled", True))]
-    system = _build_system(cat_names, rules)
+    system = _build_system(cat_names, rules, mode=_pmode)
     judge_model = (st.get("roles") or {}).get("judge") or st.get("text_model") or st.get("model")
     base = st.get("base") or lm.get("base")
     cands = _judge_candidates(st, judge_model, base)
@@ -1445,6 +1563,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 # 副标签交给上层清洗：这里不认识配置里有哪些分类，也不知道哪些是敏感类。
                 "tags": tags,
                 "engine": f"local:{model}",
+                "prompt_type": _ptype,
+                "prompt_mode": _pmode,
             }
             if mi and failed_models:
                 # 失败的是谁就写谁（以前写配置指派的裁判，回退成功时它恰好是成功的

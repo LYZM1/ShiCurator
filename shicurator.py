@@ -233,6 +233,11 @@ def load_config() -> dict:
         cfg[key] = os.path.join(ROOT, cfg[key]) if not os.path.isabs(cfg[key]) else cfg[key]
     os.makedirs(os.path.dirname(cfg["db_path"]), exist_ok=True)
     os.makedirs(cfg["image_dir"], exist_ok=True)
+    for _n in cfg.pop("_legacy_notes", []) or []:
+        try:
+            log(f"[config] 旧配置提示：{_n}")
+        except Exception:  # noqa: BLE001
+            print(f"[config] 旧配置提示：{_n}")
     if not cfg["snowluma_token"]:
         # 显式把 cfg 传进去：这时候 _cfg 还没赋值，靠全局会读到空配置
         cfg["snowluma_token"] = discover_ws_token(cfg.get("snowluma_ws") or "", cfg)
@@ -720,8 +725,6 @@ def init_db() -> None:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS image_texts (
               hash TEXT PRIMARY KEY, preview TEXT, created_at TEXT);
-            CREATE TABLE IF NOT EXISTS sensitive_allowlist (
-              hash TEXT PRIMARY KEY, kind TEXT, role TEXT, preview TEXT, note TEXT, created_at TEXT);
             -- 聚合缓冲落库：进程被强杀时，还没攒够的那一梭子消息不至于凭空消失。
             -- 重启后 restore() 会把它们提前到「已静默够久」，第一轮 tick 就交出去处理。
             CREATE TABLE IF NOT EXISTS agg_buffer (
@@ -1169,6 +1172,64 @@ def _card_link(node) -> str:
         if isinstance(v, str) and re.match(r"^https?://", v.strip()):
             return v.strip()[:300]
     return ""
+
+
+_CARD_SEG_TYPES = ("json", "xml", "light_app", "miniapp")
+
+
+def _card_links_of(segments) -> list:
+    """消息里 QQ 分享卡片（json/xml/小程序）自带的跳转链接。
+
+    这些是平台卡片的一部分——QQ 端会把它渲染成卡片/小程序，不是群友手打的普通外链；
+    2026-12-25：外链审查和资源包判定要把它们排除，只按「分享卡片」处理。
+    """
+    out: list = []
+
+    def _walk(o, depth: int = 0):
+        if depth > 6:
+            return
+        if isinstance(o, dict):
+            u = _card_link(o)
+            if u and u not in out:
+                out.append(u)
+            for v in o.values():
+                _walk(v, depth + 1)
+        elif isinstance(o, list):
+            for v in o:
+                _walk(v, depth + 1)
+
+    for seg in (segments or []):
+        if not isinstance(seg, dict) or str(seg.get("type") or "") not in _CARD_SEG_TYPES:
+            continue
+        d = seg.get("data") or {}
+        raw = d.get("data") if isinstance(d, dict) else ""
+        if isinstance(raw, str) and raw.strip():
+            try:
+                _walk(json.loads(raw))
+            except Exception:  # noqa: BLE001
+                for m in re.finditer(r"https?:(?:\\/|/){2}[^\s\"'<>]+", raw):
+                    u = m.group(0).replace("\\/", "/").rstrip(",}]")
+                    if u not in out:
+                        out.append(u[:300])
+        _walk(d)
+    return out
+
+
+def _strip_card_text(text: str, segments) -> str:
+    """把分享卡片自动解析出来的标题+链接从文字里摘掉，只留群友自己打的字和 OCR。
+
+    外链审查 / 资源包判定只看这部分：平台分享卡片既不是普通外链，也不是资源包。
+    """
+    t = str(text or "")
+    for seg in (segments or []):
+        if isinstance(seg, dict) and str(seg.get("type") or "") in _CARD_SEG_TYPES:
+            ct = _json_card_text(seg)
+            if ct and ct in t:
+                t = t.replace(ct, " ")
+    for u in _card_links_of(segments):
+        if u and u in t:
+            t = t.replace(u, " ")
+    return t
 
 
 def seg_text(segments) -> str:
@@ -1764,8 +1825,26 @@ def _card_node(text_segs, imgs, name: str = "群友"):
     return {"type": "node", "data": {"name": name or "群友", "content": content}}
 
 
+def _fact_mode() -> str:
+    """查真假当前模式：off / local（本地免费预检 0 Token）/ cloud（云端复核 增加 Token）。
+
+    2026-12-25：原 llm.fact_check 与 fact_check.gate_enabled 两个开关合并成
+    一个总开关 + 两个互斥子模式，统一从这里读。总开关关着 = off。
+    """
+    fc = _cfg.get("fact_check") or {}
+    if not fc.get("enabled"):
+        return "off"
+    m = str(fc.get("mode") or "local").strip().lower()
+    return "cloud" if m == "cloud" else "local"
+
+
 def _fact_row_info(row) -> dict:
-    """从候选行 extra 里取「查真假」结论；没有或格式坏返回 {}。"""
+    """从候选行 extra 里取「查真假」结论；没有或格式坏返回 {}。
+
+    2026-12-24 第 3 条：保留 claim / supported_parts / unsupported_parts /
+    分组链接 / silent，供面板、审核群、引用回复统一展示；不适用/无法判断/未核验
+    标 silent，调用方只记日志、不引用回复。
+    """
     if row is None:
         return {}
     try:
@@ -1786,12 +1865,149 @@ def _fact_row_info(row) -> dict:
         return {}
     source = str(f.get("source") or "").strip()
     basis = str(f.get("basis") or "").strip()
-    links = _fact_links(source) or _fact_links(basis)
+    links = f.get("links") if isinstance(f.get("links"), list) else []
+    links = [str(u) for u in links if str(u).startswith(("http://", "https://"))]
+    if not links:
+        links = _fact_links(source) or _fact_links(basis)
     return {"verdict": verdict,
             "basis": basis,
             "source": source,
             "mode": str(f.get("mode") or "").strip(),
-            "links": links}
+            "via": str(f.get("via") or "").strip(),
+            "claim": str(f.get("claim") or "").strip(),
+            "supported_parts": list(f.get("supported_parts") or []) if isinstance(f.get("supported_parts"), list) else [],
+            "unsupported_parts": list(f.get("unsupported_parts") or []) if isinstance(f.get("unsupported_parts"), list) else [],
+            "supported_links": [str(u) for u in (f.get("supported_links") or []) if str(u).startswith(("http://", "https://"))],
+            "unsupported_links": [str(u) for u in (f.get("unsupported_links") or []) if str(u).startswith(("http://", "https://"))],
+            "links": links,
+            # 不适用只记日志、不引用回复；未核验/无法判断要标出来（用户 2026-12-25 固定口径）。
+            "silent": bool(f.get("silent")) or verdict == "不适用"}
+
+
+def _fact_should_quote(fact: dict) -> bool:
+    """只有明确结论（真/半真半假/存疑/假）才在引用回复/审核群里展示；
+    不适用、无法判断、未核验只记日志，不刷屏（2026-12-24 第 3 条）。"""
+    if not isinstance(fact, dict):
+        return False
+    if fact.get("silent"):
+        return False
+    if str(fact.get("mode") or "").strip() == "不适用":
+        return False
+    v = str(fact.get("verdict") or "").strip()
+    return v in _FACT_QUOTE_VERDICTS or v == "未核验"
+
+
+def _fact_entry_from_gate(fgv: dict) -> dict:
+    """把 _fact_gate_run 的结果转成extra.fact 落库结构（供所有展示端统一读）。"""
+    fgv = fgv if isinstance(fgv, dict) else {}
+    v = str(fgv.get("verdict") or "").strip()
+    links = [str(u) for u in (fgv.get("links") or []) if str(u).startswith(("http://", "https://"))][:6]
+    sl = [str(u) for u in (fgv.get("supported_links") or []) if str(u).startswith(("http://", "https://"))][:4]
+    ul = [str(u) for u in (fgv.get("unsupported_links") or []) if str(u).startswith(("http://", "https://"))][:4]
+    if v in _FACT_QUOTE_VERDICTS:
+        basis = str(fgv.get("basis") or fgv.get("why") or "").strip()[:300]
+        if not basis:
+            basis = {"真": "联网检索交叉比对支持该说法", "假": "联网检索发现与该说法矛盾",
+                     "半真半假": "部分事实成立、部分与证据不符", "存疑": "证据不足或互相矛盾"}.get(v, "")
+        ent = {"verdict": v, "basis": basis, "source": "\n".join(links)[:400],
+               "mode": str(fgv.get("mode") or ""), "via": str(fgv.get("via_name") or ""),
+               "claim": str(fgv.get("claim") or "")[:120],
+               "claim_type": str(fgv.get("claim_type") or ""),
+               "key_entities": list(fgv.get("key_entities") or [])[:6],
+               "query_goals": list(fgv.get("query_goals") or [])[:4],
+               "queries": list(fgv.get("queries") or [])[:6],
+               "supported_parts": list(fgv.get("supported_parts") or [])[:4],
+               "unsupported_parts": list(fgv.get("unsupported_parts") or [])[:4],
+               "supported_links": sl, "unsupported_links": ul, "links": links,
+               "results": int(fgv.get("results") or 0), "silent": False,
+               "checked_at": time.time()}
+        return ent
+    if v == "not_applicable":
+        return {"verdict": "不适用", "basis": "不适用查真假：无明确可验证事实主张（玩梗/吐槽/游戏机制数值/聊天拼接/圈内黑话/抽象/纯情绪），未检索、未编造链接",
+                "source": "", "mode": "不适用", "via": "", "claim": "", "links": [],
+                "silent": True}
+    if v == "unavailable":
+        _why = str(fgv.get("why") or "搜索/模型不可用")
+        return {"verdict": "未核验",
+                "basis": f"未核验原因：{_why}",
+                "source": "\n".join(links)[:400], "mode": str(fgv.get("mode") or ""),
+                "via": str(fgv.get("via_name") or ""), "claim": str(fgv.get("claim") or "")[:120],
+                "links": links, "silent": False}
+    return {}
+
+
+def _fact_apply_gate(row, fgv: dict, tag: str = "") -> dict:
+    """把查真假结果写进 candidate_pool.extra.fact 并返回刷新后的 row dict。"""
+    ent = _fact_entry_from_gate(fgv)
+    if not ent:
+        return row
+    try:
+        ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
+        if not isinstance(ex, dict):
+            ex = {}
+        ex["fact"] = ent
+        with db() as conn:
+            conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
+                         (json.dumps(ex, ensure_ascii=False), row["id"]))
+        d = {k: row[k] for k in row.keys()}
+        d["extra"] = json.dumps(ex, ensure_ascii=False)
+        v = ent.get("verdict")
+        _fl = len(ent.get("links") or [])
+        if ent.get("silent"):
+            log(f"[fact] #{row['id']} {tag}查真假：{v}（{fgv.get('why') or ''}）"
+                f"→ 只记日志，不引用回复")
+        else:
+            log(f"[fact] #{row['id']} {tag}查真假判「{v}」"
+                f"（主张：{ent.get('claim') or '—'}；来源类型：{ent.get('mode') or '未知'}）"
+                f"→ 引用回复附辅证链接 {_fl} 条" + ("" if _fl else "（未找到可验证链接）"))
+        return d
+    except Exception as exc:  # noqa: BLE001
+        log(f"[fact] #{row['id']} 写入查真假旁证失败（忽略，不影响投放）：{exc}")
+        return row
+
+
+def _fact_prepare_row(row, tag: str = "", force: bool = False):
+    """发送前查真假统一入口（2026-12-24 第 3 条）：能转发的内容在发出去之前查。
+
+    row 可以是 sqlite Row / dict；缺 content_text/category/tags 时按 id 回库补。
+    5 分钟内刚查过的自动流程不重复搜（人工放行/确认发送传 force=True 强制补查）。
+    返回带最新 extra 的 dict；查不了/不适用只记日志，不影响发送。
+    """
+    try:
+        if _fact_mode() != "local":
+            return row
+        d = {k: row[k] for k in row.keys()} if hasattr(row, "keys") else dict(row)
+        if "content_text" not in d or d.get("content_text") is None:
+            with db() as conn:
+                r2 = conn.execute(
+                    "SELECT p.id, p.category AS category, p.tags AS tags, p.extra AS extra, "
+                    "r.content_text AS content_text FROM candidate_pool p "
+                    "LEFT JOIN raw_messages r ON r.id=p.raw_message_id WHERE p.id=?",
+                    (int(d.get("id") or 0),)).fetchone()
+            if r2:
+                d["category"] = r2["category"] or d.get("category") or ""
+                d["tags"] = r2["tags"] or d.get("tags") or ""
+                d["extra"] = r2["extra"] if r2["extra"] is not None else d.get("extra") or ""
+                d["content_text"] = r2["content_text"] or ""
+        if not force:
+            try:
+                ex0 = json.loads(d.get("extra") or "{}")
+                f0 = ex0.get("fact") if isinstance(ex0, dict) else None
+                if isinstance(f0, dict) and f0.get("verdict") and (
+                        time.time() - float(f0.get("checked_at") or 0) < 300):
+                    return d
+            except Exception:  # noqa: BLE001
+                pass
+        if not str(d.get("content_text") or "").strip():
+            return d
+        fgv = _fact_gate_run(d)
+        if fgv.get("verdict") in ("disabled", "skip"):
+            return d
+        d2 = _fact_apply_gate(d, fgv, tag=tag)
+        return d2
+    except Exception as exc:  # noqa: BLE001
+        log(f"[fact] 发送前查真假失败（忽略，不影响发送）：{exc}")
+        return row
 
 
 _FACT_URL_RX = re.compile(r"https?://[^\s，。；;、）)】\]\>\"']+")
@@ -1832,47 +2048,60 @@ def _fact_links(source) -> list:
 
 
 def _fact_quote_text(fact: dict) -> str:
-    """目标群里引用「史消息」时附的那段：AI 判断/辟谣 + 依据 + 辅证链接。
+    """引用「史消息」时附的那段：AI 判断/辟谣 + 依据 + 分组辅证链接。
 
-    2026-12-23 第 1/5 条：
-      · 属实写【AI 判断】、不实写【AI 辟谣】、半真半假归「存疑」；
-      · 链接统一叫「辅证链接」，多个逐行编号；找到了必须全部贴出，找不到写
-        「未找到可验证链接」，不得省略、不得编造；
-      · 标明来源类型（免费搜索 / API 搜索 / 云端搜索）；
-      · 结尾的（AI 判断，仅供参考）保留。
+    2026-12-24 第 3 条：verdict ∈ 真/半真半假/存疑/假/无法判断；
+    半真半假/半真半存疑时，成立部分与不实/存疑部分都要标出并各贴辅证链接；
+    链接统一叫「辅证链接」，找到了全部贴出，找不到写「未找到可验证链接」。
     """
     verdict = str((fact or {}).get("verdict") or "无法判断").strip()
     links = (fact or {}).get("links")
     if not links:
         links = (_fact_links((fact or {}).get("source"))
                  or _fact_links((fact or {}).get("basis")))
-    links = [str(u) for u in (links or []) if str(u).startswith(("http://", "https://"))][:6]
+    links = [str(u) for u in (links or []) if str(u).startswith(("http://", "https://"))]
+    sup_links = [str(u) for u in ((fact or {}).get("supported_links") or [])
+                 if str(u).startswith(("http://", "https://"))]
+    uns_links = [str(u) for u in ((fact or {}).get("unsupported_links") or [])
+                 if str(u).startswith(("http://", "https://"))]
     basis = str((fact or {}).get("basis") or "").strip()
     mode = _fact_mode_label((fact or {}).get("mode"))
+    sup = [str(x).strip() for x in ((fact or {}).get("supported_parts") or []) if str(x).strip()]
+    uns = [str(x).strip() for x in ((fact or {}).get("unsupported_parts") or []) if str(x).strip()]
     if verdict.startswith("未核验"):
-        # 查真假闸门开了但没查出结论：诚实标注，不假装核验过
         lines = ["【查真假未完成】该条未核验，请自行判断"]
     elif verdict in ("真", "属实", "真实"):
         lines = ["【AI 判断】属实"]
     elif verdict in ("假", "不实", "虚假"):
         lines = ["【AI 辟谣】不实"]
+    elif verdict in ("半真半假",):
+        lines = ["【AI 判断】半真半假（部分属实、部分不实/无依据）"]
     elif verdict == "存疑":
         lines = ["【AI 判断】存疑（半真半假 / 证据不足）"]
     elif verdict in ("无法判断", "不适用"):
         lines = ["【AI 判断】无法判断"]
     else:
         lines = [f"【AI 判断】{verdict or '无法判断'}"]
+    if sup:
+        _sl = ("（辅证：" + "、".join(sup_links[:3]) + "）") if sup_links else "（未找到可验证链接）"
+        lines.append("成立部分：" + "；".join(sup)[:180] + _sl)
+    if uns:
+        _ul = ("（辅证：" + "、".join(uns_links[:3]) + "）") if uns_links else "（未找到可验证链接）"
+        lines.append(("不实/存疑部分：" if verdict != "假" else "不实部分：")
+                     + "；".join(uns)[:180] + _ul)
     if basis:
-        lines.append(f"{'证伪依据' if verdict in ('假', '不实', '虚假') else '依据'}：{basis}")
+        _lbl = ("未核验原因" if verdict.startswith("未核验")
+                else ("证伪依据" if verdict in ("假", "不实", "虚假") else "依据"))
+        lines.append(f"{_lbl}：{basis}")
     if mode:
         lines.append(f"来源类型：{mode}")
     if links:
         lines.append("辅证链接：")
-        lines += [f"{i}. {u}" for i, u in enumerate(links, 1)]
+        lines += [f"{i}. {u}" for i, u in enumerate(links[:6], 1)]
     else:
         lines.append("辅证链接：未找到可验证链接")
     lines.append("（AI 判断，仅供参考）")
-    return "\n".join(lines)[:1100]
+    return "\n".join(lines)[:1300]
 
 
 def _quote_fact_to_target(row, target_label: str, message_id) -> bool:
@@ -1885,7 +2114,8 @@ def _quote_fact_to_target(row, target_label: str, message_id) -> bool:
     if OB is None or message_id in (None, "", 0) or not str(target_label or "").startswith("group:"):
         return False
     fact = _fact_row_info(row)
-    if not fact:
+    if not fact or not _fact_should_quote(fact):
+        log(f"[fact] 目标群查真假：{fact.get('verdict') if fact else '无'} → 只记日志，不引用回复")
         return False
     try:
         gid = int(str(target_label).split(":", 1)[1])
@@ -2059,6 +2289,44 @@ def _plain_send_rows(rows, targets) -> list:
             log("[staging] 急停：停在当前这一条之后，剩余的保留待放行，恢复后接着发")
             break
         cid = int(r["id"])
+        # 2026-12-25：分享卡片按原卡片发出（QQ 端显示为卡片，不是普通链接文本）；
+        # 中转群没有记录时先补发一张卡片到中转群留来源。
+        _cards = _row_card_payloads(r)
+        if _cards:
+            try:
+                mine0 = [int(x) for x in json.loads(r["staging_msg_ids"] or "[]") if x]
+            except Exception:  # noqa: BLE001
+                mine0 = []
+            if not mine0 and sg:
+                for data in _cards[:2]:
+                    try:
+                        d = OB.call("send_group_msg",
+                                    {"group_id": sg, "message": [{"type": "json", "data": data}]},
+                                    timeout=90) or {}
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[staging] #{cid} 卡片补发中转群失败: {str(exc)[:60]}")
+                        continue
+                    if isinstance(d, dict) and d.get("message_id") is not None:
+                        mine0.append(d["message_id"])
+                    time.sleep(delay)
+                if mine0:
+                    try:
+                        with db() as conn:
+                            conn.execute("UPDATE candidate_pool SET staging_msg_ids=? WHERE id=?",
+                                         (json.dumps(mine0), cid))
+                    except Exception:  # noqa: BLE001
+                        pass
+            okc, errsc, midsc = _send_share_card_to(r, targets, tag="staging")
+            if okc:
+                for _lbl in okc:
+                    _mids = (midsc or {}).get(_lbl) or []
+                    if _mids:
+                        _quote_fact_to_target(r, _lbl, _mids[0])
+                log(f"[staging] #{cid} 原分享卡片直发 → {', '.join(okc)}")
+                ok_rows.append(r)
+            else:
+                log(f"[staging] #{cid} 卡片直发没成功（{'；'.join(errsc)[:80]}），回退文字/图片")
+            continue
         try:
             paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
         except Exception:  # noqa: BLE001
@@ -2243,6 +2511,7 @@ def forward_staged(cids: list, dry: bool = False, only=None) -> dict:
             f"p.roast AS roast, p.category AS category, p.extra AS extra, p.ocr_text AS ocr_text, "
             f"r.content_text AS content_text, r.image_paths AS image_paths, "
             f"r.image_path AS image_path, r.forward_nodes AS forward_nodes, "
+            f"r.card_json AS card_json, "
             f"r.seg_order AS seg_order, r.forward_summary AS forward_summary "
             f"FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
             f"WHERE p.id IN ({qmarks}) AND p.status='staged'", tuple(ids)).fetchall()
@@ -2251,6 +2520,8 @@ def forward_staged(cids: list, dry: bool = False, only=None) -> dict:
 
     groups: dict = {}
     fallback: list = []
+    # 2026-12-24 第 3 条：人工确认转发前强制补查一次真假（不因人工放行跳过）
+    rows = [_fact_prepare_row(r, tag="转发前", force=True) for r in rows]
     for r in rows:
         try:
             mids = [int(x) for x in json.loads(r["staging_msg_ids"] or "[]") if x]
@@ -2757,11 +3028,12 @@ def _card_title(seg) -> str:
 
 
 def all_video_segs(segments):
-    out = []
-    for s in (segments or []):
-        if (s.get("type") or "") in ("video", "shortvideo") or _card_is_video(s):
-            out.append(s)
-    return out
+    """只要真正的视频文件/短视频段（video / shortvideo）。
+
+    2026-12-25：B站/抖音等「视频分享卡片」（json/xml 段）不在此列——它在 QQ 端是
+    一张分享卡片，不是直发的视频文件，应按卡片原样转发并正常判分，不能当视频拦掉。
+    """
+    return [s for s in (segments or []) if (s.get("type") or "") in ("video", "shortvideo")]
 
 
 def video_urls_of(segments):
@@ -2771,9 +3043,6 @@ def video_urls_of(segments):
         url = d.get("url") or d.get("file") or d.get("path")
         if url:
             out.append(str(url))
-        elif _card_is_video(seg):
-            # 卡片视频没有可下载地址，用标题当标识：只为「有视频」这件事能计数和入通知
-            out.append("card:" + _card_title(seg))
     return out
 
 
@@ -3262,7 +3531,14 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
 
 _QQ_PREFIXED = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*号?\s*[:：]?\s*(?:为|是)?\s*[1-9]\d{4,10}(?![\d.])")
 # 裸数字给到 6 位起：5 位在群聊里多半是价格、年份、人数，抹了反而看不懂说了什么。
-_QQ_BARE = re.compile(r"(?<![\d.])([1-9]\d{5,10})(?![\d.])")
+# 2026-12-25：数字必须是一段独立 token（前后不能紧贴字母/数字/下划线），
+# 否则 magnet 的 btih 十六进制哈希、短链 code、订单号里的连续数字都会被误当 QQ 号
+# 换成「某群友」（实测：magnet:?xt=urn:btih:777af86c某群友f90fe229e537dbc40f2b5dfd）。
+_QQ_BARE = re.compile(r"(?<![0-9A-Za-z_.])([1-9]\d{5,10})(?![0-9A-Za-z_])")
+# 替换 QQ 号/昵称时整段跳过链接（磁力/网盘/普通网址），别把链接里的数字、ID 换坏。
+_ANON_LINK_RX = re.compile(
+    r"(?:https?://|magnet:\?|magnet：|ed2k://|thunder://|ftp://|www\.)[^\s，。！？、；：\"'“”‘’<>（）()【】\[\]{}]+",
+    re.I)
 # 换完之后可能剩下「QQ:某群友」这种半句话：前缀留着没用，一起收掉
 _QQ_LEFTOVER = re.compile(r"(?:[Qqｑ]{2}|群号|群)\s*号?\s*[:：]?\s*(?:为|是)?\s*某群友")
 
@@ -3438,11 +3714,25 @@ def scrub_pii(text: str, sender=None, nickname: str = "") -> str:
     return anonymize(text, sender or 0, nickname or "")
 
 
+def _anon_outside_links(text: str, fn) -> str:
+    """只对链接（磁力/网址/网盘）之外的片段做脱敏，链接整段原样保留。"""
+    if not text:
+        return text
+    out, last = [], 0
+    for m in _ANON_LINK_RX.finditer(text):
+        out.append(fn(text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(fn(text[last:]))
+    return "".join(out)
+
+
 def anonymize(text: str, sender: int, nickname: str) -> str:
     """抹掉能定位到人的信息：昵称、发送者 QQ 号、正文里的号码。
 
     以前只换昵称和发送者本人的号，一张截图里的「私聊我 12345678」照样转发；
     现在只要 privacy.strip_qq_number 开着，正文里的长号码也会被抹掉。
+    2026-12-25：链接（磁力/网址/网盘）整段跳过，不替换里面任何数字/ID。
     """
     if not text:
         return text
@@ -3450,17 +3740,23 @@ def anonymize(text: str, sender: int, nickname: str) -> str:
     # 反过来的话，正文里的「QQ:123456789」只要正好是本人在发，就先被换成
     # 「QQ:某群友」——号码没了、前缀还留着，读起来像半句话。
     if _priv_on("strip_qq_number"):
-        text = _QQ_PREFIXED.sub("某群友", text)
-        text = _QQ_BARE.sub("某群友", text)
+        def _num(s: str) -> str:
+            s = _QQ_PREFIXED.sub("某群友", s)
+            return _QQ_BARE.sub("某群友", s)
+        text = _anon_outside_links(text, _num)
     if _priv_on("anonymize_sender"):
         # 发送者号至少 5 位才替换：短号（测试号、房间号）在正文里到处撞，会抹坏句子
-        if len(str(sender or "")) >= 5 and str(sender) in text:
-            text = text.replace(str(sender), "某群友")
-        if nickname and nickname in text:
-            text = text.replace(nickname, "某群友")
+        _snd = str(sender or "")
+        def _who(s: str) -> str:
+            if len(_snd) >= 5 and _snd in s:
+                s = s.replace(_snd, "某群友")
+            if nickname and nickname in s:
+                s = s.replace(nickname, "某群友")
+            return s
+        text = _anon_outside_links(text, _who)
     # 兜底：别把「QQ:」「群号」这类前缀孤零零留在替换结果前面
     if _priv_on("strip_qq_number"):
-        text = _QQ_LEFTOVER.sub("某群友", text)
+        text = _anon_outside_links(text, lambda s: _QQ_LEFTOVER.sub("某群友", s))
     return text
 
 
@@ -3800,16 +4096,16 @@ DEFAULT_SCREENSHOT_BLOCK = """【影视画面本身不是扣分项，副标签�
 
 
 DEFAULT_FACT_BLOCK = (
-    "【查真假】只给达门槛（≥5 分）且带事实属性的条目填 fact：见闻/知识主分类，"
-    "或副标签带见闻/知识、政治类带见闻（事实）且事实为主看点或重要属性；"
-    "纯日常、模糊传闻、≤4 分不查（verdict 写 无法判断 或不写）。\n"
-    "只查明确的事实性主张：先找事件主体（谁）+发生了什么/说了什么，再查主张对不对；"
-    "禁止拿普通词查百科/词典（只出现「群」「图」「好家伙」不算主张）。"
-    "纯玩梗、吐槽、拼接聊天记录、个人感受、无可验证事实 → verdict 写 无法判断，"
-    "basis 写「不适用查真假：无明确可验证事实主张」，source 留空，不硬查不编依据。\n"
-    "verdict 取 真|假|存疑|无法判断：属实 真；不实/张冠李戴/夸大造假 假；"
-    "半真半假、关键细节不实、证据打架 存疑；没把握 无法判断。\n"
-    "basis 写具体依据：属真写支持证据（时间/地点/当事方/官方通报/原文），不实写矛盾/证伪点；"
+    "【查真假】只给达门槛（≥5 分）且带事实属性（事实性主张 + 见闻/知识主分类或副标签，"
+    "如 搞笑+知识、故事+见闻、政治+见闻）的条目填 fact；纯日常、模糊传闻、≤4 分、"
+    "纯玩梗/吐槽/游戏机制数值讲解/拼贴聊天记录/圈内黑话/抽象发言/纯情绪不查。\n"
+    "只查明确的事实性主张：先找事件主体（谁）+发生了什么/说了什么；"
+    "禁止拿普通词查百科/词典（只出现「群」「图」「好家伙」不算主张）。\n"
+    "verdict 取 真|半真半假|存疑|假|无法判断：属实 真；不实/张冠李戴/夸大造假 假；"
+    "核心成立但关键细节/数字/归因不实 半真半假；关键细节证据打架或不足 存疑；"
+    "没有可核查主张或没法判断 → 无法判断。\n"
+    "supported_parts/unsupported_parts 分别列成立/不实（或存疑）的部分；"
+    "basis 写具体依据（时间/地点/当事方/官方通报/原文，或矛盾/证伪点）；"
     "source 只填可核实 http(s) 链接，一行一个，能找到必贴，找不到留空（程序写明「未找到可验证链接」）——"
     "严禁编造网址或把「当地警方通报」这类无链接说法当来源。\n"
     "fact 只是旁证/辟谣插件：不改 category、score 与发不发；过门槛的事实类照常发，结论随引用回复附出。"
@@ -3893,9 +4189,11 @@ def _prompt_ctx(cats: list, group_name: str, has_images: bool) -> dict:
     # 对搞笑内容去「查证」，顺便避免它在 reason 里写一堆「无法核实」。
     fact_block, fact_fmt = "", ""
     # 没开 见闻/知识 时连这段都不写：模型没有可查的分类，写了只是白花 token。
-    if bool(llm.get("fact_check", False)) and any(c in cats for c in ("见闻", "知识", "政治")):
-        fact_block = _block_text(llm.get("prompt_fact_block"), DEFAULT_FACT_BLOCK, plain)
-        fact_fmt = (',"fact":{"verdict":"真|假|存疑|无法判断",'
+    if _fact_mode() == "cloud" and any(c in cats for c in ("见闻", "知识", "政治")):
+        # 2026-12-25：「查真假·判定段」配置项已删，固定用内置 DEFAULT_FACT_BLOCK。
+        fact_block = _block_text(None, DEFAULT_FACT_BLOCK, plain)
+        fact_fmt = (',"fact":{"verdict":"真|半真半假|存疑|假|无法判断",'
+                    '"supported_parts":["成立的部分"],"unsupported_parts":["不实/存疑的部分"],'
                     '"basis":"30字内依据（不适用就写 不适用查真假：原因）",'
                     '"source":"http(s) 辅证链接，一行一个，没有留空，不编造"}')
     return {
@@ -3985,7 +4283,6 @@ EDIT_BLOCKS = (
     ("safety_block", "llm.prompt_safety_block", "画面安全判定段"),
     ("beauty_block", "llm.prompt_beauty_block", "美图判定段"),
     ("screenshot_block", "llm.prompt_screenshot_block", "影视截图判定段"),
-    ("fact_block", "llm.prompt_fact_block", "查真假·判定段"),
 )
 _EDIT_DEFAULT_BODY = {
     "safety_block": DEFAULT_SAFETY_BLOCK,
@@ -4003,7 +4300,7 @@ _EDIT_BLOCK_VARS = {v for v, _p, _l in EDIT_BLOCKS}
 _CAT_EDIT_VARS = ("legend", "rules_block")
 # 这两个不展开：{today} 每天都不一样，{source_group} 运行时才知道真群名。
 # 展开以后跨零点再保存，就会「找不到刚刚看到的那串字」，白白报错。
-_SOFT_EDIT_VARS = {"today", "source_group"}
+_SOFT_EDIT_VARS = {"today", "source_group", "fact_block"}
 # 报错时给人看的名字：只说 categories，用户不知道那是哪一段。
 _EDIT_VAR_NAME = {
     "categories": "分类清单", "legend": "分类含义", "json_format": "固定格式",
@@ -4429,9 +4726,6 @@ def _punch_attach(punch: dict | None, *sources) -> dict:
     return punch
 
 
-_FACT_VERDICTS = ("真", "假", "存疑", "无法判断")
-
-
 def _fact_of(out: dict, category: str, score=None, tags=None) -> dict:
     """从模型输出里取「查真假」结论。纯函数，方便单测。
 
@@ -4442,8 +4736,10 @@ def _fact_of(out: dict, category: str, score=None, tags=None) -> dict:
       · 分数不到 5 分（纯日常分享、不值得发的见闻）→ 空：查真假只对值得核实的
         见闻/知识收结果，用户 2026-12-19 口径「见闻类不是所有见闻都要查」；
       · verdict 不在枚举里 → 归到「无法判断」，不自己猜一个「假」。
+    2026-12-24 第 3 条：verdict 枚举扩为 真/半真半假/存疑/假/无法判断，
+    并保留 supported_parts / unsupported_parts；模型直接给的「不适用」不落成结论。
     """
-    if not bool((_cfg.get("llm") or {}).get("fact_check", False)):
+    if _fact_mode() != "cloud":
         return {}
     _tg = tags if tags is not None else (out.get("tags") or [])
     if not _fact_scope_ok(category, _tg, "", _cfg.get("fact_check") or {})[0]:
@@ -4458,12 +4754,33 @@ def _fact_of(out: dict, category: str, score=None, tags=None) -> dict:
     if not isinstance(f, dict):
         return {}
     v = str(f.get("verdict") or "").strip()
+    if v in ("属实", "真实"):
+        v = "真"
+    if v in ("不实", "虚假"):
+        v = "假"
+    if v in ("未核验", "无法判断"):
+        # 固定口径：查不出/无法判断标注「未核验 + 原因」和「未找到可验证链接」，不拦发布
+        _wsrc = str(f.get("source") or "").strip()[:320]
+        return {"verdict": "未核验",
+                "basis": str(f.get("basis") or "未核验原因：信息不足，未找到可验证链接").strip()[:260],
+                "source": _wsrc, "supported_parts": [], "unsupported_parts": [],
+                "mode": "云端搜索", "silent": False}
+    if v == "不适用":
+        # 无明确事实主张：只记日志、不引用回复
+        return {"verdict": "不适用", "basis": str(f.get("basis") or "").strip()[:260],
+                "source": "", "supported_parts": [], "unsupported_parts": [],
+                "mode": "不适用", "silent": True}
     if v not in _FACT_VERDICTS:
         v = "无法判断"
+    sup = [str(x).strip()[:120] for x in (f.get("supported_parts") or []) if str(x).strip()][:4] \
+        if isinstance(f.get("supported_parts"), list) else []
+    uns = [str(x).strip()[:120] for x in (f.get("unsupported_parts") or []) if str(x).strip()][:4] \
+        if isinstance(f.get("unsupported_parts"), list) else []
     return {"verdict": v,
             "basis": str(f.get("basis") or "").strip()[:260],
             "source": str(f.get("source") or "").strip()[:320],
-            "mode": "云端搜索"}
+            "supported_parts": sup, "unsupported_parts": uns,
+            "mode": "云端搜索", "silent": False}
 
 
 SHARE_REASON_KEYS = ("笑点", "信息量", "荒诞", "争议", "共鸣", "猎奇", "其他")
@@ -4829,30 +5146,19 @@ def record_usage(usage: dict, out_chars: int = 0) -> None:
 # 表现为"搬运很慢"，其实是在排队。
 def _real_batch_gate(images: list, vt: dict | None, cfg: dict | None, body: str,
                      ocr_text: str = "") -> str:
-    """多图成批真人 / 外链资源包 → 返回转人工的理由；不该拦就返回空串。
+    """多图成批真人 → 返回转人工的理由；不该拦就返回空串。
 
-    2026-12-23 第 7 条拆分：
-      · 真人图成批：默认门槛 3 张（`review.real_batch_min`，可配），全部是三次元且都拍到人
-        → 不自动投放、整条转审核群人工查看（放在鉴图之后，省掉后续视觉/云端 token）；
-      · 外链资源包：按 `review.pack_gate_mode` 两种口径——
-        - wide（本机版）：连发出现图+文 / 文+图、或单发图片 OCR 命中外链形态（磁力/网盘/提取码等）
-          就转本机审核群，触发更宽、不要求过分类门槛；
-        - threshold（分发版）：不在这一步拦，交给判定收口处「先判是否到达判分且过分类门槛」，
-          过门槛才转审核群，没过门槛就无事发生。因此这一步只返回真人成批的理由。
+    真人图成批：默认门槛 3 张（`review.real_batch_min`，可配），全部是三次元且都拍到人
+    → 不自动投放、整条转审核群人工查看（放在鉴图之后，省掉后续视觉/云端 token）。
+
+    2026-12-25：外链资源包的 `review.pack_gate_mode` 已删，统一固定为
+    「先过分类门槛才转审」（在判定收口处处理）；这里只负责真人成批。
     """
     rv = (cfg or {}).get("review") or {}
     if not rv.get("real_batch", True):
         return ""
-    mode = str(rv.get("pack_gate_mode") or "wide").lower()
-    if mode == "wide":
-        _ptxt = ((body or "") + "\n" + (ocr_text or "")).strip()
-        if _ptxt:
-            pack = sc_lex.pack_hit(_ptxt)
-            if pack.get("hit"):
-                _hits = "、".join(pack["hits"][:3])
-                if images and len(images) >= 2:
-                    return f"多图里夹着资源类文字（{_hits}），按资源包转人工"
-                return f"图文/图片 OCR 命中外链资源形态（{_hits}），按资源包转本机审核群"
+    # 2026-12-25：review.pack_gate_mode 已删，外链资源包统一走「先过分类门槛才转审」
+    # （判定收口处处理，见 process 尾部 pack 闸门）；这里只负责真人成批。
     if not images or len(images) < 2:
         return ""
     try:
@@ -4878,10 +5184,8 @@ def _review_cmd_lines(cid: int = 0) -> str:
     2026-12-20：卡片顶部和底部都保留「编号 #cid」与老写法，引用失败 / 旧消息 /
     没记到映射时，照样能直接看到条目号手打 /发 1357。
     """
-    return ("引用本条消息回复：\n"
-            "/发 [到全部目标群；/发 1,3 只发指定群]\n"
-            "/撤 [撤回已发（2 分钟内）]\n"
-            "/丢 [后台删掉该条]")
+    return ("引用本条消息回复：/发 [到全部目标群；/发 1,3 只发指定群] · "
+            "/撤 [撤回已发，2 分钟内] · /丢 [后台删掉该条] · /依据 [看完整判定依据]")
 
 
 def _review_map_add(msg_id, cid: int) -> None:
@@ -4994,44 +5298,234 @@ def _review_reply_cid(evt: dict) -> int:
     return 0
 
 
-def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
+def _review_norm_layer(layer: str, rule: str = "") -> str:
+    """判定来源规范化（2026-12-24 第 5 条）：写具体角色/规则，不写笼统的「本地模型」。
+
+    · 「本地模型」→「本地VLM裁判」；「本地规则引擎」→「规则引擎（具体规则）」；
+    · 纯规则层（没调任何模型）明确补「（未调用本地/云端模型）」。
+    """
+    raw = str(layer or "").strip()
+    if not raw:
+        return ""
+    _map = {
+        "本地模型": "本地VLM裁判",
+        "本地模型（初分）": "本地VLM裁判（初分）",
+        "本地规则引擎（窄硬规则）": "规则引擎",
+        "本地规则引擎": "规则引擎",
+        "本地规则引擎（敏感词）": "规则引擎（敏感词表）",
+        "本地规则引擎（PII 识别）": "规则引擎（PII 识别）",
+        "链接审查（本地规则）": "规则引擎（链接审查）",
+        "本地VLM安全预筛": "本地VLM预筛",
+        "本地器官检测": "器官检测",
+        "本地风格模型（三次元动图检测）": "风格模型（三次元动图检测）",
+        "本地鉴图（人形检测/风格）": "鉴图（人形/风格检测）",
+        "多图规则闸门（本地统计）": "规则引擎（多图数量闸门）",
+        "热聊避让·刷屏判断": "规则引擎（热聊避让）",
+        "目标群投放策略": "规则引擎（目标群投放策略）",
+        "安全判定（隔离记录）": "安全判定（隔离记录）",
+        "规则/策略": "规则/策略",
+        "人工查看/重发（隔离条目详情）": "人工操作",
+    }
+    parts = [p.strip() for p in re.split(r"\s*[+＋]\s*", raw) if p.strip()]
+    out: list = []
+    for p in parts:
+        p = _map.get(p, p)
+        p = p.replace("本地模型", "本地VLM裁判")
+        if p == "规则引擎" and rule:
+            p = f"规则引擎（{rule}）"
+        if p not in out:
+            out.append(p)
+    joined = " + ".join(out)
+    if not any(k in joined for k in ("模型", "VLM", "器官", "鉴图")):
+        joined += "（未调用本地/云端模型）"
+    return joined
+
+
+def _review_source_short(layer: str, rule: str = "") -> str:
+    """卡片上的「判定来源」只写一句话（2026-12-24 追加）：本地判定 / 云端判定 / 本地规则判定。
+
+    以前的完整层清单（本地VLM裁判 + 本地VLM预筛 + 人形检测 + 器官检测 + …）太长了，
+    手机上一屏看不完；完整清单留给 `/依据 <编号>` 查看。
+    · 含云端（且不是「未调云端」这种否定说法）→ 云端判定；
+    · 调了本地模型/检测（VLM、人形、器官、鉴图、预筛、风格）→ 本地判定；
+    · 全是规则（敏感词 / 隐私 / 链接审查 / 消息类型 / 数量闸门…）→ 本地规则判定。
+    """
+    raw = str(layer or "").strip()
+    if not raw:
+        return "本地规则判定"
+    # 去掉「未调云端 / 本地定稿·未调云端」这类否定说法，不能因此误判成云端
+    _neg = re.sub(r"(未|没|不)(调|走|用)?\s*云端|未调云端|未调用云端模型", "", raw)
+    if "云端" in _neg or "cloud" in _neg.lower():
+        return "云端判定"
+    if any(k in raw for k in ("VLM", "模型", "器官", "人形", "鉴图", "预筛", "风格")):
+        return "本地判定"
+    if any(k in raw for k in ("规则", "敏感词", "隐私", "PII", "链接", "策略", "闸门", "避让")):
+        return "本地规则判定"
+    return "本地判定"
+
+
+def _review_disposition(vd: dict | None, title: str = "", category: str = "",
+                        reason: str = "") -> str:
+    """处置一句话（2026-12-24 第 5 条）：拦截 / 隔离 / 转审，写清会不会自动发、留不留原图。"""
+    vd = vd or {}
+    st = str(vd.get("status") or "").strip()
+    if st == "blocked":
+        return "已拦截（不发任何群；按规则不保留原图）"
+    if st == "quarantined":
+        if vd.get("minor") or str(vd.get("code") or "") == "minor":
+            return "已隔离·待人工确认（保留原图；确认前不自动投放）"
+        return "已隔离·待人工确认（保留原图；确认前不发任何群）"
+    if st == "staged":
+        return "仅中转（待人工发到目标群）"
+    if st == "pending":
+        return "待放行（未自动投放）"
+    blob = f"{title or ''} {category or ''} {reason or ''}"
+    if "拦截" in str(title or "") or "已拦截" in blob:
+        return "已拦截（不发任何群）"
+    if category in ("敏感", "隐私") or "隔离" in str(title or "") or "待人工" in blob:
+        return "已隔离·待人工确认（保留原图；不自动投放）"
+    return "转审核群人工复核（不自动投放）"
+
+
+_BASIS_LABEL_RX = re.compile(
+    r"^(?:模型判定理由|模型理由|模型判定|模型|具体依据|本地检测|本地VLM复核|本地VLM|VLM复核|VLM|"
+    r"本地规则|规则引擎|规则|原因|依据|说明|检测|命中词|命中|证据|旁证)\s*[：:]\s*")
+
+
+def _review_basis(evidence: str, reason: str, skip=(), limit: int = 140) -> str:
+    """依据去重合并（2026-12-24 第 5 条 + 追加精简）：证据 + 理由合成一句，子句级去重。
+
+    · 先按 `；;｜|\\n` 拆成子句，再处理「模型理由：X」「理由：X」这种带前缀的重复：
+      同一个内容只留一次（谁更完整留谁，已出现过就丢）；
+    · 处置角标句（「主体·色情 → 已隔离」）处置行已经说了，整句丢；
+    · 总长按整句截到 limit 以内，不截半句（第一句自身超长才硬截）。
+    """
+    raw_segs: list = []
+    for src in (evidence, reason):
+        for piece in re.split(r"[｜|\n]+", str(src or "")):
+            piece = re.sub(r"\s+", " ", piece).strip(" ｜|;；。")
+            if not piece:
+                continue
+            for seg in re.split(r"[；;]+", piece):
+                seg = seg.strip(" ｜|;；。，,")
+                if seg:
+                    raw_segs.append(seg)
+    _skips = [re.sub(r"\s+", " ", str(x or "")).strip() for x in (skip or ())
+              if str(x or "").strip()]
+    out: list = []
+    keys: list = []
+    for seg in raw_segs:
+        # 「主体·色情 → 已隔离」这类角标句：处置行已经说了，别重复；
+        # 但「第N张 …→隔离」这种图片要点要保留（第N张开头）
+        if re.search(r"→\s*(已拦截|已隔离|已放行|已禁止|待人工|放行|隔离|拦截)", seg) \
+                and not re.match(r"^第\s*\d+\s*张", seg):
+            continue
+        if any(seg == t for t in _skips):
+            continue
+        # 「因【X】被拦：…」只留冒号后的依据；只剩前缀就整句丢
+        m = re.match(r"^因【[^】]+】被拦(?:[：:]\s*)?(.*)$", seg)
+        if m:
+            seg = m.group(1).strip()
+            if not seg:
+                continue
+        lab, core = "", seg
+        lm = _BASIS_LABEL_RX.match(seg)
+        if lm:
+            lab = lm.group(0).strip()
+            core = seg[lm.end():].strip(" ：:，,。")
+        if not core:
+            continue
+        low = core.lower()
+        dup = False
+        for i, old in enumerate(keys):
+            ol = old.lower()
+            if not ol:
+                continue
+            if low in ol:
+                dup = True
+                break
+            if ol in low and len(ol) >= 4:
+                keys[i] = core
+                out[i] = (lab + core) if lab else core
+                dup = True
+                break
+        if not dup and keys:
+            _joined_l = "；".join(keys).lower()
+            _toks = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}", low)
+            if _toks and sum(1 for tk in _toks if tk in _joined_l) / len(_toks) >= 0.6:
+                dup = True
+            if not dup and len(low) >= 6:
+                # 中文长句没有空格，整段当 token 太脆：再用 2 字切片比一次重叠度
+                _nz = re.sub(r"[\s，,。；;：:（）()「」【】·\|\-—/＋+！!？?]", "", low)
+                _jn = re.sub(r"[\s，,。；;：:（）()「」【】·\|\-—/＋+！!？?]", "", _joined_l)
+                if len(_nz) >= 6:
+                    _bg = {_nz[i:i + 2] for i in range(len(_nz) - 1)}
+                    if _bg and sum(1 for b in _bg if b in _jn) / len(_bg) >= 0.8:
+                        dup = True
+        if not dup:
+            out.append((lab + core) if lab else core)
+            keys.append(core)
+    # 按整句拼，超长按整句截（第一句自身超长才硬截）
+    txt = ""
+    for seg in out:
+        cand = seg if not txt else (txt + "；" + seg)
+        if len(cand) > limit:
+            if not txt:
+                txt = seg[:limit - 1].rstrip("；，,。") + "…"
+            break
+        txt = cand
+    return txt
+
+
+_REVIEW_DETAIL_CACHE: dict = {}
+
+
+def _review_text(vd: dict | None = None, category: str = "", score=None,
                  reason: str = "", group_name: str = "", group="", nickname: str = "",
                  title: str = "", cid: int = 0, sent_at: str = "",
                  obj: dict | None = None, targets_note: str = "",
-                 layer: str = "", rule: str = "", evidence: str = "") -> str:
-    """审核群那条消息的统一格式。拦截、隔离、谷时补处理都走这里，
-    免得三个入口各写一份、漏掉发送者或来源。
+                 layer: str = "", rule: str = "", evidence: str = "",
+                 disp: str = "", detail: str = "", cache: bool = True) -> str:
+    """审核群那条消息的统一格式（2026-12-24 第 5 条 + 同日追加精简）。
 
-    带 cid 时会附操作说明：在审核群**引用这条推送消息**回复 /发、/发 1,3、/撤、/丢
-    就能直接引用回复处理，也不用开电脑。手机上看群消息就是复核工作台。
-
-    sent_at：原消息的发送时间（2026-12-16 第 2 条：审核群要带发送时间，方便回源群定位）。
-    传的是原始消息时间，不是推送/判定时间——回源群翻记录时按它找。
+    结构：编号/类型 → 来源信息 → 触发规则 → 判定来源 → 依据 → 处置 → 操作指令。
+    · 判定来源只写「本地判定 / 云端判定 / 本地规则判定」——完整层清单
+      （本地VLM裁判 + 本地VLM预筛 + 人形检测 + 器官检测 + …）不再堆在卡片上，
+      留给 `/依据 <编号>` 查看；
+    · 依据是总结式一句话：子句级去重 + 限长（模型理由/本地检测/图片要点只留一份），
+      逐张逐层的详细日志同样放进详细依据；
+    · 带 cid 时把详细依据存进 _REVIEW_DETAIL_CACHE（重启后 `/依据` 回退读库拼）；
+    · 带 cid 时附操作说明：引用这条推送消息回复 /发、/发 1,3、/撤、/丢、/依据。
+    sent_at：原消息的发送时间（原消息时间，不是推送时间）。
     """
-    vd = vd or {}
+    vd = vd if isinstance(vd, dict) else {}
     head = vd.get("badge") or title or category or "待审"
-    # 2026-12-20：条目号必须留在卡片上——引用映射丢了（旧进程推的 / 重启前）
-    # 或者协议端不返回 message_id 时，用户还能照着编号手打 /发 1357。
-    cid_txt = f" · 编号 #{int(cid)}" if cid else ""
-    body = (f"【待审】{head} · {float(score or 0):g} 分{cid_txt}\n"
-            f"来源：{group_name}（{group}）\n发送者：{nickname}\n")
-    if sent_at:
-        body += f"发送时间：{sent_at}\n"
-    # 2026-12-23 第 12 条：每条进审核群的消息都要说清「哪一层判的、按什么规则、
-    # 具体依据是什么」，不再只丢一句「主体·色情 → 已隔离」。全部复用已有字段。
-    _layer = str(layer or vd.get("layer") or "").strip()
+    _layer_raw = str(layer or vd.get("layer") or "").strip()
     _rule = str(rule or vd.get("rule") or "").strip()
-    _ev = str(evidence or vd.get("evidence") or "").strip()
-    if _layer:
-        body += f"判定来源：{_layer}\n"
-    if _rule:
-        body += f"触发规则：{_rule}\n"
-    if _ev:
-        body += f"具体依据：{_ev[:400]}\n"
-    body += f"理由：{(reason or '')}"
+    _ev_in = str(evidence or "").strip()
+    _ev_detail = str(vd.get("evidence_detail") or "").strip()
+    _ev_full = _ev_in or str(vd.get("evidence") or "").strip()
+    _ev_brief = _ev_in or str(vd.get("evidence_brief") or "").strip()
+    _layer = _review_norm_layer(_layer_raw, _rule)
+    _layer_short = _review_source_short(_layer_raw, _rule)
+    _disp = str(disp or "").strip() or _review_disposition(vd, title=title, category=category, reason=reason)
+    # 编号/类型 放第一行；条目号必须留在卡片上（引用映射丢失时还能照编号手打 /发 1357）
+    cid_txt = f"编号 #{int(cid)} · " if cid else ""
+    _score_txt = f" · {float(score):g} 分" if score is not None else ""
+    body = (f"【待审】{cid_txt}{head}{_score_txt}\n"
+            f"来源：{group_name}（{group}）· 发送者：{nickname}"
+            + (f" · 时间：{sent_at}" if sent_at else "") + "\n"
+            + f"触发规则：{_rule or '—'}\n"
+            + f"判定来源：{_layer_short or '—'}\n")
+    _basis = _review_basis(_ev_brief, reason,
+                           skip=[_rule, _layer, _layer_short, head, _disp,
+                                 str(vd.get("badge") or ""),
+                                 str(title or ""), str(category or "")], limit=140)
+    if not _basis and str(reason or "").strip():
+        _basis = re.sub(r"\s+", " ", str(reason)).strip()[:140]
+    body += f"依据：{_basis or '—'}\n"
+    body += f"处置：{_disp}\n"
     if cid:
-        # 2026-12-19 第 2 条：审核群推送瘦身——分类已由【待审】后的标题说明，不再单列「分类：」；
-        # 去掉「编号」这类冗余提示；目标群名单直接写在理由下面，引用回复时直接按序号选群。
         # 2026-12-21 第 11 条：审核群只回显「策略实际命中的目标群 / 未投原因」，
         # 不把全部目标群名乱列（既误导审核员以为要群发，也泄露群名）。
         if targets_note:
@@ -5045,8 +5539,33 @@ def _review_text(vd: dict | None = None, category: str = "", score: float = 0,
             except Exception:  # noqa: BLE001
                 _tnote = ""
         if _tnote:
-            body += "\n" + _tnote
-        body += "\n" + _review_cmd_lines(cid)
+            body += _tnote + "\n"
+        body += _review_cmd_lines(cid)
+        # 详细依据：留给 `/依据 <编号>` 查看（内存缓存；重启后回退读库拼）
+        if cache:
+            try:
+                _dl = []
+                if str(detail or "").strip():
+                    _dl.append(str(detail).strip()[:2400])
+                if _ev_detail or _ev_full:
+                    _dl.append(_ev_detail or _ev_full)
+                _rs = re.sub(r"\s+", " ", str(reason or "")).strip()
+                if _rs and _rs[:24] not in "\n".join(_dl):
+                    _dl.append("判定理由：" + _rs)
+                _rc = _REVIEW_DETAIL_CACHE
+                _rc[int(cid)] = {
+                    "cid": int(cid), "head": head, "score": score, "category": category,
+                    "rule": _rule, "disp": _disp, "source_short": _layer_short,
+                    "layer": _layer, "layer_raw": _layer_raw,
+                    "basis": _basis, "detail": "\n".join(x for x in _dl if x)[:2400],
+                    "reason": _rs[:800], "evidence": _ev_full[:1200],
+                    "at": time.time(),
+                }
+                if len(_rc) > 400:
+                    for _k in sorted(_rc, key=lambda k: _rc[k].get("at", 0))[:len(_rc) - 300]:
+                        _rc.pop(_k, None)
+            except Exception:  # noqa: BLE001
+                pass
     return body
 
 
@@ -5803,14 +6322,47 @@ def _link_gate_apply(links: list, *, body: str = "", ocr_text: str = "", ocr_all
 
 
 # ---------------------------------------------------------------- 查真假·发布前闸门（2026-12-20）
-#  查真假（2026-12-23 第 5 条）：旁证/辟谣插件，不是评分扣分器，也不拦发布。
-#  联网结论只用来补/改旁证（真/假/存疑/未核验 + 辅证链接），随引用回复一起发出。
-_FACT_SYS = ("你是事实核查员。给你一条群消息的核心说法和搜索到的网页摘要，判断该说法可信度。"
-             '只回 JSON：{"verdict":"trusted|doubtful|uncertain","why":"一句话依据"}。'
-             "只核说法里的具体事实（谁、何时、何地、发生了什么、有无官方结论），"
-             "不要去查里面随手出现的普通词；搜索结果能支撑说法 → trusted；"
-             "明显矛盾、张冠李戴、查无此事 → doubtful；证据不足或说法本身是玩梗/吐槽/"
-             "无法核实的个人感受 → uncertain，由调用方兜底。")
+#  查真假（2026-12-24 第 3 条重构）：旁证/辟谣插件，不是评分扣分器，也不拦发布。
+#  流程：抽事实主张（checkable/claim/claim_type/key_entities/query_goals/queries）
+#        → 按子问题逐条搜索（API 搜索 / 免费搜索；全挂时云端知识兜底）
+#        → 高相关结果抓正文 → 模型按子问题核对，输出
+#          verdict ∈ 真 / 半真半假 / 存疑 / 假 / 无法判断
+#          + supported_parts / unsupported_parts / reason / 辅证链接 / 搜索方式
+#  不适用（玩梗、吐槽、游戏机制/数值讲解、拼贴聊天记录、圈内黑话、抽象发言、纯情绪）
+#  与查不到/无法判断：只记日志，不引用回复、不强行给结论或链接。
+#  只有「真 / 半真半假 / 存疑 / 假」才随目标群/中转群引用回复、审核群旁证一起展示。
+_FACT_EXTRACT_SYS = (
+    "你是事实核查编辑。先从群消息里判断有没有「明确、可验证」的事实性主张，并拆出核查计划。"
+    '只回 JSON：{"checkable":true|false,"claim":"核心事实主张（一句话，不超过60字）",'
+    '"claim_type":"事件|数据|政策|科学|历史|人物|其他",'
+    '"key_entities":["主体/地点/机构/时间等"],'
+    '"query_goals":["2-4 个需要分别核实的子问题"],'
+    '"queries":[{"goal":"对应子问题","query":"具体搜索词"}]}。\n'
+    "checkable=false：玩梗、吐槽、抽象发言、纯情绪表达、拼接聊天记录、圈内黑话/暗号、"
+    "游戏机制或数值讲解、纯个人感受、无法验证的段子——这些没有可核查的事实主张，"
+    "claim/query_goals/queries 留空数组或空串。\n"
+    "claim 必须是这条消息真正要让人相信的事实（谁、何时、何地、做了什么/发生什么），"
+    "不是整段正文缩写，也不是里面的普通词。\n"
+    "query_goals 围绕 claim 拆 2-4 个可独立核实的小问题；queries 为每个子问题各给 1 条具体"
+    "中文搜索词（带关键实体，别只搜一个普通词/百科词条）。"
+)
+_FACT_JUDGE_SYS = (
+    "你是事实核查员。下面给出【核心主张】和按子问题检索到的网页证据（含来源编号、标题、摘要，"
+    "部分附正文节选）。逐条核对每个子问题，判断核心主张的真假。只回 JSON，不要解释：\n"
+    '{"verdict":"真|半真半假|存疑|假|无法判断",'
+    '"supported_parts":["被证据支持的部分"],"unsupported_parts":["与证据矛盾/无依据的部分"],'
+    '"reason":"一句话说明依据（写明哪部分被支持/被证伪）",'
+    '"supported_links":["支持部分的来源编号"],"unsupported_links":["证伪部分的来源编号"]}\n'
+    "口径：证据一致支持全部核心事实 → 真；核心部分成立、关键细节/数字/归因不实 → 半真半假；"
+    "证据互相矛盾或关键事实证据不足、无法确认 → 存疑；明确与证据矛盾/张冠李戴/查无此事 → 假；"
+    "完全没有可用证据或无法核对 → 无法判断。\n"
+    "supported_links / unsupported_links 只能填证据里给出的来源编号（如 \"1\"、\"3\"），"
+    "不许编造网址；半真半假时两部分都要填对应编号；找不到对应证据就留空数组。"
+    "只核核心主张里的具体事实，不要扩展去查无关内容。"
+)
+_FACT_VERDICTS = ("真", "半真半假", "存疑", "假", "无法判断")
+_FACT_QUOTE_VERDICTS = ("真", "半真半假", "存疑", "假")
+_FACT_MODE_LABELS = ("免费搜索", "API 搜索", "云端搜索")
 
 # 事实性陈述的触发词：至少命中一个才算「明确事实性主张」，否则视为玩梗/吐槽/质量描述。
 _FACT_CLAIM_MARKS = (
@@ -5825,7 +6377,7 @@ _FACT_CLAIM_MARKS = (
 
 
 def _fact_claim(text: str) -> str:
-    """从一段群消息里抽「事件主体 + 核心主张」，抽不出就返回空串。
+    """从一段群消息里抽「事件主体 + 核心主张」，抽不出就返回空串（规则兜底）。
 
     2026-12-23 第 2 条：查真假要查事件主体，不许因为正文里出现一个普通词
     （比如只看到「群」字）就去查百科/词典。纯玩梗、吐槽、拼接聊天记录没有
@@ -5860,16 +6412,17 @@ def _fact_claim(text: str) -> str:
 
 
 def _fact_scope_ok(category: str, tags=(), text: str = "", fc: dict | None = None) -> tuple:
-    """这条内容适不适合查真假（2026-12-23 第 4 条）。
+    """这条内容适不适合查真假（2026-12-24 第 3 条：事实性主张 + 见闻/知识联合标签）。
 
-    不只看顶层 category：主分类是见闻/知识、副标签带见闻/知识、
-    政治类带见闻（事实）属性，都算「事实属性是主看点或重要属性」。
-    返回 (是否适用, 原因)。"""
-    fc = fc if isinstance(fc, dict) else {}
-    cats = fc.get("categories") or ["见闻", "知识"]
-    if isinstance(cats, str):
-        cats = [x.strip() for x in re.split(r"[,，;；\s]+", cats) if x.strip()]
-    base = {str(c) for c in cats} | {"见闻", "知识"}
+    · 主分类是见闻/知识；或副标签（tags）里带见闻/知识——包括 搞笑+知识、故事+见闻、
+      二次元图+知识 这类联合标签；知识和其他分类并存也可能主导，同样算；
+    · 政治类带见闻/时事/新闻/历史等事实属性，或副标签带见闻/知识；
+    · 只有「确实属于见闻/知识属性」才查；纯搞笑/美图/故事没有事实属性不查。
+    返回 (是否适用, 原因)。
+    """
+    # 2026-12-25：不再靠分类白名单，「查真假适用分类」配置已删；统一按
+    # 「明确可验证事实主张 + 见闻/知识主副标签（含政治带见闻、知识属性主导等）」触发。
+    base = {"见闻", "知识"}
     cat = str(category or "").strip()
     if cat in base:
         return True, "主分类"
@@ -5879,50 +6432,212 @@ def _fact_scope_ok(category: str, tags=(), text: str = "", fc: dict | None = Non
         return True, "副标签含" + "/".join(hit)
     if cat == "政治":
         if any(t in ("见闻", "知识", "时事", "新闻", "政策", "民生", "历史", "国际", "社会")
-               for t in tg) or _fact_claim(text):
+               for t in tg):
             return True, "政治带见闻/事实属性"
+        # 政治类文本本身是报道/事实陈述（通报、官方发布…）也算带见闻属性
+        if _fact_claim(text):
+            return True, "政治·事实陈述"
     return False, ""
 
 
-def _fact_judge_with(text: str, results: list) -> dict:
-    """把搜索结果交给本地模型判可信度。返回 {"verdict","why"}；模型不可用返回 unavailable。"""
-    import sc_local
-    st = sc_local.status_cached(cfg=_cfg)
-    if not st.get("ok"):
-        return {"verdict": "unavailable", "why": "本地模型不可用"}
-    roles = sc_local.resolve_roles(cfg=_cfg, live=st.get("models") or [])
-    model = str(roles.get("judge") or st.get("text_model") or "").strip()
-    if not model:
-        return {"verdict": "unavailable", "why": "本地模型未载入"}
-    lm = {"base": st.get("base") or "http://127.0.0.1:11434", "model": model,
-          "backend": st.get("backend") or "auto", "timeout": 30}
-    lines = "\n".join(f"{i + 1}. {r.get('title')}\n   {r.get('snippet')}\n   {r.get('url')}"
-                       for i, r in enumerate(results[:5]))
-    prompt = f"说法：{text[:300]}\n\n搜索结果：\n{lines}\n\n判断这条说法可信吗？"
+def _fact_json(raw: str) -> dict:
+    """从模型回复里抠 JSON 对象（支持嵌套数组/对象，容忍前后废话和代码围栏）。"""
+    s = str(raw or "").strip()
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.I | re.S).strip()
+    i, j = s.find("{"), s.rfind("}")
+    for cand in ((s[i:j + 1] if i >= 0 and j > i else ""), s):
+        if not cand:
+            continue
+        try:
+            d = json.loads(cand)
+            if isinstance(d, dict):
+                return d
+        except Exception:  # noqa: BLE001
+            continue
+    return {}
+
+
+def _fact_model(prompt: str, system: str, max_tokens: int = 420,
+                timeout: float = 20.0) -> tuple:
+    """查真假用的模型调用：本地裁判模型优先（0 元），失败/未配再走云端。
+    返回 (dict, engine) ；都不可用返回 ({}, "")。"""
     try:
-        raw = sc_local._chat_raw(prompt, lm, system=_FACT_SYS, json_mode=False, max_tokens=140)
-        jd = _parse_risk_json(raw)
-        v = str(jd.get("verdict") or "uncertain").lower()
-        if v not in ("trusted", "doubtful", "uncertain"):
-            v = "uncertain"
-        return {"verdict": v, "why": str(jd.get("why") or "")[:160]}
-    except Exception as exc:  # noqa: BLE001
-        return {"verdict": "unavailable", "why": f"本地模型判断失败：{type(exc).__name__}"}
+        import sc_local
+        st = sc_local.status_cached(cfg=_cfg)
+        if st.get("ok"):
+            roles = sc_local.resolve_roles(cfg=_cfg, live=st.get("models") or [])
+            model = str(roles.get("judge") or st.get("text_model") or "").strip()
+            if model:
+                lm = {"base": st.get("base") or "http://127.0.0.1:11434", "model": model,
+                      "backend": st.get("backend") or "auto", "timeout": min(30.0, timeout)}
+                raw = sc_local._chat_raw(prompt, lm, system=system, json_mode=False,
+                                         max_tokens=max_tokens)
+                d = _fact_json(raw)
+                if d:
+                    return d, "local"
+    except Exception:  # noqa: BLE001
+        pass
+    # 本地免费预检模式固定 0 Token：不回落云端（原 cloud_fallback 配置已删）。
+    return {}, ""
+
+
+def _fact_extract(text: str, fc: dict) -> dict:
+    """抽核查计划：checkable / claim / claim_type / key_entities / query_goals / queries。
+
+    模型抽不出来时退回规则 `_fact_claim`（只认明确陈述句，宁缺毋滥）。
+    """
+    t = str(text or "").strip()[:1200]
+    prompt = f"群消息：\n{t}\n\n请判断有没有可验证的事实性主张，并拆出核查子问题和搜索词。"
+    d, via = _fact_model(prompt, _FACT_EXTRACT_SYS, max_tokens=380, timeout=18.0)
+    checkable = d.get("checkable")
+    if isinstance(checkable, str):
+        checkable = checkable.strip().lower() in ("true", "1", "yes", "是", "有")
+    claim = re.sub(r"\s+", " ", str(d.get("claim") or "")).strip()[:120]
+    if checkable is None and claim:
+        checkable = True
+    if not checkable:
+        # 模型判定不适用 → 直接返回；只有模型完全没答上（或答非所问，
+        # 例如只回了判定 JSON 没有抽取字段）时才用规则兜底
+        _has_plan_key = any(k in d for k in ("checkable", "claim", "query_goals", "queries"))
+        if d and (_has_plan_key or checkable is False):
+            return {"checkable": False, "claim": claim, "claim_type": "",
+                    "key_entities": [], "query_goals": [], "queries": [], "extract_via": via}
+        rule_claim = _fact_claim(t)
+        if not rule_claim:
+            return {"checkable": False, "claim": "", "claim_type": "",
+                    "key_entities": [], "query_goals": [], "queries": [], "extract_via": ""}
+        claim = rule_claim
+    if not claim:
+        claim = _fact_claim(t)
+    if not claim:
+        return {"checkable": False, "claim": "", "claim_type": "",
+                "key_entities": [], "query_goals": [], "queries": [], "extract_via": via}
+    ents = [str(x).strip()[:30] for x in (d.get("key_entities") or []) if str(x).strip()][:6]
+    goals = [str(x).strip()[:80] for x in (d.get("query_goals") or []) if str(x).strip()][:4]
+    qraw = d.get("queries")
+    queries: list = []
+    if isinstance(qraw, list):
+        for it in qraw:
+            if isinstance(it, dict):
+                q = str(it.get("query") or "").strip()[:80]
+                g = str(it.get("goal") or "").strip()[:80]
+                if q:
+                    queries.append({"goal": g or (goals[0] if goals else ""), "query": q})
+            elif isinstance(it, str) and it.strip():
+                queries.append({"goal": goals[len(queries)] if len(queries) < len(goals) else "",
+                                "query": it.strip()[:80]})
+    if not goals:
+        goals = [q["goal"] for q in queries if q.get("goal")] or [f"核实「{claim[:40]}」"]
+    if not queries:
+        ent = " ".join(ents[:3])
+        for g in goals[:4]:
+            q = (ent + " " + g).strip() if ent else g
+            queries.append({"goal": g, "query": q[:80]})
+    # 每个子问题至少一条查询词；没有 key_entities 时给「核心主张 + 子问题」当查询
+    have_goals = {q.get("goal") for q in queries if q.get("goal")}
+    for g in goals:
+        if g not in have_goals:
+            queries.append({"goal": g, "query": (claim[:50] + " " + g)[:80]})
+    queries = queries[:6]
+    return {"checkable": True, "claim": claim[:120],
+            "claim_type": str(d.get("claim_type") or "").strip()[:20],
+            "key_entities": ents, "query_goals": goals[:4], "queries": queries,
+            "extract_via": via}
+
+
+def _fact_goal_search(query: str, fc: dict) -> list:
+    """按一条查询词搜证据（API 搜索优先，全失败退回免费搜索链）。"""
+    import sc_linkfetch as _lf
+    q = str(query or "").strip()
+    if not q:
+        return []
+    apis = _lf.parse_search_apis(fc.get("search_apis") or [])
+    chain = ("cn_bing", "so360", "baidu") if bool(fc.get("local_search", True)) else ()
+    try:
+        return _lf.search_web(
+            q[:100], timeout=float(fc.get("search_timeout_seconds", 5) or 5),
+            max_results=int(fc.get("max_results", 5) or 5), apis=apis, chain=chain) or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _fact_fetch_body(url: str, timeout: float = 5.0, max_chars: int = 1200) -> str:
+    """抓高相关网页正文节选（失败不影响判定，只用摘要）。"""
+    try:
+        import sc_linkfetch as _lf
+        r = _lf.fetch(str(url or ""), timeout=min(6.0, max(2.0, timeout)),
+                      html_max_chars=max_chars, html_only=True) or {}
+        if r.get("status") == "ok":
+            return str(r.get("content") or "").strip()[:max_chars]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> dict:
+    """把按子问题整理好的证据交给模型判定。
+
+    返回 {"verdict": 真|半真半假|存疑|假|无法判断, ...} 或 unavailable。
+    evidence 每项：{id, goal, title, snippet, url, body, mode, via_name}
+    """
+    lines = []
+    for it in evidence:
+        lines.append(
+            f"[{it.get('id')}] 子问题：{it.get('goal') or '—'}\n"
+            f"    标题：{it.get('title') or '—'}\n"
+            f"    摘要：{it.get('snippet') or '—'}\n"
+            f"    链接：{it.get('url') or '—'}"
+            + (f"\n    正文节选：{it.get('body')[:700]}" if it.get("body") else ""))
+    goals_txt = "\n".join(f"- {g}" for g in (goals or [])) or "（无）"
+    prompt = (f"【核心主张】{claim}\n\n【需要核实的子问题】\n{goals_txt}\n\n"
+              f"【检索证据】\n" + ("\n".join(lines) if lines else "（无可用搜索结果）")
+              + "\n\n请逐条核对后按 JSON 输出判定。")
+    d, via = _fact_model(prompt, _FACT_JUDGE_SYS, max_tokens=520, timeout=25.0)
+    if not d:
+        return {"verdict": "unavailable", "why": "没有可用的判定模型"}
+    v = str(d.get("verdict") or "").strip()
+    _alias = {"trusted": "真", "doubtful": "假", "uncertain": "存疑",
+              "属实": "真", "不实": "假", "虚假": "假", "真实": "真"}
+    v = _alias.get(v.lower(), _alias.get(v, v))
+    if v not in _FACT_VERDICTS:
+        v = "无法判断"
+    sup = [str(x).strip()[:120] for x in (d.get("supported_parts") or []) if str(x).strip()][:4]
+    uns = [str(x).strip()[:120] for x in (d.get("unsupported_parts") or []) if str(x).strip()][:4]
+    if isinstance(d.get("supported_parts"), str):
+        sup = [str(d["supported_parts"])[:120]]
+    if isinstance(d.get("unsupported_parts"), str):
+        uns = [str(d["unsupported_parts"])[:120]]
+
+    def _ids(vv):
+        if isinstance(vv, str):
+            vv = re.split(r"[,，\s、]+", vv)
+        out = []
+        for x in (vv or []):
+            m = re.search(r"\d+", str(x))
+            if m and m.group(0) not in out:
+                out.append(m.group(0))
+        return out
+    return {"verdict": v,
+            "supported_parts": sup, "unsupported_parts": uns,
+            "reason": str(d.get("reason") or d.get("why") or "").strip()[:260],
+            "supported_ids": _ids(d.get("supported_links")),
+            "unsupported_ids": _ids(d.get("unsupported_links")),
+            "judge_via": via}
 
 
 def _fact_gate_run(row) -> dict:
-    """发布前查真假闸门（见闻/知识为主，带事实属性的政治/副标签也算）。
+    """发送前查真假闸门（2026-12-24 第 3 条）。
 
-    2026-12-23 第 2/4/5 条：
-      · 只查有明确事实性主张的内容；纯玩梗/吐槽/拼接聊天记录 → not_applicable；
-      · 查询词用抽出来的核心主张，不拿整段正文/单个普通词去搜；
-      · 结果标来源类型（免费搜索 / API 搜索 / 云端搜索），并尽量带全可验证链接。
-    返回 {"verdict": "disabled|skip|not_applicable|trusted|doubtful|unavailable",
-          "why": str, "results": int, "links": [...], "mode": str, "via_name": str, "claim": str}
+    触发：可转发的内容里，事实性主张 + 见闻/知识（主分类或副标签、政治带见闻属性）
+    时才查；先判断有没有明确可验证主张（checkable），没有 → not_applicable（只记日志）。
+    流程：抽 claim/query_goals/queries → 每个子问题搜索 → 抓高相关正文 →
+    模型输出 verdict（真/半真半假/存疑/假/无法判断）+ 支持/不支持部分 + 依据 + 辅证链接。
+    返回 {"verdict": "disabled|skip|not_applicable|真|半真半假|存疑|假|无法判断|unavailable",
+          ... , "silent": bool}
     """
     fc = _cfg.get("fact_check")
     fc = fc if isinstance(fc, dict) else {}
-    if not fc.get("gate_enabled"):
+    if _fact_mode() != "local":
         return {"verdict": "disabled"}
     try:
         cat = str(row["category"] or "")
@@ -5938,72 +6653,125 @@ def _fact_gate_run(row) -> dict:
         return {"verdict": "disabled"}
     if len(text) < 12:
         return {"verdict": "skip", "why": "正文太短没有可核查的说法"}
-    claim = _fact_claim(text)
-    if not claim:
-        return {"verdict": "not_applicable",
-                "why": "无明确可验证事实主张（玩梗/吐槽/聊天拼接），不适用查真假",
-                "claim": "", "mode": "", "via_name": "", "links": [], "results": 0}
-    import sc_linkfetch as _lf
-    results = []
-    _fc_apis = fc.get("search_apis") or []
-    _fc_free = bool(fc.get("local_search", True))
-    if _fc_free or _fc_apis:
-        # 搜索 API 列表（博查/Tavily/Serper/Brave/Bing/SearXNG…）优先；
-        # 全失败且免费链开着时自动退回 cn_bing→so360→baidu。
-        results = _lf.search_web(
-            claim[:100],
-            timeout=float(fc.get("search_timeout_seconds", 5) or 5),
-            max_results=int(fc.get("max_results", 5) or 5),
-            apis=_lf.parse_search_apis(_fc_apis),
-            chain=("cn_bing", "so360", "baidu") if _fc_free else ())
-        _m0 = results[0] if results else {}
-        _mode0 = _fact_mode_label(_m0.get("mode") or _m0.get("via"), _m0.get("via_name") or "")
-        log(f"[fact] 「{claim[:40]}」搜索返回 {len(results)} 条结果"
-            f"（来源类型：{_mode0 or '未知'}{('·' + str(_m0.get('via_name'))) if _m0.get('via_name') else ''}）")
-    _mode = _fact_mode_label(results[0].get("mode") or results[0].get("via"),
-                             results[0].get("via_name") or "") if results else ""
-    _vname = str(results[0].get("via_name") or "") if results else ""
-    _lnks = [str(r.get("url") or "").strip() for r in results[:5]
-             if str(r.get("url") or "").strip().startswith(("http://", "https://"))]
-    if results:
-        jd = _fact_judge_with(text, results)
-        if jd.get("verdict") == "unavailable" and fc.get("cloud_fallback"):
-            try:
-                lines = "\n".join(f"{r.get('title')}: {r.get('snippet')}" for r in results[:5])
-                raw = _link_cloud_chat(f"说法：{claim}\n\n搜索结果：\n{lines}",
-                                       _FACT_SYS, timeout=10)
-                d2 = _parse_risk_json(raw)
-                v = str(d2.get("verdict") or "uncertain").lower()
-                jd = {"verdict": v if v in ("trusted", "doubtful", "uncertain") else "uncertain",
-                      "why": str(d2.get("why") or "")[:160], "cloud_judge": True}
-            except Exception as exc:  # noqa: BLE001
-                jd = {"verdict": "unavailable", "why": f"云端兜底失败：{exc}"}
-        if jd.get("verdict") in ("trusted", "doubtful"):
-            jd["results"] = len(results)
-            jd["links"] = _lnks
-            jd["mode"] = _mode
-            jd["via_name"] = _vname
-            jd["claim"] = claim
-            return jd
-        return {"verdict": "unavailable",
-                "why": f"模型判不出结论（{jd.get('why')}）", "results": len(results),
-                "links": _lnks, "mode": _mode, "via_name": _vname, "claim": claim}
-    # 搜索链全挂：云端凭自身知识兜底判一次（可选）→ 来源类型记「云端搜索」
-    if fc.get("cloud_fallback"):
-        try:
-            raw = _link_cloud_chat(
-                f"说法：{claim}\n\n（搜索不可用，凭你自己的知识判断这条说法是否与已知事实矛盾）",
-                _FACT_SYS, timeout=10)
-            d2 = _parse_risk_json(raw)
-            v = str(d2.get("verdict") or "uncertain").lower()
-            if v in ("trusted", "doubtful"):
-                return {"verdict": v, "why": f"云端知识判断：{d2.get('why') or ''}"[:160],
-                        "mode": "云端搜索", "via_name": "云端模型知识兜底",
-                        "claim": claim, "links": []}
-        except Exception:  # noqa: BLE001
-            pass
+    ex = _fact_extract(text, fc)
+    if not ex.get("checkable"):
+        why = "无明确可验证事实主张（玩梗/吐槽/游戏机制数值/聊天拼接/圈内黑话/抽象/纯情绪），不适用查真假"
+        return {"verdict": "not_applicable", "checkable": False, "claim": "",
+                "why": why, "mode": "", "via_name": "", "links": [], "results": 0,
+                "query_goals": [], "queries": [], "supported_parts": [],
+                "unsupported_parts": [], "silent": True}
+    claim = str(ex.get("claim") or "")
+    goals = list(ex.get("query_goals") or [])
+    queries = list(ex.get("queries") or [])
+    log(f"[fact] 核查主张「{claim[:60]}」｜类型：{ex.get('claim_type') or '—'}"
+        f"｜实体：{'、'.join(ex.get('key_entities') or []) or '—'}"
+        f"｜子问题 {len(goals)} 个｜查询词 {len(queries)} 条（抽取：{ex.get('extract_via') or '规则'}）")
+    evidence: list = []
+    per_goal: dict = {}
+    modes: list = []
+    via_names: list = []
+    seen_urls: set = set()
+    for q in queries:
+        goal = str(q.get("goal") or "").strip()
+        query = str(q.get("query") or "").strip()
+        rs = _fact_goal_search(query, fc)
+        gres = []
+        for r in rs:
+            url = str(r.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                continue
+            _mode = _fact_mode_label(r.get("mode") or r.get("via"), r.get("via_name") or "")
+            _vname = str(r.get("via_name") or "").strip()
+            if _mode and _mode not in modes:
+                modes.append(_mode)
+            if _vname and _vname not in via_names:
+                via_names.append(_vname)
+            gres.append({"goal": goal, "query": query, "title": str(r.get("title") or "")[:120],
+                         "snippet": str(r.get("snippet") or "")[:260], "url": url,
+                         "mode": _mode, "via_name": _vname})
+            if url not in seen_urls and len(evidence) < 8:
+                seen_urls.add(url)
+                evidence.append({"id": len(evidence) + 1, "goal": goal, "title": str(r.get("title") or "")[:120],
+                                 "snippet": str(r.get("snippet") or "")[:260], "url": url,
+                                 "body": "", "mode": _mode, "via_name": _vname})
+        per_goal.setdefault(goal or query, []).extend(gres)
+        log(f"[fact] 子问题「{goal or query[:24]}」查询「{query[:40]}」→ {len(rs)} 条结果")
+    # 高相关结果读正文：每个子问题取第 1 条 + 总共最多 3 条，抓不到就用摘要
+    fetch_budget = 3
+    if evidence and fetch_budget > 0:
+        picked_ids = []
+        seen_goal = set()
+        for it in evidence:
+            if len(picked_ids) >= fetch_budget:
+                break
+            if it["id"] == 1 or it["goal"] not in seen_goal:
+                picked_ids.append(it["id"])
+                seen_goal.add(it["goal"])
+        for it in evidence:
+            if it["id"] in picked_ids:
+                body = _fact_fetch_body(it["url"],
+                                        timeout=float(fc.get("search_timeout_seconds", 5) or 5))
+                if body:
+                    it["body"] = body
+    _mode_top = modes[0] if modes else ""
+    _vname_top = via_names[0] if via_names else ""
+    _all_links = [it["url"] for it in evidence][:6]
+    if evidence:
+        jd = _fact_judge_with(claim, evidence, goals)
+        if jd.get("verdict") not in ("unavailable", "无法判断"):
+            by_id = {str(it["id"]): it for it in evidence}
+            sup_links = [by_id[i]["url"] for i in (jd.get("supported_ids") or []) if i in by_id]
+            uns_links = [by_id[i]["url"] for i in (jd.get("unsupported_ids") or []) if i in by_id]
+            if jd["verdict"] == "真" and not sup_links:
+                sup_links = _all_links[:3]
+            if jd["verdict"] == "假" and not uns_links:
+                uns_links = _all_links[:3]
+            if jd["verdict"] == "半真半假":
+                if not sup_links:
+                    sup_links = _all_links[:2]
+                if not uns_links:
+                    uns_links = _all_links[2:4] or _all_links[:1]
+            links = []
+            for u in (sup_links + uns_links + _all_links):
+                if u and u not in links:
+                    links.append(u)
+            links = links[:6]
+            reason = str(jd.get("reason") or "").strip()
+            basis_parts = []
+            if jd.get("supported_parts"):
+                basis_parts.append("成立：" + "；".join(jd["supported_parts"]))
+            if jd.get("unsupported_parts"):
+                basis_parts.append("不实/无依据：" + "；".join(jd["unsupported_parts"]))
+            if reason:
+                basis_parts.append(reason)
+            basis = "｜".join(basis_parts)[:260] or "联网检索交叉比对"
+            return {"verdict": jd["verdict"], "why": reason or basis, "basis": basis,
+                    "claim": claim, "claim_type": ex.get("claim_type") or "",
+                    "key_entities": ex.get("key_entities") or [],
+                    "query_goals": goals, "queries": queries,
+                    "per_goal": per_goal, "evidence": [
+                        {k: it.get(k) for k in ("id", "goal", "title", "url", "snippet", "mode")}
+                        for it in evidence],
+                    "supported_parts": jd.get("supported_parts") or [],
+                    "unsupported_parts": jd.get("unsupported_parts") or [],
+                    "supported_links": sup_links, "unsupported_links": uns_links,
+                    "links": links, "source": "\n".join(links), "results": len(evidence),
+                    "mode": _mode_top, "via_name": _vname_top, "silent": False,
+                    "judge_via": jd.get("judge_via") or "",
+                    "search_failed": False}
+        _why = jd.get("why") or jd.get("reason") or "证据不足"
+        if jd.get("verdict") == "无法判断" or not _all_links:
+            # 有结果但判不出 / 没搜到：固定标「未核验 + 原因」和「未找到可验证链接」，
+            # 不拦发布、不假装核验过（2026-12-25 固定口径）。
+            return {"verdict": "unavailable", "why": f"查真假未得出可靠结论（{_why}）",
+                    "claim": claim, "query_goals": goals, "queries": queries,
+                    "per_goal": per_goal, "links": _all_links, "results": len(evidence),
+                    "mode": _mode_top, "via_name": _vname_top, "silent": False}
+    # 搜索全挂/没结果：不再回落云端（cloud_fallback 已删），固定标「未核验 + 原因」。
     return {"verdict": "unavailable", "why": "搜索全部失败且没有可用的判定模型",
-            "mode": _mode, "via_name": _vname, "claim": claim, "links": _lnks}
+            "claim": claim, "query_goals": goals, "queries": queries, "per_goal": per_goal,
+            "links": _all_links, "results": len(evidence), "mode": _mode_top,
+            "via_name": _vname_top, "silent": False}
 
 
 def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: str,
@@ -6040,7 +6808,7 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
                      (images[0] if images else "", json.dumps(images or [], ensure_ascii=False), raw_id))
     sc_bus.bump("quarantined")
     log(f"[隔离] {group_name} #{cid} {title}：{why}")
-    _rv = _review_text(None, category=cat, score=0, reason=why,
+    _rv = _review_text(None, category=cat, score=None, reason=why,
                        group_name=group_name, group=group, nickname=nickname,
                        title=title, cid=cid, sent_at=sent_at,
                        layer="多图规则闸门（本地统计）",
@@ -6177,7 +6945,7 @@ def _handle_real_gif_review(raw_id: int, evt: dict, group: int, group_name: str,
                      (images[0] if images else "", json.dumps(images or [], ensure_ascii=False), raw_id))
     sc_bus.bump("quarantined")
     log(f"[隔离] {group_name} #{cid} 三次元动图 → 转审核群：{why}")
-    _rv = _review_text(None, category=cat, score=0, reason=why,
+    _rv = _review_text(None, category=cat, score=None, reason=why,
                        group_name=group_name, group=group, nickname=nickname,
                        title="三次元动图", cid=cid, sent_at=sent_at,
                        layer="本地风格模型（三次元动图检测）",
@@ -6223,8 +6991,8 @@ _REVIEW_KIND_KEYS = {"敏感": "sensitive", "视频": "video", "外链资源包"
 def _review_mode(kind: str, category: str = "") -> str:
     """某个审核类型的三选一通知模式（2026-12-23 第 15 条）：
     full=📋审核消息（带指令带原内容）/ ping=🔔消息提醒（无指令无原内容）/ silent=🚫静默拦截（不发）。
-    未单独选（inherit）则跟随 review.default_mode；旧开关做兼容映射：
-    sensitive.review_video=false → 视频静默；sensitive.review_images=false → 相关类型只提醒。
+    未单独选（inherit）则跟随 review.default_mode——不再有旧开关强制映射，
+    类型模式只认 review.default_mode 与 review.modes.*。
     「可进审核群」卡片勾选的 review.sensitive_kinds 决定哪些敏感细分会进审核群：
     没勾的敏感细分按 🚫 静默拦截（只在日志/面板留记录）。"""
     rv = _cfg.get("review") or {}
@@ -6235,13 +7003,6 @@ def _review_mode(kind: str, category: str = "") -> str:
         m = str(rv.get("default_mode") or "full").strip().lower()
     if m not in ("full", "ping", "silent"):
         m = "full"
-    sens = _cfg.get("sensitive") or {}
-    # 旧开关兼容映射（新项显式选了就不覆盖）
-    if not str(modes.get(key) or "").strip():
-        if kind == "视频" and sens.get("review_video") is False:
-            m = "silent"
-        elif kind in ("敏感", "外链资源包", "真人图成批", "多图转审") and sens.get("review_images") is False:
-            m = "ping"
     # 第 15 条：「可进审核群」的敏感细分勾选（只对敏感类型生效；显式指定 📋/🔔 的细分模式优先于未勾）
     if key == "sensitive" and m != "silent" and "sensitive_kinds" in rv:
         _sel = [str(x) for x in (rv.get("sensitive_kinds") or [])]
@@ -6335,17 +7096,41 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
             _exj = json.loads((_fr["extra"] if _fr else "") or "{}")
             _fj = _exj.get("fact") if isinstance(_exj, dict) else None
             if isinstance(_fj, dict) and _fj.get("verdict"):
-                text += "\n\n【查真假旁证】\n" + _fact_quote_text(
-                    {"verdict": _fj.get("verdict"), "basis": _fj.get("basis") or "",
-                     "source": _fj.get("source") or "", "mode": _fj.get("mode") or ""})
+                _fq = _fact_row_info({"extra": ({"fact": _fj} if True else "")})
+                if _fact_should_quote(_fq):
+                    text += "\n\n【查真假旁证】\n" + _fact_quote_text(_fq)
         except Exception:  # noqa: BLE001
             pass
-    pics = [p for p in (images or []) if p and os.path.exists(p)]
+    # 2026-12-24 第 8 条：📋 完整审核消息必须带原内容（原文 + 原图）。
+    # 不少入口只传了摘要，或者早拦截时正文没入库；这里对 full 模式统一兜底：
+    #   · 调用方传了 orig_text / images / nodes → 直接用；
+    #   · 没传且带 cid → 从候选行反查 raw_messages 的正文与原图；
+    #   · 纯文字（没图）→ 把原文作为「原文：」一行附在消息末尾（不塞进卡片）。
+    _norm_orig = str(orig_text or "").strip()
+    _imgs_in = [p for p in (images or []) if p and os.path.exists(p)]
+    if _rmode == "full" and cid and not _norm_orig and not _imgs_in and not nodes and not texts:
+        try:
+            with db() as conn:
+                _cr = conn.execute(
+                    "SELECT r.content_text AS ct, r.image_path AS ip, r.image_paths AS ips "
+                    "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id=p.raw_message_id "
+                    "WHERE p.id=?", (int(cid),)).fetchone()
+            if _cr:
+                _ct = str(_cr["ct"] or "").strip()
+                if _ct and not _ct.startswith("（原文未保存"):
+                    _norm_orig = _ct
+                _ip = [x for x in _split_json_list(_cr["ips"]) if x and os.path.exists(x)]
+                if not _ip and _cr["ip"] and os.path.exists(_cr["ip"]):
+                    _ip = [_cr["ip"]]
+                _imgs_in = _ip
+        except Exception:  # noqa: BLE001
+            pass
+    pics = _imgs_in
     card_nodes = list(nodes) if nodes else []
-    if not card_nodes and sens.get("review_images", True):
+    if not card_nodes:
         _texts = [str(x or "").strip() for x in (texts or []) if str(x or "").strip()]
-        if orig_text and orig_text.strip() and orig_text.strip() not in _texts:
-            _texts.insert(0, orig_text.strip())
+        if _norm_orig and _norm_orig not in _texts:
+            _texts.insert(0, _norm_orig)
         if orig_segments and pics:
             # 单条多图 / 图文混排：按原始段顺序整条装进一个节点
             card_nodes = _nodes_from_single(orig_segments, pics)
@@ -6356,6 +7141,9 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         if not card_nodes and pics:
             # 普通带图消息（1 张或多张）：正文 + 全部图打包成卡
             card_nodes = _review_card_nodes(_texts, pics)
+    if _rmode == "full" and _norm_orig and not card_nodes and "原文：" not in text:
+        _ot = re.sub(r"\s+", " ", _norm_orig).strip()
+        text = text + ("\n原文：" + (_ot[:600] + ("…" if len(_ot) > 600 else "")))
     sent_any = False
 
     def _send_card(act: str, base: dict, target_desc: str) -> bool:
@@ -6392,9 +7180,9 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         if card_nodes:
             if _send_card(act, base, target_desc):
                 sent_any = True
-            elif sens.get("review_images", True) and pics:
+            elif pics:
                 _send_images(act, base, target_desc)
-        elif pics and sens.get("review_images", True):
+        elif pics:
             _send_images(act, base, target_desc)
 
     if want_group:
@@ -6830,7 +7618,7 @@ def _reply_source(evt: dict, gid: int) -> None:
             # 误配的行挤出去。sent_* 留着兜「中转群同时就是目标群」的配置。
             rows = conn.execute(
                 "SELECT p.id, p.category, p.score, p.status, p.source_group, p.published_at,"
-                " p.reason AS reason,"
+                " p.reason AS reason, p.extra AS extra,"
                 " p.staging_msg_ids, p.sent_message_id, p.sent_ids,"
                 " r.sender_name, r.created_at AS raw_at, r.source_msg_id "
                 "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
@@ -6859,17 +7647,40 @@ def _reply_source(evt: dict, gid: int) -> None:
            "quarantined": "在隔离区（没进任何群）",
            "blocked": "已拦截（不会发出去）"}.get(str(hit["status"] or ""),
                                                 str(hit["status"] or "未知"))
+    _sender = str(hit["sender_name"] or "").strip()
+    _raw_at = str(hit["raw_at"] or "")
+    _src_mid = hit["source_msg_id"]
+    _extra_d = {}
+    try:
+        _ex0 = hit["extra"]
+        _extra_d = json.loads(_ex0 or "{}") if isinstance(_ex0, str) else (_ex0 or {})
+        if not isinstance(_extra_d, dict):
+            _extra_d = {}
+    except Exception:  # noqa: BLE001
+        _extra_d = {}
+    if not _sender and not _raw_at:
+        # 已投放记录瘦身后 raw_messages 已删，来源信息从 extra.src 快照读
+        _snap = _extra_d.get("src") if isinstance(_extra_d.get("src"), dict) else {}
+        _sender = str(_snap.get("sender_name") or "").strip()
+        _raw_at = str(_snap.get("raw_at") or "")
+        _src_mid = _snap.get("source_msg_id")
     lines = [f"【来源】#{int(hit['id'])} · {hit['category'] or '未分类'} · "
              f"{float(hit['score'] or 0):g} 分",
              f"群：{gname}（{src}）",
-             f"发的：{(hit['sender_name'] or '').strip() or '（没记到昵称）'}",
-             f"时间：{str(hit['raw_at'] or '')[:16]}"
-             + (f"　原消息 #{hit['source_msg_id']}" if hit["source_msg_id"] else ""),
+             f"发的：{_sender or '（没记到昵称）'}",
+             f"时间：{_raw_at[:16]}"
+             + (f"　原消息 #{_src_mid}" if _src_mid else ""),
              f"现在：{tip}"]
     # 2026-12-17 第 3 条：引用回复也要带上这条的分析理由（候选队列里显示的那种）
     _why = str(hit["reason"] or "").strip()
     if _why:
         lines.append(f"理由：{_why[:220]}")
+    # 2026-12-24：查真假结论统一展示在中转群引用回复里（与目标群/面板/审核群同一份 extra.fact）
+    _fx = _extra_d.get("fact") if isinstance(_extra_d.get("fact"), dict) else None
+    if _fx and _fact_should_quote(_fact_row_info({"extra": {"fact": _fx}})):
+        _ftxt = _fact_quote_text(_fx)
+        if _ftxt:
+            lines.append(_ftxt)
     try:
         OB.call("send_group_msg", {"group_id": int(gid),
                                    "message": [{"type": "text",
@@ -7281,7 +8092,12 @@ def _evidence(agg: dict | None, ss: dict | None, tflag: dict | None,
         # 看到「假」也知道该拿什么反驳——这比一个孤零零的分数有用。
         d["fact"] = {"verdict": fact.get("verdict") or "",
                      "basis": fact.get("basis") or "",
-                     "source": fact.get("source") or ""}
+                     "source": fact.get("source") or "",
+                     "mode": fact.get("mode") or "",
+                     "claim": fact.get("claim") or "",
+                     "supported_parts": list(fact.get("supported_parts") or []),
+                     "unsupported_parts": list(fact.get("unsupported_parts") or []),
+                     "silent": bool(fact.get("silent"))}
     return d
 
 
@@ -7551,13 +8367,17 @@ def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
     if _push:
         _title = (("关键词拦截·" + sc_safety.code_label(codes[0])) if codes
                   else ("敏感词拦截" if status == "blocked" else "敏感词留档"))
-        _rv = _review_text(None, category="敏感", score=0, reason=reason,
+        _rv = _review_text(None, category="敏感", score=None, reason=reason,
                            group_name=group_name, group=group, nickname=nickname,
                            title=_title, cid=cid,
                            layer=("本地规则引擎（窄硬规则）" if codes else "本地规则引擎（敏感词）"),
                            rule=(sc_safety.code_label(codes[0]) if codes else "敏感词"),
                            evidence=("命中词：" + "、".join((list(code_words or []) or [str(h) for h in hits[:5]])[:5])))
-        notify_review(_rv, [], cid=cid)
+        # 2026-12-24 第 8 条：早拦截也把原文带进审核消息（只在内存里带上，
+        # 是否落库仍由 privacy.keep_raw_source_text 决定）。
+        _otxt = anonymize((text or "")[:2000], sender, nickname) if (
+            (_cfg.get("privacy") or {}).get("anonymize_sender", True)) else (text or "")[:2000]
+        notify_review(_rv, [], cid=cid, orig_text=_otxt)
     else:
         log(f"[quarantine] {group_name} #{cid} 短句只留档 → 不推审核群"
             f"（隔离区能看到；想推可调敏感内容页的说明）")
@@ -7841,9 +8661,7 @@ def mode_opts() -> dict:
     return {
         "engine": engine,
         "keywords": words,
-        "score": max(0, min(10, int(m.get("keyword_score", 8) or 8))),
         "ocr": bool(m.get("keyword_ocr", True)),
-        "skip_other": bool(m.get("keyword_skip_other", True)),
         "keyword_on": keyword_on,
         "hybrid": keyword_on and engine == "兼容模式",
     }
@@ -7911,7 +8729,8 @@ def process_source_event(evt: dict) -> None:
     segments = evt.get("message") or []
     nickname = (evt.get("sender") or {}).get("card") or (evt.get("sender") or {}).get("nickname") or "未知"
     _sent_at = _evt_sent_at(evt)
-    text = text_norm(seg_text(segments))
+    raw_text = seg_text(segments)
+    text = text_norm(raw_text)
     image_path, forward_text = "", ""
     # 模式每轮现读：面板切模式后下一轮就生效，不用重启。
     mo = mode_opts()
@@ -8047,6 +8866,8 @@ def process_source_event(evt: dict) -> None:
     # 顶层图下载了几张（不含后面追加的合并记录图），用来校验图文顺序映射是否可靠
     top_imgs = len(images)
     videos = video_urls_of(segments)
+    if any(_card_is_video(s) for s in (segments or []) if isinstance(s, dict)):
+        log(f"[card] {group_name} 视频/内容分享卡片 → 按原分享卡片处理（不当作直发视频文件）")
 
     fwd_nodes = []
     fwd_stats = {"messages": 0, "images": 0, "depth": 0, "forwards": 0}
@@ -8072,21 +8893,19 @@ def process_source_event(evt: dict) -> None:
             _xact = str(_fo.get("nested_xml_action") or "review")
             if _xact != "preview":
                 _xtitles = list(fwd_stats.get("xml_titles") or [])[:5]
-                _xmsg = (
-                    f"【🧩 合并记录里有无法展开的嵌套聊天记录】\n"
-                    f"来源群：{group_name} ({group})\n"
-                    f"发送者：{nickname}\n"
-                    f"时间：{datetime.now().strftime('%H:%M:%S')}\n"
-                    f"原消息ID：{evt.get('message_id') or '未知'}\n"
-                    f"判定来源：本地规则引擎（合并记录解析）\n"
-                    f"触发规则：嵌套聊天记录无法展开 → 转人工\n"
-                    f"具体依据：嵌套：{'、'.join(_xtitles) or f'{_xml_n} 张聊天记录卡'}\n"
-                    f"原因：协议端把内层聊天记录发成了 XML 预览卡，没有可展开的转发 id，"
-                    f"自动搬运只能拿到第一层，继续发会缺内容。\n"
-                    f"可选替代做法：把这张卡在源群长按「逐条转发」成普通聊天记录再发一次（会进候选）；"
-                    f"或截图其中的关键内容；需要的话在配置里把 forward.nested_xml_action 设为 preview，"
-                    f"会照常发第一层+标题预览（内容不全）。\n"
-                    f"【已跳过自动搬运】，请前往源群手动转发完整卡片。"
+                _xmid = evt.get("message_id") or "未知"
+                _xmsg = _review_text(
+                    category="嵌套记录", score=None,
+                    group_name=group_name, group=group, nickname=nickname,
+                    title="🧩 合并记录里有无法展开的嵌套聊天记录",
+                    sent_at=_evt_sent_at(evt),
+                    layer="规则引擎（合并记录解析）",
+                    rule="嵌套聊天记录无法展开 → 转人工",
+                    evidence=(f"原消息ID：{_xmid}；嵌套：{'、'.join(_xtitles) or f'{_xml_n} 张聊天记录卡'}；"
+                              f"协议端把内层记录发成 XML 预览卡（没有转发 id），自动搬只能拿到第一层，继续发会缺内容。"
+                              f"替代做法：源群长按「逐条转发」成普通聊天记录再发一次，或截图关键内容；"
+                              f"或配置 forward.nested_xml_action=preview 照常发第一层+标题预览（内容不全）"),
+                    disp="已跳过自动搬运（未发任何群）· 请前往源群手动转发完整卡片",
                 )
                 log(f"[人工介入] {group_name} 合并记录含 {_xml_n} 个无法展开的嵌套聊天记录 → 转审核群")
                 if not notify_review(_xmsg):
@@ -8113,16 +8932,16 @@ def process_source_event(evt: dict) -> None:
         for _ln in (forward_text or "").splitlines():
             if "〔文件〕" in _ln:
                 _fnames.append(_ln.split("〔文件〕", 1)[-1].split("（")[0][:40])
-        notify_text = (
-            f"【📎 合并聊天里有文件】\n"
-            f"来源群：{group_name} ({group})\n"
-            f"发送者：{nickname}\n"
-            f"时间：{datetime.now().strftime('%H:%M:%S')}\n"
-            f"判定来源：本地规则引擎（消息类型识别）\n"
-            f"触发规则：合并聊天里含文件 → 跳过自动搬运\n"
-            f"具体依据：文件：{'、'.join(_fnames[:5]) or '（未命名）'}\n"
-            f"【已跳过自动搬运】文件没法自动转，请前往源群手动处理；"
-            f"同一条里的图文要不要一起发，也在这里定。"
+        notify_text = _review_text(
+            category="合并聊天·文件", score=None,
+            group_name=group_name, group=group, nickname=nickname,
+            title="📎 合并聊天里有文件",
+            sent_at=_evt_sent_at(evt),
+            layer="规则引擎（消息类型识别）",
+            rule="合并聊天里含文件 → 跳过自动搬运",
+            evidence=(f"文件：{'、'.join(_fnames[:5]) or '（未命名）'}；文件没法自动转，"
+                      f"同一条里的图文要不要一起发也在这里定"),
+            disp="已跳过自动搬运（未发任何群）· 请前往源群手动处理",
         )
         log(f"[人工介入] {group_name} 合并聊天含文件 {len(_fnames)} 个 → 转审核群")
         if not notify_review(notify_text):
@@ -8131,21 +8950,22 @@ def process_source_event(evt: dict) -> None:
         return
 
     if videos:
-        notify_text = (
-            f"【🚨 发现视频内容】\n"
-            f"来源群：{group_name}（{group}）\n"
-            f"发送者：{nickname}\n"
-            f"时间：{datetime.now().strftime('%H:%M:%S')}\n"
-            + "判定来源：本地规则引擎（消息类型识别）\n"
-            + "触发规则：视频内容 → 跳过自动搬运，转人工\n"
-            + "具体依据：" + (f"合并聊天记录里夹着 {inner_videos} 个视频" if inner_videos
-                            else f"消息里含视频链接/文件 {len(videos)} 个") + "\n"
-            + "【已跳过自动搬运】，请前往源群审查哦！"
+        _v_ev = (f"合并聊天记录里夹着 {inner_videos} 个视频" if inner_videos
+                 else f"消息里含视频链接/文件 {len(videos)} 个")
+        notify_text = _review_text(
+            category="视频", score=None,
+            group_name=group_name, group=group, nickname=nickname,
+            title="🚨 发现视频内容",
+            sent_at=_evt_sent_at(evt),
+            layer="规则引擎（消息类型识别）",
+            rule="视频内容 → 跳过自动搬运，转人工",
+            evidence=_v_ev,
+            disp="已跳过自动搬运（未发任何群）· 请前往源群审查",
         )
         log(f"[人工介入] {notify_text}")
         # 2026-12-21 第 20 条：开关真正管住「推不推」；关掉就只在日志留一行（不刷屏）。
         sens_v = _cfg.get("sensitive") or {}
-        if bool(sens_v.get("review_video", True)):
+        if _review_mode("视频") != "silent":
             _vthumb = []
             if bool(sens_v.get("video_notify_thumb", True)):
                 try:
@@ -8161,7 +8981,9 @@ def process_source_event(evt: dict) -> None:
 
     # ---------------------------------------------------------------- 4. 基础文本/图片过滤
     image_path = images[0] if images else ""
-    body = _formalize_body(forward_text or text)
+    # 2026-12-25：普通单条消息保留原始换行/缩进/空行，不再被 text_norm 压成一行
+    # （用户反馈「文字类消息转发后格式排布变样了」）；合并聊天记录仍走去重保行。
+    body = _formalize_body(forward_text or raw_text, keep_layout=not bool(fwd_seg))
 
     # ---- 2026-12-20 第 8 条：协议端没带任何动图/表情字段的纯图消息，若全部图片实测
     #      都是多帧动图（整条只有动图、无文字无其他媒体）→ 单发动态图表情包，0 token 丢，
@@ -8448,8 +9270,9 @@ def process_source_event(evt: dict) -> None:
         kw_hit = keyword_hits(body + (("\n" + ocr_text) if mo["ocr"] else ""), mo)
         if kw_hit:
             log(f"[kw] {group_name} 命中关键词 {'、'.join(kw_hit[:3])}"
-                f" → {'直通' if not mo['hybrid'] else '直通（其余仍走打分）'}")
-        elif mo["engine"] == "关键词模式" and mo["skip_other"]:
+                f" → {'直通入队' if not mo['hybrid'] else '直通入队（其余仍走打分）'}")
+        elif mo["engine"] == "关键词模式":
+            # 2026-12-25：关键词模式下未命中的默认丢弃（keyword_skip_other 配置已删）
             log(f"[kw] {group_name} 未命中关键词，丢弃（关键词模式）")
             with db() as conn:
                 conn.execute("UPDATE raw_messages SET status='skipped_kw' WHERE id=?", (raw_id,))
@@ -8553,7 +9376,7 @@ def process_source_event(evt: dict) -> None:
         sc_bus.bump("blocked" if not keep else "quarantined")
         log(f"[{'quarantine' if keep else 'blocked'}] {group_name} #{cid} {reason}"
             f" → {'已隔离（保留原图，待人工）' if keep else '已拦截（原图删除）'}")
-        _rv = _review_text(None, category="敏感", score=0, reason=reason,
+        _rv = _review_text(None, category="敏感", score=None, reason=reason,
                            group_name=group_name, group=group, nickname=nickname,
                            title=("图内文字拦截" if not keep else "图内文字隔离"),
                            cid=cid, sent_at=_sent_at)
@@ -8620,7 +9443,7 @@ def process_source_event(evt: dict) -> None:
                 conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?", (raw_id,))
             sc_bus.bump("quarantined")
             log(f"[隔离] {group_name} #{cid} {_pii_why}")
-            _prv = _review_text(None, category="隐私", score=0, reason=_pii_why,
+            _prv = _review_text(None, category="隐私", score=None, reason=_pii_why,
                                 group_name=group_name, group=group, nickname=nickname,
                                 title=("图内个人信息" if images else "个人信息"), cid=cid,
                                 sent_at=_sent_at,
@@ -8785,7 +9608,8 @@ def process_source_event(evt: dict) -> None:
     #     · 多张图 + 磁力/网盘/番号/提取码（资源包）——内容不可控，可能是整部片子。
     #   张数门槛走 review.real_batch_min（出厂 3，可在面板「真人图成批 / 资源包」页改）。
     #   以前写死 2 张，群里互发两张真人截图就整条转人工，误拦太多。
-    _why = _real_batch_gate(images, vt, _cfg, body, ocr_text=ocr_text)
+    # 2026-12-25：分享卡片自带的平台链接不是外链、也不是资源包，判定前先摘掉
+    _why = _real_batch_gate(images, vt, _cfg, _strip_card_text(body or "", segments), ocr_text=ocr_text)
     if _why:
         _rcat = "外链资源包" if "资源" in _why else "真人图成批"
         cid = save_candidate(raw_id, group, category=_rcat, score=0,
@@ -8796,7 +9620,7 @@ def process_source_event(evt: dict) -> None:
             conn.execute("UPDATE raw_messages SET status='quarantined' WHERE id=?", (raw_id,))
         sc_bus.bump("quarantined")
         log(f"[隔离] {group_name} #{cid} {_why} → 只转审核群，不自动发")
-        _rv = _review_text(None, category=_rcat, score=0, reason=_why,
+        _rv = _review_text(None, category=_rcat, score=None, reason=_why,
                            group_name=group_name, group=group, nickname=nickname,
                            title=("外链资源包" if _rcat == "外链资源包" else "真人图成批"), cid=cid,
                            sent_at=_sent_at,
@@ -8825,10 +9649,8 @@ def process_source_event(evt: dict) -> None:
     vl = {"ok": False, "text": "", "keywords": [], "ms": 0}
     anime_ref = ""
     recon_chars = len(str(recon.get("text") or "").strip())
-    _thin_text = (len(str(ocr_text or "").strip()) < 60
-                  and len(str(body or "").strip()) < 80)
-    _want_vl = ((not recon.get("ok") or recon_chars < 12)
-                or (bool((_cfg.get("vision") or {}).get("vl_when_short_text", True)) and _thin_text))
+    # 2026-12-24 第 4 条：图文兜底角色只在 OCR 读不出字时调用（不再因正文短就补描述）
+    _want_vl = (not recon.get("ok") or recon_chars < 12)
     if (images and _want_vl
             and (_cfg.get("vision") or {}).get("use_local_vl", True)):
         vl = sc_local.describe_image(images[0], _cfg)
@@ -8852,7 +9674,8 @@ def process_source_event(evt: dict) -> None:
             keywords = merged[:sc_ocr.kw_opts(_cfg)["top"]]
             tag = "API池" if vl.get("via") else "本地"
             log(f"[vision] {group_name} 视觉兜底命中（{tag}·{vl.get('model')}，"
-                f"{vl.get('ms')}ms{'，花了 token' if vl.get('via') else '，0 token'}）")
+                f"{vl.get('ms')}ms{'，花了 token' if vl.get('via') else '，0 token'}"
+                f"｜prompt={vl.get('prompt_type') or 'vision_fallback'}）")
 
     # 7.4x 二次元角色识别（可选，0 token，纯 CPU）：本地 VLM 常把动漫角色认错
     # （或干脆略过画面角落/小图里的角色）。用 WD14 tagger 直接识角色/作品，结果并入
@@ -8892,107 +9715,197 @@ def process_source_event(evt: dict) -> None:
         except Exception as exc:  # noqa: BLE001
             log(f"[anime] {group_name} 角色识别失败（忽略）：{type(exc).__name__}: {str(exc)[:80]}")
 
-    # 7.5 本地安全预筛（0 token，只看得见画面的那一关）
-    # 分类关键词只能读文字，图里的东西它看不见；而真出事时图比文字严重得多。
-    # 数量由 sensitive.safety_vl_max_images 控制，0 = 关掉。
-    sf = {"risk": "none", "hits": [], "why": "", "model": "", "checked": 0, "skipped": True}
+    # 7.5 本地安全预筛（2026-12-24 第 4 条重构）：
+    #   人形检测(sc_person) + 器官检测(sc_organ，只作高召回疑似报警器、不单独定罪)
+    #   + 本地 VLM 四项复核（closeup / suggestive / minor_suspect / gore →
+    #     确认 / 疑似存疑 / 误判可能 / 无法判断 + 依据）。
+    #   处置衔接：
+    #     · 人形 + 器官都中 → 隔离/送审核（VLM 只记录意见）；
+    #     · 人形未中 + 器官中 → VLM 复核：确认→隔离/送审；疑似存疑→审核群；
+    #       误判可能→放行；无法判断/未复核→审核群；
+    #     · 器官未中但 VLM 发现明显性化/幼态/血腥 → 按敏感处理（隔离/送审）；
+    #   全程记录器官原结果（部位框/类别/置信度/模型）、人形结果、VLM 复核意见与
+    #   提示词类型（safety_review_four），日志和审核依据都能追溯。
+    sf = {"risk": "none", "hits": [], "why": "", "model": "", "checked": 0, "skipped": True,
+          "suspect_hits": [], "details": [], "layers": [], "force_review": False,
+          "prompt_type": "safety_review_four"}
     sf_max = int((_cfg.get("sensitive") or {}).get("safety_vl_max_images", 2) or 0)
     if images and sf_max > 0:
-        hits, why, picked, checked = [], "", "", 0
-        px_hits = []            # 像素疑点先攒着，不当证据用（见下）
-        sf_role, sf_fict = "", False
-        _sf_min_conf = sc_local.safety_min_conf(_cfg)
-        sf_details, suspect_hits = [], []
+        hits, suspect_hits, layers, details = [], [], [], []
+        why_parts: list = []
+        px_hits: list = []
+        checked = 0
+        vlm_checked = 0
+        vlm_model = ""
+        _vt_by_path = {str(a.get("path") or ""): a
+                       for a in (vt.get("images") or []) if isinstance(a, dict)}
         for _sfi, p in enumerate(images[:sf_max], 1):
-            # ① 像素启发式：0 成本、毫秒级，先把「整屏血 / 整屏肉色」挑出来。
-            #    它不负责定罪，只是提醒「值不值得让本地视觉看一眼」。
-            #    以前这里把 red/skin 直接塞进 hits，而 hits 会决定 risk——等于整屏
-            #    红灯笼、番茄锅、红底海报都能被像素判成「血腥」。现在分开放：
-            #    有本地视觉就用视觉的结论，像素只在「压根没有视觉可问」时兜底。
+            # ① 像素启发式：只留作「视觉完全不可用时」的兜底线索，不单独定罪
             px = sc_safety.pixel_screen(p)
             for h in sc_safety.pixel_to_hits(px):
                 if h not in px_hits:
                     px_hits.append(h)
-            if px.get("suspect"):
-                why = why or ("像素：" + px.get("reason", ""))
-                log(f"[safety] {group_name} 像素疑点 {px['reason']} "
-                    f"(红{px['red']} 肉{px['skin']})")
-            one = sc_local.safety_screen(p, _cfg)
-            if one.get("skipped"):
-                break                      # 没模型 / 没指派角色 → 不再逐张试；像素疑点已在 hits 里
+            vi = _vt_by_path.get(p) or {}
+            # ② 人形检测结果（复用 7.35 鉴图里的；没有就现跑）
+            pe = vi.get("person") if isinstance(vi.get("person"), dict) else {}
+            if not pe or not pe.get("ok"):
+                try:
+                    import sc_person
+                    pe = sc_person.detect(p, _cfg)
+                except Exception as exc:  # noqa: BLE001
+                    pe = {"ok": False, "has": False, "error": str(exc)[:60]}
+            # ③ 器官检测原始结果（复用鉴图里的；没有就现跑，风格判不出走 real 轨）
+            _nd = vi.get("nude") if isinstance(vi.get("nude"), dict) else {}
+            og = _nd.get("organ") if isinstance(_nd.get("organ"), dict) else {}
+            if not og or not og.get("ok"):
+                try:
+                    import sc_organ
+                    _stl = str(((vi.get("style") or {}).get("label")) or "")
+                    _track = "anime" if _stl in ("anime", "rendered") else "real"
+                    og = sc_organ.detect(p, _cfg, _track)
+                except Exception as exc:  # noqa: BLE001
+                    og = {"ok": False, "error": str(exc)[:60]}
+            person_hit = bool(pe.get("ok") and pe.get("has"))
+            organ_level = str(og.get("level") or "")
+            organ_hit = bool(og.get("ok") and organ_level in ("explicit", "suggestive", "hint"))
+            og_parts = [{"cls": x.get("cls"), "score": round(float(x.get("score") or 0), 3),
+                         "area": round(float(x.get("area") or 0), 3)}
+                        for x in (og.get("parts") or [])[:3] if isinstance(x, dict)]
+            # ④ 本地 VLM 四项复核
+            rev = sc_local.safety_review(p, _cfg)
+            _vok = bool(rev.get("ok"))
+            _v = str(rev.get("verdict") or "")
+            _vwhy = str(rev.get("why") or "").strip()
             checked += 1
-            picked = one.get("model") or picked
-            _oh = [str(h) for h in (one.get("hits") or [])]
-            _oc = float(one.get("conf") or 0)
-            _ow = str(one.get("why") or "").strip()
-            if _oh:
-                # 2026-12-23 第 16 条：本地 VLM 的命中必须带够高的置信度才算硬证据。
-                # 低置信 / 没给置信度（老提示词 / 小模型瞎报）→ 只记「疑似」，
-                # 不当场判隔离：有云端交云端连图复核，没云端才退回隔离并标明低置信。
-                _ok_hit = _oc >= _sf_min_conf
-                sf_details.append({"img": _sfi, "hits": _oh, "conf": round(_oc, 2),
-                                   "why": _ow, "trusted": _ok_hit})
-                if _ok_hit:
-                    for h in _oh:
-                        if h not in hits:
-                            hits.append(h)
+            if _vok:
+                vlm_checked += 1
+                vlm_model = str(rev.get("model") or vlm_model)
+            _decision = ""
+            _new_hits: list = []
+            _new_sus: list = []
+            if person_hit and organ_hit:
+                _new_hits.append("nude")
+                if _vok and rev.get("gore"):
+                    _new_hits.append("gore")
+                if _vok and rev.get("minor_suspect"):
+                    _new_hits.append("minor")
+                _decision = "人形+器官都命中 → 隔离/送审核"
+            elif organ_hit and not person_hit:
+                if _vok and _v == "确认":
+                    _new_hits.append("nude")
+                    if rev.get("gore"):
+                        _new_hits.append("gore")
+                    if rev.get("minor_suspect"):
+                        _new_hits.append("minor")
+                    _decision = "器官命中+人形未中 → VLM复核确认 → 隔离/送审核"
+                elif _vok and _v == "疑似存疑":
+                    _new_sus.append("nude")
+                    if rev.get("minor_suspect"):
+                        _new_sus.append("minor")
+                    _decision = "器官命中+人形未中 → VLM复核疑似存疑 → 审核群"
+                elif _vok and _v == "误判可能":
+                    _decision = "器官命中+人形未中 → VLM复核判误判可能 → 放行"
                 else:
-                    for h in _oh:
-                        if h not in suspect_hits and h not in hits:
-                            suspect_hits.append(h)
-                    log(f"[safety] {group_name} 第 {_sfi} 张本地预筛命中 {'、'.join(_oh)} "
-                        f"但置信 {_oc:.2f} < {_sf_min_conf:.2f}（{_ow or '无说明'}）→ 只记疑似，不直接隔离")
-            why = why or _ow
-            if one.get("role") and _oc >= _sf_min_conf:
-                sf_role = one["role"]
-            if one.get("fictional"):
-                sf_fict = True
-            if one.get("risk") == "high" and _oc >= _sf_min_conf:
-                break                      # 已经够判了，别为同一张内容再烧时间
-        if px_hits and checked == 0:
-            # 一张都没让视觉看过（没模型 / 没指派角色）：像素是唯一的图像证据，
-            # 这时候宁可拦一下，也不能当没看见。
-            hits.extend(h for h in px_hits if h not in hits)
-            why = (why + "（仅像素，未过视觉）").strip("｜")
-        sf = {"risk": sc_local._safety_risk(hits), "hits": hits, "why": why,
-              "model": picked, "checked": checked, "skipped": checked == 0,
-              "role": sf_role, "fictional": sf_fict,
-              "details": sf_details, "suspect_hits": suspect_hits}
+                    _new_sus.append("nude")
+                    if rev.get("minor_suspect"):
+                        _new_sus.append("minor")
+                    _decision = ("器官命中+人形未中 → VLM复核无法判断 → 审核群"
+                                 if _vok else "器官命中+人形未中 → VLM未复核（不可用）→ 审核群")
+            else:
+                # 器官未中：靠 VLM 四项 + 其他层（明显性化/幼态/血腥同样按敏感处理）
+                if _vok:
+                    if _v == "确认":
+                        if rev.get("gore"):
+                            _new_hits.append("gore")
+                        if rev.get("minor_suspect"):
+                            _new_hits.append("minor")
+                        # 2026-12-25：按勾选范围判断——只勾「性暗示」时不再要求 closeup+suggestive 同时为真
+                        if rev.get("suggestive") or rev.get("closeup"):
+                            _new_sus.append("suggestive")
+                        _decision = ("VLM四项确认（幼态/血腥/明显性化）→ 按敏感处理"
+                                     if _new_hits or _new_sus else "VLM四项无命中 → 放行")
+                    elif _v in ("疑似存疑", "无法判断"):
+                        if rev.get("gore"):
+                            _new_sus.append("gore")
+                        if rev.get("minor_suspect"):
+                            _new_sus.append("minor")
+                        if rev.get("suggestive") or rev.get("closeup"):
+                            _new_sus.append("suggestive")
+                        _decision = f"VLM四项{_v} → 送审核群" if _new_sus else f"VLM四项{_v}（无敏感项）→ 放行"
+                    else:
+                        _decision = "VLM四项判误判可能/无异常 → 放行"
+                else:
+                    _decision = "VLM复核不可用 → 仅记录（不单独定罪）"
+            for h in _new_hits:
+                if h not in hits:
+                    hits.append(h)
+            for h in _new_sus:
+                if h not in suspect_hits and h not in hits:
+                    suspect_hits.append(h)
+            layers.append({
+                "img": _sfi,
+                "person": {"ok": bool(pe.get("ok")), "has": person_hit,
+                           "count": int(pe.get("count") or 0),
+                           "area": round(float(pe.get("area") or 0), 3),
+                           "model": str(pe.get("model") or ""),
+                           "error": str(pe.get("error") or "")},
+                "organ": {"ok": bool(og.get("ok")), "level": organ_level,
+                          "score": round(float(og.get("score") or 0), 3),
+                          "model": str(og.get("model") or ""),
+                          "kind": str(og.get("kind") or ""),
+                          "parts": og_parts, "error": str(og.get("error") or "")},
+                "vlm": {"ok": _vok, "verdict": _v,
+                        "closeup": bool(rev.get("closeup")),
+                        "suggestive": bool(rev.get("suggestive")),
+                        "minor_suspect": bool(rev.get("minor_suspect")),
+                        "gore": bool(rev.get("gore")),
+                        "conf": round(float(rev.get("conf") or 0), 2),
+                        "why": _vwhy, "model": str(rev.get("model") or ""),
+                        "prompt_type": "safety_review_four",
+                        "error": str(rev.get("error") or "")},
+                "decision": _decision})
+            _scope_txt = "、".join(rev.get("scope") or []) or "全选"
+            log(f"[safety] {group_name} 第{_sfi}张 人形="
+                f"{'命中' if person_hit else ('未中' if pe.get('ok') else '未知')}"
+                f"（{int(pe.get('count') or 0)}人/{float(pe.get('area') or 0):.0%}，{pe.get('model') or pe.get('error') or '—'}）"
+                f"｜器官={'命中' + organ_level if organ_hit else ('未中' if og.get('ok') else '未知')}"
+                f"（{og.get('model') or '—'} {float(og.get('score') or 0):.0%}"
+                f"{(' ' + str(og_parts[:1])) if og_parts else ''}）"
+                f"｜VLM复核[四项·{_scope_txt}] {'ok ' + _v if _vok else '未复核'} {_vwhy} → {_decision}")
+            why_parts.append(f"第{_sfi}张 {_decision}" + (f"（{_vwhy}）" if _vwhy else ""))
+            details.append({"img": _sfi, "hits": list(dict.fromkeys(_new_hits)),
+                            "conf": float(rev.get("conf") or og.get("score") or 0),
+                            "why": _vwhy or _decision, "trusted": True,
+                            "organ": organ_level, "person": person_hit, "vlm": _v})
+        if px_hits and vlm_checked == 0 and not hits and not suspect_hits:
+            # 视觉完全不可用时的像素兜底（只进疑似，不单独定罪）
+            for h in px_hits:
+                if h not in suspect_hits:
+                    suspect_hits.append(h)
+            why_parts.append("仅像素疑点，未过视觉复核")
+        force_review = bool(suspect_hits)
+        sf = {"risk": sc_local._safety_risk(hits), "hits": hits,
+              "why": "；".join(why_parts)[:300], "model": vlm_model,
+              "checked": checked, "skipped": vlm_checked == 0,
+              "suspect_hits": suspect_hits, "force_review": force_review,
+              "role": ("main" if ("nude" in hits or "minor" in hits or "gore" in hits
+                                  or any(h in ("nude", "minor", "gore") for h in suspect_hits))
+                       else ""),
+              "fictional": False, "details": details, "layers": layers,
+              "prompt_type": "safety_review_four"}
         if hits:
             sc_bus.bump("safety_hits")
             if sf["risk"] == "high":
                 sc_bus.bump("safety_high")
-            log(f"[safety] {group_name} 本地预筛命中 {'、'.join(hits)}"
-                f"（{why or '无说明'}）→ 风险 {sf['risk']}，{picked}")
+            log(f"[safety] {group_name} 本地复核命中 {'、'.join(hits)}"
+                f"（{sf['why'] or '无说明'}）→ 风险 {sf['risk']}")
         if suspect_hits:
             sc_bus.bump("safety_hits")
-            log(f"[safety] {group_name} 本地预筛低置信疑似 {'、'.join(suspect_hits)} → 不直接定罪，待云端/人工复核")
-
-    # 本地鉴图第③段（器官检测）的结论也算图像证据：判出暴露就按 nude 处理，
-    # 交给后面的 _verdict 决定去隔离区。它和视觉预筛是两条独立证据，
-    # 谁先命中都算——以前只有 VLM 一条路，没配多模态模型时这一关等于不存在。
-    #
-    # 但有一条硬豁免：**已经判成影视截图、且这一帧本来就不会单独发**
-    # （action=low 没分享性 / action=ask 判不准但要走本地分）的图，
-    # 在这里定罪没有任何安全收益——它已经发不出去，再标一句「主体·色情」
-    # 只会让隔离区和审核群多一条假警报。
-    # 台词值得分享、可能真发出去的剧照（action=pass）不豁免：画面里的裸露必须拦。
-    if vt.get("block") and "nude" not in (sf.get("hits") or []):
-        film_quiet = (bool(ss.get("hit"))
-                      and str(ss.get("action") or "") in ("low", "ask"))
-        if film_quiet:
-            sf = {**sf, "nude_hint": (vt.get("why") or "器官检测判出暴露"),
-                  "why": ((sf.get("why") or "") + ("；" if sf.get("why") else "")
-                          + "器官检测判出暴露，但这是影视截图且这一帧不单独发，不采信")}
-            log(f"[safety] {group_name} 本地器官检测判出暴露（{vt.get('why')}），"
-                f"但属影视截图且这一帧不单独发 → 只记提示，不按色情处理")
-        else:
-            _hits = list(sf.get("hits") or []) + ["nude"]
-            sf = {**sf, "hits": _hits, "risk": "high", "skipped": False,
-                  "why": ((sf.get("why") or "") + ("；" if sf.get("why") else "")
-                          + (vt.get("why") or "器官检测判出暴露"))}
-            log(f"[safety] {group_name} 本地器官检测判出暴露（{vt.get('why')}）→ 按裸露处理")
-            _day_bump("organ")
+            log(f"[safety] {group_name} 本地复核疑似 {'、'.join(suspect_hits)}"
+                f" → 送审核群人工确认（不单独定罪）")
+        # 保留旧字段供后续路由/日志兼容
+        if vlm_checked == 0:
+            sf["skipped"] = True
 
     # 7.5x-pre 图内文字脱敏（0 token）：后面的梗图检索（会把字发给搜索接口）、
     #   本地裁判、云端战报、数据库、面板全是「往外走」的口子，从这里开始只留脱敏版。
@@ -9029,10 +9942,6 @@ def process_source_event(evt: dict) -> None:
             import sc_meme
             _ocr_short = (ocr_text or "").strip()
             _desc = str(vl.get("text") or "")
-            if not _desc and 6 <= len(_ocr_short) < 60 and len((body or "").strip()) < 80:
-                _d2 = sc_local.describe_image(images[0], _cfg)
-                if _d2.get("ok"):
-                    _desc = _d2.get("text") or ""
             if _desc or anime_ref or 6 <= len(_ocr_short) < 60:
                 _use_api = bool(_vcfg.get("meme_search_use_api", False))
                 _apis = []
@@ -9072,6 +9981,9 @@ def process_source_event(evt: dict) -> None:
     cats_now = prompt_categories(has_images=bool(images))
     local = sc_local.judge(body, ocr_text, keywords if kw_judge else [], hint, _cfg, recent_pool,
                            rules=cat_rules_map(cats_now), cats=cats_now, meme_ref=meme_ref)
+    if local.get("prompt_type"):
+        log(f"[judge] {group_name} 本地裁判提示词类型={local.get('prompt_type')}"
+            f"（本地定稿=judge_full 完整口径 / 云端定稿=judge_lite 初分口径）")
     if not keywords:
         keywords = list(local.get("keywords") or [])[:sc_ocr.kw_opts(_cfg)["top"]]
 
@@ -9135,13 +10047,13 @@ def process_source_event(evt: dict) -> None:
     if str(local.get("category") or "") == "搞笑":
         _funny_delight_cap(local, _cfg, group_name)
 
-    # 关键词直通：分数由配置给定，不再让本地裁判把它拉回去。
+    # 关键词直通：命中就进队列（2026-12-25：keyword_score 配置已删），不再让本地裁判把它拉回去。
     # 放在聚合加成和影视压分之后，是因为这两条都是「内容形态」的判断，
     # 而关键词是「用户明确要它」——用户意图优先。
     if kw_hit:
         local = dict(local)
-        local["share"] = float(mo["score"])
-        local["score"] = float(mo["score"])
+        local["share"] = 10.0
+        local["score"] = 10.0
         local["comment"] = "关键词：" + "、".join(kw_hit[:3])
 
     # ================================================================ 9. 峰谷路由
@@ -9272,7 +10184,7 @@ def process_source_event(evt: dict) -> None:
 
     # 9.-3b 本地 VLM 安全预筛只报了低置信疑似（2026-12-23 第 16 条）：
     #   不直接隔离；有云端就交云端带图复核，云端说没问题就走正常打分。
-    if sf.get("suspect_hits") and route["route"] in ("local", "reject_low") and images:
+    if sf.get("suspect_hits") and not sf.get("force_review") and route["route"] in ("local", "reject_low") and images:
         try:
             _has_cloud = bool(sc_vlmapi.primary(_cfg))
         except Exception:  # noqa: BLE001
@@ -9434,7 +10346,10 @@ def process_source_event(evt: dict) -> None:
         if _cfg.get("image_link_gate", {}).get("mode", "risky") != "off":
             _dok, _dwhy = _content_passes_publish_floor(_pick_category(local.get("category") or hint),
                                                        _score_of(local))
-            _dlinks = _urls_in_text((body or "") + "\n" + (_ocr_all_raw or ocr_text)) if _dok else []
+            _gate_txt = _strip_card_text(body or "", segments)
+            if _card_links_of(segments):
+                log(f"[link] {group_name} 分享卡片链接按卡片处理，不走外链审查")
+            _dlinks = _urls_in_text(_gate_txt + "\n" + (_ocr_all_raw or ocr_text)) if _dok else []
             if _dlinks:
                 _dres = _link_gate_apply(_dlinks, body=body, ocr_text=ocr_text,
                                          ocr_all_raw=ocr_all_raw, raw_id=raw_id, group=group,
@@ -9712,7 +10627,10 @@ def process_source_event(evt: dict) -> None:
         _lg_mode = str((_cfg.get("image_link_gate") or {}).get("mode") or "risky").lower()
         if _lg_mode != "off":
             _lg_ok, _lg_why = _content_passes_publish_floor(category, score)
-            _lg_links = _urls_in_text((body or "") + "\n" + (_ocr_all_raw or ocr_text)) if _lg_ok else []
+            _lg_txt = _strip_card_text(body or "", segments)
+            _lg_links = _urls_in_text(_lg_txt + "\n" + (_ocr_all_raw or ocr_text)) if _lg_ok else []
+            if _lg_ok and not _lg_links and _card_links_of(segments):
+                log(f"[link] {group_name} 分享卡片链接按卡片处理，不走外链审查")
             if _lg_links:
                 _lg_res = _link_gate_apply(
                     _lg_links, body=body, ocr_text=ocr_text, ocr_all_raw=ocr_all_raw,
@@ -9729,20 +10647,20 @@ def process_source_event(evt: dict) -> None:
     # 才不自动投放、统一转审核群做来源与合规复核（人工 /发 /丢 /看）；没过门槛则无事发生
     # （不转审核群、不提示），也不在这一步预判内容性质。
     if sens_status not in ("blocked", "quarantined", "rejected_low"):
-        _pkm = str(((_cfg.get("review") or {}).get("pack_gate_mode") or "threshold")).lower()
-        if _pkm != "wide":
-            _pk_txt = ((body or "") + "\n" + (_ocr_all_raw or ocr_text or "")).strip()
-            _pk_hit = sc_lex.pack_hit(_pk_txt) if _pk_txt else {"hit": False}
-            if _pk_hit.get("hit"):
-                _pk_ok, _pk_why = _content_passes_publish_floor(category, score)
-                if _pk_ok:
-                    _pk_reason = ("外链资源包（" + "、".join((_pk_hit.get("hits") or [])[:3])
-                                  + f"）· {category} {score} 分已过门槛 → 不自动投放，"
-                                    "转审核群做来源与合规复核")
-                    sens_status = "quarantined"
-                    reason = _pk_reason + "｜" + reason
-                    _ev["pack"] = {"hits": (_pk_hit.get("hits") or [])[:5], "why": _pk_reason}
-                    log(f"[pack] {group_name} {_pk_reason}")
+        # 2026-12-25：pack_gate_mode 已删，统一「先过分类门槛才转审」。
+        _pk_txt = ((_strip_card_text(body or "", segments) or "") + "\n"
+                   + (_ocr_all_raw or ocr_text or "")).strip()
+        _pk_hit = sc_lex.pack_hit(_pk_txt) if _pk_txt else {"hit": False}
+        if _pk_hit.get("hit"):
+            _pk_ok, _pk_why = _content_passes_publish_floor(category, score)
+            if _pk_ok:
+                _pk_reason = ("外链资源包（" + "、".join((_pk_hit.get("hits") or [])[:3])
+                              + f"）· {category} {score} 分已过门槛 → 不自动投放，"
+                                "转审核群做来源与合规复核")
+                sens_status = "quarantined"
+                reason = _pk_reason + "｜" + reason
+                _ev["pack"] = {"hits": (_pk_hit.get("hits") or [])[:5], "why": _pk_reason}
+                log(f"[pack] {group_name} {_pk_reason}")
     cid = save_candidate(raw_id, group, category=category, score=score, reason=reason, roast=roast,
                          local=local, keywords=keywords, ocr_text=ocr_text, route=route_tag,
                          engine=engine, token_saved=saved, status=sens_status, tags=tags,
@@ -10988,7 +11906,8 @@ def purge_published_assets(cid: int) -> bool:
             row = conn.execute(
                 "SELECT p.id AS id, p.raw_message_id AS rid, p.extra AS extra, "
                 "p.reason AS reason, r.image_path AS ip, r.image_paths AS ips, "
-                "r.content_text AS ct FROM candidate_pool p LEFT JOIN raw_messages r "
+                "r.content_text AS ct, r.sender_name AS sname, r.created_at AS raw_at, "
+                "r.source_msg_id AS src_mid FROM candidate_pool p LEFT JOIN raw_messages r "
                 "ON r.id=p.raw_message_id WHERE p.id=?", (int(cid),)).fetchone()
             if not row:
                 return False
@@ -11010,9 +11929,17 @@ def purge_published_assets(cid: int) -> bool:
             light = {"_light": True}
             if isinstance(ex.get("fact"), dict):
                 light["fact"] = ex["fact"]
+            # 2026-12-24：瘦身会删 raw_messages，但中转群里那几条气泡还在——
+            # 引用它们查来源要用的 staging_msg_ids 与发送者/时间/原消息号必须留着，
+            # 否则引用回复永远「查不到」。以前这里把 staging_msg_ids 清空了，用户
+            # 12-24 反馈「中转群引用回复不发了」，根因就是这一行。
+            if row["rid"]:
+                light["src"] = {"sender_name": row["sname"] or "",
+                                "raw_at": row["raw_at"] or "",
+                                "source_msg_id": row["src_mid"]}
             conn.execute(
                 "UPDATE candidate_pool SET extra=?, ocr_text='', keywords='', roast='', "
-                "staging_msg_ids='', defer_reason='', raw_message_id=NULL, reason=? WHERE id=?",
+                "defer_reason='', raw_message_id=NULL, reason=? WHERE id=?",
                 (json.dumps(light, ensure_ascii=False), str(row["reason"] or "")[:160], int(cid)))
             rid = row["rid"]
             if rid:
@@ -11573,6 +12500,8 @@ def effective_floor(cat: str) -> float:
     投放、面板待投计数、候选卡的「差几分」提示三处都调这个函数，
     以前三处各写一遍，改一处另外两处不同步，就会出现「面板说达标、实际不发」。
     """
+    if sc_config.canonical_cat(cat) == "关键词":
+        return 0.0   # 关键词命中直接进队列，不再被全局及格线卡住
     base = float(_cfg.get("score_threshold", 5) or 5)
     ms = cat_rule(cat).get("min_score")
     return base if ms is None else max(base, float(ms))
@@ -11661,32 +12590,6 @@ def _split_json_list(raw) -> list:
         return []
 
 
-def _content_key(text: str, ocr_text: str = "") -> str:
-    """白名单用的内容指纹。同一段文字（含图内文字）重发一次就不再重复判。"""
-    blob = re.sub(r"[\s\u3000]+", "", (text or "")) + "|" + re.sub(r"[\s\u3000]+", "", (ocr_text or ""))
-    return hashlib.sha1(blob.encode("utf-8")).hexdigest() if len(blob.replace("|", "")) >= 8 else ""
-
-
-def _allow_hit(key: str) -> bool:
-    if not key:
-        return False
-    try:
-        with db() as conn:
-            return bool(conn.execute("SELECT 1 FROM sensitive_allowlist WHERE hash=?", (key,)).fetchone())
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _allow_add(key: str, kind: str = "", role: str = "", preview: str = "", note: str = "") -> bool:
-    if not key:
-        return False
-    with db() as conn:
-        conn.execute("INSERT OR REPLACE INTO sensitive_allowlist (hash,kind,role,preview,note,created_at) "
-                     "VALUES (?,?,?,?,?,?)",
-                     (key, kind or "", role or "", (preview or "")[:60], (note or "")[:60], now_str()))
-    return True
-
-
 def _text_looks_anime(text: str) -> bool:
     """画面证据里有没有二次元/动漫迹象（角色识别标签或本地视觉描述）。"""
     t = str(text or "")
@@ -11725,9 +12628,17 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
     if hits:
         vl_kind = sc_local.SAFETY_TO_KIND.get(hits[0], "")
         if "minor" in hits:
-            # 视觉侧只要报了 minor，就当作「图本身涉未成年」：这是独立证据，
-            # 哪怕文字那侧同时命中（新闻里提到未成年），也一律不放宽。
-            minor_from_image = True
+            # 2026-12-24：本地 VLM 报 minor 只是高召回线索，不等于「确认画面性化」。
+            # 只有同时有明确裸露证据（视觉 nude / 器官检测判出暴露）才算画面性化 →
+            # 拦截不存原图；仅报 minor（非裸露的二次元幼态/拿不准/非性化）按
+            # 「拿不准/非性化幼态」进隔离区送审核群、保留原图待人工
+            # （sensitive.minor_soft_review 开着时）。以前一报 minor 就置
+            # minor_from_image=True → decide() 直接 blocked 删原图，这个开关形同虚设。
+            if "nude" in hits:
+                minor_from_image = True
+            elif bool((_cfg.get("sensitive") or {}).get("minor_soft_review", True)):
+                log("[safety] 本地VLM只报涉未成年/幼态、无明确裸露证据 → 按拿不准/非性化幼态"
+                    "进隔离区送审核群（保留原图，不自动投放）")
             if "minor" not in codes:
                 codes.append("minor")
         if "gore" in hits and "gore" not in codes:
@@ -11760,17 +12671,6 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
         if order.get(role, 0) < order["main"]:
             role = "main"
     minor = "minor" in codes
-    allow_key = (_content_key(text, ocr_text)
-                 if bool((_cfg.get("sensitive") or {}).get("allowlist", True)) else "")
-    if kind and allow_key and not codes and _allow_hit(allow_key):
-        # 你放行过一次的同一条内容，不再反复判；硬规则（渠道/未成年/教程）不在此列，
-        # 因为那些是行为性信号，不会因为"上次放过了"就变得没问题。
-        return {"kind": kind, "role": role, "fictional": fictional, "minor": False,
-                "codes": [], "status": "pending", "code": "",
-                "why": "白名单：你放行过同一条",
-                "badge": f"{sc_safety.ROLE_LABEL.get(role, role)}·{kind} → 白名单放行",
-                "allow_key": allow_key, "layer": "白名单", "rule": "",
-                "evidence": "你放行过同一条内容", "suspect_only": False}
     news = sc_safety.looks_like_news((text or "") + "\n" + (ocr_text or ""))
     med = sc_safety.looks_medical(_blob)
     dom_pol = sc_safety.is_domestic_political(_blob, _cfg) if kind == "政治" else False
@@ -11801,15 +12701,17 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
     # 退回隔离区并写明「低置信疑似、待人工确认」。有云端时路由会先交云端复核，
     # 云端确认没问题就走上面的正常放行分支，不会进到这里。
     suspect_only = False
-    if suspect_hits and d.get("status") == "pending":
+    if (suspect_hits or sf.get("force_review")) and d.get("status") == "pending":
         suspect_only = True
-        _sk = sc_local.SAFETY_TO_KIND.get(suspect_hits[0], "")
+        _sk = sc_local.SAFETY_TO_KIND.get(suspect_hits[0], "") if suspect_hits else ""
         if not kind and _sk:
             kind = _sk
+        if not kind and "suggestive" in suspect_hits:
+            kind = "色情"
         d = {"status": "quarantined", "code": d.get("code") or "",
-             "why": "本地 VLM 安全预筛低置信疑似（" + "、".join(suspect_hits)
-                    + "），未达直接隔离门槛且无人复核 → 隔离待人工确认",
-             "badge": f"安全预筛疑似·{_sk or kind or '敏感'} → 待人工"}
+             "why": "本地安全复核疑似（" + ("、".join(suspect_hits) or "需人工确认")
+                    + "）→ 隔离区送审核群人工确认（不单独定罪、不自动投放）",
+             "badge": f"安全复核疑似·{_sk or kind or '敏感'} → 待人工"}
 
     # 2026-12-23 第 12 条：审核群要能说清「哪一层、按什么规则、具体依据是什么」。
     # 全部复用已有字段（云端 reason/sensitive_kind/role、本地 sf.details、器官 why、
@@ -11817,9 +12719,10 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
     ev_parts, src_parts = [], []
     _jr = str(judged.get("reason") or "").strip()
     if engine == "cloud":
-        src_parts.append("云端模型")
+        src_parts.append("云端模型（定稿）")
     elif engine == "local":
-        src_parts.append("本地模型")
+        # 本地定稿：明确写「未调云端」（第 5 条要求判定来源写具体角色/是否调用）
+        src_parts.append("本地VLM裁判（本地定稿·未调云端）")
     if _jr:
         ev_parts.append(f"模型理由：{_jr[:90]}")
     if judged.get("sensitive_kind"):
@@ -11833,8 +12736,25 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
             if "本地VLM安全预筛" not in src_parts:
                 src_parts.append("本地VLM安全预筛")
     _sfw = str(sf.get("why") or "").strip()
-    if "器官检测" in _sfw:
-        ev_parts.append(_sfw[:120])
+    if _sfw:
+        ev_parts.append(_sfw[:140])
+    _layers = sf.get("layers") or []
+    if _layers:
+        for _ly in _layers[:9]:
+            _lp = _ly.get("person") or {}
+            _lo = _ly.get("organ") or {}
+            _lv = _ly.get("vlm") or {}
+            _oh = ("命中" + str(_lo.get("level") or "")) if _lo.get("ok") and str(_lo.get("level") or "") in ("explicit", "suggestive", "hint") else ("未中" if _lo.get("ok") else "未知")
+            _ph = ("命中" if _lp.get("has") else ("未中" if _lp.get("ok") else "未知"))
+            _vv = str(_lv.get("verdict") or ("未复核" if not _lv.get("ok") else "—"))
+            ev_parts.append(
+                f"第{_ly.get('img')}张 人形{_ph}/器官{_oh}"
+                f"（{_lo.get('model') or '—'} {float(_lo.get('score') or 0):.0%}）"
+                f"/VLM复核[四项]{_vv} {_lv.get('why') or ''}→{_ly.get('decision') or ''}")
+        for _lbl in ("人形检测", "器官检测", "本地VLM预筛（四重复核）"):
+            if _lbl not in src_parts:
+                src_parts.append(_lbl)
+    elif "器官检测" in _sfw:
         if "本地器官检测" not in src_parts:
             src_parts.append("本地器官检测")
     if text_detail:
@@ -11857,15 +12777,87 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
         _rule = f"{sc_safety.ROLE_LABEL.get(role, role)}·{kind}"
     else:
         _rule = ""
+    # 2026-12-24 追加：卡片「依据」用总结式一句话（模型结论 + 命中图要点 + 文本命中），
+    # 逐张逐层的日志（devices/layers/置信度/模型名）只进「/依据」详细版，不再铺在
+    # 审核消息里像日志。完整明细仍保留在 evidence / evidence_detail。
+    bp: list = []
+    _jk = sc_safety.norm_kind(judged.get("sensitive_kind"))
+    _jrole2 = sc_safety.ROLE_LABEL.get(sc_safety.norm_role(judged.get("role")), "")
+    _jr_s = re.sub(r"\s+", " ", _jr).strip()[:44]
+    _jt = "·".join(x for x in (_jrole2, _jk) if x)
+    if _jt and _jr_s:
+        bp.append(f"模型判定：{_jt}（{_jr_s}）")
+    elif _jt:
+        bp.append(f"模型判定：{_jt}")
+    elif _jr_s:
+        bp.append(f"模型理由：{_jr_s}")
+    if _layers:
+        _hit_bits, _n_ok = [], 0
+        for _ly in _layers[:9]:
+            _lv = _ly.get("vlm") or {}
+            _vv = str(_lv.get("verdict") or "")
+            _dec = str(_ly.get("decision") or "")
+            _flags = [lbl for k, lbl in (("closeup", "人体特写"), ("suggestive", "性暗示"),
+                                         ("minor_suspect", "幼态/涉未成年"), ("gore", "血腥"))
+                      if _lv.get(k)]
+            _bad_dec = any(k in _dec for k in ("隔离", "拦截", "送审", "敏感", "待审", "复核", "人工"))
+            # 「误判可能」且判了放行 → 不算命中（图上即使有 closeup 标记也只是复核结论为误判）
+            if _vv == "误判可能" and not _bad_dec:
+                _n_ok += 1
+                continue
+            _key = (_vv in ("确认", "疑似存疑", "无法判断") or bool(_flags) or _bad_dec)
+            if not _key:
+                _n_ok += 1
+                continue
+            _s = f"第{_ly.get('img')}张"
+            if _flags:
+                _s += " " + "、".join(_flags)
+            if _vv:
+                _s += f"（VLM{_vv}）"
+            if _dec:
+                _s += f"→{_dec}"
+            _hit_bits.append(_s)
+        if _hit_bits:
+            bp.extend(_hit_bits[:2])
+            if len(_hit_bits) > 2:
+                bp.append(f"另{len(_hit_bits) - 2}张命中")
+            if _n_ok:
+                bp.append(f"其余{_n_ok}张未命中")
+        elif _n_ok:
+            bp.append(f"{_n_ok}张图均未命中")
+    elif sf.get("details"):
+        _dts = [x for x in (sf.get("details") or []) if isinstance(x, dict)]
+        for _dt in _dts[:2]:
+            _dw = f"（{str(_dt.get('why') or '').strip()[:20]}）" if _dt.get("why") else ""
+            bp.append(f"第{_dt.get('img')}张 VLM命中{'、'.join(_dt.get('hits') or [])}"
+                      f" 置信{float(_dt.get('conf') or 0):.2f}{_dw}")
+        if len(_dts) > 2:
+            bp.append(f"另{len(_dts) - 2}张命中")
+    elif _sfw:
+        bp.append(re.sub(r"\s+", " ", _sfw)[:60])
+    if text_detail:
+        for _td in text_detail[:2]:
+            _hw = "、".join(str(x) for x in (_td.get("hits") or [])[:3])
+            _cl = sc_safety.CODES.get(_td.get("code"), (_td.get("code"), "", ""))[0]
+            bp.append(f"文本命中{_cl}" + (f"「{_hw}」" if _hw else ""))
+    if suspect_hits:
+        bp.append("低置信疑似：" + "、".join(suspect_hits))
+    _ev_brief = "；".join(bp)
+    if len(_ev_brief) > 150:
+        _ev_brief = _ev_brief[:149].rstrip("；，,。") + "…"
+    if not _ev_brief:
+        _ev_brief = re.sub(r"\s+", " ", str(d.get("why") or ""))[:120]
     return {"kind": kind, "role": role, "fictional": fictional, "minor": minor,
             "codes": codes, "status": d["status"], "code": d["code"],
-            "why": d["why"], "badge": d["badge"], "allow_key": allow_key,
+            "why": d["why"], "badge": d["badge"],
             # 拦截是「连图都不留」，隔离是「留着原图等你看」——
             # 涉未成年新闻放宽成隔离区之后，图必须留着，否则手动转发无内容可发
             "keep_image": d["status"] != "blocked",
             "layer": " + ".join(src_parts),
             "rule": _rule,
-            "evidence": "；".join(ev_parts)[:500],
+            "evidence": "；".join(ev_parts)[:800],
+            "evidence_brief": _ev_brief,
+            "evidence_detail": "；".join(ev_parts)[:2400],
             "suspect_only": suspect_only,
             "suspect_hits": suspect_hits}
 
@@ -12275,10 +13267,19 @@ def _story_notify(rows: list) -> None:
                     imgs = [p for p in json.loads(raw["image_paths"] or "[]") if p]
                 except Exception:  # noqa: BLE001
                     imgs = [raw["image_path"]] if raw["image_path"] else []
-            txt = (f"【整组隔离】{group_name} #{r['id']}（{r.get('category') or ''} "
-                   f"{float(r.get('score') or 0):g} 分）\n"
-                   f"发送时间：{str((raw['ra'] if raw is not None else '') or '')[:19]}\n"
-                   f"同一张合并记录里另一份没过，整组按你说的不发。要发就点这一条。")
+            txt = _review_text(
+                {"status": "quarantined"},
+                category=str(r.get("category") or ""),
+                score=r.get("score"),
+                reason="同一张合并记录里另一份没过（拦截/低分）→ 整组隔离",
+                group_name=group_name, group=str(r.get("source_group") or ""),
+                title="整组隔离",
+                cid=int(r["id"]),
+                sent_at=str((raw["ra"] if raw is not None else "") or "")[:19],
+                layer="安全判定（隔离记录）",
+                rule="同一张合并记录另一份没过 → 整组隔离",
+                evidence="同一 story 组里有一份被拦截/低分，整组按设置不发；要发就点这一条",
+            )
             notify_review(txt, imgs, bundle=len(imgs) > 3, cid=int(r["id"]))
         except Exception as exc:  # noqa: BLE001
             log(f"[story] 推审核群失败（不影响投放）：{exc}")
@@ -13356,74 +14357,8 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
     # 分过了就发；判定（真/假/存疑/未核验）连同辅证链接由 _quote_fact_to_target
     # 在目标群引用回复里附出，提醒群友别盲信。联网查证结果只用来补/改旁证。
     _fgv = _fact_gate_run(row)
-    if _fgv.get("verdict") in ("trusted", "doubtful"):
-        try:
-            _ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
-            if isinstance(_ex, dict):
-                _f = _ex.get("fact") if isinstance(_ex.get("fact"), dict) else {}
-                _lnks = [str(u) for u in (_fgv.get("links") or []) if str(u).startswith(("http://", "https://"))][:5]
-                _v = "真" if _fgv.get("verdict") == "trusted" else "假"
-                _why = str(_fgv.get("why") or "").strip()
-                _basis = (_why or (_f.get("basis") or "")).strip()
-                _ex["fact"] = {"verdict": _v,
-                               "basis": _basis[:260] or ("联网检索交叉比对支持该说法" if _v == "真" else "联网检索发现与该说法矛盾"),
-                               "source": "\n".join(_lnks)[:320],
-                               "mode": _fgv.get("mode") or "",
-                               "via": _fgv.get("via_name") or "",
-                               "claim": (_fgv.get("claim") or "")[:100]}
-                with db() as conn:
-                    conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
-                                 (json.dumps(_ex, ensure_ascii=False), row["id"]))
-                _rowd = {k: row[k] for k in row.keys()}
-                _rowd["extra"] = json.dumps(_ex, ensure_ascii=False)
-                row = _rowd
-                log(f"[fact] #{row['id']} 发布前查真假判「{_v}」（来源类型：{_fgv.get('mode') or '未知'}）"
-                    f"→ 照常投放，引用回复附辅证链接 {len(_lnks)} 条"
-                    + ("" if _lnks else "（未找到可验证链接）"))
-        except Exception as exc:  # noqa: BLE001
-            log(f"[fact] #{row['id']} 写入查真假旁证失败（忽略，不影响投放）：{exc}")
-    if _fgv.get("verdict") == "not_applicable" and (_cfg.get("fact_check") or {}).get("annotate_skip", True):
-        # 纯玩梗/吐槽/聊天拼接：没有可核查的事实主张，明说「不适用查真假」，不瞎搜也不编链接
-        try:
-            _ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
-            if isinstance(_ex, dict) and not _ex.get("fact"):
-                _ex["fact"] = {"verdict": "无法判断",
-                               "basis": "不适用查真假：无明确可验证事实主张（玩梗/吐槽/聊天拼接），"
-                                        "未检索、未编造链接",
-                               "source": "", "mode": "不适用"}
-                with db() as conn:
-                    conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
-                                 (json.dumps(_ex, ensure_ascii=False), row["id"]))
-                _rowd = {k: row[k] for k in row.keys()}
-                _rowd["extra"] = json.dumps(_ex, ensure_ascii=False)
-                row = _rowd
-                log(f"[fact] #{row['id']} 查真假不适用：{_fgv.get('why')}")
-        except Exception:  # noqa: BLE001
-            pass
-
-    if _fgv.get("verdict") == "unavailable" and (_cfg.get("fact_check") or {}).get("annotate_skip", True):
-        # 判不出 ≠ 核验过。照常投放，但把「未核验+原因」写进旁证：
-        # 投放成功后 _quote_fact_to_target 会在目标群引用回复里明示，不假装核验过。
-        try:
-            _ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
-            if isinstance(_ex, dict) and not _ex.get("fact"):
-                _fl = "、".join((_fgv.get("links") or [])[:3])
-                _ex["fact"] = {"verdict": "未核验",
-                               "basis": f"查真假未完成：{_fgv.get('why') or '原因未知'}，该条未核验，请自行判断"
-                                        + (f"；可查：{_fl}" if _fl else ""),
-                               "source": _fl or "on_fact_check_unavailable=skip",
-                               "mode": _fgv.get("mode") or "",
-                               "via": _fgv.get("via_name") or ""}
-                with db() as conn:
-                    conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
-                                 (json.dumps(_ex, ensure_ascii=False), row["id"]))
-                _rowd = {k: row[k] for k in row.keys()}
-                _rowd["extra"] = json.dumps(_ex, ensure_ascii=False)
-                row = _rowd
-                log(f"[fact] #{row['id']} 查真假未完成（{_fgv.get('why')}；来源类型：{_fgv.get('mode') or '未知'}）"
-                    f"→ 照常投放，将附「未核验」标注")
-        except Exception:  # noqa: BLE001
-            pass
+    if _fgv.get("verdict") not in ("disabled", "skip"):
+        row = _fact_apply_gate(row, _fgv, tag="发布前")
 
     # 重建合并聊天记录卡片
     fwd_nodes = []
@@ -13686,11 +14621,11 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
 
 
 def _fact_gate_for_release(row) -> dict:
-    """隔离后人工放行（/发、/直发、面板放行）前补查真假（2026-12-23 第 3 条）。
+    """隔离后人工放行 / 审核群确认发送前补查真假（2026-12-24 第 3 条）。
 
-    隔离/中转条目当初没过发布前闸门；人工确认要发时，只要它属于查真假适用范围
-    （见闻/知识，或带事实属性的政治/副标签），发送前仍要联网补查一次，结果与
-    辅证链接随目标群引用回复一起展示。失败不影响放行，返回更新后的 row。
+    人工放行、审核群确认发送的见闻/知识类发送前仍要补查一次（不能因人工放行跳过）；
+    不适用/查不到只记日志不引用回复；明确结论随目标群/中转群引用回复附出。
+    失败不影响放行，返回更新后的 row。
     """
     try:
         if not str(row["content_text"] or "").strip():
@@ -13698,47 +14633,7 @@ def _fact_gate_for_release(row) -> dict:
         fgv = _fact_gate_run(row)
         if fgv.get("verdict") in ("disabled", "skip"):
             return row
-        ex = json.loads(row["extra"] or "{}") if row["extra"] else {}
-        if not isinstance(ex, dict):
-            ex = {}
-        cur = ex.get("fact") if isinstance(ex.get("fact"), dict) else {}
-        links = [str(u) for u in (fgv.get("links") or [])
-                 if str(u).startswith(("http://", "https://"))][:5]
-        v = fgv.get("verdict")
-        if v in ("trusted", "doubtful"):
-            _v = "真" if v == "trusted" else "假"
-            _why = str(fgv.get("why") or "").strip()
-            ex["fact"] = {"verdict": _v,
-                          "basis": (_why or str(cur.get("basis") or "")).strip()[:260]
-                                   or ("联网检索交叉比对支持该说法" if _v == "真"
-                                       else "联网检索发现与该说法矛盾"),
-                          "source": "\n".join(links)[:320],
-                          "mode": fgv.get("mode") or "",
-                          "via": fgv.get("via_name") or "",
-                          "claim": (fgv.get("claim") or "")[:100]}
-        elif v == "not_applicable":
-            if not cur:
-                ex["fact"] = {"verdict": "无法判断",
-                              "basis": "不适用查真假：无明确可验证事实主张（玩梗/吐槽/聊天拼接），"
-                                       "未检索、未编造链接",
-                              "source": "", "mode": "不适用"}
-        elif not cur:
-            _fl = "、".join(links[:3])
-            ex["fact"] = {"verdict": "未核验",
-                          "basis": f"查真假未完成：{fgv.get('why') or '原因未知'}，该条未核验，请自行判断"
-                                   + (f"；可查：{_fl}" if _fl else ""),
-                          "source": _fl or "on_fact_check_unavailable=skip",
-                          "mode": fgv.get("mode") or "",
-                          "via": fgv.get("via_name") or ""}
-        with db() as conn:
-            conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
-                         (json.dumps(ex, ensure_ascii=False), row["id"]))
-        d = {k: row[k] for k in row.keys()}
-        d["extra"] = json.dumps(ex, ensure_ascii=False)
-        log(f"[fact] 放行前补查真假 #{row['id']} → 判定 {ex['fact'].get('verdict')}"
-            f"（来源类型：{ex['fact'].get('mode') or '未知'}）"
-            f"；辅证链接 {len(links)} 条")
-        return d
+        return _fact_apply_gate(row, fgv, tag="放行前")
     except Exception as exc:  # noqa: BLE001
         log(f"[fact] 放行前补查真假失败（不影响放行）：{exc}")
         return row
@@ -14033,16 +14928,19 @@ def find_target_candidate(evt: dict):
 #   （引用推送）回 /撤        ← 撤回这条直发出去的消息（2 分钟内）
 #   （引用推送）回 /丢        ← 后台销毁
 #   （引用推送）回 /看        ← 重发详情
-# 老写法 /发 12、/发 12 1,3、/撤 12、/丢 12、/看 12 继续兼容；
+#   （引用推送）回 /依据      ← 查看完整判定依据（各层明细 / 模型原始理由）
+# 老写法 /发 12、/发 12 1,3、/撤 12、/丢 12、/看 12、/依据 12 继续兼容；
 # /发 不带编号且没引用 → 列目标群名单。
 _REVIEW_CMD_RX = re.compile(
-    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|撤回|撤)\s*#?\s*(\d{1,9})([^\r\n]*)", re.IGNORECASE)
-# 引用推送消息回复时：指令后面可带群序号（/发 1,3），也可什么都不带（/发、/撤、/丢、/看）
+    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|依据|证据|明细|详细|撤回|撤)\s*#?\s*(\d{1,9})([^\r\n]*)",
+    re.IGNORECASE)
+# 引用推送消息回复时：指令后面可带群序号（/发 1,3），也可什么都不带（/发、/撤、/丢、/看、/依据）
 _REVIEW_QUOTE_RX = re.compile(
-    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|撤回|撤)\s*(.*)$", re.IGNORECASE | re.DOTALL)
-# 没引用、也没写编号，只回了「/撤」「/丢」「/看」→ 提醒要引用哪条消息
+    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|依据|证据|明细|详细|撤回|撤)\s*(.*)$",
+    re.IGNORECASE | re.DOTALL)
+# 没引用、也没写编号，只回了「/撤」「/丢」「/看」「/依据」→ 提醒要引用哪条消息
 _REVIEW_BARE_RX = re.compile(
-    r"^\s*[/／]\s*(直发|发|丢|删|看|详情|撤回|撤)\s*[?？]?\s*$")
+    r"^\s*[/／]\s*(直发|发|丢|删|看|详情|依据|证据|明细|详细|撤回|撤)\s*[?？]?\s*$")
 # 不带序号：/发、/直发、/目标群 … → 回目标群名单 + 用法
 _REVIEW_DIRECT_LIST_RX = re.compile(
     r"^\s*[/／]?\s*(?:直发|目标群|目标列表|发)\s*(?:列表)?\s*[?？]?\s*$")
@@ -14091,6 +14989,7 @@ def _review_direct_help() -> str:
         "· /发 1,3 → 只发指定群（多个用英文逗号、顿号或空格隔开；写「群1」也认）",
         "· /撤 → 撤回已直发出去的消息（QQ 限发出后 2 分钟内）",
         "· /丢 → 后台删掉该条",
+        "· /依据 → 查看这条的完整判定依据（各层明细 / 模型原始理由）",
     ]
     return "\n".join(lines)
 
@@ -14167,10 +15066,10 @@ def _review_cmd_text(segs) -> str:
     return txt.strip()
 
 
-def _review_reply(gid: int, text: str) -> None:
+def _review_reply(gid: int, text: str, limit: int = 600) -> None:
     try:
         OB.call("send_group_msg", {"group_id": int(gid),
-                                   "message": [{"type": "text", "data": {"text": str(text)[:600]}}]},
+                                   "message": [{"type": "text", "data": {"text": str(text)[:limit]}}]},
                 timeout=20)
     except Exception as exc:  # noqa: BLE001
         log(f"[review] 回执发送失败: {exc}")
@@ -14186,12 +15085,94 @@ def _review_perm_ok(uid: int) -> bool:
     return True if not owner else int(uid) == owner
 
 
+def _review_detail_text(cid: int) -> str:
+    """`/依据 <编号>` 的完整判定依据：优先用推送时缓存的明细，重启后回退读库拼。"""
+    ci = int(cid)
+    ent = _REVIEW_DETAIL_CACHE.get(ci)
+    if ent:
+        lines = [f"#{ci} 完整判定依据" + (f"（{ent.get('head')}）" if ent.get("head") else "")]
+        if ent.get("score") is not None:
+            lines.append(f"分数：{float(ent.get('score') or 0):g} 分")
+        if ent.get("rule"):
+            lines.append(f"触发规则：{ent.get('rule')}")
+        if ent.get("layer_raw") or ent.get("layer"):
+            lines.append(f"判定来源（完整）：{ent.get('layer_raw') or ent.get('layer')}")
+            if ent.get("layer") and ent.get("layer_raw") and ent.get("layer") != ent.get("layer_raw"):
+                lines.append(f"判定来源（规范）：{ent.get('layer')}")
+        if ent.get("disp"):
+            lines.append(f"处置：{ent.get('disp')}")
+        det = str(ent.get("detail") or "").strip()
+        if det:
+            lines.append("依据明细：\n" + det)
+        elif ent.get("basis"):
+            lines.append("依据：" + str(ent.get("basis")))
+        return "\n".join(lines)[:1800]
+    # 重启/旧条目：回退读库，拿已有字段拼一份尽量详细的
+    try:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT p.*, r.content_text AS r_ct, r.image_paths AS r_ips "
+                "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id=p.raw_message_id "
+                "WHERE p.id=?", (ci,)).fetchone()
+    except Exception:  # noqa: BLE001
+        row = None
+    if not row:
+        return f"#{ci} 找不到这条的完整依据（可能已被清理，或还没推过审核消息）"
+    try:
+        ex = json.loads(row["extra"] or "{}")
+    except Exception:  # noqa: BLE001
+        ex = {}
+    if not isinstance(ex, dict):
+        ex = {}
+    lines = [f"#{ci} 完整判定依据（重启后从记录恢复）"]
+    lines.append(f"分类：{row['category'] or '—'} · {float(row['score'] or 0):g} 分 · 状态：{row['status'] or '—'}")
+    _flags = [
+        f"类别={row['sensitive_kind']}" if row["sensitive_kind"] else "",
+        f"身份={row['safety_role']}" if row["safety_role"] else "",
+        f"规则码={row['block_reason']}" if row["block_reason"] else ""]
+    if any(_flags):
+        lines.append("敏感标记：" + " · ".join(x for x in _flags if x))
+    _why = str(row["reason"] or "").strip()
+    _defer = str(row["defer_reason"] or "").strip()
+    if _why:
+        lines.append("判定理由：" + _why[:600])
+    if _defer and _defer != _why:
+        lines.append("落库说明：" + _defer[:200])
+    if ex.get("route_why"):
+        lines.append("路由：" + str(ex.get("route_why"))[:200])
+    _loc = ex.get("local") if isinstance(ex.get("local"), dict) else {}
+    if _loc:
+        lines.append("本地初分：" + f"{_loc.get('score')}（{_loc.get('category') or '—'}，"
+                                    f"{_loc.get('engine') or '—'}）"
+                     + (f" {_loc.get('engine_note')}" if _loc.get("engine_note") else ""))
+    for key, label in (("pack", "外链资源包"), ("vt_no_review", "图片复核"), ("saved", "省 token")):
+        if ex.get(key):
+            lines.append(f"{label}：{str(ex.get(key))[:160]}")
+    _ft = ex.get("fact") if isinstance(ex.get("fact"), dict) else None
+    if _ft and _ft.get("verdict"):
+        lines.append("查真假：" + str(_ft.get("verdict")) + " · " + str(_ft.get("basis") or "")[:300])
+    _ocr = str(row["ocr_text"] or "").strip()
+    if _ocr:
+        lines.append("OCR：" + _ocr[:300])
+    return "\n".join(lines)[:1800]
+
+
+def _review_detail_resend(gid: int, cid: int) -> None:
+    """`/依据 <编号>`：把完整判定依据（各层明细/模型原始理由）发回审核群。"""
+    txt = _review_detail_text(cid)
+    _review_reply(gid, txt, limit=1800)
+    log(f"[review] 审核群指令「依据 #{cid}」→ 已发完整依据（{len(txt)} 字符）")
+
+
 def _review_cmd_do(gid: int, cmd: str, cid: int, only=None) -> None:
     """真正执行。放后台线程跑：发群、发目标群都是网络操作，不能卡住 WS 心跳。
     only：/直发 指定的目标标签列表（None = 全部目标，老行为）。"""
     try:
         if cmd in ("看", "详情"):
             _review_resend(gid, cid)
+            return
+        if cmd in ("依据", "证据", "明细", "详细"):
+            _review_detail_resend(gid, cid)
             return
         if cmd in ("撤", "撤回"):
             _review_recall(gid, cid)
@@ -14243,7 +15224,7 @@ def _review_resend(gid: int, cid: int) -> None:
                        group=row["source_group"] or "", nickname="（详情）",
                        title=f"#{cid} · {tip}", cid=int(cid),
                        layer="人工查看/重发（隔离条目详情）", rule=tip,
-                       evidence=row["defer_reason"] or row["reason"] or "")
+                       evidence=row["defer_reason"] or row["reason"] or "", cache=False)
     imgs = [p for p in ([row["ip"]] + _split_json_list(row["ips"])) if p and os.path.exists(p)]
     notify_review(txt, imgs, cid=int(cid))
 
@@ -14355,7 +15336,8 @@ def handle_review_cmd(evt: dict) -> None:
     新玩法（2026-12-19）：**引用机器人推的那条审核消息**，在引用里回复指令即可，
     直接引用回复：
       引用 + /发 → 全部目标群；引用 + /发 1,3 → 只发指定群；
-      引用 + /撤 → 撤回；引用 + /丢 → 销毁；引用 + /看 → 重发详情。
+      引用 + /撤 → 撤回；引用 + /丢 → 销毁；引用 + /看 → 重发详情；
+      引用 + /依据 → 查看完整判定依据（各层明细 / 模型原始理由）。
     老写法继续兼容：/发 12、/发 12 1,3、/撤 12、/丢 12、/看 12。
     /发（不带编号、不引用）→ 列目标群名单。
     其他聊天一律不碰——审核群里也会有人闲聊。
@@ -14444,7 +15426,7 @@ def handle_review_cmd(evt: dict) -> None:
     # [4] 只回了 /撤、/丢、/看 却既没引用也没写编号 → 教一下怎么用
     if _REVIEW_BARE_RX.match(text or ""):
         _review_reply(gid, "引用机器人推的那条审核消息再回指令就行："
-                           "/发 发全部群 · /发 1,3 只发指定群 · /撤 撤回 · /丢 删掉")
+                           "/发 发全部群 · /发 1,3 只发指定群 · /撤 撤回 · /丢 删掉 · /依据 看完整依据")
 
 
 def _index_target_msg(evt: dict, gid: int) -> None:
@@ -14720,14 +15702,31 @@ def cleanup() -> dict:
             "AND COALESCE(published_at, created_at) < ?", (audit_cut,))
         out["published_audit"] = max(0, cur.rowcount or 0)
         if light_cut:
-            cur = conn.execute(
-                "UPDATE candidate_pool SET extra='{}', ocr_text='', keywords='', roast='', "
-                "tags='', staging_msg_ids='', defer_reason='', raw_message_id=NULL "
-                "WHERE status='published' AND COALESCE(published_at, created_at) < ? AND ("
+            # 2026-12-24 第 6 条：轻量保留同样不能清 staging_msg_ids 与 extra.src/fact——
+            # 中转群里的气泡还在，引用查来源/查真假旁证要靠它们；只清正文类大字段。
+            _lite_rows = conn.execute(
+                "SELECT id, extra FROM candidate_pool WHERE status='published' "
+                "AND COALESCE(published_at, created_at) < ? AND ("
                 "COALESCE(ocr_text,'')<>'' OR COALESCE(keywords,'')<>'' OR COALESCE(roast,'')<>'' "
                 "OR COALESCE(tags,'')<>'' OR COALESCE(extra,'') NOT IN ('','{}') "
-                "OR raw_message_id IS NOT NULL)", (light_cut,))
-            out["published_light"] = max(0, cur.rowcount or 0)
+                "OR raw_message_id IS NOT NULL)", (light_cut,)).fetchall()
+            for _lr in _lite_rows:
+                try:
+                    _exl = json.loads(_lr["extra"] or "{}")
+                except Exception:  # noqa: BLE001
+                    _exl = {}
+                _keep_ex = {"_light": True}
+                if isinstance(_exl, dict):
+                    if isinstance(_exl.get("src"), dict):
+                        _keep_ex["src"] = _exl["src"]
+                    if isinstance(_exl.get("fact"), dict):
+                        _keep_ex["fact"] = _exl["fact"]
+                conn.execute(
+                    "UPDATE candidate_pool SET extra=?, ocr_text='', keywords='', roast='', "
+                    "tags='', defer_reason='', raw_message_id=NULL WHERE id=?",
+                    (json.dumps(_keep_ex, ensure_ascii=False) if len(_keep_ex) > 1 else "{}",
+                     int(_lr["id"])))
+            out["published_light"] = len(_lite_rows)
 
         # 候选还引用着的原始消息不删：删了面板上那条就成了「无正文」的孤儿
         cur = conn.execute(
@@ -14863,12 +15862,22 @@ def _split_speakers(text: str) -> list:
     return [(f"群友{p[0]}", p[1]) for p in pairs]
 
 
-def _formalize_body(text: str) -> str:
+def _formalize_body(text: str, keep_layout: bool = False) -> str:
     """落库前的正文：保行、去重，已有的「用户N：」统一改叫「群友N：」。
 
     只改**已有的**发言人前缀，不给纯文本硬加编号——一条正常配文变成
     「群友1：今天…」很怪，而且卡片节点名还会再显示一次同样的编号。
+    keep_layout=True（普通单条消息）：没有发言人前缀时原样保留换行、空行与行首缩进，
+    不丢重复行；否则回车排版会被抹成一整段（2026-12-25 格式排布变样反馈）。
     """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if keep_layout and not _SPEAKER_INLINE_RE.search(raw):
+        lines = [ln.rstrip() for ln in raw.split("\n")]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return "\n".join(lines)
     out = []
     for ln in dedupe_lines(text).split("\n"):
         ln = ln.strip()
@@ -14884,6 +15893,9 @@ def _formalize_body(text: str) -> str:
 def _bubble_text(pc: dict) -> str:
     """气泡里的一行：群聊没有节点名，发言人只能写在正文开头。"""
     spk = str(pc.get("speaker") or "").strip()
+    if pc.get("plain"):
+        # 普通单条文字消息：整段原样发（保留换行/缩进），不加「群友N：」前缀
+        return str(pc.get("text") or "").strip("\n")
     body = str(pc.get("text") or "").strip()
     if pc.get("roast"):
         return ROAST_ONLY_PREFIX + body
@@ -14915,10 +15927,12 @@ def _build_seg_order(segments, images, sender=0, nickname="", n_top_downloaded=N
                 toks.append({"t": "img", "i": img_i})
             img_i += 1
         elif typ in ("text", "at", "face", "mface", "json", "xml"):
-            tx = text_norm(seg_text([seg]))
-            if tx:
+            # 保留原换行/缩进：普通文字消息转发后排版不变（2026-12-25）
+            tx = CQ_RE.sub("", seg_text([seg]))
+            if tx.strip():
                 toks.append({"t": "text",
-                             "x": anonymize(_formalize_body(tx), sender, nickname)})
+                             "x": anonymize(_formalize_body(tx, keep_layout=True),
+                                            sender, nickname)})
     # 合并记录里追加下载的图排在末尾，不能丢
     for k in range(img_i, n_imgs):
         toks.append({"t": "img", "i": k})
@@ -14970,10 +15984,16 @@ def _pieces(roast, body, paths, layout=None) -> list:
                 continue
             t = tok.get("t")
             if t == "text":
-                tx = str(tok.get("x") or "").strip()
-                if not tx:
+                tx_raw = str(tok.get("x") or "")
+                if not tx_raw.strip():
                     continue
-                for spk, ln in _split_speakers(tx):
+                if not _SPEAKER_INLINE_RE.search(tx_raw):
+                    # 纯正文段（没有 用户N：/群友N： 前缀）：整段保留换行与缩进，不拆气泡不加前缀
+                    last_spk = ""
+                    had_text = True
+                    out.append({"kind": "text", "speaker": "", "text": tx_raw, "plain": True})
+                    continue
+                for spk, ln in _split_speakers(tx_raw):
                     last_spk = spk
                     had_text = True
                     out.append({"kind": "text", "speaker": spk, "text": ln})
@@ -14995,10 +16015,16 @@ def _pieces(roast, body, paths, layout=None) -> list:
             if idx not in used:
                 out.append({"kind": "image", "path": p, "speaker": last_spk})
         return out
-    said = _split_speakers(body)
-    for spk, ln in said:
-        last_spk = spk
-        out.append({"kind": "text", "speaker": spk, "text": ln})
+    _body_s = str(body or "").replace("\r\n", "\n").replace("\r", "\n")
+    if _body_s.strip() and not _SPEAKER_INLINE_RE.search(_body_s):
+        # 普通单条文字（没有发言人前缀）：整段一个气泡，保留换行/缩进，不加「群友N：」
+        out.append({"kind": "text", "speaker": "", "text": _body_s.strip("\n"), "plain": True})
+        last_spk = ""
+    else:
+        said = _split_speakers(body)
+        for spk, ln in said:
+            last_spk = spk
+            out.append({"kind": "text", "speaker": spk, "text": ln})
     for p in paths:
         out.append({"kind": "image", "path": p, "speaker": last_spk})
     return out
@@ -15184,6 +16210,39 @@ def _stage_rows(rows) -> tuple:
             row_ids[int(r["id"])] = mine
             ids.extend(mine)
             continue
+        # 2026-12-24 第 3 条：进中转群前先查真假（after-before-send）
+        try:
+            _r2 = _fact_prepare_row(r, tag="进中转前")
+            if hasattr(_r2, "keys"):
+                r = _r2
+        except Exception:  # noqa: BLE001
+            pass
+        # 2026-12-25：分享卡片（B站/平台小程序/视频分享卡）进中转群也按原卡片发，
+        # QQ 端显示为卡片而不是一行「标题 + 链接」。
+        _cards = _row_card_payloads(r)
+        if _cards:
+            for data in _cards[:2]:
+                try:
+                    d = OB.call("send_group_msg",
+                                {"group_id": sg, "message": [{"type": "json", "data": data}]},
+                                timeout=90) or {}
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[stage] #{r['id']} 分享卡片发中转群失败：{str(exc)[:80]}")
+                    continue
+                if isinstance(d, dict) and d.get("message_id") is not None:
+                    mine.append(d["message_id"])
+                time.sleep(delay)
+            if mine:
+                row_ids[int(r["id"])] = mine
+                ids.extend(mine)
+                try:
+                    with db() as conn:
+                        conn.execute("UPDATE candidate_pool SET staging_msg_ids=? WHERE id=? "
+                                     "AND IFNULL(staging_msg_ids,'') IN ('','[]')",
+                                     (json.dumps(mine), int(r["id"])))
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[stage] 记录中转 id 失败（{str(exc)[:60]}），下轮可能重发")
+                continue
         try:
             paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
         except Exception:  # noqa: BLE001
@@ -15277,7 +16336,7 @@ def stage_candidates(cids: list, dry: bool = False) -> dict:
             f"p.staging_msg_ids AS staging_msg_ids, p.extra AS extra, "
             f"r.content_text AS content_text, r.image_paths AS image_paths, "
             f"r.image_path AS image_path, r.seg_order AS seg_order, "
-            f"r.forward_nodes AS forward_nodes "
+            f"r.forward_nodes AS forward_nodes, r.card_json AS card_json "
             f"FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
             f"WHERE p.id IN ({qmarks})", tuple(ids)).fetchall()
 
@@ -15310,7 +16369,7 @@ def stage_candidates(cids: list, dry: bool = False) -> dict:
         todo.append({"id": int(r["id"]), "roast": r["roast"] or "",
                      "content_text": body, "image_paths": json.dumps(paths),
                      "extra": r["extra"] or "", "forward_nodes": r["forward_nodes"] or "[]",
-                     "seg_order": r["seg_order"] or ""})
+                     "seg_order": r["seg_order"] or "", "card_json": r["card_json"] or ""})
 
     if dry:
         return {"ok": True, "title": "演习", "refresh": False,
@@ -15567,6 +16626,8 @@ def digest_tick() -> bool:
         rows = alive
         if not rows:
             return False
+        # 2026-12-24 第 3 条：攒批发送前统一查真假（之后发中转/直发/转发统一带旁证）
+        rows = [_fact_prepare_row(r, tag="攒批发送前") for r in rows]
         total = 0
         for r in rows:
             try:
@@ -16500,8 +17561,15 @@ def candidates_page(offset: int = 0, limit: int = 20, q: str = "") -> dict:
                     "mode": _f.get("mode") or "",
                     "via": _f.get("via") or "",
                     "source": _f.get("source") or "",
-                    "links": _fact_links(_f.get("source"))
-                             or _fact_links(_f.get("basis")),
+                    "claim": _f.get("claim") or "",
+                    "supported_parts": list(_f.get("supported_parts") or []),
+                    "unsupported_parts": list(_f.get("unsupported_parts") or []),
+                    "supported_links": list(_f.get("supported_links") or []),
+                    "unsupported_links": list(_f.get("unsupported_links") or []),
+                    "silent": bool(_f.get("silent")),
+                    "links": (list(_f.get("links") or [])
+                              or _fact_links(_f.get("source"))
+                              or _fact_links(_f.get("basis"))),
                 })(ev.get("fact") if isinstance(ev.get("fact"), dict) else {}),
                 "disposition": disposition_of(r["status"], r["score"], r["category"], r["route"],
                                               defer=(r["defer_reason"] or ""),
@@ -17325,9 +18393,7 @@ def panel_action(name: str, payload: dict) -> dict:
         # 免得前端为「勾了就发中转」再传一套参数
         if str(payload.get("to") or "") == "staging":
             return stage_candidates(ids, dry=bool(_cfg.get("dry_run")))
-        remember = bool(payload.get("remember", False))
         qmarks = ",".join("?" * len(ids))
-        wanted = 0
         moved = 0
         send_ids: list = []
         news_minor: list = []
@@ -17351,11 +18417,6 @@ def panel_action(name: str, payload: dict) -> dict:
                     continue
                 if code in sc_safety.CODES:
                     continue          # 行为性硬规则不放行：放行它等于放行「怎么做」
-                if remember:
-                    key = _content_key(r["ct"] or "", r["ocr"] or "")
-                    if _allow_add(key, r["sensitive_kind"] or "", r["safety_role"] or "",
-                                  r["ct"] or ""):
-                        wanted += 1
                 # 已经在「仅中转」的条目，放行 = 真发目标群；
                 # 否则设回 pending 会被调度器再次送进中转，来回打转。
                 if r["status"] == "staged":
@@ -17375,7 +18436,6 @@ def panel_action(name: str, payload: dict) -> dict:
             else:
                 errs.append(fr.get("error") or "合并转发失败")
         log(f"[隔离] 人工放行 {len(rows)} 条：{moved} 条回到待投队列，{sent} 条直接发往目标群"
-            + (f"；{wanted} 条记入白名单" if wanted else "")
             + (f"；{len(news_minor)} 条报道体涉未成年待定" if news_minor else "")
             + (f"；{blocked_n} 条已拦截跳过" if blocked_n else ""))
         if not rows:
@@ -17395,7 +18455,6 @@ def panel_action(name: str, payload: dict) -> dict:
         return {"ok": True, "title": "已放行",
                 "message": (f"{moved} 条回到待投队列" if moved else "")
                            + (f"，{sent} 条已发目标群" if sent else "")
-                           + (f"；{wanted} 条按内容记住，下次同一条不再隔离" if wanted else "")
                            + (f"；{len(news_minor)} 条报道体涉未成年没动，"
                               f"要发请用「发到中转群 / 发到目标群」" if news_minor else "")
                            + (f"；{blocked_n} 条已拦截的已跳过" if blocked_n else "")
@@ -17492,25 +18551,6 @@ def panel_action(name: str, payload: dict) -> dict:
                            f"原始超过 {int(_cfg.get('retention_days') or 90)} 天的会删掉，图片一起删。"
                            f"结果看日志。",
                 "refresh": True}
-
-    if name == "allow_list":
-        with db() as conn:
-            rows = conn.execute("SELECT * FROM sensitive_allowlist ORDER BY created_at DESC LIMIT 200").fetchall()
-        return {"ok": True, "enabled": bool((_cfg.get("sensitive") or {}).get("allowlist", True)),
-                "items": [{"hash": r["hash"], "kind": r["kind"], "role": r["role"],
-                           "preview": r["preview"], "note": r["note"],
-                           "created_at": r["created_at"]} for r in rows],
-                "count": len(rows)}
-
-    if name == "allow_del":
-        hashes = [str(x) for x in (payload.get("hashes") or []) if x][:200]
-        if not hashes:
-            return {"ok": False, "error": "没选中条目"}
-        qmarks = ",".join("?" * len(hashes))
-        with db() as conn:
-            conn.execute(f"DELETE FROM sensitive_allowlist WHERE hash IN ({qmarks})", tuple(hashes))
-        log(f"[白名单] 删除 {len(hashes)} 条")
-        return {"ok": True, "title": "已删除", "message": f"{len(hashes)} 条不再自动放行", "refresh": True}
 
     if name == "env_refresh":
         root = (_cfg.get("local_model") or {}).get("models_root", "")

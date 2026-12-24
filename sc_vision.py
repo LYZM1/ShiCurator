@@ -251,22 +251,11 @@ def opts(cfg: dict | None = None) -> dict:
         "style_path": str(v.get("style_model") or ""),
         "release_after": bool(v.get("release_after", False)),
         "idle_release_s": float(v.get("idle_release_s", 300) or 0),
-        "max_images": max(1, int(v.get("max_images", 3) or 3)),
-        # scan_all = 每张图都过一遍漏斗。默认开：采样漏掉的那几张，正是
-        # 「九图连发里夹着一张不能发的」最容易出事的地方——省下的几秒不值这个险。
-        # 关掉才退回 sample_max 的预算采样（这时没看过的图也不投放，见 plan/triage）。
-        "scan_all": bool(v.get("scan_all", True)),
-        # 没被模型看过的图要不要跟着发。开着 = 不发（宁缺勿滥）；
-        # 只有明确要「凑张数」时才关掉，关掉等于承认「没看过也能发」。
-        "publish_checked_only": bool(v.get("publish_checked_only", True)),
-        # 0 = 不设上限（全看）。别用 `or 6`：那会把用户明确写的 0 又翻回 6。
-        "sample_max": max(0, int(v.get("sample_max") if v.get("sample_max") is not None else 6)),
-        "sample_similar": max(0, int(v.get("sample_similar", 12) or 0)),
-        # 同史折叠：合并聊天里图片一多（>fold_min），先用 dHash 把「同一个史」的
-        # 连续帧聚成一组，每组只精读一张（风格），组内其余只跑器官检测。
-        # 为什么敢这么做：同套图的画风几乎一样，风格判定大概率同轨；
-        # 但器官检测必须逐张跑——同一套图里「第 3 张才露」是最常见的情况。
-        "fold": bool(v.get("fold_same_series", True)),
+        # 2026-12-25：采样与「每张图都过一遍」开关已删——默认每张图都过一遍；
+        # 图片过多时有「直接转审核」的闸门兜底，不会出现没鉴过的图直接投放。
+        # 没鉴过的图不投放也是固定口径，不再提供开关。
+        # 同史折叠（同套图/同史判定）为必做：本地 VLM 或云端模型谁给出同套判定都用，
+        # 二者都做时以云端结论为准（云端 keep/成套判定在判定端覆盖本地折叠）。
         "fold_min": max(2, int(v.get("fold_min", 10) or 10)),
         "fold_similar": max(0, int(v.get("fold_similar", 10) or 10)),
         # 人体检测：只对 real 图当闸门。
@@ -581,49 +570,29 @@ def judge_one(style: dict, ns: dict, cfg: dict | None = None,
               *, text: str = "", ocr: str = "") -> dict:
     """把鉴图结果压成一个动作。纯函数，方便回归。
 
-    图库 23 类分类模型已在分发版弃用，现在只由器官检测出结论：
-      block   器官检测判出**明确**暴露，或疑似但没人能复核（兜底），进隔离区
-      none    交给后面的本地裁判 / 云端；器官疑似时带 nude_hint + cloud=True，
-              表示「本地不定罪，交云端连图带文字判」
-
-    text / ocr 只给「器官疑似」的兜底用（_nude_fallback）：判断这张图是不是
-    纯图、有没有上下文能让云端或人来复核。其余判定不看它们。
+    2026-12-24 第 4 条：器官检测只作高召回疑似报警器，不单独定罪——
+    就算判出 explicit 也只返回 nude_hint/cloud=True（带部位框/类别/置信度/模型），
+    由上层「人形 + 器官 + 本地 VLM 四项复核」决定隔离/送审核/放行。
+    本函数因此不再返回 block。
     """
-    # ---- 双轨器官检测：部位框是直接证据 ----
-    # 它只回答「有没有明确暴露的部位、多大、多确信」，算不算主体仍交给 sc_safety。
-    #
-    # 两个出口（2026-12-13 定稿）：
-    #   explicit     露得明确 → 本地直接拦，进隔离区。这一档不再看有没有配 key。
-    #   suggestive/hint 像露但没到线 → **不在本地定罪**，只记 nude_hint、标 cloud=True，
-    #                交云端连图带文字一起判（实测这一档常有误报：黑枣/红果实/半裸男）。
-    #                唯一例外是兜底（_nude_fallback）：没配 key + 纯图 + 框够大，
-    #                没人复核又不能当没看见，才退回隔离。
-    #   ok=False 不冒充 clean：直接交给后面的流程。
     og = (ns or {}).get("organ") or {}
     if og.get("ok"):
         og_level = str(og.get("level") or "")
         og_score = float(og.get("score") or 0)
         if og_level in ("explicit", "suggestive", "hint"):
-            strong = og_level == "explicit"
             top = next((x for x in (og.get("parts") or []) if x.get("hard")), {})
             where = top.get("cls") or "部位"
             if og_level == "hint":
-                why = "器官检测 " + str(og.get("hint_why") or "单一模型报到疑似带，本地不定罪")
+                why = "器官检测 " + str(og.get("hint_why") or "单一模型报到疑似带")
             else:
                 why = (f"器官检测 {og_score:.0%}（{where}，"
                        f"{og.get('model')}·{og.get('kind')}轨，"
-                       f"{'明确' if strong else '疑似，需人看一眼'}）")
-            if strong:
-                return {"action": "block", "category": "", "hits": ["nude"],
-                        "nude_trusted": True, "organ_level": og_level, "why": why}
-            hold = _nude_fallback(cfg, og, text, ocr)
-            if hold:
-                return {"action": "block", "category": "", "hits": ["nude"],
-                        "nude_trusted": False, "organ_level": og_level,
-                        "why": (why + "；" + hold)}
+                       f"{'明确' if og_level == 'explicit' else '疑似'}）")
             return {"action": "none", "category": "", "hits": [], "why": "",
-                    "nude_hint": why, "organ_level": og_level, "cloud": True}
-    # 风格参数保留在签名里只为兼容旧调用方；图库分类弃用后本函数只看器官检测。
+                    "nude_hint": why, "organ_level": og_level,
+                    "organ_explicit": og_level == "explicit",
+                    "organ_parts": list(og.get("parts") or [])[:3],
+                    "organic": og, "cloud": True}
     _ = style
     return {"action": "none", "category": "", "hits": [], "why": ""}
 
@@ -656,20 +625,16 @@ def _hdist(a: int, b: int) -> int:
 def plan(paths, cfg: dict | None = None) -> dict:
     """这一批图该看哪几张。纯本地计算（每张几毫秒），不花 token。
 
-    默认 **scan_all=全看**。为什么改掉采样：一批九图里「第 5 张是不能发的那张」
-    发生得太频繁，抽样省下的几秒，换来的是一条夹着敏感图的内容被投出去。
-    分类看漏一张只是「归类不准」，安全看漏一张就是事故——这两件事不能用同一个预算。
-
-    想省时间才把 scan_all 关掉（或 sample_max 设成非 0 且 scan_all=false）：
-      1. 前 N 张（max_images，默认 3）必看，它们决定「这是什么」；
-      2. 最后一张必看，收尾图经常是整活的落点；
-      3. 剩下的预算均匀撒在中间，按 dHash 叙事段取代表，而不是从第 4 张顺着往后取。
-      4. 这种模式下**没被选中的图不投放**（见 triage 的 publishable），
-         不会出现「模型没看过、但跟着发出去」的情况。
+    2026-12-25 起固定「每张图都过一遍」：采样与 sample_max/sample_similar 配置已删。
+    图片过多的情况上游有「直接转审核」的闸门，因此不会出现没鉴过的图直接投放。
+    同套图/同史判定（相关性判定相关）默认必做，不再提供关闭开关：
+    本地 VLM 与云端模型都会做同套判定，二者都做时以云端结论为准。
+      1. 默认全部图都进入风格+人形+器官检测+安全预筛；
+      2. 图数 ≥ fold_min 时，再用 dHash 把「同一个史」的连续帧收成一组，
+         每组只精读 1 张（风格），组内其余仍然逐张跑器官检测；
+      3. 未被模型看过的图不投放（publish_checked_only 固定开）。
     """
     o = opts(cfg)
-    # 同一路径可能出现两次（同一条消息里挂了两次同一个 URL）——
-    # 按路径去重，否则「同史折叠」会把同一个键覆盖掉，统计也跟着虚高。
     ps = list(dict.fromkeys([p for p in (paths or []) if p]))
     n = len(ps)
     if n == 0:
@@ -677,11 +642,8 @@ def plan(paths, cfg: dict | None = None) -> dict:
                 "index": [], "skipped": [], "groups": [], "folded": False,
                 "why": "没有图"}
 
-    head = min(o["max_images"], n)
-    all_seen = (o["scan_all"] or o["sample_max"] <= 0 or n <= max(head, o["sample_max"]))
-    thr = o["sample_similar"]
-    # 先把 dHash 一次算完（每张几毫秒），后面「段数」和「同史折叠」都用它。
-    hashes = [_dhash(p) if thr > 0 else None for p in ps]
+    thr = o["fold_similar"] or 12
+    hashes = [_dhash(p) for p in ps] if thr > 0 else [None] * n
 
     def _segments(t):
         """把相邻且 dHash 距离 ≤ t 的图算作同一段。"""
@@ -695,71 +657,25 @@ def plan(paths, cfg: dict | None = None) -> dict:
         return out
 
     segs = _segments(thr)
-    if all_seen:
-        # 段信息仍然算出来：面板要显示「这批里有几个不同的史」，
-        # 混档时用户一眼能看出「九个图其实是四个帖子拼的」。
-        #
-        # 同史折叠：合并聊天一进来就是十几二十张，其实只是三四个史，
-        # 每张都起风格推理要重新载入模型，慢。这里把每个史收成一组，只精读组首；
-        # 组内其余图**仍然逐张跑器官检测**（triage 里做），安全不下预算。
-        if o["fold"] and n >= o["fold_min"]:
-            fthr = o["fold_similar"] or thr
-            fgrp = _segments(fthr) if fthr > 0 else [[i] for i in range(n)]
-            picks = [g[0] for g in fgrp]
-            if len(fgrp) < n:
-                return {"picked": [ps[i] for i in picks], "n": n, "head": head,
-                        "segments": len(segs), "budget": len(picks),
-                        "index": picks,
-                        "skipped": [i for i in range(n) if i not in set(picks)],
-                        "groups": [[ps[i] for i in g] for g in fgrp],
-                        "folded": True,
-                        "why": (f"合并批次 {n} 张 → 收成 {len(fgrp)} 个史，"
-                                f"每个史精读 1 张、其余只跑器官检测")}
-        return {"picked": list(ps), "n": n, "head": head, "segments": len(segs),
-                "budget": n, "index": list(range(n)), "skipped": [],
-                "groups": [[ps[i]] for i in range(n)], "folded": False,
-                "why": f"全看 {n} 张（{len(segs)} 段）"}
-
-    # 采样模式：segs 上面已经算好，直接用。
-    must = set(range(head)) | {n - 1}          # 前三 + 尾张
-    budget = max(len(must), min(o["sample_max"], n))
-    slots = max(0, budget - len(must))
-
-    # 每个「还没被 must 覆盖到」的叙事段，挑一个代表（段首 → 段中 → 段尾）。
-    anchors = []
-    for s in segs:
-        if set(s) <= must:
-            continue
-        for i in (s[0], s[len(s) // 2], s[-1]):
-            if i not in must and i not in anchors:
-                anchors.append(i)
-                break
-
-    if slots <= 0 or not anchors:
-        chosen = []
-    elif slots >= len(anchors):
-        chosen = list(anchors)
-    else:
-        # 等距抽段：2 个名额分给 10 段时，取第 3、第 8 段，而不是第 1、第 2 段。
-        # 公式把每个名额放在它那一段区间的中点，避免总是从头开始。
-        chosen = []
-        for j in range(slots):
-            k = int(round((j + 0.5) * len(anchors) / slots - 0.5))
-            k = max(0, min(len(anchors) - 1, k))
-            if anchors[k] not in chosen:
-                chosen.append(anchors[k])
-
-    picked = sorted(must | set(chosen))
-    skipped = [i for i in range(n) if i not in set(picked)]
-    return {
-        "picked": [ps[i] for i in picked],
-        "n": n, "head": head, "segments": len(segs), "budget": budget,
-        "index": picked, "skipped": skipped,
-        # 采样模式不折叠：每一张被选中的图都单独成组，语义和原来一致。
-        "groups": [[ps[i]] for i in picked], "folded": False,
-        "why": (f"{n} 张看 {len(picked)} 张（前 {head} + 尾 1 + 中间 {len(chosen)}，"
-                f"共 {len(segs)} 段，跳过 {len(skipped)} 张，预算 {budget}）"),
-    }
+    # 同史折叠（必做）：合并聊天一进来就是十几二十张，其实只是三四个史，
+    # 每组只精读组首（风格+人形），组内其余图仍然逐张跑器官检测（triage 里做）。
+    if n >= o["fold_min"]:
+        fthr = o["fold_similar"] or thr
+        fgrp = _segments(fthr) if fthr > 0 else [[i] for i in range(n)]
+        picks = [g[0] for g in fgrp]
+        if len(fgrp) < n:
+            return {"picked": [ps[i] for i in picks], "n": n, "head": n,
+                    "segments": len(segs), "budget": len(picks),
+                    "index": picks,
+                    "skipped": [i for i in range(n) if i not in set(picks)],
+                    "groups": [[ps[i] for i in g] for g in fgrp],
+                    "folded": True,
+                    "why": (f"合并批次 {n} 张 → 收成 {len(fgrp)} 个史，"
+                            f"每个史精读 1 张、其余只跑器官检测")}
+    return {"picked": list(ps), "n": n, "head": n, "segments": len(segs),
+            "budget": n, "index": list(range(n)), "skipped": [],
+            "groups": [[ps[i]] for i in range(n)], "folded": False,
+            "why": f"全看 {n} 张（{len(segs)} 段）"}
 
 
 def _nude_for(p: str, cfg, st_label: str, real_photo: bool) -> dict:
@@ -891,9 +807,9 @@ def triage(paths, cfg: dict | None = None, ocr_text: str = "", text: str = "") -
     res["checked"] = [p for p in all_paths if p in seen]
     res["unchecked"] = [p for p in all_paths if p not in seen]
     res["excluded"] = [p for p in all_paths if p in dropped]
-    publishable = [p for p in all_paths if p not in dropped]
-    if o["publish_checked_only"]:
-        publishable = [p for p in publishable if p in seen]
+    # 没鉴过的图不投放（固定口径，配置 switch 已删）：只带模型真的看过的图。
+    # 云端模型对同套图的 keep/成套结论优先于本地折叠（二者都做时云端为准）。
+    publishable = [p for p in all_paths if p not in dropped and p in seen]
     res["publishable"] = publishable
 
     # 器官疑似：本地不定罪，但这几张必须上云端连图带文字判。

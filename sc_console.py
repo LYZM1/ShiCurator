@@ -300,6 +300,57 @@ def _set_state(evt: dict, **kw) -> None:
     _STATE[_key(evt)] = kw
 
 
+def _back_text(evt: dict, cfg: dict) -> str:
+    """QQ 控制台 /返回：回到上一层菜单（2026-12-24 第 7 条）。
+
+    各层级的上一层：
+      value（等新值）→ 来时的 params / matches（记在 state["back"] 里）
+      params（某大类参数列表）→ 大类列表（顶层）
+      matches（/查找 结果）→ 大类列表（顶层）
+      tp_value → tp_fields；tp_fields → tp_list；raw_tp → 来时的 tp_fields / tp_list
+      tp_list / cats（顶层）→ 已在顶层，提示 /help 重看 / /取消 退出
+    """
+    cfg = cfg or _cfg()
+    st = _get_state(evt)
+    if not st:
+        _STATE.pop(_key(evt), None)
+        return "当前没有进行中的菜单；发 /help 打开参数大类。"
+    stage = str(st.get("stage") or "")
+    if stage == "tp_value":
+        doc = dict(st.get("tp_doc") or {})
+        key = str(st.get("tp_key") or "")
+        return _tp_fields_text(evt, cfg, doc, key)
+    if stage == "tp_fields":
+        doc = dict(st.get("tp_doc") or {})
+        return _tp_menu_text(evt, cfg, doc)
+    if stage == "raw_tp":
+        doc = dict(st.get("tp_doc") or {})
+        key = str(st.get("tp_key") or "")
+        if key:
+            return _tp_fields_text(evt, cfg, doc, key)
+        return _tp_menu_text(evt, cfg, doc)
+    if stage in ("tp_list", "cats"):
+        if stage == "cats":
+            return "已经在顶层「参数大类」了；发 /help 重看菜单，/取消 退出。"
+        return _help_text(evt, cfg)
+    if stage == "value":
+        b = st.get("back") if isinstance(st.get("back"), dict) else {}
+        bstage = str(b.get("stage") or "")
+        if bstage == "params":
+            try:
+                sec = int(b.get("sec") or 0)
+            except (TypeError, ValueError):
+                sec = 0
+            if 1 <= sec <= len(_sections()):
+                return _list_section(evt, cfg, sec)
+        if bstage == "matches" and b.get("fields"):
+            return _list_matches(evt, b.get("fields") or [], cfg, str(b.get("title") or ""))
+        return _help_text(evt, cfg)
+    if stage in ("params", "matches"):
+        return _help_text(evt, cfg)
+    return _help_text(evt, cfg)
+
+
 def _apply(field: dict, value, apply_cb) -> dict:
     cfg = sc_config.load()
     sc_config.set_path(cfg, field["path"], value)
@@ -337,7 +388,7 @@ def _help_text(evt: dict, cfg: dict) -> str:
     lines = ["📋 搬屎控制台 · 参数大类"]
     for i, sec in enumerate(secs, 1):
         lines.append(f"{i}. {sec.get('title')}")
-    lines.append("回复序号继续，/取消 退出；也可 /查找 关键字 或 /改 参数名 新值。")
+    lines.append("回复序号继续，/返回 回上一层，/取消 退出；也可 /查找 关键字 或 /改 参数名 新值。")
     lines.append("🛑 急停：/急停（暂停采集/判分/投放，QQ 协议保持在线）")
     lines.append("📊 状态：/状态（看投放概况）")
     lines.append("▶ 恢复：/恢复（继续搬屎）")
@@ -355,7 +406,7 @@ def _list_section(evt: dict, cfg: dict, sec_idx: int) -> str:
     lines = [f"📂 {sec.get('title')}"]
     for j, f in enumerate(fields, 1):
         lines.append(_field_line(f"{sec_idx}.{j}", f, cfg))
-    lines.append("回复「大类.序号」继续，/取消 退出。")
+    lines.append("回复「大类.序号」继续，/返回 大类，/取消 退出。")
     _set_state(evt, stage="params", sec=sec_idx, fields=fields, secs=secs)
     return "\n".join(lines)
 
@@ -383,8 +434,8 @@ def _list_matches(evt: dict, hits: list, cfg: dict, title: str) -> str:
     lines = [f"匹配「{title}」："]
     for i, f in enumerate(hits[:20], 1):
         lines.append(_field_line(str(i), f, cfg))
-    lines.append("回复序号修改，/取消 退出。")
-    _set_state(evt, stage="matches", fields=hits[:20], secs=_sections())
+    lines.append("回复序号修改，/返回 大类，/取消 退出。")
+    _set_state(evt, stage="matches", fields=hits[:20], secs=_sections(), title=str(title or ""))
     return "\n".join(lines)
 
 
@@ -692,7 +743,7 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
         auto_input = True
     text = text.replace("／", "/").strip()
     low_cmd = text.lower()
-    _CMD_WORDS = ("/help", "/帮助", "/取消", "/cancel", "/查找", "/改", "/状态",
+    _CMD_WORDS = ("/help", "/帮助", "/取消", "/cancel", "/查找", "/改", "/状态", "/返回", "/back",
                   "/急停", "/紧急停止", "/停止", "/stop", "/emergency",
                   "/恢复", "/继续", "/resume", "/重启", "/restart")
     if auto_input and (low_cmd in _CMD_WORDS or low_cmd.startswith("/help")
@@ -725,6 +776,10 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
     if text.startswith("/取消") or text == "/cancel":
         _STATE.pop(_key(evt), None)
         _reply(ob, evt, "已退出参数交互。")
+        return True
+    # 2026-12-24：/返回 回到上一层菜单（不再只能 /取消 从头来）
+    if text.lower() in ("/返回", "/back", "/上一级"):
+        _reply(ob, evt, _back_text(evt, cfg))
         return True
     # 急停：只暂停业务，不断 QQ 协议（断了重启就补采不了）。
     # 回复先发（发不出去也照样停），再置暂停位；进程留着，/恢复 或 /重启 都行。
@@ -785,7 +840,7 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
         if f:
             # 先把状态切到「等新值」再回话：回复万一失败/超时，也不至于卡在旧阶段
             # （2026-12-15 超时事故里就是回话阻塞抛错，状态没切过去 → 新值被当成候选序号）。
-            _set_state(evt, stage="value", field=f, secs=_sections())
+            _set_state(evt, stage="value", field=f, secs=_sections(), back={"stage": "cats"})
             _reply(ob, evt, _show_field(evt, f))
             return True
         if not hits:
@@ -855,7 +910,9 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             _reply(ob, evt, "请回复「大类.序号」（例如 6.9），或 /取消。")
             return True
         f = idx[1]
-        _set_state(evt, stage="value", field=f, secs=st.get("secs") or _sections())
+        _set_state(evt, stage="value", field=f, secs=st.get("secs") or _sections(),
+                   back={"stage": "params", "sec": st.get("sec"), "fields": fields,
+                         "secs": st.get("secs") or _sections()})
         _reply(ob, evt, _show_field(evt, f))
         return True
     if stage == "matches":
@@ -864,7 +921,9 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             j = int(plain)
             if 1 <= j <= len(fields):
                 f = fields[j - 1]
-                _set_state(evt, stage="value", field=f, secs=_sections())
+                _set_state(evt, stage="value", field=f, secs=_sections(),
+                           back={"stage": "matches", "fields": fields,
+                                 "title": st.get("title") or ""})
                 _reply(ob, evt, _show_field(evt, f))
                 return True
         _reply(ob, evt, "请回复候选序号，或 /取消。")
@@ -883,7 +942,7 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             return True
         if plain.startswith("源码"):
             f = _tp_field_obj()
-            _set_state(evt, stage="raw_tp", field=f)
+            _set_state(evt, stage="raw_tp", field=f, tp_doc=doc)
             _reply(ob, evt, "请发送完整的目标群策略（YAML 或 JSON，顶层是「目标号 → 策略」）；/取消 放弃。")
             return True
         if plain in ("清空", "清空全部"):
