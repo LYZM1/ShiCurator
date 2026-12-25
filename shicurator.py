@@ -39,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -19199,12 +19200,68 @@ def _idle_forever(reason: str) -> None:
     log("[idle] 收到停止指令，开始收尾")
 
 
+def _scheduler_guard() -> None:
+    """调度器守护：只有收到停止指令（`_STOP` 置位）才允许退出主循环。
+
+    2026-12-25 排查「还是自动关闭了」：
+      日志里多次出现「前面没有任何 `[stop] 收到停止指令`，也没有 `[sched] 调度器已停止`，
+      却直接 `[exit] 开始收尾…`」的自动退出（12-22 08:26、12-24 00:31、12-24 19:44、12-25 10:09）。
+      能走到 `_graceful_shutdown` 只有两条路：`_STOP` 被置位（一定会先打 `[stop]`），
+      或者 `scheduler_loop()` 抛出了 `except Exception` 兜不住的 BaseException（典型是 SystemExit）
+      → `finally` 顺手把整个进程收尾了。用户看到的就是「它自己关了」。
+    这里把 scheduler_loop 包一层：
+      · 收到停止指令后的正常退出 / KeyboardInterrupt（Ctrl+C）：照旧去收尾；
+      · 其它 BaseException 或「没收到停止指令就返回」：把完整堆栈写进日志和 boot_error.log，
+        没收到停止指令就**自动续跑**，不让莫名的退出信号把进程带走；
+      · 连续 5 次都这样才放弃（说明是真的坏了），按停止收尾。
+    """
+    tries = 0
+    while True:
+        tb = ""
+        try:
+            scheduler_loop()
+            if _STOP.is_set():
+                return
+            why = "调度器在未收到停止指令的情况下返回"
+        except KeyboardInterrupt:
+            _request_stop("Ctrl+C")
+            return
+        except BaseException as exc:  # noqa: BLE001  含 SystemExit：非停止指令不许带走进程
+            if _STOP.is_set():
+                log(f"[sched] 收尾途中异常（忽略，继续收尾）：{type(exc).__name__}: {exc}")
+                return
+            tb = traceback.format_exc()
+            why = f"调度器意外中断：{type(exc).__name__}: {exc}"
+        tries += 1
+        if not tb:
+            tb = "(scheduler_loop 正常返回，无异常堆栈)"
+        log(f"[sched] {why}；已自动续跑（{tries}/5）\n{tb}")
+        try:
+            os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+            with open(os.path.join(ROOT, "logs", "boot_error.log"), "a", encoding="utf-8") as f:
+                f.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} [sched-guard] {why} =====\n{tb}\n")
+        except Exception:  # noqa: BLE001
+            pass
+        if tries >= 5:
+            log("[sched] 连续 5 次意外中断，放弃自动续跑，按停止收尾")
+            _request_stop("调度器反复意外中断")
+            return
+        time.sleep(1.0)
+
+
 def _graceful_shutdown() -> None:
     """优雅退出：断 WS → 落库 → 通知面板 → 关面板。
 
     顺序有讲究：先断 WS，否则关了面板还在收消息；落库在关面板之前，
     因为面板停止后进程就准备返回了。
     """
+    if not _STOP.is_set():
+        # 没收到任何停止指令就进来了：把调用栈写进日志，方便追查「怎么会自己关了」
+        try:
+            log("[exit] 注意：未收到停止指令就进入收尾，调用栈：\n"
+                + "".join(traceback.format_stack()))
+        except Exception:  # noqa: BLE001
+            pass
     log("[exit] 开始收尾…")
 
     # 1) 断开协议端：不再收新消息，也不会再有新的 publish
@@ -19437,7 +19494,7 @@ def main() -> None:
 
     log("ShiCurator 已启动（面板里可以改所有参数；Ctrl+C 或面板「停止搬屎」退出）")
     try:
-        scheduler_loop()
+        _scheduler_guard()
     except KeyboardInterrupt:
         _request_stop("Ctrl+C")
     finally:
