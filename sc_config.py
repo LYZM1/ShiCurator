@@ -1798,7 +1798,8 @@ SECTIONS = [
               "  · 已被拦截（blocked，原图按设定会删除）或原图原文已不存在的；\n"
               "  · 视频/文件等本来就没有可转发原内容的。\n"
               "注意：只影响审核群；私聊自己那份仍是完整审核消息，方便手机直接看。",
-              "发审核通知消息最清楚，默认关；审核群太吵（原内容本身够看）再打开。"),
+              "发审核通知消息最清楚，默认关；审核群太吵（原内容本身够看）再打开。",
+              hidden=True),
             F("review.sensitive_kinds", "可进审核群的敏感细分", "multiselect",
               ["政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教", "涉未成年"],
               "「可进审核群」卡片里敏感组勾选的细分类型（2026-12-23 第 15 条）：\n"
@@ -2591,8 +2592,7 @@ AUDIT_GROUPS = [
         "desc": ("拦截/隔离/转人工的内容推到哪、谁有权限复核。\n"
                  "「审核群」是完整的复核台（带指令、原图原文、查真假旁证）；"
                  "「管理员 QQ」接收日报、告警和 /help /状态 /急停 等指令。"),
-        "paths": ["staging_group", "review_group", "review.group_content_only",
-                  "review_admin",
+        "paths": ["staging_group", "review_group", "review_admin",
                   "sensitive.staging_channel", "sensitive.self_qq",
                   "sensitive.staging_group_max_members"],
     },
@@ -2600,10 +2600,10 @@ AUDIT_GROUPS = [
         "id": "what",
         "title": "② 哪些情况会进审核 / 隔离",
         "desc": ("「执法档位」决定命中的内容是拦死、隔离还是放行；"
-                 "「审核群通知默认模式」决定推审核群时是静默拦截 / 一行提醒 / 完整审核消息，"
-                 "下面按类型还能单独设模式（在「敏感内容与隐私」页的审核通知模式卡片里）。\n"
+                 "「审核群通知默认模式」（在本页最上方，含「审核群只发原内容」开关）决定推审核群时"
+                 "是静默拦截 / 一行提醒 / 完整审核消息，下面按类型还能单独设模式（在「审核通知模式」卡片里）。\n"
                  "敏感细分决定哪几类敏感内容值得推审核群；本地安全预筛参数决定本地先筛多严。"),
-        "paths": ["sensitive.enforcement", "review.default_mode",
+        "paths": ["sensitive.enforcement",
                   "sensitive.video_notify_thumb", "sensitive.safety_min_conf",
                   "sensitive.safety_vl_max_images",
                   "sensitive.cult_news_ok", "sensitive.minor_news_quarantine",

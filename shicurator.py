@@ -9092,11 +9092,49 @@ def _burst_img_kind(cat: str, ocr_text: str = "") -> str:
     return f"{c or '未分类'}|{'text' if len(_txt) >= _BURST_KIND_TEXT_MIN else 'img'}"
 
 
-def _burst_split_groups(judges: list, ocr_texts: list) -> list:
+def _agg_seg_units(evt: dict) -> list:
+    """把连发聚合事件按「原始每条消息」切回各自的段列表；没有边界信息返回 []。
+
+    2026-12-26 第九轮：`_agg.unit_counts` 记了每条源消息的段数（聚合时按顺序拼成
+    evt["message"]）。单条消息内部的多图/图文混排必须保持原子性，拆分只能在消息之间。
+    """
+    segs = list(evt.get("message") or [])
+    counts = (evt.get("_agg") or {}).get("unit_counts")
+    if not isinstance(counts, list) or not counts:
+        return []
+    out, i = [], 0
+    for c in counts:
+        try:
+            k = int(c)
+        except (TypeError, ValueError):
+            k = 0
+        if k <= 0:
+            continue
+        out.append(segs[i:i + k])
+        i += k
+    if i < len(segs):
+        out.append(segs[i:])
+    return [u for u in out if u]
+
+
+def _agg_img_units(evt: dict) -> list:
+    """每条源消息各自占哪些图片下标（按 images 展开顺序）；拆图只在单元之间切。"""
+    out, base = [], 0
+    for u in _agg_seg_units(evt):
+        k = len(all_image_segs(u))
+        if k:
+            out.append(list(range(base, base + k)))
+            base += k
+    return out
+
+
+def _burst_split_groups(judges: list, ocr_texts: list, units: list | None = None) -> list:
     """按逐张判定结果把连发图分成若干「史」组。返回 [[idx...], ...]；不需要拆就返回 []。
 
     judges[i] 是第 i 张图的本地联合 judge（含 category / score）；任何一张缺失/不是模型判的
     → 返回 []（不拆，保守退回整包）。相邻且史类型相同的归一组，类型一变就另起一组。
+    units 是「每条源消息的图片下标」：有它时按消息为最小单位分组（单条消息多图/图文混排
+    无论内部多少种史都不拆开）；没有时（老事件/单测）退回每张图一个单位。
     """
     n = len(judges or [])
     if n < 2:
@@ -9110,12 +9148,23 @@ def _burst_split_groups(judges: list, ocr_texts: list) -> list:
             return []
         ocr_t = ocr_texts[i] if i < (len(ocr_texts or [])) else ""
         kinds.append(_burst_img_kind(j.get("category"), ocr_t))
-    groups: list = []
-    for i, k in enumerate(kinds):
-        if groups and kinds[groups[-1][0]] == k:
-            groups[-1].append(i)
+    if not units:
+        units = [[i] for i in range(n)]
+    cov = sorted(i for u in units for i in u)
+    if cov != list(range(n)):
+        units = [[i] for i in range(n)]
+    # 每个单元一个「史类型」：内部同型=该型；内部混型=混型（同组成的相邻消息仍可归一组）
+    u_kinds = []
+    for u in units:
+        ks = {kinds[i] for i in u}
+        u_kinds.append(next(iter(ks)) if len(ks) == 1 else "混|" + "+".join(sorted(ks)))
+    raw: list = []
+    for u, k in zip(units, u_kinds):
+        if raw and raw[-1][0] == k:
+            raw[-1][1].extend(u)
         else:
-            groups.append([i])
+            raw.append([k, list(u)])
+    groups = [g[1] for g in raw]
     return groups if len(groups) > 1 else []
 
 
@@ -9217,6 +9266,14 @@ def _maybe_split_burst(evt: dict, images: list, segments: list, group: int,
     agg = evt.get("_agg") or {}
     _parts = int(agg.get("parts") or 0)
     img_segs = [s for s in (all_image_segs(segments) or []) if isinstance(s, dict)]
+    # 2026-12-26 第九轮：单条消息（多图 / 图文混排）必须保持原子性——拆分只在源消息之间切。
+    # 有 unit_counts 时先算每条消息的图片单元；不足 2 条消息（或只有 1 条带图消息）直接不拆。
+    _has_units = isinstance(agg.get("unit_counts"), list) and bool(agg.get("unit_counts"))
+    _img_units = _agg_img_units(evt) if _has_units else None
+    if _has_units and len(_img_units or []) < 2:
+        log(f"[split] {group_name} 连发 {len(images)} 张图都在单条消息里（或多图消息 + 无可拆单元）"
+            f"→ 保持原子性，不拆；整条一起判")
+        return False
     try:
         _pc = prompt_categories(has_images=True)
         _rules = cat_rules_map(_pc)
@@ -9251,16 +9308,17 @@ def _maybe_split_burst(evt: dict, images: list, segments: list, group: int,
             evt["_split_joint"] = _sj
         _sj[p] = jm
         judges.append(dict(jm["judge"]))
-    groups = _burst_split_groups(judges, ocr_texts)
+    groups = _burst_split_groups(judges, ocr_texts, _img_units)
     if not groups:
         return False
     total = len(groups)
     _desc = "；".join(
         f"第{gi}组 {len(g)} 张（{judges[g[0]].get('category') or '?'}"
-        f"{'·有字' if '|text' in _burst_img_kind(judges[g[0]].get('category'), ocr_texts[g[0]]) else ''}）"
+        f"{'·有字' if '|text' in _burst_img_kind(judges[g[0]].get('category'), ocr_texts[g[0]]) else ''}"
+        f"{'·多种史同属一条消息' if len({_burst_img_kind(judges[i].get('category'), ocr_texts[i]) for i in g}) > 1 else ''}）"
         for gi, g in enumerate(groups, 1))
     log(f"[split] {group_name} 连发 {_parts} 条 / {len(images)} 张图 → 不同史 {total} 组，"
-        f"各自独立判定（不再整包连坐）：{_desc}")
+        f"各自独立判定（不再整包连坐，单条消息保持原子）：{_desc}")
     _ctx = agg.get("context") or []
     for gi, idxs in enumerate(groups, 1):
         sub = dict(evt)
@@ -9408,6 +9466,40 @@ def process_source_event(evt: dict) -> None:
                         # 纯文字记录，没有兄弟条目，用不着 story_key（2026-12-14）。
                         story_key="")
         sc_bus.bump(_rec_status)
+        return
+
+    # ---------------------------------------------------------------- 1.5 连发里有合并记录/嵌套记录
+    # 2026-12-26 第九轮：连发聚合把同一个人一梭子消息拼成了一个 evt（message 是全部段的拼接）。
+    # 只要其中一条是合并记录（含 XML 嵌套预览卡），整包一起进 compress_forward 会出两种事故：
+    #   · 嵌套卡探测异常/解析失败 → 整个 worker 处理失败，连同梭子里其他消息的图全丢（实测 10 张图没了记录）；
+    #   · 即使解析成功，嵌套卡默认转审 → 整梭子都跟着转审，其他普通图也不进正常判定。
+    # 现在按「原始每条消息」边界拆开逐条处理：合并记录那条单独走自己的合并记录逻辑，其余消息照常。
+    _agg_units_fwd = _agg_seg_units(evt)
+    if len(_agg_units_fwd) > 1 and any(all_forward_segs(u) for u in _agg_units_fwd):
+        _agf0 = evt.get("_agg") or {}
+        _nu = len(_agg_units_fwd)
+        _np = int(_agf0.get("parts") or _nu)
+        log(f"[split] {group_name} 连发 {_np} 条里夹着合并记录/嵌套记录 → 按原消息逐条处理"
+            f"（合并记录单独解析，不连坐整梭子）")
+        for _ui, _usegs in enumerate(_agg_units_fwd, 1):
+            _sub = dict(evt)
+            _sub["message"] = list(_usegs)
+            _sub["_bundle_segs"] = [list(_usegs)]
+            _sub.pop("_pre_images", None)
+            _ut = sum(1 for s in _usegs if isinstance(s, dict) and s.get("type") == "text")
+            _sub["_agg"] = {
+                "parts": 1, "images": len(all_image_segs(_usegs)), "texts": _ut,
+                "has_text": _ut > 0, "span": _agf0.get("span") or 0,
+                "why": _agf0.get("why") or "",
+                "forward": bool(all_forward_segs(_usegs)),
+                "context": list(_agf0.get("context") or []),
+                "batch": {"of": _ui, "total": _nu},
+                "split_from": {"parts": _np, "images": int(_agf0.get("images") or 0)},
+            }
+            try:
+                process_source_event(_sub)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[split] {group_name} 第{_ui}/{_nu} 条处理失败：{type(exc).__name__}: {str(exc)[:80]}")
         return
 
     # ---------------------------------------------------------------- 2. 解析图片和合并转发

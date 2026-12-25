@@ -915,13 +915,17 @@ function _conflictHits(path) {
   return out;
 }
 function _fieldLabel(path) {
+  const f = _fieldDef(path);
+  return (f && f.label) || "";
+}
+function _fieldDef(path) {
   const secs = (S.schema && S.schema.sections) || [];
   for (const s of secs) {
     for (const f of (s.fields || [])) {
-      if (f.path === path) return f.label || "";
+      if (f.path === path) return f;
     }
   }
-  return "";
+  return null;
 }
 function wakeConflict(c) {
   const wake = c.wake || {};
@@ -5194,6 +5198,31 @@ function _rmSet(path, v, redraw) {
   if (RM_INSTANCES.length) _rmRedrawAll();
   else if (typeof redraw === "function") redraw();
 }
+/* 2026-12-26 第九轮：把「审核群只发原内容（不发审核通知消息）」开关并入「审核群通知默认模式」块，
+   不再单独占一行配置项；审核汇总页与左栏卡片共用这一个控件（同一份配置）。 */
+function reviewContentOnlyCtl(draw) {
+  const box = el("div", "rm-co");
+  const lab = el("label", "rm-co-lab");
+  const chk = el("input");
+  chk.type = "checkbox";
+  chk.className = "rm-co-chk";
+  chk.checked = !!S.cfg["review.group_content_only"];
+  chk.onchange = () => {
+    _rmSet("review.group_content_only", !!chk.checked, draw);
+    _syncContentOnlyChk(!!chk.checked);
+  };
+  lab.appendChild(chk);
+  lab.appendChild(el("span", "", " 审核群只发原内容（不发审核通知消息）"));
+  box.appendChild(lab);
+  const f = _fieldDef("review.group_content_only");
+  if (f && f.hint) {
+    box.appendChild(foldNote("hint", esc(f.hint).replace(/\n/g, "<br>"), f.hint, 110));
+  }
+  return box;
+}
+function _syncContentOnlyChk(v) {
+  document.querySelectorAll(".rm-co-chk").forEach((x) => { x.checked = !!v; });
+}
 
 function reviewModesCard(opts) {
   const wrap = el("div", "tp-card rm-card");
@@ -5226,6 +5255,11 @@ function reviewModesCard(opts) {
       });
     defSel.onchange = () => _rmSet("review.default_mode", defSel.value, draw);
     defRow.appendChild(defSel);
+    // 2026-12-26 第九轮：「审核群只发原内容」开关并入默认模式块（与左栏同一份配置、同步勾选）
+    const coCtl = reviewContentOnlyCtl(draw);
+    const defBlock = el("div", "rm-defblock");
+    defBlock.appendChild(defRow);
+    defBlock.appendChild(coCtl);
 
     // 敏感细分（可进审核群）
     const sensRow = el("div", "rm-kinds");
@@ -5309,13 +5343,14 @@ function reviewModesCard(opts) {
     if (cols3) {
       const grid = el("div", "rm-cols");
       const c = [el("div", "rm-col"), el("div", "rm-col"), el("div", "rm-col")];
-      c[0].appendChild(defRow);
+      // 2026-12-26 第九轮：审核汇总页把「审核群通知默认模式（含只发原内容开关）」移到卡片上面，
+      // 卡片里不再重复一份默认模式；左栏那份仍是 defBlock（默认模式 + 只发原内容开关）。
       c[0].appendChild(sensRow);
       groupEls.forEach((gEl, i) => c[i === 0 ? 0 : Math.min(2, i)].appendChild(gEl));
       c.forEach((x) => grid.appendChild(x));
       wrap.appendChild(grid);
     } else {
-      wrap.appendChild(defRow);
+      wrap.appendChild(defBlock);
       wrap.appendChild(sensRow);
       groupEls.forEach((gEl) => wrap.appendChild(gEl));
     }
@@ -5696,13 +5731,27 @@ function renderAuditPage() {
       与<b>审核 / 转人工 / 进审核群 / 链接审查</b>有关的参数都集中在这一页，按审核链路分成 5 组：
       ① 审核推给谁 → ② 哪些情况会进审核/隔离 → ③ 连发与嵌套记录转审 →
       ④ 链接审查 → ⑤ 隐私与原始素材。
-      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；上方「审核通知模式」卡片切三段横向并排，下面 5 组配置保持竖排。
+      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；上方先是「审核群通知默认模式」（含「审核群只发原内容」开关），
+      再是「审核通知模式」卡片（切三段横向并排），下面 5 组配置保持竖排。
       这里改的和左栏「配置」是同一份配置，保存共用底部那条；
       下方「审核通知模式」卡片（按类型单独设模式）也在左栏「敏感内容与隐私」页同步显示。
     </p>`;
   const af = intro.querySelector(".tk-fold-btn");
   if (af) af.onclick = () => _sumToggleAll("audit");
   host.appendChild(intro);
+
+  // 2026-12-26 第九轮：「审核群通知默认模式」块（含并入的「只发原内容」开关）移到「审核通知模式」卡片上面
+  const defWrap = el("div", "audit-def");
+  const fdef = _fieldDef("review.default_mode");
+  if (fdef) {
+    defWrap.appendChild(renderField(fdef));
+  } else {
+    const dh = el("div", "field-label", "审核群通知默认模式");
+    defWrap.appendChild(dh);
+  }
+  const defMain = defWrap.querySelector(".field-main") || defWrap;
+  defMain.appendChild(reviewContentOnlyCtl());
+  host.appendChild(defWrap);
 
   // 2026-12-26 第 2 条：审核通知模式卡片（按类型选静默/提醒/审核消息、敏感细分）收进本页，
   // 独立实例 id，和左栏那份共用同一份配置并互相联动重绘。

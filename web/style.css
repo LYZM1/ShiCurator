@@ -1672,6 +1672,17 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .rm-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px;
   border: 1px solid rgba(255,255,255,.08); background: rgba(255,255,255,.02); flex-wrap: wrap; }
 .rm-row.rm-def { border-color: rgba(240,180,41,.25); background: rgba(240,180,41,.05); }
+/* 2026-12-26 第九轮：「审核群只发原内容」开关并入审核群通知默认模式块 */
+.rm-defblock { display: flex; flex-direction: column; gap: 6px; }
+.rm-co { padding: 7px 10px; border-radius: 8px; border: 1px dashed rgba(240,180,41,.28);
+  background: rgba(240,180,41,.03); font-size: 12px; }
+.rm-co-lab { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; color: var(--text); font-weight: 600; }
+.rm-co-chk { margin-top: 2px; width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; flex: none; }
+.rm-co .hint { margin-top: 4px; font-size: 11.5px; }
+.audit-def { margin-top: 10px; margin-bottom: 10px; }
+.audit-def .field { margin-bottom: 0; }
+.audit-def .field-main { gap: 6px; }
+.audit-def .rm-co { margin-top: 6px; }
 .rm-info { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .rm-name { font-size: 12.5px; color: var(--text); font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .rm-desc { font-size: 11.5px; color: var(--muted); }

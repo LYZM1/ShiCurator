@@ -471,6 +471,9 @@ class Aggregator:
             "images": n_img,
             "texts": n_text,
             "has_text": n_text > 0,
+            # 2026-12-26 第九轮：按「原始每条消息」的段数记边界，下游连发拆分只在消息之间拆，
+            # 单条消息（多图 / 图文混排）必须保持原子性，不能把它自己的图切开。
+            "unit_counts": [len(_segs_of(e)) for e in evts],
             "span": round(max(0.0, buf["last_ts"] - buf["first_ts"]), 1),
             "why": why,
             "context": list(buf.get("context") or []),
@@ -549,6 +552,7 @@ class Aggregator:
             "images": n_img,
             "texts": n_text,
             "has_text": n_text > 0,
+            "unit_counts": [len(_segs_of(e)) for e in evts],
             "forward": any(isinstance(s, dict) and s.get("type") in ("forward", "node")
                            for s in segs),
         })

@@ -61,11 +61,20 @@ def main():
         d = sc_config.defaults()
         chk(d["review"]["group_content_only"] is False,
             "配置默认：review.group_content_only=False（默认发审核通知消息）")
-        aud = {f["path"]: f for g in sc_config.audit_schema() for f in g["fields"]}
-        chk("review.group_content_only" in aud
-            and "只发原内容" in aud["review.group_content_only"]["label"]
-            and "引用" in str(aud["review.group_content_only"].get("hint") or ""),
-            "审核汇总页包含「审核群只发原内容（不发审核通知消息）」开关且说明清晰")
+        # 2026-12-26 第九轮：开关并入「审核群通知默认模式」块，不再单列成配置行
+        _sf = {f["path"]: f for _, f in sc_config.all_fields()}
+        _gc = _sf.get("review.group_content_only") or {}
+        chk("只发原内容" in _gc.get("label", "")
+            and "引用" in str(_gc.get("hint") or "")
+            and _gc.get("hidden") is True,
+            "「审核群只发原内容（不发审核通知消息）」开关说明清晰，且已并入默认模式块（不单列）")
+        _appj7 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "app.js"), encoding="utf-8").read()
+        chk("function reviewContentOnlyCtl(" in _appj7
+            and "reviewContentOnlyCtl(draw)" in _appj7
+            and "reviewContentOnlyCtl()" in _appj7
+            and "review.group_content_only" in _appj7
+            and "review.group_content_only" not in {f["path"] for g in sc_config.audit_schema() for f in g["fields"]},
+            "前端把只发原内容开关嵌进审核群通知默认模式块（左栏卡片 + 审核页顶部）")
 
         cfg = sc_config.normalize(sc_config.defaults())
         cfg.update({"db_path": os.path.join(tmp, "t.db"), "image_dir": os.path.join(tmp, "img"),

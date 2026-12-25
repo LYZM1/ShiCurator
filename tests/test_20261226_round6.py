@@ -65,9 +65,13 @@ chk(".rm-cols {" in css and ".rm-col {" in css and "audit-cols" not in appjs
     and 'host.appendChild(_sumSection("audit"' in appjs
     and 'reviewModesCard({ id: "review-mode-card-audit", cols: 3 })' in appjs,
     "审核通知模式卡片切三段横向并排（敏感+通用 / 内容类型 / 其他），下面 5 组配置回归竖排")
-chk("review.default_mode" in [f["path"] for g in sc_config.audit_schema() for f in g["fields"]],
-    "审核汇总页 schema 里含 review.default_mode（供卡片渲染口径）")
-aud_paths = [f["path"] for g in sc_config.audit_schema() for f in g["fields"]]
+# 2026-12-26 第九轮：审核群通知默认模式块（含只发原内容开关）移到卡片上面，不再在 5 组里重复
+_apaths6 = [f["path"] for g in sc_config.audit_schema() for f in g["fields"]]
+chk("review.default_mode" not in _apaths6
+    and '_fieldDef("review.default_mode")' in appjs
+    and appjs.find('_fieldDef("review.default_mode")') < appjs.find("reviewModesCard({ id: \"review-mode-card-audit\"", appjs.find("function renderAuditPage")),
+    "审核汇总页把 review.default_mode 块渲染在审核通知模式卡片上面（5 组里不重复出现）")
+aud_paths = _apaths6
 chk("forward.nested_probe" in aud_paths and "forward.nested_probe_timeout_seconds" in aud_paths,
     "审核汇总页「连发与嵌套记录转审」组包含嵌套探测两个实验参数")
 chk('id="pane-audit"' in html and "审核通知模式" in html,
