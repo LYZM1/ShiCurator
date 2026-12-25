@@ -44,11 +44,17 @@ def _warn(msg: str) -> None:
 
 
 def _opts(cfg: dict | None) -> dict:
-    """唯一读取点。跟 keywords 那次教训一样，别在流水线里再读一遍配置。"""
+    """唯一读取点。跟 keywords 那次教训一样，别在流水线里再读一遍配置。
+
+    2026-12-26：按用户要求删除本地拆包/同串参数（max_images / split_* / same_* /
+    bisect_max_calls）——连发不再在本地按图数、配文字数、相似度硬拆或做二分抽检，
+    整梭子交给判定端（本地 VLM / 云端）判相关性、成不成套、要不要拆。
+    `_pair_same` 仍用于集中搬运闸（flood）的「本地估计不同史」计数，这里只保留内部常量。
+    """
     a = ((cfg or {}).get("aggregate") or {})
     return {
         "enabled": bool(a.get("enabled", True)),
-        # 有图有配文：这一条已经能独立成立，静默这么久就发，别拖着。
+        # 有图有配文：这一条已经能独立成立，静默这么久就认定连发闭合、开始整体判定。
         "gap_done": max(2.0, float(a.get("gap_done", 8) or 8)),
         # 只有图没有配文：明显还在等解释，给它更长的窗口。
         "image_wait_gap": max(2.0, float(a.get("image_wait_gap", 10) or 10)),
@@ -58,17 +64,6 @@ def _opts(cfg: dict | None) -> dict:
         # 0 = 不限制（默认，等这一梭子发完再结清）；>0 由用户自己设置上限。
         "max_parts": max(0, int(a.get("max_parts", 0) or 0)),
         "max_window": max(0.0, float(a.get("max_window", 0) or 0)),
-        # 一包最多几张图：一个人甩九张「史」，九张挤成一条会被判成「内容杂乱」。
-        # 拆开各自判，分数才准；一个史本来也很少超过 4 张。
-        "max_images": max(1, int(a.get("max_images", 4) or 4)),
-        # 「图 + 自己的配文」= 一条自足的史。相邻两条都是这种形态 → 多半是
-        # 搬运的人在连着发好几个不同的史，不该揉成一包。
-        "split_complete": bool(a.get("split_complete", True)),
-        "split_text_chars": max(2, int(a.get("split_text_chars", 12) or 12)),
-        # 两条「图+配文」的配文如果说的是一回事（同一段话、同一个梗），
-        # 那多半是同一个史分几条发，不该拆。相似度到这个数就并包（0=不比）。
-        "split_similar_max": max(0.0, min(1.0, float(a.get("split_similar_max", 0.55)
-                                                    if a.get("split_similar_max") is not None else 0.55))),
         "same_sender_only": bool(a.get("same_sender_only", True)),
         "context_enabled": bool(a.get("context_enabled", True)),
         "context_max_msgs": max(0, int(a.get("context_max_msgs", 6) or 6)),
@@ -82,15 +77,10 @@ def _opts(cfg: dict | None) -> dict:
         "flood_min_parts": max(2, int(a.get("flood_min_parts", 10) or 10)),
         "flood_distinct_max": max(1, int(a.get("flood_distinct_max", 3) or 3)),
         "flood_cooldown_min": max(0, int(a.get("flood_cooldown_min", 10) or 0)),
-        # 闸 B：同条/同种/同类史（超过 same_min_parts 条，本地指纹判为同一串）→
-        # 整串只判一次，共用代表分；二分探测相似度，最多 bisect_max_calls 次。
-        "same_enabled": bool(a.get("same_enabled", True)),
-        "same_min_parts": max(2, int(a.get("same_min_parts", 6) or 6)),
-        "same_sim_hi": max(0.0, min(1.0, float(a.get("same_sim_hi", 0.75)))),
-        "same_sim_lo": max(0.0, min(1.0, float(a.get("same_sim_lo", 0.45)))),
-        "bisect_max_calls": max(1, int(a.get("bisect_max_calls", 4) or 4)),
+        # 内部常量：集中搬运闸估计「不同史」时的配文相似度口径（不再暴露成配置项）。
+        "same_sim_hi": 0.75,
+        "same_sim_lo": 0.45,
     }
-
 
 def _segs_of(evt) -> list:
     return evt.get("message") or []
@@ -224,103 +214,14 @@ def _pair_same(a, b, o: dict) -> bool:
     return False
 
 
-def _series_same(evts: list, o: dict) -> bool:
-    """二分探测整串是否同一条/种/类史；最多 bisect_max_calls 次本地比较。
-
-    先比首尾：同 → 整段同；异 → 中点切两半递归，仅对两半都同且代表还同的才认。
-    探测次数超上限按「不同」处理（走正常逐包判定，宁可贵一点不误继承）。
-    """
-    n = len(evts)
-    if n < 2:
-        return False
-    cap = max(1, int(o.get("bisect_max_calls", 4) or 4))
-    probes = [0]
-
-    def same(i, j) -> bool:
-        probes[0] += 1
-        return _pair_same(evts[i], evts[j], o)
-
-    def homog(lo: int, hi: int) -> bool:
-        ln = hi - lo
-        if ln <= 1:
-            return True
-        if probes[0] >= cap:
-            return False
-        if same(lo, hi - 1):
-            return True
-        if ln == 2:
-            return False
-        mid = (lo + hi) // 2
-        if not homog(lo, mid):
-            return False
-        if not homog(mid, hi):
-            return False
-        if probes[0] >= cap:
-            return False
-        return same(lo, mid)
-
-    return homog(0, n)
-
-
 def _group_events(evts: list, o: dict) -> list:
-    """正常的拆包分组：按「消息边界 / 内容独立性」拆成 A/B/C 各自的独立内容。
+    """整梭子作为一组交给判定端，不再在本地按图数/配文字数/相似度硬拆。
 
-    2026-12-22 需求 7（连发多条独立判定）：一包可能同时含
-      · A 多图内容（多条图凑成一条 / 一条消息多张图）
-      · B 单图或单条文字段（独立一条）
-      · C 图片 + 文字消息联合成套
-    这里只做**保守的本地边界切分**，每组自己产出一个事件 → 各自一个 cid；
-    判「是不是同一件事」仍交给判定端，但不允许再把互不相关的几条揉进同一 cid。
-    老规则：图满 max_images / 上一条完整且配文不像就另起。
-    新增：当前组已经是完整内容（图+配文）时，后面跟来的**够长的独立文字消息**
-    （≥ split_text_chars，且和组内文字不像重复）另起 B 组；
-    与图相邻的短配文（哈哈哈/绷不住了）仍并进 C 组。
+    2026-12-26 用户明确：本地没有视觉模型，判不出「这几条是不是同一件事 / 成不成套」，
+    拆不拆由判定端（本地 VLM / 云端）自己判定相关性后决定；聚合器只负责按时间窗
+    把同一个人的连发攒到一起，整包一个 cid。
     """
-    groups, cur, imgs_in = [], [], 0
-    for e in evts:
-        if cur:
-            start = False
-            if imgs_in >= o["max_images"]:
-                start = True
-            elif o["split_complete"] and _complete(e, o["split_text_chars"]):
-                for p in cur:
-                    if not _complete(p, o["split_text_chars"]):
-                        continue
-                    same = (o["split_similar_max"] > 0
-                            and _similar(_text_of(p), _text_of(e)) >= o["split_similar_max"])
-                    if not same:
-                        start = True
-                        break
-            # 需求 7：单独的成段文字（没有图）在「当前组已经完整」时自成一条 B。
-            # 放成一条独立 cid 才不会被前一条图的分类/分数连坐。
-            if (not start and o["split_complete"] and _n_media(e) == 0
-                    and _text_of(e) and len(_text_of(e)) >= o["split_text_chars"]):
-                _cur_done = any(_complete(p, o["split_text_chars"]) for p in cur)
-                if _cur_done:
-                    _ct = " ".join(_text_of(p) for p in cur)
-                    _same_txt = (o["split_similar_max"] > 0
-                                 and _similar(_text_of(e), _ct) >= o["split_similar_max"])
-                    if not _same_txt:
-                        start = True
-            # 需求 7：当前组只有独立文字（B，没有任何图），后面来的带图消息自成一条
-            # （C / A），不能把文字段和下一张图焊在一起。
-            if (not start and _n_media(e) > 0
-                    and not any(_n_media(p) > 0 for p in cur)):
-                start = True
-            # 2026-12-23 第 20 条：连续多张纯图（二次元美图/三次元美图连发）不再按
-            # 「没配文就各成一条」硬拆——本地看不见画面，硬拆会把同一套/同类的多张图
-            # 拆成好几个 cid，各自判分、互不相关。现在整梭子纯图并成一包（受 max_images
-            # 上限约束），由判定端看画面后联合判定、一起打分。
-            # 一条消息自带多图仍算一套、不拆；不同类别的多图如何分 cid 交给判定端。
-            if start:
-                groups.append(cur)
-                cur, imgs_in = [], 0
-        cur.append(e)
-        imgs_in += _n_media(e)
-    if cur:
-        groups.append(cur)
-    return groups
-
+    return [list(evts)] if evts else []
 
 class Aggregator:
     """按 (群, 发送者) 分组的时间窗缓冲。
@@ -480,10 +381,11 @@ class Aggregator:
                 self._persist(buf)
                 return out
 
-            # 2026-12-15：不在 feed 里急着按「满 max_images / 上一条完整」拆包，
-            # 先整梭子攒完（静默到期 / 两条间隔超过 join_gap），在 _flush 里统一过两道省 token 闸
-            # （集中搬运型连发 → 整包转审核；同条/同种/同类史 → 整串只判一次），
-            # 闸都没触发时再按老规则拆。不设条数 / 时长上限，不会中途截断一梭子。
+            # 2026-12-26：本地不再拆包（旧 max_images / split_* / same_* 已删）。
+            # 整梭子先攒完（静默到期 / 两条间隔超过 join_gap），_flush 里只保留
+            # 「集中搬运型连发 → 整包转审核」这道省 token 闸；没过闸的整组一个 cid，
+            # 交给判定端（本地 VLM / 云端）判相关性、成不成套、要不要拆。
+            # 不设条数 / 时长上限，不会中途截断一梭子。
             buf["evts"].append(evt)
             buf["last_ts"] = now
             self._persist(buf)
@@ -495,7 +397,7 @@ class Aggregator:
         """定时调用（建议 1 秒一次）：把到期的 buffer flush 成合并事件。
 
         到期只看「这一条现在完不完整」，不猜发送者是搬运还是原创：
-          · 有图有配文 → 已经能独立成立，静默 gap_done 秒就发；
+          · 有图有配文 → 已经能独立成立，静默 gap_done 秒即认定连发闭合、开始整体内容判定（不是发送）；
           · 只有图、没有配文 → 还在等解释，等满 image_wait_gap 秒。
         不设条数 / 时长上限：只要人还在连续发就继续接着，静默到期才整包结清。
         """
@@ -533,13 +435,12 @@ class Aggregator:
 
     # ---------------------------------------------------------------- 合并
     def _flush(self, buf, why: str = "") -> list:
-        """把一个 buffer 结清：先过两道省 token 闸，没触发再按老规则拆包。
+        """把一个 buffer 结清（连发闭合，开始整体内容判定）。
 
         闸 A（集中搬运型连发）：parts > flood_min_parts 且本地估计能转发的
         不同史 > flood_distinct_max → 整包合成一条事件（下游转审核群，不调云端）。
-        闸 B（同条/同种/同类史）：parts > same_min_parts 且本地二分判为同一串
-        → 整串合成一条事件，只判一次、共用代表分。
-        最后才走正常拆包（按消息边界 / max_images）。
+        没过闸的整组一个 cid（2026-12-26：本地不再按 max_images / 相似度拆包或二分同串，
+        整梭子交给判定端自行判相关性、成套与拆不拆）。
         """
         evts = buf["evts"]
         self._bufs.pop(buf["key"], None)
@@ -613,18 +514,7 @@ class Aggregator:
                           f"不调云端")
                     return [ev]
 
-        # ---- 闸 B：同条/同种/同类史 → 整串只判一次（共用代表分）----
-        if o["same_enabled"] and parts > o["same_min_parts"] and _series_same(evts, o):
-            a = dict(agg)
-            a["same_series"] = True
-            ev = dict(base)
-            ev["message"] = segs
-            ev["_agg"] = a
-            _warn(f"[aggregate] 同条/同种/同类史：{parts} 条本地二分判为同一串 → "
-                  f"整串只判一次、共用代表分")
-            return [ev]
-
-        # ---- 正常拆包：A/B/C 各自独立成一个事件 → 各自一个 cid ----
+        # ---- 整组一个 cid：同一次连发（同一人同一梭子）交给判定端整体判 ----
         # batch 记录「同一次连发里的第几条/共几条」，只用于转发时判断是否并入同一张卡
         # 与界面展示；判定、隔离、投放全都按各自 cid 走，互不连坐（需求 7）。
         out = []
@@ -636,7 +526,7 @@ class Aggregator:
         return out
 
     def _emit_group(self, evts: list, agg: dict, o: dict, batch: dict | None = None) -> list:
-        """把一组源消息按消息边界 / max_images 切成「一条独立内容」的事件。
+        """把一组源消息合成「一条内容」的事件（2026-12-26：整组一个 cid，不在本地切分）。
 
         每个事件只携带自己的内容（message / _bundle_segs 不再跨组泄漏），
         下游 process_source_event 会给它建独立 raw_messages + candidate_pool cid。
@@ -664,46 +554,9 @@ class Aggregator:
         })
         if batch:
             a["batch"] = dict(batch)
-        cap = o["max_images"]
-        if n_img > cap:
-            # 按「消息边界」切，不按总图数硬切。
-            # 用户 2026-12-14 的原话：一个人连发四个史（每个史两三张图），
-            # 硬切会把两个史切进同一组——判的时候一张露点，无关的那几张一起被带走。
-            # 一条消息自己的图仍按 cap 切（九图连发那种只能这么切）。
-            blocks, orphan = [], []
-            for e in evts:
-                mp = [s for s in _segs_of(e)
-                      if isinstance(s, dict) and s.get("type") in _MEDIA]
-                op = [s for s in _segs_of(e)
-                      if not (isinstance(s, dict) and s.get("type") in _MEDIA)]
-                if mp:
-                    blocks.append((e, op, mp))
-                elif op:
-                    orphan.extend(op)      # 纯文字消息的配文，别在拆包时丢掉
-            chunks = []
-            for e, op, mp in blocks:
-                for i in range(0, len(mp), cap):
-                    chunks.append((e, op if i == 0 else [], mp[i:i + cap]))
-            if orphan and chunks:
-                chunks[0] = (chunks[0][0], orphan + chunks[0][1], chunks[0][2])
-            total = len(chunks)
-            out = []
-            for k, (e, ops, chunk) in enumerate(chunks, 1):
-                ev = dict(base)
-                ev["message"] = ops + chunk
-                ev["_bundle_segs"] = [list(ev["message"])]
-                # 每一页记下「自己来自哪条消息」。一个人连发三张聊天记录卡时，
-                # 三张卡拆出来的页必须各用各的 message_id，否则会被当成同一张卡、
-                # 一条出问题其余全被隔离（2026-12-14）。
-                if e.get("message_id"):
-                    ev["_origin_mid"] = int(e["message_id"])
-                aa = dict(a)
-                aa["images"] = len(chunk)
-                aa["split"] = {"of": k, "total": total}
-                ev["_agg"] = aa
-                out.append(ev)
-            return out
-
+        # 2026-12-26：不再按 max_images 在本地把一组图硬切成多包——整组一个 cid，
+        # 交给判定端按画面相关性自行判断（同一套/连拍/同类美图放一起，不相关也能分开判）。
+        # 一条消息自己的多图 / 多条连发都在同一个 cid 下，按原消息顺序保留。
         base["message"] = segs
         base["_bundle_segs"] = [list(segs)]
         base["_agg"] = a
@@ -756,8 +609,6 @@ def agg_brief(agg: dict) -> str:
 if __name__ == "__main__":
     CFG = {"aggregate": {"enabled": True, "gap_done": 8, "image_wait_gap": 10,
                          "join_gap": 90,
-                         "max_images": 4, "split_complete": True,
-                         "split_text_chars": 12, "split_similar_max": 0.55,
                          "same_sender_only": True, "context_enabled": True,
                          "context_max_msgs": 6, "context_chars": 400}}
 

@@ -1137,8 +1137,9 @@ def safety_screen(path: str, cfg: dict) -> dict:
                 "why": rev.get("why") or "", "suggestive": bool(rev.get("suggestive"))})
     v = out["verdict"]
     hits = []
-    # 2026-12-26：单独的人体特写/性暗示不再判色情——色情须「人形 + 器官命中」同时成立。
-    # 这里只保留幼态/血腥两项由 VLM 直接支撑的命中；closeup/suggestive 仅记录在 four 里。
+    # 2026-12-26：色情判定以器官命中为前提（此函数没有器官信息，不单独判 nude）；
+    # 仅保留幼态/血腥两项由 VLM 直接支撑的命中；VLM 报性暗示时作为疑似送审/隔离
+    # （用户：性暗示判得准，不能只记录）；closeup 只记录在 four 里。
     if v == "确认":
         if rev.get("gore"):
             hits.append("gore")
@@ -1147,6 +1148,8 @@ def safety_screen(path: str, cfg: dict) -> dict:
         out["role"] = "main" if hits else ""
     elif v in ("疑似存疑", "无法判断"):
         sus = []
+        if rev.get("suggestive"):
+            sus.append("suggestive")
         if rev.get("gore"):
             sus.append("gore")
         if rev.get("minor_suspect"):
@@ -1154,6 +1157,10 @@ def safety_screen(path: str, cfg: dict) -> dict:
         if sus:
             out["force_review"] = True
         out["suspect_hits"] = sus
+    if v == "确认" and rev.get("suggestive"):
+        # 2026-12-26：VLM 报性暗示也隔离（疑似命中，不单独定罪但送审/隔离）
+        out["suspect_hits"] = list(out.get("suspect_hits") or []) + ["suggestive"]
+        out["force_review"] = True
     out["hits"] = hits
     out["risk"] = _safety_risk(hits)
     if out["force_review"] and "suggestive" not in out:

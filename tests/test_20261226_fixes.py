@@ -3,8 +3,9 @@
 
 覆盖：
   [1] 色情判定按用户口径：器官命中是前提——人形+器官都中→隔离送审；人形未中+器官命中（如人体部位特写）
-      →VLM 复核（确认→隔离送审 / 疑似→审核群 / 误判→放行 / 无法判断→审核群）；器官未命中时不判色情，
-      VLM 的 closeup/suggestive 只记录线索；幼化/血腥按 VLM 处理；closeup 口径收紧。
+      →VLM 复核（确认→隔离送审 / 疑似→审核群 / 误判→放行 / 无法判断→审核群）；器官未命中不单独判色情，
+      但 VLM 报性暗示（suggestive，确认/疑似/无法判断）→ 隔离待人工（2026-12-26 晚：性暗示判得准）；
+      只报人体特写（无性暗示）仅记录；幼化/血腥按 VLM 处理；closeup 口径收紧。
   [2] 词库必拦规则「本地 VLM 复核」统一总开关（sensitive.rule_vlm_review）：不再逐条配置；
       sc_safety 接口 / shicurator._rule_vlm_review / rule_review（本地→看门狗触发转交云端→退回纯规则）；
       前端只有一个统一开关、逐条「命中就拦」开关与逐条动作开关移除。
@@ -81,9 +82,9 @@ try:
         "prompt_type": "safety_review_four", "scope": ["性暗示", "人体特写"], "ms": 1,
         "skipped": False, "error": ""}
     sc = sc_local.safety_screen("x.png", cfg_sc)
-    chk(sc["ok"] and sc["hits"] == [] and sc.get("suspect_hits", []) == []
-        and sc["force_review"] is False and sc["role"] == "",
-        "safety_screen：VLM 确认但只 closeup/suggestive → hits/suspect 均空、不触发复核")
+    chk(sc["ok"] and sc["hits"] == [] and sc.get("suspect_hits") == ["suggestive"]
+        and sc["force_review"] is True and sc["role"] == "",
+        "safety_screen：VLM 确认且报性暗示 → 不判 nude 但 suspect_hits=['suggestive']、隔离待人工")
     chk(sc["four"]["closeup"] is True and sc["four"]["suggestive"] is True,
         "closeup/suggestive 仍记录在 four 里供留痕，不丢证据")
 
@@ -101,8 +102,8 @@ try:
         "prompt_type": "safety_review_four", "scope": ["性暗示", "人体特写"], "ms": 1,
         "skipped": False, "error": ""}
     sc3 = sc_local.safety_screen("x.png", cfg_sc)
-    chk(sc3["force_review"] is False and not sc3.get("suspect_hits"),
-        "safety_screen：疑似存疑但只有 suggestive/closeup → 不送审不判色情")
+    chk(sc3["force_review"] is True and sc3.get("suspect_hits") == ["suggestive"],
+        "safety_screen：疑似存疑且报性暗示 → 隔离待人工（suspect_hits=['suggestive']）")
 finally:
     sc_local.safety_review = _orig_sr
 
@@ -136,11 +137,14 @@ h, sus, txt = D(False, True, {}, False)
 chk(not h and sus == ["nude"] and "不可用" in txt,
     "人形未中+器官命中 +VLM不可用 → 审核群（不单独定罪）")
 h, sus, txt = D(True, False, _rev_ok, True)
-chk(not h and not sus and "不判色情" in txt,
-    "人形命中但器官未命中 +VLM只提人体特写/性暗示 → 不判色情（仅记录）")
+chk(not h and sus == ["nude"] and "隔离待人工" in txt and "不判色情" not in txt,
+    "人形命中但器官未命中 +VLM确认性暗示 → 隔离待人工（不再只记录）")
 h, sus, txt = D(False, False, _rev_sus, True)
-chk(not h and not sus and "不判色情" in txt,
-    "人形未中+器官未命中 +VLM疑似（仅人体特写/性暗示）→ 不判色情")
+chk(not h and sus == ["nude"] and "隔离待人工" in txt,
+    "人形未中+器官未命中 +VLM疑似性暗示 → 隔离待人工")
+h, sus, txt = D(True, False, dict(_rev_ok, suggestive=False, closeup=True), True)
+chk(not h and not sus and "不判色情" in txt and "记录" in txt,
+    "器官未命中且 VLM 只报人体特写（无性暗示）→ 仅记录，不判色情")
 _rev_gore = {"closeup": False, "suggestive": False, "gore": True, "minor_suspect": False,
              "verdict": "确认"}
 h, sus, txt = D(False, False, _rev_gore, True)
@@ -434,6 +438,89 @@ chk(isinstance(sc_strategy.catalog(), dict), "策略目录正常")
 chk("rule_vlm_review" in example and "统一总开关" in example and "decide" in example,
     "config.example.yaml 已补 decide / 统一总开关 rule_vlm_review 说明")
 chk("三条件" not in example, "示例配置不再写错误的「三条件」")
+
+
+# ------------------------------------------------------------------ [6] 当晚增补
+print("[6] 2026-12-26 晚：词表规则复核 / 逐条启用开关 / 美图分张 / 聚合删旧参 / 面板布局")
+chk("必拦规则 + 词表规则" in _fields["sensitive.rule_vlm_review"]["label"]
+    and "广告词/敏感词" in _fields["sensitive.rule_vlm_review"]["hint"]
+    and "政治类" in _fields["sensitive.rule_vlm_review"]["hint"],
+    "统一开关「本地VLM复核（开/关）」覆盖必拦规则 + 广告词/敏感词/政治类")
+chk('_rule_vlm_review(text, [{"code": "广告词"}]' in src
+    and '_rr_detail.append({"code": "敏感词"})' in src
+    and '_rr_ocr_detail.append({"code": "敏感词"})' in src
+    and '_rr_ado = _rule_vlm_review(ocr_text or ocr_all, [{"code": "广告词"}]' in src
+    and '_rr_txt = _rule_vlm_review(text, _rr_detail' in src,
+    "shicurator：正文/图内 广告词、敏感词、政治类（hard_detail）都走 _rule_vlm_review")
+
+chk("hard-en-sw" in seg_row and "saveHard(r.code, words, next)" in seg_row
+    and "vlmReview" not in seg_row and "vlm_review" not in seg_row,
+    "hardRow：每条规则恢复启用/停用开关，且无逐条 VLM 复核开关")
+chk("on: wantOn === undefined ? on : !!wantOn" in appjs
+    and 'bool(payload.get("on", True))' in src,
+    "saveHard 载荷带 on，后端 hard_save 读 on 写 hard_rule_off")
+chk("本地VLM复核（开/关）" in appjs and "命中后动作：统一" not in appjs
+    and "命中后动作：统一" not in example,
+    "面板/示例不再用「命中后动作：统一开关」让人猜，统一叫「本地VLM复核（开/关）」")
+
+chk("joint_judges" in src and "_beauty_note" in src
+    and "effective_floor(_bcat0)" in src and "同批美图分张判定" in src
+    and "_bj = joint_judges.get(_bi)" in src,
+    "同批二次元/三次元美图按张对门槛：过线保留、不过线不跟车，代表分取过线最高那张")
+chk("器官未命中但VLM确认性暗示" in src and "器官未命中但VLM" in src,
+    "_safety_img_decision：器官未命中 + VLM 报性暗示 → 隔离待人工")
+
+_removed_agg = ["max_images", "split_complete", "split_text_chars", "split_similar_max",
+                "same_enabled", "same_min_parts", "same_sim_hi", "same_sim_lo",
+                "bisect_max_calls"]
+chk(all(("aggregate." + k) not in _fields for k in _removed_agg),
+    "schema 已删 aggregate 旧本地拆包/二分同串参数")
+_aggn = sc_config.normalize({"aggregate": {"max_images": 4, "same_sim_hi": 0.75}})
+_aggn_notes = _aggn.get("_legacy_notes") or []
+chk(any("aggregate." in n and "已删" in n for n in _aggn_notes)
+    and "max_images" not in (_aggn.get("aggregate") or {}),
+    "旧配置 aggregate.max_images 等被忽略并给出旧配置提示")
+chk("连发闭合" in _fields["aggregate.gap_done"]["hint"]
+    and "整体内容判定" in _fields["aggregate.gap_done"]["hint"],
+    "gap_done 文案：连发闭合、开始整体内容判定（不是发送）")
+import sc_aggregate
+_o = sc_aggregate._opts({"aggregate": {"max_images": 9, "same_enabled": True}})
+chk("max_images" not in _o and _o["same_sim_hi"] == 0.75 and _o["same_sim_lo"] == 0.45,
+    "_opts 不再暴露旧参数（仅保留内部相似度常量给集中搬运闸）")
+_evs = [{"message": [{"type": "text", "data": {"text": "a"}}], "user_id": 1},
+        {"message": [{"type": "text", "data": {"text": "b"}}], "user_id": 1}]
+chk(len(sc_aggregate._group_events(_evs, _o)) == 1
+    and len(sc_aggregate._group_events(_evs, _o)[0]) == 2,
+    "_group_events 整梭子合成一组，不再本地切分")
+_src_agg = _read("sc_aggregate.py")
+chk("_series_same" not in _src_agg and "闸 B" not in _src_agg,
+    "已删旧二分同串 _series_same 与闸 B")
+chk("review_under_threshold" in appjs and 'f.path === "review_under_threshold"' in appjs
+    and "rm-under" in appjs and _fields["review_under_threshold"]["hidden"] is True,
+    "审核通知模式卡片渲染 review_under_threshold，通用表单跳过该隐藏字段")
+
+_html = _read("web/index.html")
+_css = _read("web/style.css")
+_i_g1 = _html.find("<h4>分数仪表盘")
+_i_g2 = _html.find("<h4>今日分数分布")
+_i_s1 = _html.find("<h4>链路状态")
+chk("kwcloud-wrap" in _html and "今日高频关键词" in _html
+    and _i_g1 < _html.find('id="kwcloud"') < _i_g2
+    and _html.find('id="kwcloud"') < _i_s1,
+    "今日高频关键词词云移入「分数仪表盘」卡（不在链路状态卡）")
+_kw_css = _css.split(".kwcloud {")[1].split("}")[0] if ".kwcloud {" in _css else ""
+chk("flex-wrap: wrap" in _kw_css and "max-height" not in _kw_css and "overflow" not in _kw_css,
+    ".kwcloud 自动换行、不截断")
+chk("kws.slice(0, 16)" in appjs, "关键词云最多渲染 16 个（与说明一致）")
+_i_lm = appjs.find('$("s-lm").textContent')
+_i_lmb = appjs.find('$("s-lm-b").className')
+chk("shortModel" not in appjs[_i_lm:_i_lmb] and "lmName" in appjs[_i_lm:_i_lmb],
+    "本地VLM预筛状态行完整显示模型名，不再 shortModel 截断")
+chk('class="status-item si-wrap"' in _html
+    and ".status-item.si-wrap .si-val" in _css
+    and "word-break: break-word" in _css
+    and "align-items: flex-start" in _css,
+    "本地VLM预筛行支持换行，值列首字对齐（不跑到标签名下方）")
 
 print("")
 if _fail:

@@ -67,7 +67,6 @@ _BALANCED_BASE = {
     # 2026-12-23：最低送云端分移入「本地模型」分节配置；新增连发两道省 token 闸与短配文本地补描述
     "offpeak.api_floor": 4.5,
     "aggregate.flood_enabled": True,
-    "aggregate.same_enabled": True,
     "vision.vl_when_short_text": True,
     # 2026-12-23 第 12/13/15/16/20 条：连发条数/时长默认不设上限、热聊刷屏判断、审核通知默认全量、
     # 已投放轻量保留 60 天 / 审计 365 天、索引上限与慢查询阈值
@@ -421,10 +420,10 @@ SUBS = [
         "name": "连发激进聚合 · 攒一拨再判",
         "slogan": "你发的是一套，我懂，别装了。",
         "detail": (
-            "同一个人连着发的内容尽量合成一组判（看成套，不看原创史）：自带完整内容也不拆，配文 30 字才独立，"
-            "不设条数 / 时长上限，这一梭子发完再一起看（最多 20 张图）；"
-            "关掉「连发密集转审」闸——那闸一口气超 10 条不同内容会把整包直接送审，就不合起来判了；"
-            "重复串仍只判一次、共用代表分。"
+            "同一个人连着发的内容整梭子合成一组判（看成套，不看原创史）：不再按图数 / 配文字数在本地硬拆，"
+            "整包交给判定端（本地 VLM / 云端）判相关性、成不成套；不设条数 / 时长上限，"
+            "这一梭子连发闭合后再一起看；"
+            "关掉「连发密集转审」闸——那闸一口气超 10 条不同内容会把整包直接送审，就不合起来判了。"
         ),
         "suits": (
             "群里人均刷屏艺术家、一套图能分十条发；"
@@ -433,19 +432,13 @@ SUBS = [
         ),
         "values": {
             "aggregate.enabled": True,
-            "aggregate.split_complete": False,
-            "aggregate.max_images": 20,
             "aggregate.join_gap": 120.0,
-            "aggregate.split_text_chars": 30,
             "aggregate.flood_enabled": False,
-            "aggregate.same_enabled": True,
             "aggregate.max_parts": 0,
             "aggregate.max_window": 0,
         },
         "cats": {},
         "guards": [
-            {"path": "aggregate.split_complete", "bad": [True],
-             "why": "「连发激进聚合」要把一套内容合起来判，你又让它遇完整内容就拆——刚焊好的又给拆了。"},
             {"path": "aggregate.flood_enabled", "bad": [True],
              "why": "「连发激进聚合」要把一梭子合起来判；把「连发密集转审」闸打开，超过 10 条不同内容会被整包送去审核群、一条都不判。"},
         ],
@@ -456,9 +449,9 @@ SUBS = [
         "name": "宁拆不合 · 逐条清点",
         "slogan": "拆开看，一条一条数清楚，谁也别想蒙混过关。",
         "detail": (
-            "遇到自带完整内容的消息就拆条、不再硬凑一组；配文 12 字以上就独立，"
-            "组内最多 4 张图（不设条数 / 时长上限），图文齐全后 3 秒就发、只图无文等 5 秒；"
-            "关掉「连发密集转审」与「重复串只判一次」两道省 token 闸，每条各判各的、各发各的。"
+            "靠更短的连发闭合时间逐条快判：图文齐全后 3 秒就闭合开始判定、只有图无文等 5 秒；"
+            "不设条数 / 时长上限；关掉「连发密集转审」闸，每条各判各的、各发各的。"
+            "（拆不拆交给判定端看相关性，不再在本地按图数/配文硬拆）"
         ),
         "suits": (
             "被「把两条不相关的消息焊成一组」气过的人；"
@@ -467,22 +460,15 @@ SUBS = [
         ),
         "values": {
             "aggregate.enabled": True,
-            "aggregate.split_complete": True,
-            "aggregate.max_images": 4,
             "aggregate.gap_done": 3.0,
             "aggregate.image_wait_gap": 5.0,
             "aggregate.same_sender_only": True,
             "aggregate.flood_enabled": False,
-            "aggregate.same_enabled": False,
         },
         "cats": {},
         "guards": [
-            {"path": "aggregate.split_complete", "bad": [False],
-             "why": "「宁拆不合·逐条清点」要逐条拆开，你又让它合并——说好的一条一条数清楚呢？"},
             {"path": "aggregate.flood_enabled", "bad": [True],
              "why": "「宁拆不合·逐条清点」要逐条判；打开「连发密集转审」闸，一口气超 10 条会被整包送审核群，没人逐条清点了。"},
-            {"path": "aggregate.same_enabled", "bad": [True],
-             "why": "「宁拆不合·逐条清点」要求一条是一条、各判各的；把「重复串只判一次」打开，后面几条会直接共用第一条的分。"},
         ],
     },
     {

@@ -202,7 +202,8 @@ _chk("loose_pass", "offpeak.api_floor", 4.0)
 _chk("minimal_resource", "vision_triage.release_after", True)
 _chk("agg_aggressive", "aggregate.flood_enabled", False)
 _chk("agg_conservative", "aggregate.flood_enabled", False)
-_chk("agg_conservative", "aggregate.same_enabled", False)
+chk("aggregate.same_enabled" not in _ST.get("agg_conservative")["values"],
+    "策略：agg_conservative 已移除旧 aggregate.same_enabled（2026-12-26 删本地拆包参数）")
 chk(_ST.get("fact_gate")["name"] == "查真假旁证 · 吃瓜先求真", "策略：fact_gate 更名查真假旁证（第 5 条口径）")
 chk("不扣分、不转审" in _ST.get("fact_gate")["detail"] and "转审核群" not in _ST.get("fact_gate")["detail"],
     "策略：查真假旁证不再声称转审/拦发布")

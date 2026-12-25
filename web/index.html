@@ -138,6 +138,10 @@
               <div class="dim-legend" id="d-legend">同一条内容只有一个分，门槛取「及格线」和「分类门槛」里更严的那个。</div>
             </div>
           </div>
+          <div class="kwcloud-wrap">
+            <div class="kwcloud-cap">今日高频关键词 <span>各候选从图内文字/画面提取的词按出现次数统计（最多 16 个）</span></div>
+            <div class="kwcloud" id="kwcloud"></div>
+          </div>
         </div>
 
         <div class="card">
@@ -151,14 +155,13 @@
           <h4>链路状态 <span class="live"><i></i>LIVE</span></h4>
           <div class="status-list">
             <div class="status-item"><span class="si-name">协议端</span><span class="si-val" id="s-ws">—</span><span class="badge-sm" id="s-ws-b">—</span></div>
-            <div class="status-item"><span class="si-name" title="本地 VLM 预筛：按分配的角色（初分 / 安全预筛 / 图文兜底）累加显示，跑在 Ollama / LM Studio 里">本地VLM预筛</span><span class="si-val" id="s-lm">—</span><span class="badge-sm" id="s-lm-b">—</span></div>
+            <div class="status-item si-wrap"><span class="si-name" title="本地 VLM 预筛：按分配的角色（初分 / 安全预筛 / 图文兜底）累加显示，跑在 Ollama / LM Studio 里">本地VLM预筛</span><span class="si-val" id="s-lm">—</span><span class="badge-sm" id="s-lm-b">—</span></div>
             <div class="status-item"><span class="si-name" title="本地鉴图：风格 + 人形检测 + 器官检测，纯本地判图，0 token">本地鉴图官</span><span class="si-val" id="s-vt">—</span><span class="badge-sm" id="s-vt-b">—</span></div>
             <div class="status-item"><span class="si-name" title="云端模型（文本终审 + 看图兜底合并）：当前在用的模型 = 「视觉语言 API 池」里第一个探活通畅的。改池子 5 秒内跟着变">云端模型</span><span class="si-val" id="s-cloud-txt">—</span><span class="badge-sm" id="s-cloud-txt-b">—</span></div>
             <div class="status-item" id="row-cloud-img" style="display:none"><span class="si-name">看图兜底</span><span class="si-val" id="s-cloud-img">—</span><span class="badge-sm" id="s-cloud-img-b">—</span></div>
             <div class="status-item"><span class="si-name">OCR</span><span class="si-val" id="s-ocr">—</span><span class="badge-sm" id="s-ocr-b">—</span></div>
             <div class="status-item"><span class="si-name">队列</span><span class="si-val" id="s-q">—</span><span class="badge-sm" id="s-q-b">—</span></div>
           </div>
-          <div class="kwcloud" id="kwcloud"></div>
         </div>
       </div>
 

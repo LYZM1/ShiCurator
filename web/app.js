@@ -431,8 +431,9 @@ function renderPills() {
     .filter(k => String(lmRoles[k] || "").trim())
     .map(k => ROLE_TAG[k]).join("·");
   const lmName = lm.ok ? (lm.text_model || lm.model || "") : (lm.error || "未运行");
+  // 本地VLM预筛：模型名不再截断（shortModel），状态行支持换行显示完整名称，换行后与值列首字对齐。
   $("s-lm").textContent = lm.ok
-    ? `${lmRoleTxt ? lmRoleTxt + " · " : ""}${shortModel(lmName)} · ${lm.latency_ms || 0}ms`
+    ? `${lmRoleTxt ? lmRoleTxt + " · " : ""}${lmName}${lm.latency_ms ? " · " + lm.latency_ms + "ms" : ""}`
     : lmName;
   if ($("s-lm")) {
     $("s-lm").title = lm.ok
@@ -745,6 +746,8 @@ function renderSections() {
           return;
         }
         if (String(f.path || "").indexOf("review.modes.") === 0) return;
+        // 2026-12-26：该开关归「审核通知模式」卡片管（reviewModesCard 内渲染），左栏连发聚合段不再重复显示
+        if (f.path === "review_under_threshold") return;
         if (f.group && f.group !== curGroup && visGroup.has(f.group)) {
           fields.appendChild(el("div", "group-title", esc(f.group)));
         }
@@ -2344,7 +2347,7 @@ function renderKw() {
     host.innerHTML = `<span class="kw">关键词显示已关闭（配置 → 关键词 · 面板显示关键词）</span>`;
     return;
   }
-  kws.slice(0, 14).forEach((k, i) => {
+  kws.slice(0, 16).forEach((k, i) => {
     host.appendChild(el("span", "kw" + (i < 4 ? " hot" : ""), esc(k.word || k) + (k.n ? ` ${k.n}` : "")));
   });
   if (!kws.length) host.innerHTML = `<span class="kw">关键词会在识别到图内文字后出现</span>`;
@@ -3231,7 +3234,7 @@ function hardCard() {
   card.innerHTML = `
     <div class="lexhead">
       <b>必拦规则</b>
-      <span class="chip manual">命中后动作：统一开关</span>
+      <span class="chip manual">本地VLM复核（开/关）</span>
       <span class="chip">${onN}/${rules.length} 条开着</span>
     </div>
     <div class="lexhint prompt-why">
@@ -3243,12 +3246,15 @@ function hardCard() {
       ——广告要「拉人 + 给好处」凑齐，敏感词看「这词是不是结论」，政治类看「点名 + 动作」。
     </div>
     <div class="lexhint">
-      每条都能展开看它认哪些词、能单独关掉某个词；规则本身始终启用。改动即时生效，下一轮就按新的来。
+      每条都能展开看它认哪些词、能单独关掉某个词；每条规则右侧还有一个<b>启用开关</b>（无本地模型可用时可选择性关闭整条规则）。
+      改动即时生效，下一轮就按新的来。
     </div>
     <div class="lexhint">
-      <b>命中后动作只有一个统一开关</b>（就在下面，不再每条规则各挂一个）：
-      默认「直接按规则拦」（纯规则 0 Token）；打开「先交本地 VLM 复核」后，任意一条必拦规则命中都会先让本地 VLM
-      看语境（玩梗 / 新闻科普 / 正常讨论 / 主体还是附带）：判误判可能则<b>降级隔离区待人工</b>，确认/无法判断仍按规则拦。
+      <b>本地VLM复核（开/关）</b>是整张卡唯一的统一开关（就在下面）：
+      关 = 命中后直接按规则处置（纯规则 0 Token 兜底）；
+      开 = 必拦规则命中、以及下面三张词表规则（广告词 / 敏感词 / 政治类）命中后，先交本地 VLM
+      看语境（玩梗 / 新闻科普 / 正常讨论 / 主体还是附带）：判误判可能则<b>不直接一刀切</b>（必拦规则降级隔离区待人工，
+      词表规则放行到正常判定或降级隔离），确认/无法判断仍按规则处置。
       本地 VLM 不在/未载入/被资源看门狗卸载时视同关闭，自动退回纯规则（0 Token 兜底），看门狗触发时该复核转交云端。
     </div>
     <div class="lexhint">
@@ -3285,10 +3291,10 @@ function hardCard() {
     const V = LEX.hardVlm || {};
     const why = vlmReview
       ? (vlmReady
-          ? `先交本地 VLM 复核语境（${esc(V.model || "本地 VLM")}）：判误判可能（玩梗/科普/正常讨论）→ 降级隔离待人工；确认/无法判断 → 维持规则处置`
-          : `需本地 VLM 就绪才生效：当前未就绪${V.why ? "（" + esc(V.why) + "）" : ""}，此刻视同关闭、命中仍直接按规则处理；载入后自动生效`)
-      : "直接按规则处置（纯规则 0 Token 兜底）";
-    actRow.innerHTML = `<b>命中后动作</b><span class="lexhint">${why}</span>`;
+          ? `开 = 命中后先交本地 VLM 复核语境（${esc(V.model || "本地 VLM")}）：判误判可能（玩梗/科普/正常讨论）→ 不直接一刀切（必拦规则降级隔离待人工）；确认/无法判断 → 维持规则处置`
+          : `开 = 需本地 VLM 就绪才生效：当前未就绪${V.why ? "（" + esc(V.why) + "）" : ""}，此刻视同关闭、命中仍直接按规则处理；载入后自动生效`)
+      : "关 = 命中后直接按规则处置（纯规则 0 Token 兜底）";
+    actRow.innerHTML = `<b>本地VLM复核（开/关）</b><span class="lexhint">${why}</span>`;
     const sw = el("label", "switch");
     const inp = el("input");
     inp.type = "checkbox";
@@ -3313,7 +3319,7 @@ function hardCard() {
     };
     sw.appendChild(inp);
     sw.appendChild(el("span", "track"));
-    sw.appendChild(el("span", "state", vlmReview ? "复核" : "直拦"));
+    sw.appendChild(el("span", "state", vlmReview ? "开" : "关"));
     actRow.appendChild(sw);
   };
   paintAct();
@@ -3694,10 +3700,21 @@ function hardRow(r) {
       <span class="harddot ${on ? "on" : "off"}"></span>
       <b>${esc(isPol ? "政治类" : r.name)}</b>
       ${chips}
-      ${on ? "" : `<span class="badge-sm warn">已关</span>`}
       ${dirty ? `<span class="badge-sm warn">未保存</span>` : ""}
       <span class="spacer"></span>
+      <label class="switch hard-en-sw" title="这条规则的启用开关：关掉后本规则不再拦截（无本地模型可用的用户可选择性关闭）">
+        <input type="checkbox"${on ? " checked" : ""}><span class="track"></span><span class="state">${on ? "启用" : "已关"}</span>
+      </label>
       <button class="btn xs ghost hard-toggle">${LEX.hardOpen.has(r.code) ? "收起" : "查看 / 改词"}</button>`;
+    const _en = head.querySelector(".hard-en-sw input");
+    if (_en) _en.onchange = async (e) => {
+      e.stopPropagation();
+      const next = !!_en.checked;
+      on = next;
+      paintHead();
+      await saveHard(r.code, words, next);
+    };
+    head.querySelector(".hard-en-sw").onclick = (e) => e.stopPropagation();
     head.querySelector(".hard-toggle").onclick = (e) => { e.stopPropagation(); toggle(); };
   };
 
@@ -3785,12 +3802,12 @@ function hardRow(r) {
     body.appendChild(bar);
   };
 
-  async function saveHard(code, ws) {
+  async function saveHard(code, ws, wantOn) {
     try {
       const res = await api("/api/action", {
         method: "POST",
         body: JSON.stringify({ action: "hard_save", payload: {
-          code, words: ws, on: true } }),
+          code, words: ws, on: wantOn === undefined ? on : !!wantOn } }),
       });
       if (res.ok === false) return toast("没保存", "err", res.error || "", 7000);
       if (res.config) Object.assign(S.cfg, res.config);
@@ -5226,6 +5243,27 @@ function reviewModesCard() {
     defSel.onchange = () => _rmSet("review.default_mode", defSel.value, draw);
     defRow.appendChild(defSel);
     wrap.appendChild(defRow);
+
+    // 2026-12-26：连发聚合里「未达门槛的单条」是否也推审核群（默认关：只落库不刷屏）
+    const utRow = el("div", "rm-row rm-under");
+    utRow.innerHTML = `<div class="rm-info"><div class="rm-name">连发里未达门槛的单条也推审核群`
+      + ` <span class="rm-tag">连发聚合里没过门槛的普通单条</span></div>`
+      + `<div class="rm-desc">默认关：搬运型连发里没过门槛的那一条只落库，不推审核群，避免低分条刷屏。`
+      + `打开 = 每条未达门槛的连发单条（普通消息，不含合并聊天记录卡）也推审核群人工看一眼`
+      + `（担心低于门槛其实是误判时用）；真正拦截/隔离、链接审查、多图转审照常推。</div></div>`;
+    const utSw = el("label", "switch");
+    const utInp = el("input");
+    utInp.type = "checkbox";
+    utInp.checked = !!S.cfg["review_under_threshold"];
+    utInp.onchange = () => {
+      setValue({ path: "review_under_threshold" }, utInp.checked);
+      utSw.querySelector(".state").textContent = utInp.checked ? "开" : "关";
+    };
+    utSw.appendChild(utInp);
+    utSw.appendChild(el("span", "track"));
+    utSw.appendChild(el("span", "state", utInp.checked ? "开" : "关"));
+    utRow.appendChild(utSw);
+    wrap.appendChild(utRow);
 
     // 敏感细分（可进审核群）
     const sensRow = el("div", "rm-kinds");

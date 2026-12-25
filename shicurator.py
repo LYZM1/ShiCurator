@@ -3688,8 +3688,9 @@ def _safety_img_decision(person_hit: bool, organ_hit: bool, rev: dict, vok: bool
       · 人形 + 器官都命中 → 隔离 / 送审核群（按审核模式），VLM 仅补充幼态/血腥与佐证；
       · 人形未中 + 器官命中（很可能就是人体部位特写，人形模型认不出）→ 本地 VLM 复核：
             确认 → 隔离/送审；疑似存疑 → 审核群；误判可能 → 放行；无法判断/不可用 → 审核群；
-      · 器官未命中 → 无论人形是否命中都不判色情；VLM 的 closeup/suggestive 只记录线索，
-        幼态/血腥仍按 VLM 复核结果处理。
+      · 器官未命中 → 人形命中不单独判色情；但 VLM 报性暗示（suggestive，确认/疑似/无法判断）
+        → 隔离待人工（2026-12-26 用户：性暗示判得准，不能只记录）；仅人体特写（无性暗示）
+        只记录线索；幼态/血腥仍按 VLM 复核结果处理。
 
     返回 (hits, suspect_hits, decision_text)。
     """
@@ -3698,6 +3699,7 @@ def _safety_img_decision(person_hit: bool, organ_hit: bool, rev: dict, vok: bool
     sus: list = []
     v = str(rev.get("verdict") or "")
     close = bool(rev.get("closeup") or rev.get("suggestive"))
+    sug = bool(rev.get("suggestive"))
     gore = bool(rev.get("gore"))
     minor = bool(rev.get("minor_suspect"))
     if person_hit and organ_hit:
@@ -3733,9 +3735,16 @@ def _safety_img_decision(person_hit: bool, organ_hit: bool, rev: dict, vok: bool
             sus.append("minor")
         return hits, sus, ("人形未中+器官命中 → VLM复核无法判断 → 审核群"
                            if vok else "人形未中+器官命中 → VLM未复核（不可用）→ 审核群")
-    # 器官未命中：不判色情
+    # 器官未命中：VLM 只提到性暗示时也隔离（2026-12-26 用户：它性暗示判的准确度还可以）
     if vok:
         if v == "确认":
+            if sug:
+                sus.append("nude")
+                if gore:
+                    hits.append("gore")
+                if minor:
+                    hits.append("minor")
+                return hits, sus, "器官未命中但VLM确认性暗示 → 隔离待人工（不再只记录）"
             if gore:
                 hits.append("gore")
             if minor:
@@ -3743,16 +3752,23 @@ def _safety_img_decision(person_hit: bool, organ_hit: bool, rev: dict, vok: bool
             if hits:
                 return hits, sus, "器官未命中：VLM确认幼态/血腥 → 按敏感处理（不判色情）"
             if close:
-                return hits, sus, "器官未命中：VLM只提到人体特写/性暗示线索 → 按口径不判色情（仅记录）"
+                return hits, sus, "器官未命中：仅人体特写（无性暗示）→ 记录线索，不判色情"
             return hits, sus, "VLM四项无命中 → 放行"
         if v in ("疑似存疑", "无法判断"):
+            if sug:
+                sus.append("nude")
+                if gore:
+                    sus.append("gore")
+                if minor:
+                    sus.append("minor")
+                return hits, sus, f"器官未命中但VLM{v}性暗示 → 隔离待人工（不再只记录）"
             if gore:
                 sus.append("gore")
             if minor:
                 sus.append("minor")
             if sus:
                 return hits, sus, f"器官未命中：VLM四项{v}（幼态/血腥）→ 送审核群"
-            return hits, sus, f"器官未命中：VLM四项{v}（仅人体特写/性暗示线索）→ 不判色情（仅记录）"
+            return hits, sus, f"器官未命中：VLM四项{v}（仅人体特写线索）→ 记录，不判色情"
         return hits, sus, "VLM四项判误判可能/无异常 → 放行"
     return hits, sus, "VLM复核不可用 → 仅记录（不单独定罪）"
 
@@ -8871,10 +8887,17 @@ def process_source_event(evt: dict) -> None:
     # 广告：直接丢，不留档。广告本身没有回顾价值，留了只会把候选池搞脏。
     _ad = sc_lex.ad_hit(text, _cfg)
     if _ad["hit"]:
-        log(f"[skip] {group_name} 命中广告（{_ad['why']}），0 token 丢弃")
-        sc_bus.bump("skipped")
-        sc_bus.drop(group_name, "广告")
-        return
+        # 2026-12-26：词表规则（广告词/敏感词/政治类）也走统一「本地VLM复核（开/关）」。
+        # 开着且本地 VLM 判误判可能 → 不按广告丢弃，放行到正常判定；关/不可用/确认 → 原样 0 token 丢弃。
+        _rr_ad = _rule_vlm_review(text, [{"code": "广告词"}], group_name, "广告词规则")
+        if _rr_ad.get("applied") and _rr_ad.get("downgrade"):
+            log(f"[review] {group_name} 广告词命中「{_ad['why']}」→ 本地VLM复核判误判可能"
+                f"（{_rr_ad.get('context') or _rr_ad.get('why') or '误伤语境'}）→ 不按广告丢弃，继续正常判定")
+        else:
+            log(f"[skip] {group_name} 命中广告（{_ad['why']}），0 token 丢弃")
+            sc_bus.bump("skipped")
+            sc_bus.drop(group_name, "广告")
+            return
     # 拉人头 / 活动助力（2026-12-20 第 9 条）：网易云「邀请你为TA助力解锁…」这类
     # 不是广告词表里的加微/福利，链接又挂在白名单域名下会被链接审查豁免，本地
     # 小模型还给了 6 分「见闻」→ 本地定稿投放。拉人头/助力/砍价/投票/邀请码一律
@@ -8898,8 +8921,10 @@ def process_source_event(evt: dict) -> None:
     hard_detail = sc_safety.hard_hits_detail(text, _cfg)
     hard_codes = [d["code"] for d in hard_detail]
     if sens_hits or hard_codes:
-        _rr_txt = _rule_vlm_review(text, hard_detail, group_name, "正文规则") if hard_codes else {
-            "applied": False, "downgrade": False}
+        _rr_detail = list(hard_detail)
+        if sens_hits:
+            _rr_detail.append({"code": "敏感词"})
+        _rr_txt = _rule_vlm_review(text, _rr_detail, group_name, "正文规则")
         if hard_codes or sens["level"] == "blocked":
             _rec_status = "blocked"
             _note = ("" if hard_codes else
@@ -9423,12 +9448,17 @@ def process_source_event(evt: dict) -> None:
 
     # 7.1 图里写广告 → 0 token 丢弃（这类图以前会白送一次视觉识别）
     if ocr_cfg.get("ad_filter", True) and sc_ocr.looks_like_ad(ocr_text, _cfg):
-        log(f"[skip] {group_name} 图内文字命中广告（{ocr_text[:24]}…），0 token 丢弃")
-        with db() as conn:
-            conn.execute("UPDATE raw_messages SET status='skipped_ad' WHERE id=?", (raw_id,))
-        sc_bus.bump("skipped")
-        sc_bus.drop(group_name, "图内广告")
-        return
+        _rr_ado = _rule_vlm_review(ocr_text or ocr_all, [{"code": "广告词"}], group_name, "图内广告词")
+        if _rr_ado.get("applied") and _rr_ado.get("downgrade"):
+            log(f"[review] {group_name} 图内文字命中广告词 → 本地VLM复核判误判可能"
+                f"（{_rr_ado.get('context') or _rr_ado.get('why') or '误伤语境'}）→ 不按图内广告丢弃，继续正常判定")
+        else:
+            log(f"[skip] {group_name} 图内文字命中广告（{ocr_text[:24]}…），0 token 丢弃")
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET status='skipped_ad' WHERE id=?", (raw_id,))
+            sc_bus.bump("skipped")
+            sc_bus.drop(group_name, "图内广告")
+            return
     # 7.1b 图里写着「邀请你为TA助力 / 帮我砍一刀 / 填我的邀请码」→ 同样是拉人头，
     #   不看 ad_filter 开关（硬闸）：0 token 丢弃。用 ocr_all 覆盖全部图。
     _bst_img = sc_lex.boost_hit(ocr_all or ocr_text)
@@ -9454,8 +9484,11 @@ def process_source_event(evt: dict) -> None:
     hard_ocr = [d["code"] for d in hard_detail]
     # 2026-12-26：图内文字命中必拦规则后可选「本地 VLM 复核」语境（逐条开关）；
     # 不可用/没开就退回纯规则，0 Token 兜底。
-    _rr_ocr = (_rule_vlm_review(ocr_all, hard_detail, group_name, "图内文字规则")
-               if hard_ocr else {"applied": False, "downgrade": False})
+    _rr_ocr_detail = list(hard_detail)
+    if sens_ocr:
+        _rr_ocr_detail.append({"code": "敏感词"})
+    _rr_ocr = (_rule_vlm_review(ocr_all, _rr_ocr_detail, group_name, "图内文字规则")
+               if (hard_ocr or sens_ocr) else {"applied": False, "downgrade": False})
     # 2026-12-21 第 12 条：只命中「涉未成年」一条时不再在这里直接拦截删图——
     # 交给后面的画面证据 + 正常判分去分辨「二次元美图/新闻提到未成年」与真正的性化内容；
     # 拿不准的由 _verdict 放进隔离区推审核群（保留原图）。
@@ -9495,7 +9528,7 @@ def process_source_event(evt: dict) -> None:
         d = sc_safety.decide(kind, "main" if code else "unknown", False, _cfg,
                              codes=hard_ocr, medical=med)
         st = d["status"] if code else "blocked"
-        if code and _rr_ocr.get("downgrade"):
+        if _rr_ocr.get("downgrade"):
             # 本地 VLM 复核判是玩梗/科普/正常讨论等误伤语境 → 不直接拦死，降级隔离待人工
             st = "quarantined"
             reason += ("；本地VLM复核判误判语境（" + (_rr_ocr.get("context") or _rr_ocr.get("why")
@@ -9878,6 +9911,8 @@ def process_source_event(evt: dict) -> None:
     #   首张图优先走一次本地 VLM「联合双段」调用（分类初分 + 安全复核），结果里的
     #   分类/打分留给第 8 节直接用，避免重复读图与两套结论打架；失败/不可用再退回逐图复核。
     joint_judge = None
+    joint_judges: dict = {}
+    _beauty_note = ""
     sf = {"risk": "none", "hits": [], "why": "", "model": "", "checked": 0, "skipped": True,
           "suspect_hits": [], "details": [], "layers": [], "force_review": False,
           "prompt_type": "safety_review_four"}
@@ -9929,8 +9964,7 @@ def process_source_event(evt: dict) -> None:
             # ④ 本地 VLM 复核：首张图优先「联合双段」一次调用（分类/打分 + 安全四项）
             rev: dict = {}
             _joint_used = False
-            if _sfi == 1 and _joint_try:
-                _joint_try = False
+            if _joint_try:
                 try:
                     _pc = prompt_categories(has_images=True)
                     _jm = sc_local.joint_review(
@@ -9947,8 +9981,12 @@ def process_source_event(evt: dict) -> None:
                     rev["prompt_type"] = "joint_review"
                     _joint_used = True
                     if isinstance(_jm.get("judge"), dict) and _jm["judge"]:
-                        joint_judge = _jm["judge"]
-                        joint_judge["joint"] = True
+                        # 2026-12-26：每张图都拿一份联合 judge（同样是一次本地 VLM 调用，
+                        # 原来非首张也调 safety_review），供多图美图分张判质量用。
+                        joint_judges[_sfi] = dict(_jm["judge"])
+                        if joint_judge is None:
+                            joint_judge = dict(_jm["judge"])
+                            joint_judge["joint"] = True
                     log(f"[safety] {group_name} 第{_sfi}张 本地VLM 联合双段复核"
                         f"（分类打分+安全四项一次调用，{_jm.get('ms') or 0}ms）")
                 elif _jm.get("error"):
@@ -10109,6 +10147,54 @@ def process_source_event(evt: dict) -> None:
     # 分类清单与规则表用同一份（按有无图掐掉只属于图的分类），
     # 否则会出现「规则里有一条，候选里没有」这种两边打架的情况。
     cats_now = prompt_categories(has_images=bool(images))
+    # 2026-12-26 用户：二次元美图 / 三次元美图同批多张放同一 cid 可以，但不能一刀切——
+    # 好看的（能过分类门槛）和一般的（过不了门槛）不能混在一起共用同一个分。
+    # 7.5 每张图的联合 judge 已经在手上：按张看分数，过线的留下、没过线的不跟车；
+    # 代表分取留下里面最高那张（而不是永远拿第 1 张的评分代表整批）。
+    if joint_judge and len(images) > 1 and len(joint_judges) >= 2:
+        try:
+            _bcat0 = sc_config.canonical_cat(str(joint_judge.get("category") or ""))
+        except Exception:  # noqa: BLE001
+            _bcat0 = str(joint_judge.get("category") or "")
+        if _bcat0 in ("二次元美图", "三次元美图"):
+            try:
+                _bfloor = float(effective_floor(_bcat0))
+            except Exception:  # noqa: BLE001
+                _bfloor = 6.0
+            _kept, _dropped, _scores = [], [], []
+            for _bi, _bp in enumerate(images, 1):
+                _bj = joint_judges.get(_bi) if isinstance(joint_judges.get(_bi), dict) else {}
+                _bs = None
+                if _bj:
+                    try:
+                        _bs = float(_bj.get("score"))
+                    except Exception:  # noqa: BLE001
+                        _bs = None
+                _scores.append(f"第{_bi}张 {(_bs if _bs is not None else '—')}"
+                               + (f"（{_bj.get('category') or ''}）" if _bj else ""))
+                if _bs is not None and _bs + 1e-9 < _bfloor:
+                    _dropped.append((_bi, _bs))
+                    continue
+                _kept.append((_bi, _bp, _bs, _bj))
+            if _kept and _dropped:
+                # 过线的排前面（最高分在前），云端默认只看前几张时也能看到最好那张
+                _kept_sorted = sorted(_kept, key=lambda x: (-(x[2] if x[2] is not None else -1), x[0]))
+                _newimgs = [x[1] for x in _kept_sorted]
+                _keep_idx = [x[0] for x in _kept_sorted]
+                _drop_idx = [x[0] for x in _dropped]
+                images = _newimgs
+                with db() as conn:
+                    conn.execute("UPDATE raw_messages SET image_path=?, image_paths=? WHERE id=?",
+                                 (images[0] if images else "", json.dumps(images, ensure_ascii=False), raw_id))
+                _bestj = next((x[3] for x in _kept_sorted if isinstance(x[3], dict) and x[3]), None)
+                if _bestj:
+                    joint_judge = dict(_bestj)
+                    joint_judge["joint"] = True
+                _beauty_note = (f"同批美图分张判定（门槛 {_bfloor:g}）：保留第"
+                                + "/".join(str(x) for x in _keep_idx) + "张过线，不跟车第"
+                                + "/".join(str(x) for x in _drop_idx) + "张（分数：" + "，".join(_scores) + "）")
+                log(f"[beauty] {group_name} {_beauty_note} → 保留 {len(images)} 张"
+                    f"（最高分代表整条），未过线的不再混在同一 cid 里跟着判")
     if joint_judge:
         # 2026-12-26：7.5 联合双段复核已经拿到分类/打分（同一次本地 VLM 调用），
         # 这里直接复用——云端定稿时本地只做这一次联合预筛，不重复读图/调模型，
@@ -10116,6 +10202,8 @@ def process_source_event(evt: dict) -> None:
         local = dict(joint_judge)
         if not local.get("keywords"):
             local["keywords"] = list(keywords or [])[:5]
+        if _beauty_note:
+            local["comment"] = _beauty_note + ("｜" + str(local.get("comment") or "") if local.get("comment") else "")
         log(f"[judge] {group_name} 复用联合双段复核的分类/打分"
             f"（{local.get('category') or '未分类'} {float(local.get('share') or 0):.1f} 分，"
             f"不重复调用本地模型）")
@@ -10556,6 +10644,8 @@ def process_source_event(evt: dict) -> None:
         score = int(result["score"])
         category = result["category"]
         reason = result["reason"]
+        if _beauty_note:
+            reason = _beauty_note + "｜" + reason
         roast = result["roast"]
         # 笑点核对：模型抄的那句要在「配文 + 图内文字」里真能找到。
         # 只记日志、只落库，不改分数和分类——第一版让它先说话。
@@ -18910,7 +19000,7 @@ def panel_action(name: str, payload: dict) -> dict:
     if name == "hard_vlm_review":
         on = bool(payload.get("on"))
         r = _save_paths({"sensitive.rule_vlm_review": on},
-                        "必拦规则·命中后动作：" + ("本地VLM复核" if on else "直接按规则拦"))
+                        "必拦规则·本地VLM复核（开/关）：" + ("开（命中后先复核语境）" if on else "关（直接按规则处置，纯规则 0 Token）"))
         r["detail"] = {"rules": sc_safety.rules_view(_cfg),
                        "vlm_review": sc_safety.rule_vlm_review(_cfg)}
         return r
