@@ -837,6 +837,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "status": st})
             if path == "/api/lex":
                 import sc_lex
+                import sc_local as _scl
                 import sc_safety
                 import shicurator as _sc
                 _q = parse_qs(parsed.query)
@@ -877,6 +878,12 @@ class Handler(BaseHTTPRequestHandler):
                                     # 和词库是两回事——词库管「看到这个词」，这里管「做了这件事」。
                                     "hard": {"title": "必拦规则",
                                              "rules": sc_safety.rules_view(_cfg())},
+                                    # 2026-12-26：本地 VLM 当前是否就绪——词库规则的「本地VLM复核」
+                                    # 开关只有在它就绪时才真正生效；不在/被看门狗卸载时自动退回纯规则。
+                                    "hard_vlm": (lambda _v: {"ready": bool(_v[0]),
+                                                             "model": str(_v[0] or ""),
+                                                             "why": str(_v[2] or "")})(
+                                        _scl._safety_model(_cfg())),
                                     "reveal": _reveal,
                                     "sensitive_words": (sc_lex.words("sensitive", _cfg())
                                                         if _reveal else []),

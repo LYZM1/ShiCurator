@@ -608,6 +608,69 @@ def describe_image(path: str, cfg: dict | None = None, prompt: str = "") -> dict
             "tried": tried, "ms": int((time.time() - t0) * 1000)}
 
 
+def text_chat(prompt: str, cfg: dict | None = None, system: str = "",
+              max_tokens: int = 220) -> dict:
+    """2026-12-26：纯文本云端复核（词库规则命中后的语境复核 / 本地 VLM 被看门狗卸载后的转交）。
+
+    和 describe_image 共用同一个 API 池、同一条选家顺序；不传图，只花文本 token。
+    返回 {ok, text, model, api, ms, error}。
+    """
+    o = opts(cfg)
+    if not o["enabled"]:
+        return {"ok": False, "error": "VLM API 池没开"}
+    if not str(prompt or "").strip():
+        return {"ok": False, "error": "空提示词"}
+    errs = []
+    t0 = time.time()
+    items = parse(cfg)
+    order = call_order(cfg) or items
+    tried = []
+    msgs = []
+    if str(system or "").strip():
+        msgs.append({"role": "system", "content": str(system)})
+    msgs.append({"role": "user", "content": str(prompt)})
+    for it in order:
+        r = next((x for x in probe_snapshot(cfg) if x.get("base") == it["base"]), {})
+        tried.append(it["name"])
+        if it.get("model"):
+            models = [it["model"]]
+        else:
+            auto = _auto_models(it["base"], it.get("key") or "", float(o.get("timeout_s") or 3))
+            models = ([r.get("model")] if r.get("model") else []) + \
+                     [m for m in auto if m != r.get("model")]
+        if not models:
+            errs.append(f"{it['name']}：列表里挑不出模型名，请在行里写上模型名")
+            continue
+        for model in models[:8]:
+            try:
+                body = json.dumps({
+                    "model": model, "max_tokens": max_tokens, "temperature": 0.1,
+                    "messages": msgs,
+                }).encode()
+                req = urllib.request.Request(it["base"] + "/chat/completions", data=body,
+                                             headers={"Authorization": f"Bearer {it['key']}",
+                                                      "Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=o["timeout_s"] * 4) as resp:
+                    data = json.loads(resp.read(262144).decode("utf-8", "ignore"))
+                msg = ((data.get("choices") or [{}])[0].get("message") or {})
+                txt = str(msg.get("content") or "").strip()
+                if txt:
+                    note_success(it["base"])
+                    note_model_ok(it["base"], it.get("key") or "", model)
+                    return {"ok": True, "text": txt[:600], "model": model,
+                            "api": it["name"], "ms": int((time.time() - t0) * 1000), "error": ""}
+                errs.append(f"{it['name']}·{model}：返回空内容")
+            except urllib.error.HTTPError as exc:
+                errs.append(f"{it['name']}·{model}：{_classify(exc)}")
+                if getattr(exc, "code", 0) in (401, 403):
+                    break
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"{it['name']}·{model}：{_classify(exc)}")
+        note_failure(it["base"])
+    return {"ok": False, "error": "；".join(errs)[:240] or "没有可用的 API",
+            "tried": tried, "ms": int((time.time() - t0) * 1000)}
+
+
 def status(cfg: dict | None = None, force: bool = False) -> dict:
     """面板状态。force=True 才真发请求探活；否则只读最近一次缓存（不耗额度）。"""
     o = opts(cfg)

@@ -434,8 +434,18 @@ def hard_hits(text: str, cfg: dict | None = None, kind: str = "") -> list:
     return [d["code"] for d in hard_hits_detail(text, cfg, kind)]
 
 
+def rule_vlm_codes(cfg: dict | None = None) -> list:
+    """哪些必拦规则开了「命中后交本地 VLM 复核」（sensitive.rule_vlm_codes）。"""
+    raw = ((cfg or {}).get("sensitive") or {}).get("rule_vlm_codes") or []
+    if isinstance(raw, str):
+        raw = [x.strip() for x in re.split(r"[,，、;；\s]+", raw) if x.strip()]
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
 def rules_view(cfg: dict | None = None) -> list:
-    """面板「必拦规则」卡的数据：7 条规则的名称、说明、词、开关。
+    """面板「必拦规则」卡的数据：规则名称、说明、词、开关、是否走本地 VLM 复核。
 
     敏感词表（61 个）不在这里 —— 那是「看到这个词就不发」，跟这里的
     「看到这种**行为**就别解释」是两回事，混在一张卡上只会让人更糊涂。
@@ -444,6 +454,7 @@ def rules_view(cfg: dict | None = None) -> list:
     sens = cfg.get("sensitive") or {}
     enabled = [str(x) for x in (sens.get("hard_block_codes") or list(CODES))]
     off_rules = {str(x) for x in (sens.get("hard_rule_off") or [])}
+    vlm_codes = set(rule_vlm_codes(cfg))
     add = _word_map(sens.get("hard_words_extra"))
     drop = _word_map(sens.get("hard_words_drop"))
     out = []
@@ -463,11 +474,13 @@ def rules_view(cfg: dict | None = None) -> list:
             "extra": [w for w in (add.get(code) or []) if w in any_words or any(w in g for g in groups)],
             "dropped": list(drop.get(code) or []),
             "on": code in enabled and code not in off_rules,
+            "vlm_review": code in vlm_codes,
         })
     return out
 
 
-def plan_hard(code: str, words, on: bool, cfg: dict | None = None) -> dict:
+def plan_hard(code: str, words, on: bool, cfg: dict | None = None,
+              vlm_review: bool | None = None) -> dict:
     """面板改完一条规则后，反推成要写回配置的三份清单。
 
     和词库同一套思路：面板上只面对「生效的这张表」，保存时算差值——
@@ -503,8 +516,19 @@ def plan_hard(code: str, words, on: bool, cfg: dict | None = None) -> dict:
         drop[code] = [w for w in builtin if w not in seen]
     flat_add = [f"{c}:{w}" for c, ws in add.items() for w in (ws or []) if w]
     flat_drop = [f"{c}:{w}" for c, ws in drop.items() for w in (ws or []) if w]
-    return {"hard_words_extra": flat_add, "hard_words_drop": flat_drop,
-            "hard_rule_off": off}
+    out = {"hard_words_extra": flat_add, "hard_words_drop": flat_drop,
+           "hard_rule_off": off}
+    if vlm_review is not None:
+        cur = [c for c in rule_vlm_codes(cfg) if c != code]
+        if bool(vlm_review):
+            cur.append(code)
+        out["rule_vlm_codes"] = cur
+    return out
+
+
+def rule_vlm_on(code: str, cfg: dict | None = None) -> bool:
+    """这条必拦规则命中后是否该交本地 VLM 复核（开关开着）。"""
+    return str(code) in set(rule_vlm_codes(cfg))
 
 
 # ---------------------------------------------------------------- 医学语境

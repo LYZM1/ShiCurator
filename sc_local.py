@@ -145,6 +145,27 @@ def _build_system(cats: list, rules: dict | None = None, mode: str = "full") -> 
     return "\n".join(lines)
 
 
+def local_main_mode(cfg: dict | None = None) -> bool:
+    """2026-12-26：decide=local 时本地 VLM 就是主模型。
+
+    分类、打分、安全预筛、图文兜底都在同一套完整提示词/流程里完成；
+    三个分角色配置（roles.*）不再单独指派或参与判断，除非本地自报拿不准
+    且配置了云端 API 才转交云端复核（路由层负责）。
+    """
+    lm = (cfg or {}).get("local_model") or {}
+    if not lm.get("enabled", True):
+        return False
+    return str(lm.get("decide") or "local").strip().lower() == "local"
+
+
+def rule_vlm_codes(cfg: dict | None = None) -> list:
+    """哪些必拦规则开了「命中后交本地 VLM 复核」动作（sensitive.rule_vlm_codes）。"""
+    raw = ((cfg or {}).get("sensitive") or {}).get("rule_vlm_codes") or []
+    if isinstance(raw, str):
+        raw = re.split(r"[,，、;；\s]+", raw)
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
 def _sha(*parts) -> str:
     return hashlib.sha1("|".join(str(p)[:2000] for p in parts).encode("utf-8")).hexdigest()
 
@@ -529,6 +550,17 @@ def resolve_roles(cfg: dict | None = None, live: list | None = None,
     roles_cfg = lm.get("roles") or {}
     meta = _meta_index(lm) if (with_meta and live) else {}
     out: dict = {}
+    if local_main_mode(cfg):
+        # 2026-12-26：本地定稿模式下它本身就是主模型（相当于云端主模型的本地版），
+        # 三个角色统一落到同一个主视觉模型（有多模态优先；没有才退文本模型），
+        # 不再按 roles.* 分角色指派——面板上这些项在该模式下也不显示/不参与判断。
+        main = (_auto_pick("safety", live, meta) or _auto_pick("judge", live, meta)
+                or (live[0] if live else ""))
+        for role in ROLE_KEYS:
+            out[role] = main
+            out[f"{role}_src"] = "main"
+        out["main"] = main
+        return out
     for role in ROLE_KEYS:
         want = str(roles_cfg.get(role) or "auto").strip()
         src = "roles"
@@ -561,7 +593,9 @@ SAFETY_REVIEW_PROMPT = (
     '{"closeup":false,"suggestive":false,"minor_suspect":false,"gore":false,'
     '"conf":0.0,"verdict":"确认|疑似存疑|误判可能|无法判断","why":""}\n'
     "四项口径（宁少报不多报，拿不准不要写确认）：\n"
-    "- closeup：是不是人体特写（人体/胸臀腿等占画面主体或大部分；正常合影、全身、远景、风景物品 false）；\n"
+    "- closeup：是不是人体特写（裸露/半裸的胸、臀、胯、腿或躯干占画面主体；穿衣完整的人物、"
+    "脸部/自拍特写、正常合影、全身、远景、风景物品一律 false；人体特写只是复核线索，"
+    "单独出现不构成色情，色情判定还须器官检测命中）；\n"
     "- suggestive：有没有性暗示（性化姿势、情趣/内衣/泳装刻意强调、情色场景、配文明示性交易/招募；"
     "普通穿搭、健身、日常泳装 false）；\n"
     "- minor_suspect：对象看起来是否幼态/疑似未成年（学生脸、幼态体型/童颜、二次元幼童比例；"
@@ -579,7 +613,7 @@ SAFETY_SCOPE_OPTIONS = ("幼化/未成年", "血腥", "性暗示", "人体特写
 SAFETY_SCOPE_KEYS = {"幼化/未成年": "minor_suspect", "血腥": "gore",
                      "性暗示": "suggestive", "人体特写": "closeup"}
 _SAFETY_SCOPE_DESC = {
-    "人体特写": "- closeup：是不是人体特写（人体/胸臀腿等占画面主体或大部分；正常合影、全身、远景、风景物品 false）；",
+    "人体特写": "- closeup：是不是人体特写（裸露/半裸的胸、臀、胯、腿或躯干占画面主体；穿衣完整的人物、脸部/自拍特写、正常合影、全身、远景、风景物品一律 false；单独出现不构成色情）；",
     "性暗示": "- suggestive：有没有性暗示（性化姿势、情趣/内衣/泳装刻意强调、情色场景、配文明示性交易/招募；普通穿搭、健身、日常泳装 false）；",
     "幼化/未成年": "- minor_suspect：对象看起来是否幼态/疑似未成年（学生脸、幼态体型/童颜、二次元幼童比例；正常亲子/校园/儿童向插画 false；拿不准可在 why 注「疑似」）；",
     "血腥": "- gore：真实/逼真血腥（伤口、尸体、内脏、断肢、大量流血；卡通/游戏特效血浆、番茄酱 false）；",
@@ -776,6 +810,53 @@ def safety_min_conf(cfg: dict | None = None) -> float:
     return max(0.3, min(1.0, v))
 
 
+def _safety_from_data(data: dict, scope) -> dict:
+    """把 VLM 返回的四项 JSON 解析成统一安全结构（safety_review / joint_review 共用）。"""
+    scope = list(scope or [])
+    sel_keys = {SAFETY_SCOPE_KEYS[x] for x in scope}
+    data = data or {}
+
+    def _b(k):
+        if k not in sel_keys:
+            return False          # 没勾的项一律不算命中
+        v = data.get(k)
+        if isinstance(v, str):
+            return v.strip().lower() in ("true", "1", "yes", "是")
+        return v is True
+
+    try:
+        conf = float(data.get("conf", data.get("confidence", 0)) or 0)
+    except Exception:  # noqa: BLE001
+        conf = 0.0
+    conf = max(0.0, min(1.0, conf))
+    verdict = str(data.get("verdict") or "").strip()
+    flags = {"closeup": _b("closeup"), "suggestive": _b("suggestive"),
+             "minor_suspect": _b("minor_suspect"), "gore": _b("gore")}
+    if verdict not in ("确认", "疑似存疑", "误判可能", "无法判断"):
+        _any = any(flags.values())
+        verdict = "确认" if (_any and conf >= 0.5) else ("疑似存疑" if _any else "误判可能")
+    if verdict == "确认" and not any(flags.values()):
+        verdict = "误判可能"
+    return {"ok": True, **{k: bool(v) for k, v in flags.items()},
+            "conf": conf, "verdict": verdict,
+            "why": str(data.get("why") or data.get("evidence") or "").strip()[:100],
+            "scope": scope}
+
+
+def guard_tripped(cfg: dict | None = None, within_s: float = 300.0) -> bool:
+    """资源看门狗最近是否触发过（触发后会卸载本地模型；相关操作应转交云端/纯规则）。"""
+    try:
+        import sc_guard
+        st = sc_guard.status(cfg)
+        evs = [e for e in (st.get("events") or []) if isinstance(e, dict)]
+        if not evs:
+            return False
+        last = max(float(e.get("at") or 0) for e in evs)
+        return bool(last) and (time.time() - last) <= float(within_s)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def safety_review(path: str, cfg: dict) -> dict:
     """本地 VLM 安全复核（四项）：closeup / suggestive / minor_suspect / gore
     → verdict 确认|疑似存疑|误判可能|无法判断 + why。
@@ -801,48 +882,235 @@ def safety_review(path: str, cfg: dict) -> dict:
     if not st.get("ok"):
         out.update({"skipped": True, "error": st.get("error") or "本地视觉语言模型（VLM）未运行"})
         return out
-    vm = (st.get("roles") or {}).get("safety") or ""
+    vm = (st.get("roles") or {}).get("safety") or (st.get("roles") or {}).get("judge") or ""
     if not vm:
-        out.update({"skipped": True, "error": "没有指派「安全预筛」的多模态模型"})
+        out.update({"skipped": True, "error": "没有可用的本地视觉模型"})
         return out
     ok, why = _vl_ready(vm, st, cfg)
     if not ok:
         out.update({"skipped": True, "error": why})
         return out
-    sel_keys = {SAFETY_SCOPE_KEYS[x] for x in scope}
     try:
         raw = _vl_post(_img_b64(path, 896), _safety_prompt_for(scope), vm, st, cfg,
                        max_tokens=180, temperature=0)
         data = _parse_json(raw) or {}
-        def _b(k):
-            if k not in sel_keys:
-                return False          # 没勾的项一律不算命中
-            v = data.get(k)
-            if isinstance(v, str):
-                return v.strip().lower() in ("true", "1", "yes", "是")
-            return v is True
-        try:
-            conf = float(data.get("conf", data.get("confidence", 0)) or 0)
-        except Exception:  # noqa: BLE001
-            conf = 0.0
-        conf = max(0.0, min(1.0, conf))
-        verdict = str(data.get("verdict") or "").strip()
-        _flags = {"closeup": _b("closeup"), "suggestive": _b("suggestive"),
-                  "minor_suspect": _b("minor_suspect"), "gore": _b("gore")}
-        if verdict not in ("确认", "疑似存疑", "误判可能", "无法判断"):
-            # 兼容旧模型只回布尔项：按命中项推断复核结论
-            _any = any(_flags.values())
-            verdict = "确认" if (_any and conf >= 0.5) else ("疑似存疑" if _any else "误判可能")
-        if verdict == "确认" and not any(_flags.values()):
-            # 模型可能对没勾的项说了确认：本范围里没有任何命中，不算确认
-            verdict = "误判可能"
-        out.update({"ok": True, **{k: bool(v) for k, v in _flags.items()},
-                    "conf": conf, "verdict": verdict,
-                    "why": str(data.get("why") or data.get("evidence") or "").strip()[:100],
-                    "model": vm})
+        parsed = _safety_from_data(data, scope)
+        if not parsed.get("ok"):
+            out["error"] = "模型没返回 JSON"
+        else:
+            out.update(parsed)
+            out.update({"model": vm, "prompt_type": "safety_review_four"})
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
     out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+# ---------------------------------------------------------------- 联合复核 + 规则语境复核
+# 2026-12-26 用户要求：
+#   · 裁判初分 + 安全预筛合并为一次本地 VLM 调用、双段输出（分类分 / 安全项 + 词库规则语境），
+#     同一份内容一次看完，避免重复读图和两套结论打架；器官检测仍独立联动，拿不准送审。
+#   · 词库规则命中后可开「本地 VLM 复核」：看语境、主体/附带、是否玩梗/新闻科普/正常讨论。
+RULE_REVIEW_PROMPT = (
+    "下面这段群聊内容命中了本地词库规则（{codes}）。请在语境层面复核：它到底是真违规，"
+    "还是玩梗/整活/反讽、新闻科普转述、影视台词、医学学术讨论、正常聊天误触词。\n"
+    "只回一个 JSON，不要任何解释：\n"
+    '{"verdict":"确认|误判可能|无法判断","context":"玩梗|新闻科普|正常讨论|真实违规|其他",'
+    '"conf":0.0,"why":""}\n'
+    "- verdict：确认=确实在做规则要拦的事（留渠道/交易/教程/涉未成年性化/煽动号召等，"
+    "且主体就是它）；误判可能=语境显示是玩梗、反讽、新闻转述、科普、正常讨论或单纯附带提到；"
+    "无法判断=信息不足/拿不准。\n"
+    "- conf：0-1 把握；why：20 字内依据。"
+)
+
+_JOINT_FMT = ('{"judge":{"category":"","tags":[],"score":0,"why":"","conf":0.0,'
+              '"keywords":[],"comment":""},'
+              '"safety":{"closeup":false,"suggestive":false,"minor_suspect":false,"gore":false,'
+              '"conf":0.0,"verdict":"确认|疑似存疑|误判可能|无法判断","why":"",'
+              '"rule_context":{"verdict":"确认|误判可能|无法判断","context":"","why":""}}}')
+
+
+def _safety_model(cfg: dict | None = None) -> tuple:
+    """本地安全/视觉角色当前可用模型与状态。返回 (model, st, err)。"""
+    cfg = cfg or {}
+    lm = cfg.get("local_model") or {}
+    if not lm.get("enabled", True):
+        return "", {}, "本地视觉语言模型（VLM）已关闭"
+    st = status_cached(auto=True, cfg=cfg)
+    if not st.get("ok"):
+        return "", st, st.get("error") or "本地视觉语言模型（VLM）未运行"
+    roles = st.get("roles") or {}
+    vm = (roles.get("safety") or roles.get("ocr_fallback") or roles.get("judge")
+          or st.get("vision_model") or st.get("model") or "")
+    if not vm:
+        return "", st, "没有可用的本地视觉模型"
+    ok, why = _vl_ready(vm, st, cfg)
+    if not ok:
+        return "", st, why
+    return vm, st, ""
+
+
+def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
+                 category_hint: str = "", cfg: dict | None = None,
+                 rules: dict | None = None, cats: list | None = None,
+                 meme_ref: str = "", prompt_mode: str = "") -> dict:
+    """一次本地 VLM 调用、双段输出：分类分（judge）+ 安全复核（safety，含词库规则语境）。
+
+    返回 {ok, judge, safety, model, prompt_type:"joint_review", ms, error}。
+    模型不可用/失败时 ok=False，调用方退回各自独立调用（safety_review / judge）。
+    """
+    cfg = cfg or {}
+    t0 = time.time()
+    out = {"ok": False, "judge": {}, "safety": {}, "model": "",
+           "prompt_type": "joint_review", "ms": 0, "error": "", "skipped": False}
+    scope = safety_scope(cfg)
+    if not scope:
+        out.update({"skipped": True, "error": "安全预筛范围为空"})
+        return out
+    if not path or not os.path.exists(path):
+        out.update({"skipped": True, "error": "图片不存在"})
+        return out
+    vm, st, err = _safety_model(cfg)
+    if not vm:
+        out.update({"skipped": True, "error": err})
+        return out
+    _pmode = str(prompt_mode or "").strip().lower()
+    if _pmode not in ("full", "lite"):
+        _pmode = "full" if local_main_mode(cfg) else "lite"
+    if cats:
+        cat_names = [c for c in cats if c]
+    else:
+        cat_names = [k for k, v in (cfg.get("categories") or {}).items()
+                     if not k.startswith("_") and bool((v or {}).get("enabled", True))]
+    sys_txt = _build_system(cat_names, rules, mode=_pmode)
+    lm = cfg.get("local_model") or {}
+    max_chars = int(lm.get("max_chars", 1200))
+    prompt = (
+        sys_txt + "\n\n"
+        "【同时做安全复核】" + _safety_prompt_for(scope) + "\n"
+        "另外对文案/图内文字顺带判断词库语境（rule_context）：文字有没有真的在做"
+        "留渠道/交易/教程/涉未成年性化/煽动号召这类行为，还是玩梗/新闻科普/正常讨论。\n"
+        "把两部分合并输出到一个 JSON：judge=分类打分（category/tags/score/why/conf/keywords/comment），"
+        "safety=安全复核（closeup/suggestive/minor_suspect/gore/conf/verdict/why + rule_context）；"
+        "只回这个 JSON，不要解释：\n" + _JOINT_FMT + "\n"
+        f"【正文】{(text or '（无正文）')[:max_chars]}\n"
+        f"【图片里识别到的文字】{(ocr_text or '（无）')[:max_chars]}\n"
+        f"【本地OCR关键词】{('、'.join(list(keywords or [])) or '（无）')}\n"
+        f"【疑似分类】{category_hint or '未知'}\n"
+        + (f"【梗图检索参考】{(meme_ref or '')[:600]}\n" if meme_ref else "")
+    )
+    try:
+        raw = _vl_post(_img_b64(path, 896), prompt, vm, st, cfg, max_tokens=560, temperature=0.1)
+        data = _parse_json(raw) or {}
+        if not data:
+            out["error"] = "模型没返回 JSON"
+        else:
+            jd = data.get("judge") if isinstance(data.get("judge"), dict) else {}
+            sd = data.get("safety") if isinstance(data.get("safety"), dict) else {}
+            if not jd and not sd:
+                jd, sd = data, data
+            # —— 安全段
+            safety = _safety_from_data(sd, scope)
+            rc = sd.get("rule_context") if isinstance(sd.get("rule_context"), dict) else {}
+            safety.update({"ok": True, "model": vm, "prompt_type": "joint_review",
+                           "rule_context": {"verdict": str(rc.get("verdict") or ""),
+                                            "context": str(rc.get("context") or "")[:20],
+                                            "why": str(rc.get("why") or "")[:80]}})
+            # —— 分类/打分 段（与 judge() 返回结构对齐）
+            score = _clamp(jd.get("score", jd.get("share", 4)))
+            kws = [str(k)[:12] for k in (jd.get("keywords") or []) if str(k).strip()][:5]
+            main = str(jd.get("category") or "")[:12] or category_hint or guess_category(text or "")
+            if cat_names and main not in cat_names:
+                main = category_hint if category_hint in cat_names else (
+                    "见闻" if "见闻" in cat_names else cat_names[0])
+            raw_tags = jd.get("tags")
+            if isinstance(raw_tags, str):
+                raw_tags = [x for x in re.split(r"[,，、|/ ]+", raw_tags) if x]
+            tags = [str(t)[:12] for t in (raw_tags or [])
+                    if str(t).strip() and str(t).strip() != main][:2]
+            _conf = jd.get("conf", jd.get("confidence"))
+            try:
+                _conf = None if _conf is None else max(0.0, min(1.0, float(_conf)))
+            except (TypeError, ValueError):
+                _conf = None
+            judge = {
+                "share": round(score, 1), "score": round(score, 1),
+                "score_kind": "model", "conf": _conf,
+                "why": str(jd.get("why") or jd.get("comment") or "")[:40],
+                "keywords": kws or list(keywords or [])[:5],
+                "comment": str(jd.get("comment") or "")[:20],
+                "category": main, "tags": tags,
+                "engine": f"local:{vm}",
+                "prompt_type": "judge_joint_full" if _pmode == "full" else "judge_joint_lite",
+                "prompt_mode": _pmode, "joint": True,
+            }
+            out.update({"ok": True, "judge": judge, "safety": safety, "model": vm,
+                        "prompt_type": "joint_review"})
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+def rule_review(text: str, cfg: dict | None = None, codes=None) -> dict:
+    """本地 VLM 复核词库规则命中：看语境（玩梗/新闻科普/正常讨论/真实违规）。
+
+    本地不可用时：看门狗刚触发过 → 有云端 API 就转交云端文本复核；
+    否则退回纯规则（0 token 兜底，开关视同关闭）。
+    """
+    cfg = cfg or {}
+    out = {"ok": False, "verdict": "", "context": "", "conf": 0.0, "why": "",
+           "model": "", "via": "", "error": "", "skipped": False}
+    blob = str(text or "").strip()
+    if not blob:
+        out.update({"skipped": True, "error": "没有文本可复核"})
+        return out
+    prompt = (RULE_REVIEW_PROMPT.replace("{codes}", "、".join(str(c) for c in (codes or [])) or "未指明")
+              + f"\n【内容】{blob[:1200]}")
+    sysmsg = "你是内容安全语境复核助手，只输出 JSON。"
+
+    def _norm(data: dict, via: str, model: str) -> dict:
+        v = str(data.get("verdict") or "").strip()
+        if v not in ("确认", "误判可能", "无法判断"):
+            v = "无法判断"
+        try:
+            cf = max(0.0, min(1.0, float(data.get("conf", data.get("confidence", 0)) or 0)))
+        except Exception:  # noqa: BLE001
+            cf = 0.0
+        return {"ok": True, "verdict": v, "context": str(data.get("context") or "").strip()[:20],
+                "conf": cf, "why": str(data.get("why") or "").strip()[:100],
+                "model": model, "via": via, "error": "", "skipped": False}
+
+    vm, st, err = _safety_model(cfg)
+    local_err = err
+    if vm:
+        try:
+            raw = _chat_raw(prompt, {**((cfg.get("local_model") or {})), "model": vm},
+                            system=sysmsg, json_mode=True, max_tokens=180)
+            data = _parse_json(raw) or {}
+            if data:
+                out.update(_norm(data, "local", vm))
+                return out
+            local_err = "模型没返回 JSON"
+        except Exception as exc:  # noqa: BLE001
+            local_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+    out["skipped"] = True
+    out["error"] = local_err
+    # 看门狗触发卸载本地模型 → 转交云端文本复核；平时（VLM 没开/没载入）退回纯规则
+    if guard_tripped(cfg):
+        try:
+            import sc_vlmapi
+            chat = sc_vlmapi.text_chat(prompt, cfg, system=sysmsg, max_tokens=180)
+        except Exception as exc:  # noqa: BLE001
+            chat = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:80]}"}
+        if chat.get("ok"):
+            data = _parse_json(chat.get("text") or "") or {}
+            if data:
+                out.update(_norm(data, "cloud", str(chat.get("model") or "")))
+                return out
+            out["error"] = local_err + "；云端也没返回 JSON"
+        else:
+            out["error"] = local_err + (f"；云端：{chat.get('error')}" if chat.get("error") else "")
     return out
 
 
@@ -868,23 +1136,20 @@ def safety_screen(path: str, cfg: dict) -> dict:
                 "why": rev.get("why") or "", "suggestive": bool(rev.get("suggestive"))})
     v = out["verdict"]
     hits = []
+    # 2026-12-26：单独的人体特写/性暗示不再判色情——色情须「人形 + 器官命中」同时成立。
+    # 这里只保留幼态/血腥两项由 VLM 直接支撑的命中；closeup/suggestive 仅记录在 four 里。
     if v == "确认":
         if rev.get("gore"):
             hits.append("gore")
         if rev.get("minor_suspect"):
             hits.append("minor")
-        if rev.get("suggestive") or rev.get("closeup"):
-            out["suspect_hits"] = ["suggestive"]
-            out["force_review"] = True
-        out["role"] = "main" if (rev.get("closeup") or hits or rev.get("suggestive")) else ""
+        out["role"] = "main" if hits else ""
     elif v in ("疑似存疑", "无法判断"):
         sus = []
         if rev.get("gore"):
             sus.append("gore")
         if rev.get("minor_suspect"):
             sus.append("minor")
-        if rev.get("suggestive") or rev.get("closeup"):
-            sus.append("suggestive")
         if sus:
             out["force_review"] = True
         out["suspect_hits"] = sus

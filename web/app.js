@@ -3165,6 +3165,7 @@ async function loadLex(render = true) {
     LEX.build = r.build || "";
     LEX.blocks = r.prompt_blocks || null;
     LEX.hard = r.hard || null;
+    LEX.hardVlm = r.hard_vlm || null;
     LEX.reveal = !!r.reveal;
     LEX.sensitiveWords = r.sensitive_words || [];
     LEX.sensitiveGroups = r.sensitive_groups || [];
@@ -3244,6 +3245,15 @@ function hardCard() {
     <div class="lexhint">
       每条都能展开看它认哪些词、能单独关掉某个词。关掉整条 = 允许那种行为以「擦边项」身份流出去，
       一般不建议。改动即时生效，下一轮就按新的来。
+    </div>
+    <div class="lexhint">
+      <b>命中后动作可选「本地 VLM 复核」</b>（每条规则展开后单独开关，默认关）：
+      开了以后规则命中先让本地 VLM 看语境（玩梗 / 新闻科普 / 正常讨论 / 主体还是附带），
+      判误伤则<b>降级为隔离区待人工</b>，不再一刀切拦死；判确认仍按原规则拦。
+      本地 VLM 不在/未载入/被资源看门狗卸载时开关注同关闭，自动退回纯规则（0 Token 兜底），
+      看门狗触发时该复核会转交云端。当前本地 VLM：${LEX.hardVlm && LEX.hardVlm.ready
+        ? `<b>就绪</b>（${esc(LEX.hardVlm.model || "")}）`
+        : `<span style="color:var(--yellow)">未就绪</span>${LEX.hardVlm && LEX.hardVlm.why ? "（" + esc(LEX.hardVlm.why) + "）" : ""} —— 复核开关暂不生效`}
     </div>
     <div class="lexhint">
       <b>它和下面的「敏感词」不是二选一，是两种粒度的筛子：</b>
@@ -3625,7 +3635,9 @@ function hardRow(r) {
   // 去重保序：组合规则里两组可能有同一个词
   words = words.filter((w, i) => words.indexOf(w) === i);
   let on = !!r.on;
+  let vlmReview = !!r.vlm_review;
   let dirty = false;
+  const vlmReady = !(LEX.hardVlm && LEX.hardVlm.ready === false);
 
   const paintHead = () => {
     // 政治类这一行显示的是「政治类」而不是「政治负面」：它下面挂的三个开关
@@ -3639,7 +3651,8 @@ function hardRow(r) {
          <span class="chip">点名对象 ${polN} 个</span>`
       : `${(r.kinds || []).map((k) => `<span class="chip">${esc(k)}</span>`).join("")}
          <span class="chip">${r.mode === "all" ? "两类词同时出现才拦" : "命中任一词就拦"}</span>
-         <span class="chip">${words.length} 个词</span>`;
+         <span class="chip">${words.length} 个词</span>
+         ${vlmReview ? `<span class="chip manual">命中后VLM复核${vlmReady ? "" : "（未就绪）"}</span>` : ""}`;
     head.innerHTML = `
       <span class="harddot ${on ? "on" : "off"}"></span>
       <b>${esc(isPol ? "政治类" : r.name)}</b>
@@ -3689,6 +3702,30 @@ function hardRow(r) {
     sw.appendChild(el("span", "state", on ? "开" : "关"));
     swRow.appendChild(sw);
     body.appendChild(swRow);
+
+    // 命中后动作（2026-12-26）：直接按规则处置（默认，纯规则 0 Token）或先交本地 VLM 复核语境。
+    const vRow = el("div", "hard-sw");
+    vRow.innerHTML = `<b>命中后动作</b><span class="lexhint">${vlmReview
+      ? "先交本地 VLM 复核语境：判误伤（玩梗/科普/正常讨论）→ 降级隔离待人工；判确认仍按原规则拦"
+      : "直接按规则处置（纯规则 0 Token 兜底）"}</span>`;
+    const vsw = el("label", "switch");
+    const vinp = el("input");
+    vinp.type = "checkbox";
+    vinp.checked = vlmReview;
+    vinp.onchange = async () => {
+      vlmReview = vinp.checked;
+      await saveHard(r.code, words, on, vlmReview);
+    };
+    vsw.appendChild(vinp);
+    vsw.appendChild(el("span", "track"));
+    vsw.appendChild(el("span", "state", vlmReview ? "复核" : "直拦"));
+    vRow.appendChild(vsw);
+    body.appendChild(vRow);
+    body.appendChild(el("div", "lexhint",
+      vlmReady
+        ? "本地 VLM 已就绪：复核会消耗一点本地推理时间（0 云端 Token）。"
+        : `本地 VLM 当前未就绪${LEX.hardVlm && LEX.hardVlm.why ? "（" + esc(LEX.hardVlm.why) + "）" : ""}：`
+          + "复核开关此刻视同关闭，命中仍按纯规则直接处理；等本地 VLM 载入后自动生效。"));
 
     // 政治负面：这条规则的「词」就是下面的点名对象，不另开一个词表框。
     // 以前这里有一个空词表 + 左栏另有一份「点名对象」，两边都写着政治负面，
@@ -3754,28 +3791,31 @@ function hardRow(r) {
     }));
     bar.appendChild(mkBtn("保存", "primary", async () => {
       dirty = false;
-      await saveHard(r.code, words, on);
+      await saveHard(r.code, words, on, vlmReview);
     }));
     body.appendChild(bar);
   };
 
-  async function saveHard(code, ws, isOn) {
+  async function saveHard(code, ws, isOn, vlmOn = vlmReview) {
     try {
       const res = await api("/api/action", {
         method: "POST",
-        body: JSON.stringify({ action: "hard_save", payload: { code, words: ws, on: isOn } }),
+        body: JSON.stringify({ action: "hard_save", payload: {
+          code, words: ws, on: isOn, vlm_review: !!vlmOn } }),
       });
       if (res.ok === false) return toast("没保存", "err", res.error || "", 7000);
       if (res.config) Object.assign(S.cfg, res.config);
       toast(res.title || "已保存", "ok", res.message || "", 4000);
       const fresh = await api("/api/lex");
       LEX.hard = fresh.hard || LEX.hard;
+      LEX.hardVlm = fresh.hard_vlm || LEX.hardVlm;
       LEX.status = fresh.status || LEX.status;
       const nr = (LEX.hard?.rules || []).find((x) => x.code === code);
       if (nr) {
         words = [...(nr.any || []), ...((nr.all || []).flat())]
           .filter((w, i, a) => a.indexOf(w) === i);
         on = !!nr.on;
+        vlmReview = !!nr.vlm_review;
         Object.assign(r, nr);
       }
       dirty = false;
@@ -3795,11 +3835,13 @@ function hardRow(r) {
       toast("已恢复默认", "ok", res.message || "", 4000);
       const fresh = await api("/api/lex");
       LEX.hard = fresh.hard || LEX.hard;
+      LEX.hardVlm = fresh.hard_vlm || LEX.hardVlm;
       const nr = (LEX.hard?.rules || []).find((x) => x.code === code);
       if (nr) {
         words = [...(nr.any || []), ...((nr.all || []).flat())]
           .filter((w, i, a) => a.indexOf(w) === i);
         on = !!nr.on;
+        vlmReview = !!nr.vlm_review;
         Object.assign(r, nr);
       }
       dirty = false;
@@ -4471,6 +4513,10 @@ function renderModels(host) {
   const g = env.gpu || {};
   const svc = env.services || {};
   const roles = st.roles || {};
+  // 2026-12-26：本地 VLM 定稿（decide=local）时它本身就是主模型——分类/打分/安全预筛/兜底
+  // 都在一次完整流程里完成，这里不再单独分配「裁判/安全预筛/图文兜底」三个角色；
+  // 云端 API 只在它自报拿不准且已配置时用于复核。
+  const mainMode = String((S.cfg || {})["local_model.decide"] || "local") === "local";
   host.innerHTML = "";
 
   // ① 本机体检
@@ -4501,6 +4547,17 @@ function renderModels(host) {
     : `<b>本地模型没在运行</b>：${esc(st.error || "还没探测过，点「重新体检」试试")}<br>
        ${esc(st.hint || "不开也能跑 —— 分数会降级为规则初筛，仍然 0 token，只是看不见画面。")}`;
   host.appendChild(live);
+
+  if (mainMode) {
+    const mm = el("div", "callout");
+    mm.innerHTML = `<b>本地 VLM 定稿（主模型模式）</b>：分类、打分、安全预筛、图文兜底都由同一个主视觉模型`
+      + ` 一次完整流程完成（一次调用双段输出：分类初分 + 安全复核），下面不再单独分配`
+      + `「裁判 / 安全预筛 / 图文兜底」三个分角色。`
+      + `<br><span style="color:var(--muted)">只有它自己明确报「拿不准」（置信度低于 safe 线 / 无法判断）且已配置云端 API 时，`
+      + `才把这一条转交云端复核；否则一切以本地主模型为准，不花云端 Token。`
+      + `想改回分角色 / 云端定稿，去「参数 → 本地模型 → 谁来定稿」选「本地只做联合预筛」。</span>`;
+    host.appendChild(mm);
+  }
 
   // 工具条
   const btns = el("div", "modtools");
@@ -4699,9 +4756,13 @@ function renderModels(host) {
             : "只能放个零头，基本等于 CPU 推理，别指望它干活";
       chips.push(`<span class="chip est ${lv}" title="${t}">约 ${Number(m.est_vram).toFixed(1)}G</span>`);
     }
-    if (rj === m.name) chips.push(`<span class="chip role" title="打分裁判">裁判</span>`);
-    if (rs === m.name) chips.push(`<span class="chip role" title="安全预筛">安全预筛</span>`);
-    if (ro === m.name) chips.push(`<span class="chip role" title="OCR 读不出字时看图">图文兜底</span>`);
+    if (mainMode) {
+      if (rj === m.name) chips.push(`<span class="chip role" title="本地 VLM 主模型：分类/打分/安全预筛/兜底一次完成">主模型</span>`);
+    } else {
+      if (rj === m.name) chips.push(`<span class="chip role" title="打分裁判">裁判</span>`);
+      if (rs === m.name) chips.push(`<span class="chip role" title="安全预筛">安全预筛</span>`);
+      if (ro === m.name) chips.push(`<span class="chip role" title="OCR 读不出字时看图">图文兜底</span>`);
+    }
 
     row.innerHTML = `<div class="mi">${m.vision ? "👁" : "🧠"}</div>
       <div class="mn"><b title="${esc(m.path || m.file || "")}">${esc(m.name || m.file || "")}</b>
@@ -4718,17 +4779,20 @@ function renderModels(host) {
     } else {
       act.appendChild(mkBtn("载入", "primary", () => doModel("model_load", { path: m.path })));
     }
-    // 三个角色。裁判纯文本就能干，视觉两个必须多模态，所以按能力放按钮
-    const roleBtns = [
-      { key: "judge", text: "裁判", on: rj === m.name },
-      { key: "safety", text: "预筛", on: rs === m.name },
-      { key: "ocr_fallback", text: "兜底", on: ro === m.name },
-    ];
-    roleBtns.forEach((b) => {
-      if (b.key !== "judge" && !m.vision) return;
-      act.appendChild(mkBtn(b.on ? "✓ " + b.text : b.text, b.on ? "" : "ghost",
-        () => setRole(b.key, m)));
-    });
+    // 三个角色。裁判纯文本就能干，视觉两个必须多模态，所以按能力放按钮。
+    // 本地 VLM 定稿主模型模式下不显示分角色按钮（它们不参与判断）。
+    if (!mainMode) {
+      const roleBtns = [
+        { key: "judge", text: "裁判", on: rj === m.name },
+        { key: "safety", text: "预筛", on: rs === m.name },
+        { key: "ocr_fallback", text: "兜底", on: ro === m.name },
+      ];
+      roleBtns.forEach((b) => {
+        if (b.key !== "judge" && !m.vision) return;
+        act.appendChild(mkBtn(b.on ? "✓ " + b.text : b.text, b.on ? "" : "ghost",
+          () => setRole(b.key, m)));
+      });
+    }
     row.appendChild(act);
     host.appendChild(row);
   });

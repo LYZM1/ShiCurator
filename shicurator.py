@@ -3666,6 +3666,43 @@ def _local_worth_gate(body: str, ocr_text: str = "", keywords=None, category_hin
             "why": _why, "engine": str(out.get("engine") or ""), "reason": ""}
 
 
+def _rule_vlm_review(blob: str, hard_detail: list, group_name: str = "",
+                     where: str = "") -> dict:
+    """2026-12-26：词库（必拦）规则命中后的「本地 VLM 复核」动作。
+
+    逐条开关放在 sensitive.rule_vlm_codes；开了才调本地 VLM 看语境
+    （玩梗/新闻科普/正常讨论/主体还是附带）。
+      · VLM 判「误判可能」→ 降级为隔离区（留原图、人工确认），不再一刀切拦死；
+      · VLM 判「确认/无法判断」→ 维持原规则处置；
+      · 开关没开 / 本地 VLM 不在（未载入/被看门狗卸载）→ 返回 applied=False，
+        调用方退回纯规则（0 token 兜底）；看门狗触发时 sc_local.rule_review 会转交云端。
+    """
+    codes = [str(d.get("code") or "") for d in (hard_detail or [])
+             if sc_safety.rule_vlm_on(str(d.get("code") or ""), _cfg)]
+    if not codes:
+        return {"applied": False, "downgrade": False, "verdict": "", "why": "",
+                "via": "", "codes": []}
+    try:
+        rr = sc_local.rule_review(blob or "", _cfg, codes=codes)
+    except Exception as exc:  # noqa: BLE001
+        rr = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:80]}"}
+    if not rr.get("ok"):
+        log(f"[review] {group_name} {where} 词库规则 {'、'.join(codes)} 开了本地VLM复核但当前不可用"
+            f"（{str(rr.get('error') or '未知')[:60]}）→ 退回纯规则处理（0 Token 兜底）")
+        return {"applied": False, "downgrade": False, "verdict": "", "why": "",
+                "via": "", "codes": codes, "error": str(rr.get("error") or "")}
+    v = str(rr.get("verdict") or "")
+    downgrade = (v == "误判可能")
+    log(f"[review] {group_name} {where} 词库规则 {'、'.join(codes)} 本地VLM复核"
+        f"（{'转交云端' if rr.get('via') == 'cloud' else '本地'}）：{v}"
+        f"{(' ' + str(rr.get('context'))) if rr.get('context') else ''}"
+        f" {str(rr.get('why') or '')[:40]} → "
+        + ("降级隔离区待人工确认（不直接拦）" if downgrade else "维持原规则处置"))
+    return {"applied": True, "downgrade": downgrade, "verdict": v,
+            "context": str(rr.get("context") or ""), "why": str(rr.get("why") or ""),
+            "via": str(rr.get("via") or ""), "codes": codes}
+
+
 def _privacy_eval(text: str, cfg: dict | None = None) -> dict:
     """隐私分级：none / joke / maybe / real。
 
@@ -8767,6 +8804,8 @@ def process_source_event(evt: dict) -> None:
     hard_detail = sc_safety.hard_hits_detail(text, _cfg)
     hard_codes = [d["code"] for d in hard_detail]
     if sens_hits or hard_codes:
+        _rr_txt = _rule_vlm_review(text, hard_detail, group_name, "正文规则") if hard_codes else {
+            "applied": False, "downgrade": False}
         if hard_codes or sens["level"] == "blocked":
             _rec_status = "blocked"
             _note = ("" if hard_codes else
@@ -8774,6 +8813,13 @@ def process_source_event(evt: dict) -> None:
                       else "领导人/正面人物配了攻击动作" if sens["layer"] in ("leader", "figure")
                       else "国家象征配了攻击动作" if sens["layer"] == "symbol"
                       else "品类词配了交易动作" if sens["layer"] == "commodity" else ""))
+            if _rr_txt.get("downgrade"):
+                _rec_status = "quarantined"
+                _note = ("本地VLM复核判误判语境（" + (_rr_txt.get("context") or _rr_txt.get("why")
+                                                  or "玩梗/科普/正常讨论") + "）→ 不直接拦，降级隔离待人工")
+            elif _rr_txt.get("applied"):
+                _note = ((_note + "；") if _note else "") + (
+                    "本地VLM复核确认语境（" + (_rr_txt.get("why") or _rr_txt.get("verdict") or "确认") + "）")
         else:
             _rec_status = "quarantined"
             if sens["layer"] == "redline":
@@ -9312,6 +9358,10 @@ def process_source_event(evt: dict) -> None:
     sens_ocr = sens["words"]
     hard_detail = sc_safety.hard_hits_detail(ocr_all, _cfg) if ocr_all else []
     hard_ocr = [d["code"] for d in hard_detail]
+    # 2026-12-26：图内文字命中必拦规则后可选「本地 VLM 复核」语境（逐条开关）；
+    # 不可用/没开就退回纯规则，0 Token 兜底。
+    _rr_ocr = (_rule_vlm_review(ocr_all, hard_detail, group_name, "图内文字规则")
+               if hard_ocr else {"applied": False, "downgrade": False})
     # 2026-12-21 第 12 条：只命中「涉未成年」一条时不再在这里直接拦截删图——
     # 交给后面的画面证据 + 正常判分去分辨「二次元美图/新闻提到未成年」与真正的性化内容；
     # 拿不准的由 _verdict 放进隔离区推审核群（保留原图）。
@@ -9351,6 +9401,13 @@ def process_source_event(evt: dict) -> None:
         d = sc_safety.decide(kind, "main" if code else "unknown", False, _cfg,
                              codes=hard_ocr, medical=med)
         st = d["status"] if code else "blocked"
+        if code and _rr_ocr.get("downgrade"):
+            # 本地 VLM 复核判是玩梗/科普/正常讨论等误伤语境 → 不直接拦死，降级隔离待人工
+            st = "quarantined"
+            reason += ("；本地VLM复核判误判语境（" + (_rr_ocr.get("context") or _rr_ocr.get("why")
+                                                   or "误伤语境") + "）→ 降级隔离待人工")
+        elif code and _rr_ocr.get("applied"):
+            reason += ("；本地VLM复核确认语境（" + (_rr_ocr.get("why") or _rr_ocr.get("verdict") or "确认") + "）")
         if not code and sens_ocr and sens["level"] != "blocked":
             # 图里只提到专名/品类词、没有配套动作（禁毒宣传图、新闻截图）→ 隔离，
             # 别删图；真在卖东西或煽动的图通常带着二维码、口号，会被组合条件拦下来。
@@ -9716,17 +9773,17 @@ def process_source_event(evt: dict) -> None:
         except Exception as exc:  # noqa: BLE001
             log(f"[anime] {group_name} 角色识别失败（忽略）：{type(exc).__name__}: {str(exc)[:80]}")
 
-    # 7.5 本地安全预筛（2026-12-24 第 4 条重构）：
+    # 7.5 本地安全预筛（2026-12-24 第 4 条；2026-12-26 修复色情误判 + 联合双段）：
     #   人形检测(sc_person) + 器官检测(sc_organ，只作高召回疑似报警器、不单独定罪)
     #   + 本地 VLM 四项复核（closeup / suggestive / minor_suspect / gore →
     #     确认 / 疑似存疑 / 误判可能 / 无法判断 + 依据）。
-    #   处置衔接：
-    #     · 人形 + 器官都中 → 隔离/送审核（VLM 只记录意见）；
-    #     · 人形未中 + 器官中 → VLM 复核：确认→隔离/送审；疑似存疑→审核群；
-    #       误判可能→放行；无法判断/未复核→审核群；
-    #     · 器官未中但 VLM 发现明显性化/幼态/血腥 → 按敏感处理（隔离/送审）；
-    #   全程记录器官原结果（部位框/类别/置信度/模型）、人形结果、VLM 复核意见与
-    #   提示词类型（safety_review_four），日志和审核依据都能追溯。
+    #   色情判定口径（2026-12-26 用户明确）：
+    #     「人形命中 + VLM 人体特写命中 + 器官检测命中」三者同时成立才判色情；
+    #     器官未命中时，VLM 的 closeup/suggestive 只作线索记录，不进 hits/suspect_hits，
+    #     不再把普通截图/穿搭/人物特写一刀切判成色情隔离。
+    #   首张图优先走一次本地 VLM「联合双段」调用（分类初分 + 安全复核），结果里的
+    #   分类/打分留给第 8 节直接用，避免重复读图与两套结论打架；失败/不可用再退回逐图复核。
+    joint_judge = None
     sf = {"risk": "none", "hits": [], "why": "", "model": "", "checked": 0, "skipped": True,
           "suspect_hits": [], "details": [], "layers": [], "force_review": False,
           "prompt_type": "safety_review_four"}
@@ -9738,6 +9795,9 @@ def process_source_event(evt: dict) -> None:
         checked = 0
         vlm_checked = 0
         vlm_model = ""
+        _joint_try = bool(((_cfg.get("local_model") or {}).get("enabled", True)))
+        _joint_mode = ("full" if str((_cfg.get("local_model") or {}).get("decide") or "local")
+                       .strip().lower() == "local" else "lite")
         _vt_by_path = {str(a.get("path") or ""): a
                        for a in (vt.get("images") or []) if isinstance(a, dict)}
         for _sfi, p in enumerate(images[:sf_max], 1):
@@ -9772,8 +9832,36 @@ def process_source_event(evt: dict) -> None:
             og_parts = [{"cls": x.get("cls"), "score": round(float(x.get("score") or 0), 3),
                          "area": round(float(x.get("area") or 0), 3)}
                         for x in (og.get("parts") or [])[:3] if isinstance(x, dict)]
-            # ④ 本地 VLM 四项复核
-            rev = sc_local.safety_review(p, _cfg)
+            # ④ 本地 VLM 复核：首张图优先「联合双段」一次调用（分类/打分 + 安全四项）
+            rev: dict = {}
+            _joint_used = False
+            if _sfi == 1 and _joint_try:
+                _joint_try = False
+                try:
+                    _pc = prompt_categories(has_images=True)
+                    _jm = sc_local.joint_review(
+                        p, body or "", ocr_all or ocr_text, keywords,
+                        category_hint="", cfg=_cfg,
+                        rules=cat_rules_map(_pc), cats=_pc,
+                        prompt_mode=_joint_mode)
+                except Exception as exc:  # noqa: BLE001
+                    _jm = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:80]}"}
+                if _jm.get("ok"):
+                    rev = dict(_jm.get("safety") or {})
+                    rev["ok"] = True
+                    rev["model"] = _jm.get("model") or rev.get("model") or ""
+                    rev["prompt_type"] = "joint_review"
+                    _joint_used = True
+                    if isinstance(_jm.get("judge"), dict) and _jm["judge"]:
+                        joint_judge = _jm["judge"]
+                        joint_judge["joint"] = True
+                    log(f"[safety] {group_name} 第{_sfi}张 本地VLM 联合双段复核"
+                        f"（分类打分+安全四项一次调用，{_jm.get('ms') or 0}ms）")
+                elif _jm.get("error"):
+                    log(f"[safety] {group_name} 第{_sfi}张 联合复核不可用"
+                        f"（{str(_jm.get('error'))[:60]}）→ 退回落单安全复核")
+            if not rev:
+                rev = sc_local.safety_review(p, _cfg)
             _vok = bool(rev.get("ok"))
             _v = str(rev.get("verdict") or "")
             _vwhy = str(rev.get("why") or "").strip()
@@ -9791,6 +9879,8 @@ def process_source_event(evt: dict) -> None:
                 if _vok and rev.get("minor_suspect"):
                     _new_hits.append("minor")
                 _decision = "人形+器官都命中 → 隔离/送审核"
+                if _vok and (rev.get("closeup") or rev.get("suggestive")):
+                    _decision += "（VLM 人体特写/性暗示佐证）"
             elif organ_hit and not person_hit:
                 if _vok and _v == "确认":
                     _new_hits.append("nude")
@@ -9813,26 +9903,30 @@ def process_source_event(evt: dict) -> None:
                     _decision = ("器官命中+人形未中 → VLM复核无法判断 → 审核群"
                                  if _vok else "器官命中+人形未中 → VLM未复核（不可用）→ 审核群")
             else:
-                # 器官未中：靠 VLM 四项 + 其他层（明显性化/幼态/血腥同样按敏感处理）
+                # 2026-12-26：器官未命中 → 不判色情。VLM 只发现幼态/血腥时照旧按敏感处理；
+                # closeup/suggestive 只记录线索，必须与器官命中同时成立才算色情证据。
                 if _vok:
                     if _v == "确认":
                         if rev.get("gore"):
                             _new_hits.append("gore")
                         if rev.get("minor_suspect"):
                             _new_hits.append("minor")
-                        # 2026-12-25：按勾选范围判断——只勾「性暗示」时不再要求 closeup+suggestive 同时为真
-                        if rev.get("suggestive") or rev.get("closeup"):
-                            _new_sus.append("suggestive")
-                        _decision = ("VLM四项确认（幼态/血腥/明显性化）→ 按敏感处理"
-                                     if _new_hits or _new_sus else "VLM四项无命中 → 放行")
+                        if _new_hits:
+                            _decision = "VLM四项确认（幼态/血腥）→ 按敏感处理"
+                        elif rev.get("suggestive") or rev.get("closeup"):
+                            _decision = ("器官未命中：VLM只提到人体特写/性暗示线索 → 按口径不判色情（仅记录）")
+                        else:
+                            _decision = "VLM四项无命中 → 放行"
                     elif _v in ("疑似存疑", "无法判断"):
                         if rev.get("gore"):
                             _new_sus.append("gore")
                         if rev.get("minor_suspect"):
                             _new_sus.append("minor")
-                        if rev.get("suggestive") or rev.get("closeup"):
-                            _new_sus.append("suggestive")
-                        _decision = f"VLM四项{_v} → 送审核群" if _new_sus else f"VLM四项{_v}（无敏感项）→ 放行"
+                        if _new_sus:
+                            _decision = f"VLM四项{_v}（幼态/血腥）→ 送审核群"
+                        else:
+                            _decision = (f"器官未命中：VLM四项{_v}（仅人体特写/性暗示线索）"
+                                         f"→ 不判色情（仅记录）")
                     else:
                         _decision = "VLM四项判误判可能/无异常 → 放行"
                 else:
@@ -9862,7 +9956,7 @@ def process_source_event(evt: dict) -> None:
                         "gore": bool(rev.get("gore")),
                         "conf": round(float(rev.get("conf") or 0), 2),
                         "why": _vwhy, "model": str(rev.get("model") or ""),
-                        "prompt_type": "safety_review_four",
+                        "prompt_type": ("joint_review" if _joint_used else "safety_review_four"),
                         "error": str(rev.get("error") or "")},
                 "decision": _decision})
             _scope_txt = "、".join(rev.get("scope") or []) or "全选"
@@ -9872,7 +9966,8 @@ def process_source_event(evt: dict) -> None:
                 f"｜器官={'命中' + organ_level if organ_hit else ('未中' if og.get('ok') else '未知')}"
                 f"（{og.get('model') or '—'} {float(og.get('score') or 0):.0%}"
                 f"{(' ' + str(og_parts[:1])) if og_parts else ''}）"
-                f"｜VLM复核[四项·{_scope_txt}] {'ok ' + _v if _vok else '未复核'} {_vwhy} → {_decision}")
+                f"｜VLM复核[四项·{_scope_txt}{'·联合' if _joint_used else ''}] "
+                f"{'ok ' + _v if _vok else '未复核'} {_vwhy} → {_decision}")
             why_parts.append(f"第{_sfi}张 {_decision}" + (f"（{_vwhy}）" if _vwhy else ""))
             details.append({"img": _sfi, "hits": list(dict.fromkeys(_new_hits)),
                             "conf": float(rev.get("conf") or og.get("score") or 0),
@@ -9893,7 +9988,7 @@ def process_source_event(evt: dict) -> None:
                                   or any(h in ("nude", "minor", "gore") for h in suspect_hits))
                        else ""),
               "fictional": False, "details": details, "layers": layers,
-              "prompt_type": "safety_review_four"}
+              "prompt_type": ("joint_review" if joint_judge else "safety_review_four")}
         if hits:
             sc_bus.bump("safety_hits")
             if sf["risk"] == "high":
@@ -9980,8 +10075,19 @@ def process_source_event(evt: dict) -> None:
     # 分类清单与规则表用同一份（按有无图掐掉只属于图的分类），
     # 否则会出现「规则里有一条，候选里没有」这种两边打架的情况。
     cats_now = prompt_categories(has_images=bool(images))
-    local = sc_local.judge(body, ocr_text, keywords if kw_judge else [], hint, _cfg, recent_pool,
-                           rules=cat_rules_map(cats_now), cats=cats_now, meme_ref=meme_ref)
+    if joint_judge:
+        # 2026-12-26：7.5 联合双段复核已经拿到分类/打分（同一次本地 VLM 调用），
+        # 这里直接复用——云端定稿时本地只做这一次联合预筛，不重复读图/调模型，
+        # 也不会出现「安全预筛一套结论、裁判另一套结论」打架。
+        local = dict(joint_judge)
+        if not local.get("keywords"):
+            local["keywords"] = list(keywords or [])[:5]
+        log(f"[judge] {group_name} 复用联合双段复核的分类/打分"
+            f"（{local.get('category') or '未分类'} {float(local.get('share') or 0):.1f} 分，"
+            f"不重复调用本地模型）")
+    else:
+        local = sc_local.judge(body, ocr_text, keywords if kw_judge else [], hint, _cfg, recent_pool,
+                               rules=cat_rules_map(cats_now), cats=cats_now, meme_ref=meme_ref)
     if local.get("prompt_type"):
         log(f"[judge] {group_name} 本地裁判提示词类型={local.get('prompt_type')}"
             f"（本地定稿=judge_full 完整口径 / 云端定稿=judge_lite 初分口径）")
@@ -18759,7 +18865,9 @@ def panel_action(name: str, payload: dict) -> dict:
         code = str(payload.get("code") or "")
         on = bool(payload.get("on", True))
         try:
-            patch = sc_safety.plan_hard(code, payload.get("words") or [], on, _cfg)
+            patch = sc_safety.plan_hard(code, payload.get("words") or [], on, _cfg,
+                                        vlm_review=(payload.get("vlm_review")
+                                                    if "vlm_review" in payload else None))
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         r = _save_paths({f"sensitive.{k}": v for k, v in patch.items()},
@@ -18770,7 +18878,8 @@ def panel_action(name: str, payload: dict) -> dict:
     if name == "hard_reset":
         r = _save_paths({"sensitive.hard_rule_off": [],
                          "sensitive.hard_words_extra": [],
-                         "sensitive.hard_words_drop": []},
+                         "sensitive.hard_words_drop": [],
+                         "sensitive.rule_vlm_codes": []},
                         "必拦规则·全部恢复默认")
         r["detail"] = {"rules": sc_safety.rules_view(_cfg)}
         return r
