@@ -7,7 +7,7 @@
       不适用只记日志不引用回复；发送前入口接入（publish/_stage_rows/digest/forward_staged）。
   [4] 本地 VLM 三层提示词分层：judge full/lite、safety_review 四项、vision 只描述画面、
       judge_one 器官只作疑似报警不直接 block。
-  [5] 审核消息去重精简：统一「编号/类型 → 来源 → 触发规则 → 判定来源 → 依据 → 处置 → 指令」；
+  [5] 审核消息去重精简：统一「编号/类型 → 来源 → 判定来源 → 依据 → 指令」（触发规则/处置行 2026-12-26 第十一轮起不再单列，留给 /依据）；
       逻辑纯规则告警明确「未调用本地/云端模型」；无评分告警不显示「0 分」；
       嵌套/合并文件/视频/整组隔离统一走 _review_text。
   [6] 中转群引用恢复：维护清理保留 staging_msg_ids 与 extra.src/fact；_reply_source 读 extra.src。
@@ -76,11 +76,13 @@ txt = S._review_text(None, category="测试", score=8, reason="同一句重复�
 _lines = txt.splitlines()
 chk(_lines[0].startswith("【待审】编号 #12 · 示例 · 8 分"), "首行：编号/类型/分数：" + _lines[0])
 chk(any(l.startswith("来源：测试群（10001）· 发送者：群友A") for l in _lines), "来源信息行")
-chk("触发规则：示例规则" in txt, "触发规则行")
+chk("触发规则" not in txt and "处置：" not in txt, "卡片不再单列触发规则/处置行（细节留给 /依据）")
 chk("判定来源：本地判定" in txt and "本地VLM裁判" not in txt.split("判定来源：")[1].split("\n")[0],
     "判定来源只写本地/云端（本地模型→本地判定），完整层清单不进卡片")
 chk("依据：" in txt and txt.count("证据A") == 1, "依据合并去重（证据只出现一次）")
-chk("处置：" in txt and "引用本条消息回复" in txt, "处置 + 操作指令")
+chk("处置：" not in txt and "引用本条消息回复" in txt, "操作指令保留（处置行已删）")
+_dt12 = S._review_detail_text(12)
+chk("触发规则：示例规则" in _dt12 and "处置：" in _dt12, "完整触发规则/处置移到 /依据 里保留")
 chk(txt.count("同一句重复") <= 3, "重复句不刷屏")
 _no_score = S._review_text(None, category="敏感", score=None, reason="纯规则命中",
                            group_name="g", group="1", nickname="n", title="敏感",

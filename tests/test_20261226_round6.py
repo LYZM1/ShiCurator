@@ -486,7 +486,7 @@ try:
     chk("本地安全复核疑似：nude" in vd7["evidence_brief"], "依据保留本地安全复核疑似项")
     txt7 = S._review_text(vd7, category="二次元美图", score=7, reason="安全复核疑似·色情 → 待人工｜x",
                           group_name="g", group="1", nickname="n")
-    chk("触发规则：本地安全复核疑似·色情" in txt7, "卡片触发规则不再写「主体·色情」")
+    chk("触发规则" not in txt7 and "处置：" not in txt7, "卡片不再单列触发规则/处置行")
     chk("判定来源：本地安全复核（云端仅打分）" in txt7, "卡片判定来源照实写本地安全复核（云端仅打分）")
     chk("没判出来" not in txt7, "卡片全文不出现「没判出来」")
     vd8 = S._verdict("二次元", {"sensitive_kind": "色情", "role": "main", "reason": "露骨"},

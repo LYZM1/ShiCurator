@@ -5786,7 +5786,7 @@ def _review_text(vd: dict | None = None, category: str = "", score=None,
                  disp: str = "", detail: str = "", cache: bool = True) -> str:
     """审核群那条消息的统一格式（2026-12-24 第 5 条 + 同日追加精简）。
 
-    结构：编号/类型 → 来源信息 → 触发规则 → 判定来源 → 依据 → 处置 → 操作指令。
+    结构：编号/类型 → 来源信息 → 判定来源 → 依据 → 目标群 → 操作指令（2026-12-26 第十一轮：触发规则行、处置行不再单列，完整内容留给 /依据 看）。
     · 判定来源只写「本地判定 / 云端判定 / 本地规则判定」——完整层清单
       （本地VLM裁判 + 本地VLM预筛 + 人形检测 + 器官检测 + …）不再堆在卡片上，
       留给 `/依据 <编号>` 查看；
@@ -5819,7 +5819,6 @@ def _review_text(vd: dict | None = None, category: str = "", score=None,
     body = (f"【待审】{cid_txt}{head}{_score_txt}\n"
             f"来源：{group_name}（{group}）· 发送者：{nickname}"
             + (f" · 时间：{sent_at}" if sent_at else "") + "\n"
-            + f"触发规则：{_rule or '—'}\n"
             + f"判定来源：{_layer_short or '—'}\n")
     _basis = _review_basis(_ev_brief, reason,
                            skip=[_rule, _layer, _layer_short, head, _disp,
@@ -5828,7 +5827,6 @@ def _review_text(vd: dict | None = None, category: str = "", score=None,
     if not _basis and str(reason or "").strip():
         _basis = re.sub(r"\s+", " ", str(reason)).strip()[:140]
     body += f"依据：{_basis or '—'}\n"
-    body += f"处置：{_disp}\n"
     if cid:
         # 2026-12-21 第 11 条：审核群只回显「策略实际命中的目标群 / 未投原因」，
         # 不把全部目标群名乱列（既误导审核员以为要群发，也泄露群名）。
