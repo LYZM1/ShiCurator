@@ -108,11 +108,11 @@ chk(_c3["fact_check"]["enabled"] is False and _c3["fact_check"]["mode"] == "loca
 _c4 = sc_config.normalize({"local_model": {"model": "qwen2.5:7b-instruct",
                                            "vision_model": "qwen2.5-vl:7b",
                                            "roles": {"judge": "auto", "ocr_fallback": "auto"}}})
-chk(_c4["local_model"]["roles"]["judge"] == "qwen2.5:7b-instruct"
-    and _c4["local_model"]["roles"]["ocr_fallback"] == "qwen2.5-vl:7b",
-    "local_model.model/vision_model → 自动迁移到 roles.judge / roles.ocr_fallback")
+chk("roles" not in _c4["local_model"] and "model" not in _c4["local_model"]
+    and "vision_model" not in _c4["local_model"],
+    "local_model.model/vision_model/roles 已删：旧配置自动忽略、不再落盘")
 chk(any("local_model.model" in x for x in (_c4.get("_legacy_notes") or [])),
-    "旧本地模型字段给出迁移提示")
+    "旧本地模型字段给出已删提示")
 _c5 = sc_config.normalize({"mode": {"keyword_score": 7, "keyword_skip_other": False},
                            "review": {"pack_gate_mode": "wide"},
                            "vision_triage": {"scan_all": True, "sample_max": 5}})

@@ -347,12 +347,13 @@ SECTIONS = [
         "title": "本地模型（0 token 的那一半大脑）",
         "desc": ("本地模型是默认的定稿人：读正文 + OCR 文字（有图还会看图），给 0–10 分和分类，"
                  "直接决定发不发、发到哪个分类，不花一个 token。\n"
+                 "整个程序只认一个本地模型：你手动点「载入」或程序自动识别到的那一个，"
+                 "自动同时兼任三个角色，不用逐个指派，也不建议一次载多个模型互相挤显存：\n"
+                 "① 裁判 — 打分、定分类、报置信度；\n"
+                 "② 安全预筛 — 看画面有没有性暗示 / 人体特写 / 幼化未成年 / 血腥，命中按敏感档位处理；\n"
+                 "③ 图文兜底 — OCR 读不出字时看一眼图并描述出来，再交给裁判。\n"
                  "它自己会报「把握」：分类或分数拿不准时（梗看不懂、图里信息不够、要素没看全）"
                  "置信度会掉到阈值以下，这一条才改送云端复核。拿得准就本地说了算。\n"
-                 "它有三个角色，用的是同一个本地服务、可以是同一个模型，也可以各指一个：\n"
-                 "① 裁判 — 打分、定分类、报置信度。纯文本活，不要求多模态；这是最常跑的一个。\n"
-                 "② 安全预筛 — 只看图里有没有未成年 / 裸露 / 血腥 / 暴恐，命中就按敏感档位处理。必须多模态。\n"
-                 "③ 图文兜底 — OCR 读不出字时，让它看一眼图并描述出来，再交给裁判。必须多模态。\n"
                  "没装、没启动、超时都不影响搬运：会自动退回「规则初筛」，并按「本地没判」改送云端。"),
         "fields": [
             F("local_model.enabled", "启用本地模型", "bool", True,
@@ -394,23 +395,6 @@ SECTIONS = [
             F("local_model.base", "本地模型地址", "str", "http://127.0.0.1:11434",
               "Ollama 默认 11434；LM Studio 默认 1234；llama.cpp 默认 8080。填根地址即可。",
               "写根地址就行，脚本自己拼 /api/chat 或 /v1/chat/completions。"),
-            F("local_model.roles.judge", "角色·裁判（打初分、定分类）", "str", "auto",
-              "只在「本地只做联合预筛（decide=auto）」时生效：每条内容由它做分类/初分；"
-              "本地 VLM 定稿（local）时它本身就是主模型，本项不参与判断。"
-              "只读文字提示词（图不直接进裁判），不要求多模态。",
-              "auto 优先挑中文文本模型（多模态会排在后面；服务端只加载了一个模型时，三个角色都会落到它）。\n"
-              "⚠ 门槛和最低分要结合你本地 VLM 的实际能力设置：强模型识别更准，可把门槛调高一点；"
-              "弱模型容易误判，把门槛/最低分调低一些，别直接照搬默认值或别人的配置。\n"
-              "8G 卡建议只跑一个模型并让三个角色都用它（模型载不载由你手动决定）；"
-              "12G+ 再拆成纯文本 + 视觉两个角色按需载入（vl_manual=true）。",
-              placeholder="auto 或模型名"),
-            F("local_model.roles.safety", "角色·安全预筛（看图查违禁）", "str", "auto",
-              "只在「decide=auto」时独立生效：按下方「安全预筛范围」逐项复核画面；"
-              "本地 VLM 定稿（local）时安全预筛并入主模型同一次调用，本项不独立参与判断。"
-              "命中后按「敏感内容」那一页的执法档位处理（默认进隔离区）。必须多模态。",
-              "可以不指派（留 auto 且扫不到多模态时会跳过预筛，不影响搬运）。"
-              "和「图文兜底」用同一个模型最省显存。",
-              placeholder="auto 或模型名"),
             F("local_model.safety_scope", "安全预筛范围（多选）", "multiselect",
               ["幼化/未成年", "血腥", "性暗示", "人体特写"],
               "只让本地安全预筛复核勾选的类型：没勾的项不再写进提示词，也不据此拦截或隔离（其他检测层不受影响）。\n"
@@ -424,12 +408,6 @@ SECTIONS = [
               "疑似→审核群、误判→放行、无法判断→审核群；器官未命中时 VLM 若报性暗示→隔离待人工，只报人体特写→只记录不判色情",
               "默认全选最稳。只想让它盯一类就只留那一类，例如只勾「性暗示」——其余类型交给器官检测/文字规则等其他层。",
               options=["幼化/未成年", "血腥", "性暗示", "人体特写"]),
-            F("local_model.roles.ocr_fallback", "角色·图文兜底（OCR 读不出时看图）", "str", "auto",
-              "只在「decide=auto」时独立生效；本地 VLM 定稿（local）时图文兜底也由主模型统一完成，"
-              "本项不参与判断。OCR 几乎没读到字时让它描述画面、提取关键词，再交给裁判。"
-              "不是每条都跑，所以慢一点可以接受。必须多模态。",
-              "必须多模态。和「安全预筛」可以是同一个模型，也可以拆开省显存。",
-              placeholder="auto 或模型名"),
             F("local_model.models_root", "模型库目录", "str", "",
               "放 GGUF 的根目录（例如 D:\\Models）。把模型文件夹整个丢进去就行：程序读 GGUF 头拿量化/层数/训练上下文，"
               "同目录的 mmproj 自动配成视觉模型，不用填任何参数。留空 = 不扫描本地模型库。",
@@ -677,12 +655,12 @@ SECTIONS = [
               "onnxruntime 的 intra-op 线程。跟人形检测共用 CPU，开太大反而互相抢。",
               "2。CPU 核多、又没在跑别的模型时可以到 4。", min=1, max=8),
             F("vision_triage.release_after", "每批结束立刻释放模型", "bool", False,
-              "开启后一批图处理完就卸掉模型。注意队列是连续的，每条消息都算一批，"
-              "开了等于每条都重载 SigLIP（约 20 秒），一般不建议。",
+              "开启后一批图处理完就卸掉风格/人形/器官检测模型。注意队列是连续的，每条消息都算一批，"
+              "开了等于每条都重载视觉模型（约 20 秒），一般不建议。",
               "默认关闭，改用下面的「空闲多久后释放」。"),
             F("vision_triage.idle_release_s", "空闲多久后退出视觉进程（秒）", "float", 300,
               "连着来的消息只起一次视觉子进程；安静这么多秒之后直接退出，"
-              "SigLIP 占的 2G 多内存整块还给系统。"
+              "风格/人形/器官检测模型占的内存整块还给系统。"
               "0 = 不自动退出（只能手动点「释放显存」）。",
               "300 秒：重载要 20 秒，太频繁释放反而更亏；一边打游戏就调小到 60–120。", min=0, max=3600, step=30),
         ],
@@ -1574,19 +1552,6 @@ SECTIONS = [
               "协议端视频段里若带封面图字段（cover/thumb/pic），提醒时顺带下载那张小图；\n"
               "不下载原视频。很多协议端不给封面字段，拿不到就只发文字（不会为此去拉整段视频）。",
               "开着。拿不到封面不影响提醒。"),
-            F("sensitive.never_release_kinds", "额外加严：勾上的类别直接拦死", "multiselect",
-              [],
-              "不勾 = 什么都不额外加严。所有类别照旧走四层判定（是不是结论 / 主体还是附带 / "
-              "有人做了什么动作 / 本地裁判怎么看），命中的进隔离区、推审核群，你还能捞回来。\n"
-              "注意：不勾也不等于放行——色情、政治、血腥照样会被判、照样会被挡在目标群之外，"
-              "只是挡它的是判据，而不是这里的一刀切。\n"
-              "勾上某一类 = 只对这一类上一把死锁：不管主体还是附带、模型给几分、提示词怎么写，"
-              "一律不进中转、不推目标群，直接拦死（原图删除，只在审核群留一条脱敏记录）。\n"
-              "名字容易让人以为是「不勾 = 允许发」，其实是两回事："
-              "不勾只是不加这把锁，判据一条都没少。",
-              "建议一个都不勾——判据已经在提示词和四层判定里，这里的死锁会盖掉它们。"
-              "真要兜底，先只勾「色情」。政治有专门那一块（词库页 → 必拦规则 → 政治类），"
-              "涉未成年有下面那条，别在三个地方重复上锁。"),
             F("sensitive.cult_news_ok", "邪教：新闻/案件报道可发", "bool", True,
               "开启后，邪教只拦「拉人、传教、募捐、教程」这类行为；"
               "新闻、案件报道（如山上彻也事件、统一教相关报道）按见闻正常打分。"
@@ -1742,15 +1707,6 @@ SECTIONS = [
               "其他档位（quarantine/staging/review）政治类仍全部隔离，不看这条。",
               "默认开。关掉 = 国内负面政治主体退回直接拦死（删图），慎用。",
               risk="关闭后，国内负面政治内容退回「直接拦截并删图」处理，不再进隔离区人工复核；删图后无法恢复，可能因此删掉你认为有价值的记录。请确认。"),
-            F("sensitive.side_allow_kinds", "直投白名单", "multiselect", [],
-              "allow 档下允许直投目标群的敏感类别（逐类多选）。空 = 一类都不放，仍只发中转。\n"
-              "只对「主体之外的擦边项 / 只是提到」生效；主体本身照样拦截或隔离，"
-              "涉未成年、色情主体永远不放行。\n"
-              "注意：allow 档下主体是「暴力」的现在也直接放行打分（不用勾这里）；"
-              "主体是政治且非国内负面的也放行打分。\n"
-              "冲突：本项只在「执法档位 = 擦边项可直投目标群」时有意义，其他档位不生效。",
-              "从最轻的一类开始加，观察一周再决定下一类。",
-              risk="勾选后，所选类别的擦边项（主体之外的擦边/提及）可绕过隔离直接进入目标群；转发到群等同于对外公开发布，可能承担相应法律责任，也可能触发平台风控或引起群友反感，请确认是否适合投放。"),
             F("sensitive.staging_group_max_members", "中转群人数上限", "int", 2,
               "敏感内容走群模式时，群的成员数超过这个值就不发送、降级为本地隔离。",
               "保持 2。人一多，敏感内容就相当于公开发出去了。", min=2, max=50,
@@ -1894,17 +1850,14 @@ SECTIONS = [
               "0 = 不限制。大于 0 时，长时间无操作会自动断开 SSE 省资源。",
               "一般填 0。只在低配机器上才需要限制。", min=0, max=1440),
             F("panel.exit_on_close", "关掉控制台页面就停进程", "bool", True,
-              "开着：真正关掉标签页/浏览器后约 3 秒，引擎自己优雅退出：断协议、结清缓冲、落库、"
-              "释放本地模型/子进程、关面板，不会留下看不见的后台进程。刷新不算关；"
-              "浏览器把标签页休眠/冻结、页面崩溃或被强杀也都不算关（没有收到告别就继续跑），"
-              "不会再被误判成掉线。"
+              "开着：所有控制台标签页都关掉之后约 3 秒，引擎自己优雅退出：断协议、结清缓冲、落库、"
+              "释放本地模型/子进程、关面板，不会留下看不见的后台进程。\n"
+              "同时开了多个标签页时，关掉其中一个不会退出——只要还有一个页面开着就继续跑，"
+              "全部关完才收工。刷新不算关；浏览器把标签页休眠/冻结、页面崩溃或被强杀也都不算关"
+              "（没有收到告别就继续跑），不会再被误判成掉线。\n"
               "关掉：页面只是关掉，引擎继续在后台跑，下次打开页面照样能接管。",
               "一台机器只跑一个号，通常开着更省心——关页面 = 收工。"
               "想让它整夜挂着跑，就把这项关掉。"),
-            F("panel.hide_categories", "面板上隐藏的分类", "multiselect", [],
-              "只是不显示，不影响判分。分发版可以填上「色情, 政治」这类，"
-              "让界面干净些——但别去删分类本身，删了判定口径就没了。",
-              "自己的机器留空。发给别人的那份再填。"),
 
         ],
     },
@@ -1935,7 +1888,7 @@ SECTIONS = [
               "一般不用改；机器特别慢可以调到 8–10。", min=2, max=60, step=1),
             F("guard.max_steps", "一次最多卸几级", "int", 2,
               "1 = 只卸视觉子进程；2 = 连带主进程的检测模型；3 = 再把本地 VLM 从搬屎卸下。\n"
-              "每卸一级会等 1.5 秒重新采样，够用就停——卸完重载 SigLIP 要 20 秒，别一次清空。",
+              "每卸一级会等 1.5 秒重新采样，够用就停——卸完重载视觉模型要 20 秒，别一次清空。",
               "默认 2。机器只有 8G 内存、又常开游戏，可以设 3。", min=1, max=3),
             F("guard.cooldown_s", "卸载冷却（秒）", "int", 120,
               "卸过一次之后，这段时间内不再因为「同一档紧张」重复卸。\n"
@@ -2105,12 +2058,10 @@ _GROUPS = {
         ("sensitive.staging_group_max_members", "执法档位"),
         ("review.default_mode", "执法档位"),
         ("sensitive.review_", "隔离与审核"),
-        ("sensitive.never_release_kinds", "隔离与审核"),
         ("sensitive.cult_news_ok", "隔离与审核"),
         ("sensitive.minor_news_quarantine", "隔离与审核"),
         ("sensitive.minor_soft_review", "隔离与审核"),
         ("sensitive.porn_main_quarantine", "隔离与审核"),
-        ("sensitive.side_allow", "隔离与审核"),
         ("sensitive.hard_", "必拦规则"),
         ("sensitive.variant_match", "必拦规则"),
         ("sensitive.political_", "政治类"),
@@ -2853,16 +2804,19 @@ def normalize(raw: dict) -> dict:
     for _k, _n in (("fact_check", "llm.fact_check"), ("prompt_fact_block", "llm.prompt_fact_block")):
         if _k in (_raw_llm or {}):
             _notes.append(f"{_n} 已废弃（旧配置自动忽略）")
-    # 2026-12-25 旧键迁移：本地模型两个老兼容字段 → 角色配置。
+    # 2026-12-26 旧键清理：角色指派（roles.*）、模型名旧字段、永不发送名单、直投白名单
+    # 全部已从 schema 删除。旧配置里残留的值 normalize 时直接忽略（不报错），
+    # 下次保存后就不会再出现在 config.yaml 里。
     _raw_roles = _raw_lm.get("roles") if isinstance(_raw_lm.get("roles"), dict) else {}
-    _old_m = str((_raw_lm or {}).get("model") or "").strip()
-    if _old_m and _old_m != "auto" and str((_raw_roles or {}).get("judge") or "").strip() in ("", "auto"):
-        set_path(cfg, "local_model.roles.judge", _old_m)
-    _old_vm = str((_raw_lm or {}).get("vision_model") or "").strip()
-    if _old_vm and _old_vm != "auto" and str((_raw_roles or {}).get("ocr_fallback") or "").strip() in ("", "auto"):
-        set_path(cfg, "local_model.roles.ocr_fallback", _old_vm)
-    if "model" in (_raw_lm or {}) or "vision_model" in (_raw_lm or {}):
-        _notes.append("local_model.model / vision_model 已删：旧值已自动迁移到角色配置（judge / ocr_fallback）")
+    if _old_rm_keys := [k for k in ("model", "vision_model", "roles") if k in (_raw_lm or {})]:
+        _notes.append("local_model." + "/".join(_old_rm_keys)
+                      + " 已删：本地模型改为单模型自动兼任裁判/安全预筛/图文兜底，旧值自动忽略")
+    del _raw_roles
+    for _old_sens_key in ("never_release_kinds", "side_allow_kinds"):
+        if _old_sens_key in (_raw_sens := (raw.get("sensitive") if isinstance(raw.get("sensitive"), dict) else {})):
+            _notes.append(f"sensitive.{_old_sens_key} 已删：敏感类别统一按执法档位（隔离/中转/直投/审核）处理，旧值自动忽略")
+    if "hide_categories" in (raw.get("panel") if isinstance(raw.get("panel"), dict) else {}):
+        _notes.append("panel.hide_categories 已删：面板直接显示全部分类，旧值自动忽略")
     if "pack_gate_mode" in ((raw.get("review") or {}) if isinstance(raw.get("review"), dict) else {}):
         _notes.append("review.pack_gate_mode 已删：外链资源包统一按「过分类门槛才转审」处理")
     for _k in ("keyword_score", "keyword_skip_other"):
@@ -2956,12 +2910,6 @@ def normalize(raw: dict) -> dict:
     if "political_negative" not in _hb and "political_negative" not in _hoff:
         set_path(cfg, "sensitive.hard_block_codes", _hb + ["political_negative"])
 
-    # 邪教口径迁移：新版把它从「永不发送」里拆出来，只拦传教/拉人，新闻可以发。
-    # 老配置里带着「邪教」的，如果用户没关 cult_news_ok，就顺手移掉——否则新加的新闻放行永远不生效。
-    if bool(get_path(cfg, "sensitive.cult_news_ok", True)):
-        never = [str(x) for x in (get_path(cfg, "sensitive.never_release_kinds", []) or [])]
-        if "邪教" in never:
-            set_path(cfg, "sensitive.never_release_kinds", [x for x in never if x != "邪教"])
     # 执法档位迁移：旧值 off（不判定/裸奔）改成 review（发审核群），
     # 不再让未判内容直投目标群。
     if str(get_path(cfg, "sensitive.enforcement", "")) == "off":
@@ -3037,11 +2985,11 @@ def normalize(raw: dict) -> dict:
     _bc = list(get_path(cfg, "batch_categories", []) or [])
     if sorted(str(x) for x in _bc) == sorted(["二次元图", "三次元图"]):
         set_path(cfg, "batch_categories", ["二次元美图", "三次元美图"])
-    # 删掉分类后，攒批/隐藏这两个名单里的名字就悬空了：面板上看不见它、
-    # 配置里又一直挂着，下次排查会以为见鬼了。前端点 × 时会顺手清，
-    # 但手改 yaml、或者别的客户端直接提交 categories 就绕过去了 —— 这里兜一次底。
+    # 删掉分类后，攒批名单里的名字就悬空了：面板上看不见它、配置里又一直挂着，
+    # 下次排查会以为见鬼了。前端点 × 时会顺手清，但手改 yaml、或者别的客户端
+    # 直接提交 categories 就绕过去了 —— 这里兜一次底。
     _alive = set(cfg["categories"].keys())
-    for path in ("batch_categories", "panel.hide_categories"):
+    for path in ("batch_categories",):
         vals = get_path(cfg, path)
         if isinstance(vals, list):
             # 先改名再判存活：老配置里写的是「二次元美图」，直接按新名字查会查不到，
@@ -3103,9 +3051,7 @@ def _fmt(value) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, dict):
-        # roles 这类嵌套 dict：必须输出成真的 YAML 映射。
-        # 以前落到最后一行 str(value)，会写成 "{'judge': 'auto'}" —— 一个字符串，
-        # 下次 load 时 local_model.roles 就不再是 dict，取值直接 TypeError。
+        # 嵌套 dict（若以后再有）：输出成真的 YAML 映射，不能落到 str(value) 写成字符串。
         if not value:
             return "{}"
         return "{" + ", ".join(f"{k}: {_fmt(v)}" for k, v in value.items()) + "}"
@@ -3276,10 +3222,7 @@ def save(cfg: dict, path: str | None = None) -> str:
             _emit_kv(lines, "", top, cfg.get(top, f["default"]))
             written.add(top)
         # 嵌套块：本 section 里第一个出现的顶层键，按 schema 路径逐层展开写出。
-        # 以前这里拿 path 的第二段当键名，只有「两层」是对的：
-        # local_model.roles.judge / .safety / .ocr_fallback 三个字段各写出一行
-        # `roles: {…}`，YAML 只认最后一行——面板保存一次就复现一次，
-        # 用户改前面那两行等于没改。三层以上交给递归。
+        # 两层以上的嵌套字段以前各写一行、YAML 只认最后一行，所以这里统一递归展开。
         nested_done = set()
         for f in sec["fields"]:
             parts = f["path"].split(".")
@@ -3399,19 +3342,9 @@ if __name__ == "__main__":
 FIELD_CONFLICTS = [
     {"if_path": "local_model.enabled", "if_in": [False], "disables": [
         "local_model.decide", "local_model.unsure_conf", "local_model.backend",
-        "local_model.base", "local_model.roles.judge", "local_model.roles.safety",
-        "local_model.roles.ocr_fallback"],
+        "local_model.base"],
      "reason": "本地模型总开关关着：下面这些本地模型/定稿参数不会生效",
      "wake": {"local_model.enabled": True}},
-    # 2026-12-26：选「本地 VLM 定稿（local）」时它本身就是主模型（相当于云端模型的本地版）：
-    # 分类/打分/安全预筛/兜底都在一次完整流程里完成，三个分角色不再独立指派或参与判断
-    # （统一落到同一个主视觉模型）；只有它自己报拿不准且配了云端 API 才交云端复核。
-    {"if_path": "local_model.decide", "if_in": ["local"], "disables": [
-        "local_model.roles.judge", "local_model.roles.safety",
-        "local_model.roles.ocr_fallback"],
-     "reason": "本地 VLM 定稿：它本身就是主模型，分类/打分/安全预筛/兜底都由它一次完成；"
-               "裁判/安全预筛/图文兜底三个分角色不再独立配置，统一用同一个主视觉模型",
-     "wake": {"local_model.decide": "auto"}},
     {"if_path": "offpeak.enabled", "if_in": [False], "disables": [
         "offpeak.cloud_policy", "offpeak.windows_text", "offpeak.discount",
         "offpeak.peak_api_min_share", "offpeak.offpeak_api_min_share",

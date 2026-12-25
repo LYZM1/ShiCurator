@@ -9735,9 +9735,6 @@ def process_source_event(evt: dict) -> None:
             log(f"[vt] {group_name} 本地图片分类 {vt['action']}"
                 f"{('·' + vt['category']) if vt.get('category') else ''}"
                 f"（{vt.get('why') or '无理由'}，{vt.get('ms') or 0}ms，0 token）")
-        elif (vt.get("plan") or {}).get("why"):
-            log(f"[vt] {group_name} 本地图片分类无结论（{(vt.get('plan') or {}).get('why')}，"
-                f"{vt.get('ms') or 0}ms，0 token）")
         # 器官检测判「疑似」的图：本地不定罪，但这条必须交云端连图带文字看一眼。
         # 以前这一档直接进隔离区，实测三条里两条是误报（黑枣、红色果实），
         # 真正擦边的那条正文是性玩笑——分数分不开，看得到正文的云端能分开。
@@ -9746,11 +9743,6 @@ def process_source_event(evt: dict) -> None:
         if vt.get("nude_hints"):
             log(f"[vt] {group_name} 器官检测疑似（{vt['nude_hints'][0]}）"
                 f"→ 本地不定罪，交云端连图带文字判")
-        # 图片分类模型跑了但没给出可采信结论时，把原因说出来：要么置信度不够、
-        # 要么真人图命中了二次元栏目、要么图片分类模型根本没跑。三种情况的修法完全不同，
-        # 只写「无结论」等于让用户自己猜。
-        for note in (vt.get("gallery_notes") or [])[:2]:
-            log(f"[vt] {group_name} {note}")
         # hints 是 i3 时代「翻转不复现」的留痕，现在没有来源了。
         # 这里保留判断只是兼容旧数据（面板还在读这个键），正常情况下恒为空。
         if vt.get("hints"):
@@ -10205,7 +10197,9 @@ def process_source_event(evt: dict) -> None:
         if _beauty_note:
             local["comment"] = _beauty_note + ("｜" + str(local.get("comment") or "") if local.get("comment") else "")
         log(f"[judge] {group_name} 复用联合双段复核的分类/打分"
-            f"（{local.get('category') or '未分类'} {float(local.get('share') or 0):.1f} 分，"
+            f"（{local.get('category') or '未分类'} {float(local.get('share') or 0):.1f} 分"
+            f"{('，把握 ' + format(float(local.get('conf')), '.2f')) if local.get('conf') is not None else ''}"
+            f"{('，理由：' + str(local.get('why'))[:40]) if local.get('why') else ''}，"
             f"不重复调用本地模型）")
     else:
         local = sc_local.judge(body, ocr_text, keywords if kw_judge else [], hint, _cfg, recent_pool,
@@ -11169,8 +11163,8 @@ def deliver_staged_sensitive(limit: int = 3) -> int:
     """
     把「敏感 + 判成附带内容/提到」的条目发到中转（私聊或小群），等你看过再决定放不放。
 
-    以前这里只在 enforcement=staging 时才工作。但 allow 档 + side_allow_in_target=false
-    也会把这些条目判成 staged（「仅中转」），于是它们躺在库里永远没人投递，
+    以前这里只在 enforcement=staging 时才工作。但 allow 档下被判为「仅中转」的条目
+    也会躺在库里永远没人投递，
     72 小时后被 staged_tick 按 drop 删掉——面板还写着「仅中转待你确认」，
     人以为在中转群等着，其实什么都没发出去。所以这里改成看「条目在不在」，
     不看档位：只要判成 staged 且有「待发中转」标记，就该送出去。
@@ -12706,22 +12700,6 @@ def cat_exists(cat: str) -> bool:
         # 「分类已删」，而实际投放照样按 cat_rule 的默认 7 分线在走。
         return True
     return cat in (_cfg.get("categories") or {})
-
-
-def _never_release_kind(kind: str, code: str = "") -> bool:
-    """这个类别在「永不发送」名单里吗。
-
-    名单管的是「发不发」，不是「删不删」：色情主体默认留在隔离区给人复核尺度，
-    但出口必须封死。以前 sc_safety 里写着「stage_candidates / release_candidate
-    都认这份名单」，其实两处都没认——隔离区里一点就能发到目标群。
-
-    code=minor 是唯一例外：报道体涉未成年在 decide() 里就已经把「永不发送」
-    这一层放宽了（拦死等于把新闻也埋了），这里不能又拦回去。
-    """
-    if str(code or "") == "minor":
-        return False
-    kinds = [str(x) for x in ((_cfg.get("sensitive") or {}).get("never_release_kinds") or [])]
-    return bool(kind) and str(kind) in kinds
 
 
 def effective_floor(cat: str) -> float:
@@ -14893,10 +14871,6 @@ def release_candidate(cid: int, dry: bool = False, only=None) -> dict:
         return {"ok": False, "error": "找不到这条候选"}
     if row["status"] not in ("staged", "pending", "quarantined"):
         return {"ok": False, "error": f"当前状态是 {row['status']}，不需要再放行"}
-    if _never_release_kind(row["sensitive_kind"] or "", row["block_reason"] or ""):
-        return {"ok": False,
-                "error": f"【{row['sensitive_kind']}】在「永不发送」名单里，隔离区只能看不能发"
-                         "（要放宽请先改配置里的 never_release_kinds）"}
 
     targets = _cfg.get("targets") or []
     if not targets:
@@ -16576,10 +16550,6 @@ def stage_candidates(cids: list, dry: bool = False) -> dict:
         if r["status"] in ("blocked", "destroyed"):
             skip.append(int(r["id"]))
             continue
-        if _never_release_kind(r["sensitive_kind"] or "", r["block_reason"] or ""):
-            # 「永不发送」的类别连中转群都不进：进了中转群就等于离目标群只差一次合并转发
-            skip.append(int(r["id"]))
-            continue
         try:
             already = bool([x for x in json.loads(r["staging_msg_ids"] or "[]") if x])
         except Exception:  # noqa: BLE001
@@ -17730,16 +17700,12 @@ def candidates_page(offset: int = 0, limit: int = 20, q: str = "") -> dict:
 
     q 命中范围：候选号/分数/状态/分类/理由/吐槽/延迟原因/标签/关键词/原文/图内文字/屏蔽原因/
     发送者昵称与脱敏 QQ/消息号/来源群号。
-    返回 {items, total, offset, limit, q}；隐藏分类仍按 panel.hide_categories 挡住。
+    返回 {items, total, offset, limit, q}。
     """
     offset = max(0, int(offset or 0))
     limit = max(1, min(100, int(limit or 20)))
     q = str(q or "").strip()
-    hidden = [str(x) for x in ((_cfg.get("panel") or {}).get("hide_categories") or []) if str(x)]
     where, args = [], []
-    if hidden:
-        where.append("COALESCE(p.category,'') NOT IN (%s)" % ",".join("?" * len(hidden)))
-        args.extend(hidden)
     kws = [w for w in re.split(r"\s+", q) if w] if q else []
     if kws:
         fields = ["CAST(p.id AS TEXT)", "CAST(p.score AS TEXT)", "COALESCE(p.status,'')",
@@ -17873,11 +17839,14 @@ def config_doctor() -> dict:
                 f"{st.get('message') or '可用'}")
             try:
                 roles = sc_local.resolve_roles(cfg=cfg, live=st.get("models") or [])
-                miss = [k for k, v in (roles or {}).items() if not str(v or "").strip()]
-                add("本地模型角色", not miss,
-                    ("角色齐全：" + "、".join(f"{k}={v}" for k, v in roles.items()))
-                    if not miss else f"缺角色：{'、'.join(miss)}（用到时会跳过该步）",
-                    "ok" if not miss else "warn", "到「本地模型 → 角色指派」重新选一下模型")
+                main_model = str(roles.get("main") or "").strip()
+                if main_model:
+                    add("本地模型角色", True,
+                        f"单模型兼任：{main_model}（裁判/安全预筛/图文兜底都由它自动担任）", "ok")
+                else:
+                    add("本地模型角色", False,
+                        "服务在线但没挑到可用模型（先到「本地模型」载入一个）", "warn",
+                        "到「本地模型」点「载入」，载入/识别到的那个模型会自动兼任全部角色")
             except Exception as exc:  # noqa: BLE001
                 add("本地模型角色", False, f"角色解析失败：{exc}", "warn")
         else:
@@ -18129,10 +18098,6 @@ def panel_stats() -> dict:
     """面板要的一切数字，一次查完。"""
     TODAY = "date(created_at)=date('now','localtime')"
     TODAY_P = "date(published_at)=date('now','localtime')"
-    # 面板上隐藏的分类：只在展示层挡掉，判分和投放一点都不受影响。
-    # 这个开关的用途是「把面板截图/发给别人的那份」做得干净，所以后端也得挡一次——
-    # 只在前端过滤的话，翻一下接口照样看得见。
-    hidden = [str(x) for x in ((_cfg.get("panel") or {}).get("hide_categories") or []) if str(x)]
     with db() as conn:
         def val(sql: str, args=()):
             row = conn.execute(sql, args).fetchone()
@@ -18279,14 +18244,9 @@ def panel_stats() -> dict:
             })
 
         latest = None
-        _skip = ""
-        _sargs: tuple = ()
-        if hidden:
-            _skip = " AND p.category NOT IN (%s)" % ",".join("?" * len(hidden))
-            _sargs = tuple(hidden)
         row = conn.execute(
-            "SELECT p.* FROM candidate_pool p WHERE p.share IS NOT NULL" + _skip
-            + " ORDER BY p.id DESC LIMIT 1", _sargs).fetchone()
+            "SELECT p.* FROM candidate_pool p WHERE p.share IS NOT NULL"
+            + " ORDER BY p.id DESC LIMIT 1").fetchone()
         if row:
             latest = {
                 "id": row["id"], "share": row["share"], "freshness": row["freshness"],
@@ -18296,13 +18256,6 @@ def panel_stats() -> dict:
                 "ts": (row["created_at"] or "")[11:16],
             }
 
-    hidden_recent = 0
-    if hidden:
-        hidden_set = set(hidden)
-        before = len(recent)
-        recent = [c for c in recent if (c.get("category") or "") not in hidden_set]
-        hidden_recent = before - len(recent)
-        cats = [c for c in cats if c.get("category") not in hidden_set]
     return {
         "today": {
             "published": published, "scored": scored,
@@ -18332,8 +18285,6 @@ def panel_stats() -> dict:
         # 2026-12-23 第 13 条：去重索引条数、库体积、最近查询耗时与状态、最近维护记录
         "index_health": index_health(),
         "phase": sc_pricing.info(_cfg),
-        # 挡掉了多少：列表条数少于「库里有」时，人得知道是隐藏而不是丢了
-        "hidden": {"categories": hidden, "recent": hidden_recent},
     }
 
 
@@ -19628,7 +19579,7 @@ def main() -> None:
     # 那条路有看门狗，attach 到 Ollama / LM Studio 时没有——这条补的就是那个空档。
     try:
         sc_guard.start(lambda: _cfg, targets=[
-            ("视觉鉴图（SigLIP 子进程）", 10, sc_vision.release_all),
+            ("视觉鉴图（风格/人形/器官）", 10, sc_vision.release_all),
             ("器官/人体/角色识别（onnx）", 20,
              lambda: (sc_organ.release(), sc_person.release(), sc_anime.release())),
             ("本地 VLM（从搬屎卸载）", 30,

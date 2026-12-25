@@ -96,10 +96,10 @@ def check_config_roundtrip() -> None:
         _save(cfg)
         back = sc_config.load(p)
 
-        if isinstance(back["local_model"].get("roles"), dict):
-            print(f"{OK} roles 往返后仍是 dict")
+        if "roles" not in back["local_model"]:
+            print(f"{OK} roles 字段已删：不再落盘，也不会再出现“写成字符串取值 TypeError”")
         else:
-            print(f"{BAD} roles 被写成字符串了 —— 下次启动取角色会 TypeError")
+            print(f"{BAD} roles 仍在配置里")
 
         if back["local_model"].get("models_root") == r"D:\Models\TestModels":
             print(f"{OK} Windows 路径往返无损")
@@ -151,13 +151,14 @@ def check_config_roundtrip() -> None:
         else:
             print(f"{BAD} config.yaml 里出现敏感词：{leaks} —— 分发出去就是事故")
 
-        # 老配置把「邪教」放在永不发送里：开启新闻放行后应自动移出
+        # 老配置里残留的 never_release_kinds：字段已删，规范化后不再出现且给出提示
         mig = sc_config.normalize({"sensitive": {"never_release_kinds": ["邪教", "色情"],
                                                  "cult_news_ok": True}})
-        if "邪教" not in mig["sensitive"]["never_release_kinds"]:
-            print(f"{OK} 老配置的「邪教·永不发送」已迁移成只拦传教")
+        if "never_release_kinds" not in mig["sensitive"] and any(
+                "never_release_kinds" in x for x in (mig.get("_legacy_notes") or [])):
+            print(f"{OK} 旧 never_release_kinds 已删：自动忽略并提示（邪教新闻放行）")
         else:
-            print(f"{BAD} 邪教仍在 never_release_kinds，新闻放行永远不生效")
+            print(f"{BAD} 旧 never_release_kinds 仍残留或没有提示")
 
         import shicurator
         keep = shicurator._cfg
@@ -376,7 +377,7 @@ def check_share_logic() -> None:
         st_cult = S.sensitive_status("邪教", cfg)
         st_normal = S.sensitive_status("搞笑", cfg)
         if st_cult == "blocked":
-            print(f"{BAD} 邪教被判成 blocked —— 新版只拦传教，新闻该能进来，检查 never_release_kinds 是否还留着「邪教」")
+            print(f"{BAD} 邪教被判成 blocked —— 新版只拦传教，新闻该能进来")
         elif enf == "quarantine" and st_color != "quarantined":
             print(f"{BAD} 档位 quarantine 下「色情」应落 quarantined，实际 {st_color}")
         elif st_normal != "pending":
@@ -442,35 +443,33 @@ def check_roles_and_safety() -> None:
         live = ["Qwen2.5-7B-Instruct-Q4_K_M.gguf", "qwen2.5-vl-7b-instruct"]
         r = sc_local.resolve_roles(cfg, live, with_meta=True)
         ok = True
-        if not r.get("judge"):
+        if not r.get("judge") or r.get("main") != r.get("judge"):
             ok = False
-            print(f"{BAD} 裁判没解析出来")
-        elif sc_local.is_vision_name(r["judge"]):
+            print(f"{BAD} 主模型没解析出来")
+        elif not sc_local.is_vision_name(r["judge"]):
             ok = False
-            print(f"{BAD} 裁判落到了视觉模型（{r['judge']}），纯文本判断会慢一倍")
+            print(f"{BAD} 单模型应优先多模态（看图兜底/安全预筛），实际 {r['judge']}")
         else:
-            print(f"{OK} 裁判 → {r['judge']}")
-        if not r.get("safety"):
+            print(f"{OK} 单模型兼任：{r['main']}（裁判/安全预筛/图文兜底同一个）")
+        if not r.get("safety") or r.get("safety") != r.get("main"):
             ok = False
-            print(f"{BAD} 安全预筛没解析出来（应当挑到多模态）")
-        elif not sc_local.is_vision_name(r["safety"]):
+            print(f"{BAD} 安全预筛没有落到同一个主模型（{r.get('safety')}）")
+        if not r.get("ocr_fallback") or r.get("ocr_fallback") != r.get("main"):
             ok = False
-            print(f"{BAD} 安全预筛落到了非多模态模型（{r['safety']}），等于看不了图")
-        else:
-            print(f"{OK} 安全预筛 → {r['safety']}")
+            print(f"{BAD} 图文兜底没有落到同一个主模型（{r.get('ocr_fallback')}）")
         cfg2 = {"local_model": {"roles": {"judge": "根本没有这个模型"}}}
         r2 = sc_local.resolve_roles(cfg2, live, with_meta=True)
-        if r2.get("judge_src") == "fallback" and r2.get("judge"):
-            print(f"{OK} 写错模型名 → 退回 auto（{r2['judge']}），不报错")
+        if r2.get("main") == r.get("main") and r2.get("judge") == r2.get("main"):
+            print(f"{OK} 旧 roles.* 写错模型名也被忽略，仍自动落到主模型（{r2['main']}）")
         else:
             ok = False
-            print(f"{BAD} 写错模型名的兜底不对：{r2}")
+            print(f"{BAD} 旧 roles.* 仍在影响解析：{r2}")
         r3 = sc_local.resolve_roles({}, ["qwen2.5-7b-instruct"], with_meta=False)
-        if r3.get("safety") == "":
-            print(f"{OK} 没有多模态 → 安全预筛留空，图片预筛自动跳过")
+        if r3.get("safety") == "" and r3.get("ocr_fallback") == "" and r3.get("judge") == "qwen2.5-7b-instruct":
+            print(f"{OK} 只有纯文本模型 → 兼任裁判，安全预筛/兜底留空自动跳过")
         else:
             ok = False
-            print(f"{BAD} 没有多模态却给安全预筛塞了 {r3['safety']}")
+            print(f"{BAD} 纯文本模型的三角色解析不对：{r3}")
         cases = {"minor": "high", "nude": "high", "gore": "high",
                  "violence": "mid", "drugs": "mid", "hate": "mid"}
         bad = [k for k, v in cases.items() if sc_local._safety_risk([k]) != v]
@@ -544,14 +543,11 @@ def check_sensitive_matrix() -> None:
     print("\n== 二维判定（七类 × 主体/擦边项） ==")
     try:
         import sc_safety
-        # 分发默认档：隔离 + 四类零容忍；邪教单独按「话题/传教」判
+        # 分发默认档：隔离档 + 涉未成年/血腥硬控制 + 邪教单独按「话题/传教」判
         dist = {"sensitive": {"enforcement": "quarantine", "cult_news_ok": True,
-                              "never_release_kinds": ["色情", "毒品", "赌博", "血腥"],
                               "unknown_goes_staging": False}}
-        # 个人档：不设零容忍，允许擦边项进中转
-        mine = {"sensitive": {"enforcement": "allow", "cult_news_ok": True,
-                              "never_release_kinds": [],
-                              "side_allow_kinds": ["政治", "暴力"], "side_allow_in_target": True}}
+        # 个人档：allow = 擦边项可直投目标群（不再有直投白名单）
+        mine = {"sensitive": {"enforcement": "allow", "cult_news_ok": True}}
         bad = []
         for kind in sc_safety.KINDS:
             for role in ("main", "side"):
@@ -561,7 +557,6 @@ def check_sensitive_matrix() -> None:
                     want = "quarantined" if role == "main" else "pending"
                 elif kind == "色情":
                     # 色情不进目标群，但也不删图：隔离区留档，等你复核尺度。
-                    # 「永不发送」在分发侧封的是出口（stage/release 都拒），不是删除。
                     want = "quarantined"
                 elif kind == "政治":
                     # 2026-12-12 起：政治类开「一律进隔离区」时，主体/附带/只提一嘴都隔离，
@@ -570,23 +565,22 @@ def check_sensitive_matrix() -> None:
                 elif kind == "血腥" and role == "main":
                     # 血腥硬控制（2026-12-19 第 11 条）：不看档位/零容忍，强制隔离留图
                     want = "quarantined"
-                elif role == "main" or kind in ("毒品", "赌博", "血腥"):
+                elif role == "main":
                     want = "blocked"
                 else:
+                    # 隔离档下擦边项也不外发：隔离区留档（不再有 never_release_kinds 直接拦死）
                     want = "quarantined"
                 if d["status"] != want:
                     bad.append(f"分档 {kind}/{role} → {d['status']}（应 {want}）")
         if bad:
             print(f"{BAD} 分发档 14 条里有 {len(bad)} 条不符：{bad[:4]}")
         else:
-            print(f"{OK} 分发档 14 条全部落在期望状态（零容忍 + 主体必拦 + 色情/政治留档不发出 + 邪教分话题）")
+            print(f"{OK} 分发档 14 条全部落在期望状态（隔离档 + 主体必拦 + 色情/政治留档不发出 + 邪教分话题）")
 
         # 个人档：擦边项直投、主体照拦、判不准隔离；邪教新闻放行
-        # 政治主体 → quarantined（一律隔离，不删图）；附图那条「政治 side → pending」
-        # 是个人档自己开了「直投白名单」，属显式 opt-in，不算漏。
-        # 2026-12-16 口径：allow 档下政治类「非国内负面」按主看点打分放行，国内负面才隔离；
-        # 主体/附带同理。下面单独钉一条国内负面 = quarantined。
-        cases = [("色情", "side", "staged"), ("政治", "side", "pending"),
+        # 政治主体 → quarantined（一律隔离，不删图）；allow 档下政治 side（非国内负面）
+        # 按主看点打分放行；主体/附带同理。下面单独钉一条国内负面 = quarantined。
+        cases = [("色情", "side", "pending"), ("政治", "side", "pending"),
                  ("暴力", "side", "pending"), ("政治", "main", "pending"),
                  ("邪教", "side", "pending"), ("邪教", "main", "staged"),
                  ("色情", "unknown", "quarantined")]
@@ -601,10 +595,8 @@ def check_sensitive_matrix() -> None:
             print(f"{OK} 个人档：擦边项可直投、主体照拦、unknown 隔离、邪教只进中转")
 
         # 虚构：影视血腥不算真实血腥（但要挡得住真血）
-        f1 = sc_safety.decide("血腥", "main", True, {"sensitive": {"enforcement": "quarantine",
-                                                                  "never_release_kinds": []}})
-        f2 = sc_safety.decide("血腥", "main", False, {"sensitive": {"enforcement": "quarantine",
-                                                                   "never_release_kinds": []}})
+        f1 = sc_safety.decide("血腥", "main", True, {"sensitive": {"enforcement": "quarantine"}})
+        f2 = sc_safety.decide("血腥", "main", False, {"sensitive": {"enforcement": "quarantine"}})
         if (f1["status"] != "quarantined" or "硬规则" in (f1.get("why") or "")
                 or f2["status"] != "quarantined" or "硬规则" not in (f2.get("why") or "")):
             print(f"{BAD} 虚构判定不对：虚构 {f1['status']}/{f1.get('why')} / "
@@ -1056,8 +1048,7 @@ def check_modes() -> None:
             S._cfg = keep
 
         news = "据日本媒体报道，警方调查山上彻也事件，法院今日判决"
-        scfg = {"sensitive": {"enforcement": "quarantine", "cult_news_ok": True,
-                              "never_release_kinds": ["色情"]}}
+        scfg = {"sensitive": {"enforcement": "quarantine", "cult_news_ok": True}}
         d_news = sc_safety.decide("邪教", "main", False, scfg,
                                   cult_news=sc_safety.looks_like_news(news))
         d_prop = sc_safety.decide("邪教", "main", False, scfg, cult_news=False)

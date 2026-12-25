@@ -98,9 +98,9 @@ def case_default():
     r = ST.resolve(ST.DEFAULT_MAIN, ST.DEFAULT_SUBS)
     v = r["values"]
     assert v["sensitive.enforcement"] == "quarantine", v.get("sensitive.enforcement")
-    assert v["sensitive.side_allow_kinds"] == [], v.get("sensitive.side_allow_kinds")
+    assert "sensitive.side_allow_kinds" not in v, v.get("sensitive.side_allow_kinds")
+    assert "sensitive.never_release_kinds" not in v, v.get("sensitive.never_release_kinds")
     assert v["sensitive.hard_rule_off"] == [], v.get("sensitive.hard_rule_off")
-    assert set(["色情", "毒品", "赌博", "血腥"]) <= set(v["sensitive.never_release_kinds"])
     assert v["share.border_band"] == 1.0
     assert v["review.real_batch"] is True and v["review.real_batch_min"] == 2
     ok("默认 = 风险过敏 + 严格审核（隔离档 / 白名单空 / 必拦全开 / 擦线复核 1 分）")
@@ -156,7 +156,8 @@ def case_sandbox_and_guards_fields():
             # 守卫字段本身必须是策略可以改的字段
             assert g["path"] not in ST._FORBIDDEN_EXACT and not g["path"].startswith(ST._FORBIDDEN_PREFIXES)
     # 风控字段名
-    assert "sensitive.enforcement" in fields and "sensitive.side_allow_kinds" in fields
+    assert "sensitive.enforcement" in fields and "sensitive.side_allow_kinds" not in fields
+    assert "sensitive.never_release_kinds" not in fields and "panel.hide_categories" not in fields
     ok("所有 guards 路径真实存在且可被策略改；维护端改坏会立刻报错")
 
 

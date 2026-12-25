@@ -83,7 +83,10 @@ SAVED_PATHS: list = []
 #       - 正常关页仍有约 3 秒快速退出（宽限留给刷新：新页面一打开就立刻报到）。
 # 用 monotonic 而不是 time.time()：Windows 上它不含休眠时间，
 # 合盖一晚上再打开不会因为「15 小时没心跳」把进程误杀。
-HB = {"seen": False, "tabs": {}, "empty_since": 0.0}
+# closed：已经发过 bye 的标签页 id。浏览器卸载瞬间可能还有竞态的
+# visibilitychange / 迟到的定时心跳带着同一个 id 到达；如果不记住，
+# 它会被重新加回 tabs，最后一个页面关掉后 tabs 永远不空、进程不退出。
+HB = {"seen": False, "tabs": {}, "empty_since": 0.0, "closed": set()}
 EXIT_GRACE_VISIBLE = 180      # 秒。前台标签页多久没动静算它没了
 EXIT_GRACE_HIDDEN = 6 * 3600  # 秒。后台标签页给足 6 小时（节流/休眠）
 BYE_GRACE = 3                # 秒。最后一个标签页 bye 之后等这么久，留给刷新
@@ -965,6 +968,11 @@ class Handler(BaseHTTPRequestHandler):
                 HB["seen"] = True
                 if info.get("bye"):
                     # 唯一会触发引擎退出的信号：前端 beforeunload 发出的正式告别。
+                    # 同一 id 的迟到心跳（卸载竞态）在下面会被忽略，不能把它重新注册回来。
+                    HB["closed"].add(tid)
+                    if len(HB["closed"]) > 512:
+                        HB["closed"].clear()
+                        HB["closed"].add(tid)
                     was = HB["tabs"].pop(tid, None)
                     if was is not None:
                         _log(f"[panel] 控制台标签页告别（{tid[:8]}…），"
@@ -973,6 +981,10 @@ class Handler(BaseHTTPRequestHandler):
                         HB["empty_since"] = now
                     else:
                         HB["empty_since"] = 0.0
+                elif tid in HB["closed"]:
+                    # 已告别的标签页的迟到/竞态心跳：忽略，不重新加入 tabs，
+                    # 也不清 empty_since——否则全部关页后引擎不会退出。
+                    pass
                 else:
                     if tid not in HB["tabs"]:
                         _log(f"[panel] 控制台标签页上线（{tid[:8]}…，"
@@ -1402,6 +1414,7 @@ def _watch_close() -> None:
             fn = HOOKS.get("shutdown")
             if fn:
                 HB["seen"] = False
+                HB["closed"].clear()
                 fn(f"控制台页面已关闭 {int(idle)} 秒")
         except Exception:  # noqa: BLE001
             continue

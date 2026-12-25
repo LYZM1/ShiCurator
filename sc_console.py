@@ -623,21 +623,16 @@ def _status_text() -> str:
         else:
             link.append(("协议端：未连接", ["后台重连中"]))
 
-        # ---- 本地 VLM 预筛：按用户分配的角色累加显示
+        # ---- 本地 VLM：单模型兼任裁判/安全预筛/图文兜底
         lm = st.get("local_model") or {}
-        role_names = {"judge": "初分", "safety": "安全预筛", "ocr_fallback": "图文兜底"}
-        roles = lm.get("roles") if isinstance(lm.get("roles"), dict) else {}
-        rparts = [role_names.get(k, k) for k in ("judge", "safety", "ocr_fallback")
-                  if str(roles.get(k) or "").strip()]
-        if str(lm.get("text_model") or lm.get("model") or "").strip() and "初分" not in rparts:
-            rparts.insert(0, "初分")   # 老配置没有 roles 明细时至少标出它在做初分
-        rtag = "·".join(rparts) if rparts else "未分配角色"
+        _lm_name = str(lm.get("text_model") or lm.get("model") or "").strip()
+        rtag = "主模型兼任" if _lm_name else "未载入模型"
         if lm.get("ok"):
-            link.append((f"本地 VLM 预筛（{rtag}）：可用",
-                         [f"{lm.get('text_model') or lm.get('model') or '本地 VLM'} · "
+            link.append((f"本地 VLM（{rtag}）：可用",
+                         [f"{_lm_name or '本地 VLM'} · "
                           f"{int(lm.get('latency_ms') or 0)}ms"]))
         else:
-            link.append((f"本地 VLM 预筛（{rtag}）：降级",
+            link.append((f"本地 VLM（{rtag}）：降级",
                          [str(lm.get("error") or "未连上")]))
 
         # ---- 本地鉴图官：待命 / 在跑 / 已关闭

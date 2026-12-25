@@ -370,37 +370,34 @@ _cfg_roles = {"local_model": {"enabled": True, "decide": "local",
 _r_main = sc_local.resolve_roles(_cfg_roles, _live)
 chk(_r_main["judge"] == _r_main["safety"] == _r_main["ocr_fallback"] == _r_main["main"] != ""
     and _r_main["judge_src"] == "main",
-    "主模型模式：三个角色统一落到同一个主视觉模型，忽略 roles.* 分角色配置")
+    "单模型兼任：三个角色统一落到同一个主模型，忽略 roles.* 分角色配置")
 chk("vl" in _r_main["main"].lower(), "主模型优先挑多模态视觉模型")
 _cfg_roles["local_model"]["decide"] = "auto"
 _r_auto = sc_local.resolve_roles(_cfg_roles, _live)
-chk(_r_auto["judge"] == "text-only-7b" and _r_auto["safety"] != _r_auto["judge"],
-    "auto 模式仍按 roles.* 分角色指派（旧行为不变）")
+chk(_r_auto["judge"] == _r_auto["safety"] == _r_auto["ocr_fallback"] == _r_auto["main"]
+    and _r_auto["main"] == _r_main["main"],
+    "auto 模式也同样是单模型兼任（不再按 roles.* 分角色指派）")
 
 chk(sc_config.defaults()["local_model"]["decide"] == "local",
     "decide 默认 local（本地 VLM 定稿为主模型模式）")
 chk("主模型" in _fields["local_model.decide"]["labels"]["local"]
     and "拿不准" in _fields["local_model.decide"]["labels"]["local"],
     "decide=local 标签说明「主模型，拿不准才上云」")
+chk(all(("local_model.roles." + r) not in _fields for r in ("judge", "safety", "ocr_fallback")),
+    "local_model.roles.judge/safety/ocr_fallback 三个分角色字段已删")
 _conf_main = [c for c in sc_config.FIELD_CONFLICTS
               if c.get("if_path") == "local_model.decide" and "local" in (c.get("if_in") or [])]
-chk(len(_conf_main) == 1
-    and set(_conf_main[0]["disables"]) == {"local_model.roles.judge",
-                                           "local_model.roles.safety",
-                                           "local_model.roles.ocr_fallback"}
-    and _conf_main[0]["wake"].get("local_model.decide") == "auto",
-    "FIELD_CONFLICTS：decide=local 置灰三个分角色并可一键唤醒回 auto")
-chk(all("参与判断" in _fields["local_model.roles." + r]["hint"]
-        for r in ("judge", "safety", "ocr_fallback")),
-    "三个分角色字段说明注明 local 模式不参与判断")
+chk(len(_conf_main) == 0, "FIELD_CONFLICTS 不再有 decide=local 置灰分角色的条目")
+_sec_local = [s for s in sc_config.SECTIONS if s.get("id") == "local"][0]
+chk("自动同时兼任" in _sec_local["desc"] and "只认一个本地模型" in _sec_local["desc"],
+    "本地模型段落说明：只认一个模型自动兼任三角色")
 chk("裸露/半裸" in _fields["local_model.safety_scope"]["hint"]
     and "单独出现不构成色情" in _fields["local_model.safety_scope"]["hint"]
     and "人形未中+器官命中" in _fields["local_model.safety_scope"]["hint"],
     "safety_scope 字段说明同步四分支口径")
 
-chk("mainMode" in appjs and "本地 VLM 定稿（主模型模式）" in appjs
-    and "if (!mainMode)" in appjs,
-    "面板模型页：主模型模式隐藏分角色按钮并说明「拿不准才上云」")
+chk("一个本地模型兼任全部角色" in appjs and "setRole" not in appjs and "ROLE_LABEL" not in appjs,
+    "面板模型页：单模型兼任全部角色，不再有分角色指派按钮")
 chk("hard_vlm" in _read("sc_panel.py") and "rule_vlm_review" in _read("sc_panel.py"),
     "面板 /api/lex 返回 hard_vlm（含统一开关状态 review）")
 
@@ -501,16 +498,19 @@ chk("review_under_threshold" in appjs and 'f.path === "review_under_threshold"' 
 
 _html = _read("web/index.html")
 _css = _read("web/style.css")
-_i_g1 = _html.find("<h4>分数仪表盘")
-_i_g2 = _html.find("<h4>今日分数分布")
-_i_s1 = _html.find("<h4>链路状态")
-chk("kwcloud-wrap" in _html and "今日高频关键词" in _html
-    and _i_g1 < _html.find('id="kwcloud"') < _i_g2
-    and _html.find('id="kwcloud"') < _i_s1,
-    "今日高频关键词词云移入「分数仪表盘」卡（不在链路状态卡）")
+_i_dash = _html.find('class="dash"')
+_i_tabs = _html.find('class="tabs"')
+_kwbar = _html.find('id="kwbar"')
+_kw = _html.find('id="kwcloud"')
+chk('class="kwbar"' in _html and "今日高频关键词" in _html
+    and _i_dash < _kwbar < _kw < _i_tabs
+    and _html.count('id="kwcloud"') == 1
+    and "kwcloud-wrap" not in _html,
+    "今日高频关键词词云是全宽紧凑条（dash 之下、tabs 之上），不再塞进三卡片里拉高卡片")
 _kw_css = _css.split(".kwcloud {")[1].split("}")[0] if ".kwcloud {" in _css else ""
-chk("flex-wrap: wrap" in _kw_css and "max-height" not in _kw_css and "overflow" not in _kw_css,
-    ".kwcloud 自动换行、不截断")
+chk("flex-wrap: wrap" in _kw_css and "max-height" not in _kw_css and "overflow" not in _kw_css
+    and ".kwbar" in _css and "flex: 0 0 auto" in _css.split(".kwbar {")[1].split("}")[0],
+    ".kwcloud 自动换行、不截断；.kwbar 不伸缩不压缩")
 chk("kws.slice(0, 16)" in appjs, "关键词云最多渲染 16 个（与说明一致）")
 _i_lm = appjs.find('$("s-lm").textContent')
 _i_lmb = appjs.find('$("s-lm-b").className')
@@ -521,6 +521,89 @@ chk('class="status-item si-wrap"' in _html
     and "word-break: break-word" in _css
     and "align-items: flex-start" in _css,
     "本地VLM预筛行支持换行，值列首字对齐（不跑到标签名下方）")
+
+# ------------------------------------------------------------------ [8] 2026-12-26 第二轮
+print("\n[8] 单模型三角色 / 删旧开关 / 多标签页收工 / SigLIP 残留清理")
+_src_sh = _read("shicurator.py")
+_src_cfg = _read("sc_config.py")
+_src_panel = _read("sc_panel.py")
+_src_strat = _read("sc_strategy.py")
+_src_safety = _read("sc_safety.py")
+_ex_yaml = _read("config.example.yaml")
+
+# 8.1 模型页：SigLIP 残留 / 释放鉴图内存按钮 / 鉴黄提示
+chk("SigLIP" not in appjs and "释放鉴图内存" not in appjs and "vision_release" not in appjs,
+    "模型页已删 SigLIP 分类模型 tick、「释放鉴图内存」按钮及其悬浮提示")
+chk("本地模型和云端模型都可能误判或漏判" in appjs
+    and "本地模型会漏（远景" not in appjs and "云端也会漏（模糊" not in appjs,
+    "鉴黄提示文案更新：本地与云端都可能误判漏判，不再具体举例")
+chk("SigLIP" not in _src_cfg and "SigLIP" not in _src_strat,
+    "配置字段说明与策略文案不再出现 SigLIP")
+chk("本地图片分类无结论" not in _src_sh and "gallery_notes" not in _src_sh,
+    "日志不再打「本地图片分类无结论」与 gallery_notes 残留")
+_i_reuse = _src_sh.find("复用联合双段复核的分类/打分")
+chk(_i_reuse > 0 and "把握 " in _src_sh[_i_reuse - 200:_i_reuse + 500]
+    and "理由：" in _src_sh[_i_reuse - 200:_i_reuse + 500],
+    "[judge] 复用联合双段复核日志补上 conf（把握）与 why（理由）")
+
+# 8.2 单模型兼任三角色 + 三参数删除
+chk(all(p not in _fields for p in ("local_model.roles.judge", "local_model.roles.safety",
+                                   "local_model.roles.ocr_fallback")),
+    "local_model.roles.judge/safety/ocr_fallback 三个参数已删")
+_r_live = ["text-only-7b", "qwen2.5-vl-7b-instruct"]
+_rr = sc_local.resolve_roles({"local_model": {"enabled": True, "decide": "auto",
+                                              "roles": {"judge": "text-only-7b"}}}, _r_live)
+chk(_rr["judge"] == _rr["safety"] == _rr["ocr_fallback"] == _rr["main"]
+    and "vl" in _rr["main"].lower(),
+    "单模型模式：忽略旧 roles.*，多模态模型自动兼任裁判/安全预筛/图文兜底")
+_rr2 = sc_local.resolve_roles({}, ["text-only-7b"], with_meta=False)
+chk(_rr2["judge"] == "text-only-7b" and _rr2["safety"] == "" and _rr2["ocr_fallback"] == "",
+    "只有纯文本模型：只兼任裁判，看图两角色留空自动跳过")
+chk("setRole" not in appjs and "ROLE_LABEL" not in appjs and "roleBtns" not in appjs
+    and "本地主模型 · 兼任全部角色" in appjs,
+    "模型行不再有 裁判/预筛/兜底 指派按钮；改为标出自动兼任全部角色")
+chk("只认一个本地模型" in sc_config.SECTIONS[[s["id"] for s in sc_config.SECTIONS].index("local")]["desc"]
+    and "自动同时兼任三个角色" in sc_config.SECTIONS[[s["id"] for s in sc_config.SECTIONS].index("local")]["desc"],
+    "本地模型段落说明重写：单模型自动兼任三角色")
+
+# 8.3 删旧字段：hide_categories / never_release_kinds / side_allow_kinds
+for _p in ("panel.hide_categories", "sensitive.never_release_kinds", "sensitive.side_allow_kinds"):
+    chk(_p not in _fields, f"字段已删：{_p}")
+_c_old = sc_config.normalize({"panel": {"hide_categories": ["政治"]},
+                              "sensitive": {"never_release_kinds": ["色情"],
+                                            "side_allow_kinds": ["暴力"]},
+                              "local_model": {"roles": {"judge": "x"}}})
+_old_notes = "\n".join(_c_old.get("_legacy_notes") or [])
+chk("hide_categories" not in (_c_old.get("panel") or {})
+    and "never_release_kinds" not in (_c_old.get("sensitive") or {})
+    and "side_allow_kinds" not in (_c_old.get("sensitive") or {})
+    and "roles" not in (_c_old.get("local_model") or {}),
+    "旧配置残留的四个旧键 normalize 后全部忽略不落盘")
+chk("panel.hide_categories" in _old_notes and "never_release_kinds" in _old_notes
+    and "side_allow_kinds" in _old_notes and "local_model" in _old_notes,
+    "旧键被删时给出 _legacy_notes 提示")
+chk("hide_categories" not in _ex_yaml and "never_release_kinds" not in _ex_yaml
+    and "side_allow_kinds" not in _ex_yaml and "roles:" not in _ex_yaml,
+    "config.example.yaml 同步删四个旧键")
+chk('catHiddenSet' not in appjs and 'panel.hide_categories' not in appjs,
+    "前端删除隐藏分类过滤与删除分类时的旧键清理")
+chk("_never_release_kind" not in _src_sh and 'get("never_release_kinds")' not in _src_sh
+    and 'get("side_allow_kinds")' not in _src_safety and "_never_release_kind(" not in _src_sh,
+    "引擎/安全判定不再读取 never_release_kinds / side_allow_kinds")
+_d_allow = sc_safety.decide("暴力", "side", False, {"sensitive": {"enforcement": "allow"}})
+_d_quar = sc_safety.decide("暴力", "side", False, {"sensitive": {"enforcement": "quarantine"}})
+chk(_d_allow["status"] == "pending" and _d_quar["status"] == "quarantined",
+    "allow 档擦边项直接按主看点打分；隔离档擦边项进隔离区")
+
+# 8.4 多标签页：全部关完才收工
+chk("closed: false" in appjs and "HEARTBEAT.closed = true" in appjs
+    and "if (!HEARTBEAT.on || HEARTBEAT.closed) return;" in appjs,
+    "前端 bye 后锁死心跳（closed），迟到的 visibilitychange / 定时器不再发心跳")
+chk('"closed": set()' in _src_panel and "tid in HB[\"closed\"]" in _src_panel
+    and "HB[\"closed\"].add(tid)" in _src_panel,
+    "后端记住已告别的标签页 id：同一 id 的竞态心跳被忽略，不会重新注册导致永不退出")
+chk("只要还有一个页面开着" in _src_cfg and "所有控制台标签页都关掉之后约 3 秒" in _src_cfg,
+    "exit_on_close 字段说明同步：多标签页只关一个不退出，全部关完才收工")
 
 print("")
 if _fail:

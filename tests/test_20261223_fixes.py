@@ -156,8 +156,10 @@ chk("fast = _EMERGENCY.is_set() or _PAGE_CLOSE.is_set()" in s_src and "跳过停
     "快速退出：页面已关时跳过 2.5 秒遮罩动画")
 chk("BYE_GRACE = 3" in p_src and "time.sleep(1.0)" in p_src,
     "快速退出：关页宽限 3 秒、轮询间隔 1 秒")
-chk("真正关掉标签页/浏览器后约 3 秒" in io.open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read(),
-    "快速退出：exit_on_close 说明同步")
+_cfg_src = io.open(os.path.join(ROOT, "sc_config.py"), encoding="utf-8").read()
+chk(("所有控制台标签页都关掉之后约 3 秒" in _cfg_src
+     and "只要还有一个页面开着" in _cfg_src),
+    "快速退出：exit_on_close 说明同步（多标签页全部关完才退出）")
 chk("只清记录、不停引擎" in p_src and "唯一会触发引擎退出的信号" in p_src,
     "掉线修复：心跳超时只清标签页记录，不停引擎")
 _js0 = io.open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8").read()

@@ -339,6 +339,7 @@ const HEARTBEAT = {
   timer: 0,
   interval: 10000,
   on: true,
+  closed: false,   // 本页已经发过 bye（正在关闭）：之后不再发任何心跳，避免竞态把已摘掉的标签页又注册回来
   id: "t" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
 };
 
@@ -350,7 +351,13 @@ function heartbeatBody(extra) {
 }
 
 function heartbeatOnce(extra) {
-  if (!HEARTBEAT.on) return;
+  if (!HEARTBEAT.on || HEARTBEAT.closed) return;
+  if (extra && extra.bye) {
+    // 关闭告别只有一次：先锁死本页心跳，再发 bye。
+    // 多标签页时只摘掉自己这个 id；服务端等全部页面都告别才收工。
+    HEARTBEAT.closed = true;
+    stopHeartbeat();
+  }
   try {
     if (navigator.sendBeacon) {
       navigator.sendBeacon("/api/heartbeat", heartbeatBody(extra));
@@ -408,8 +415,8 @@ function renderPills() {
   if ($("pill-local")) {
     $("pill-local").title = lm.ok
       ? `本地视觉语言模型（Ollama/LM Studio）：${lm.note || (lmBusy ? "服务在线，试跑没答上来（模型可能正忙）" : "服务在线")}。`
-        + "它负责初分、看图兜底；和「本地图片分类」不是一回事"
-      : `本地视觉语言模型没连上：${lm.error || "没启动"}。图片分类（图片分类模型/NSFW）可能照常在跑`;
+        + "同一个模型自动兼任裁判（初分/分类）、安全预筛与图文兜底"
+      : `本地视觉语言模型没连上：${lm.error || "没启动"}。本地鉴图（风格/人形/器官检测）可能照常在跑`;
   }
   setPill("pill-ocr", (ocr.usable || []).length ? "ok" : "bad",
     (ocr.usable || []).length ? `OCR ${ocr.loaded || ocr.usable[0]}` : "OCR 未安装");
@@ -424,27 +431,22 @@ function renderPills() {
   $("s-ws-b").className = "badge-sm " + (wsOk ? "ok" : "bad");
   $("s-ws-b").textContent = wsOk ? "在线" : "离线";
 
-  // 本地 VLM 预筛：按用户分配的角色（初分 / 安全预筛 / 图文兜底）累加显示
-  const lmRoles = (lm.roles && typeof lm.roles === "object") ? lm.roles : {};
-  const ROLE_TAG = { judge: "初分", safety: "安全", ocr_fallback: "兜底" };
-  const lmRoleTxt = ["judge", "safety", "ocr_fallback"]
-    .filter(k => String(lmRoles[k] || "").trim())
-    .map(k => ROLE_TAG[k]).join("·");
+  // 本地 VLM：单模型兼任裁判 / 安全预筛 / 图文兜底，不再分角色展示
   const lmName = lm.ok ? (lm.text_model || lm.model || "") : (lm.error || "未运行");
   // 本地VLM预筛：模型名不再截断（shortModel），状态行支持换行显示完整名称，换行后与值列首字对齐。
   $("s-lm").textContent = lm.ok
-    ? `${lmRoleTxt ? lmRoleTxt + " · " : ""}${lmName}${lm.latency_ms ? " · " + lm.latency_ms + "ms" : ""}`
+    ? `${lmName}${lm.latency_ms ? " · " + lm.latency_ms + "ms" : ""}`
     : lmName;
   if ($("s-lm")) {
     $("s-lm").title = lm.ok
-      ? `角色：${Object.keys(ROLE_TAG).filter(k => lmRoles[k]).map(k => `${ROLE_TAG[k]}=${lmRoles[k]}`).join("，") || "（老配置未写 roles）"}`
+      ? `本地唯一模型：${lmName}（自动兼任 裁判 / 安全预筛 / 图文兜底）`
       : (lm.error || "本地 VLM 未连上");
   }
   $("s-lm-b").className = "badge-sm " + (lm.ok ? "ok" : "warn");
   $("s-lm-b").textContent = lm.ok ? "可用" : "降级";
 
   // 本地鉴图官：风格 + 人形检测 + 器官检测。它和对话模型是两套东西，
-  // 常年「VLM 离线、鉴图在跑」，所以必须分开显示。（23 类图片分类模型已删）
+  // 常年「VLM 离线、鉴图在跑」，所以必须分开显示。
   const vt = st.vision || {};
   const vtOrgan = !!(vt.organ && vt.organ.enabled);
   const vtPerson = !!(vt.person && vt.person.enabled !== false && vt.person.exists);
@@ -1389,7 +1391,7 @@ function buildControl(f) {
     const wrap = el("div", "chips-pick");
     const cur = new Set((val || []).map(String));
     const pool = (f.options && f.options.length) ? f.options : Object.keys(S.cats || {});
-    // 策略包可能写入当前分类表里没有的类别（例如 never_release_kinds 的「毒品」「赌博」）：
+    // 策略包可能写入当前分类表里没有的类别（例如敏感类别「毒品」「赌博」）：
     // 已选中的值要照样显示成可点掉的标签，否则面板上看不见它，用户没法取消。
     const _pool = Array.from(new Set([...pool, ...(val || []).map(String)]));
     if (!_pool.length) wrap.appendChild(el("span", "hint", "还没有可选类别"));
@@ -1573,16 +1575,12 @@ function renderSectionsKeepScroll() {
 function catSafeSet() {
   return new Set(S.schema?.category_safe || []);
 }
-function catHiddenSet() {
-  return new Set(S.cfg["panel.hide_categories"] || []);
-}
 
 function renderCats() {
   const host = $("cat-host");
   if (!host) return;
   host.innerHTML = "";
   const safe = catSafeSet();
-  const hide = catHiddenSet();
   const head = el("div", "cat-head");
   head.innerHTML = `<span>分类</span>
     <span title="轮转频率：越高越常轮到。不同分类的分不可比，所以这里不调分，只调「多久轮到一次」。要让某个分类彻底不发，关掉左边的开关。">权重 ⓘ</span>
@@ -1593,8 +1591,7 @@ function renderCats() {
 
   const names = S.catOrder
     .filter((c) => S.cats[c])
-    .concat(Object.keys(S.cats).filter((c) => !S.catOrder.includes(c) && !c.startsWith("_")))
-    .filter((c) => !hide.has(c));
+    .concat(Object.keys(S.cats).filter((c) => !S.catOrder.includes(c) && !c.startsWith("_")));
   names.forEach((name) => {
     const rule = S.cats[name] || { enabled: false, weight: 0, min_score: 6 };
     const meta = S.catMeta[name] || {};
@@ -1659,8 +1656,7 @@ function renderCats() {
     const del = el("button", "cdel" + (isSafe ? " locked" : ""), isSafe ? "🔒" : "×");
     del.title = isSafe
       ? "安全分类不能删。删掉它，提示词里「这类内容 <= 1 分」的判定口径就一起没了，"
-        + "模型会把擦边内容归到「搞笑」给高分。不想让它出现在面板上，"
-        + "去「可视化面板 → 面板上隐藏的分类」填它的名字。"
+        + "模型会把擦边内容归到「搞笑」给高分。不想让它参与转发，把它的开关关掉即可。"
       : "删除这个分类";
     if (!isSafe) del.onclick = () => removeCat(name);
 
@@ -1746,21 +1742,18 @@ function toggleCatEdit(row, name) {
   dI.focus();
 }
 
-function removeCat(name) {  const refs = [];
+function removeCat(name) {
+  const refs = [];
   if ((S.cfg["batch_categories"] || []).includes(name)) refs.push("参与攒批的分类");
-  if ((S.cfg["panel.hide_categories"] || []).includes(name)) refs.push("面板上隐藏的分类");
   let msg = `删除分类「${name}」？\n\n历史候选里归到这个分类的条目会退回默认权重，已经发出去的内容不受影响。`;
   if (refs.length) msg += `\n\n关联项也会一起清理：${refs.join("、")}。`;
   if (!confirm(msg)) return;
   delete S.cats[name];
   S.catDirty[name] = null;
-  // 关联项不能留悬空引用：删了分类却把名字留在攒批/隐藏列表里，
-  // 面板上看不见它、配置里又一直挂着，下次排查会以为见鬼了。
+  // 关联项不能留悬空引用：删了分类却把名字留在攒批列表里，
+  // 配置里一直挂着这个名字，下次排查会以为见鬼了。
   if (refs.includes("参与攒批的分类")) {
     setValue({ path: "batch_categories" }, (S.cfg["batch_categories"] || []).filter((x) => x !== name));
-  }
-  if (refs.includes("面板上隐藏的分类")) {
-    setValue({ path: "panel.hide_categories" }, (S.cfg["panel.hide_categories"] || []).filter((x) => x !== name));
   }
   renderCats();
   syncSaveBar();
@@ -2956,8 +2949,8 @@ function candCard(c) {
         "这一票是规则估的，不是模型判的。"
         + `本地视觉语言模型（VLM，Ollama/LM Studio）：${c.engine || localInfo.engine || ""}`
         + (guessWhy ? "｜" + guessWhy : "")
-        + "。注意：本地图片分类（图片分类模型 23 类 / 风格 / NSFW）是另一套模型，它可能已经判过图，"
-        + "看 reason 里的「本地鉴图」和「图片分类」徽标。")}">规则初筛</span>`
+        + "。注意：本地鉴图（风格 / 人形检测 / 器官检测）是另一套模型，它可能已经判过图，"
+        + "看 reason 里的「本地鉴图」徽标。")}">规则初筛</span>`
     : "";
   // 「本地定稿」只该表示「本地模型就是最终裁判」。安全证据已判隔离/拦截时，
   // 不送云端是因为根本不用再看——标签应说「本地隔离/本地拦截」，别让人以为关了本地定稿没生效。
@@ -4517,9 +4510,9 @@ function renderModels(host) {
   const g = env.gpu || {};
   const svc = env.services || {};
   const roles = st.roles || {};
-  // 2026-12-26：本地 VLM 定稿（decide=local）时它本身就是主模型——分类/打分/安全预筛/兜底
-  // 都在一次完整流程里完成，这里不再单独分配「裁判/安全预筛/图文兜底」三个角色；
-  // 云端 API 只在它自报拿不准且已配置时用于复核。
+  const mainModel = st.main_model || roles.main || st.roles?.main || st.text_model || st.model || "";
+  // 2026-12-26：本地只认一个模型——你手动载入 / 程序识别到的那个，自动兼任
+  // 裁判（分类/打分）、安全预筛、图文兜底；不再逐个指派角色。
   const mainMode = String((S.cfg || {})["local_model.decide"] || "local") === "local";
   host.innerHTML = "";
 
@@ -4543,23 +4536,25 @@ function renderModels(host) {
   const live = el("div", "callout");
   live.innerHTML = st.ok
     ? `<b>本地服务在线</b> <code>${esc(st.base || "")}</code>　后端 <code>${esc(st.backend || "")}</code>　
-       文本 <code>${esc(shortModel(st.text_model || st.model) || "无")}</code>　
-       视觉 <code>${esc(shortModel(st.vision_model) || "无")}</code>　
+       模型 <code>${esc(shortModel(mainModel) || "无")}</code>（自动兼任 裁判 / 安全预筛 / 图文兜底）　
        首字 <b>${st.latency_ms || 0}ms</b>${
          (st.loaded || []).length ? `<br>显存里已加载：${(st.loaded || []).map((x) => `<code>${esc(shortModel(x))}</code>`).join("、")}` : ""}${
-         st.warm && st.warm !== (st.text_model || st.model) ? `<br>打分实际会先试 <code>${esc(shortModel(st.warm))}</code>` : ""}`
+         st.warm && st.warm !== mainModel ? `<br>打分实际会先试 <code>${esc(shortModel(st.warm))}</code>` : ""}`
     : `<b>本地模型没在运行</b>：${esc(st.error || "还没探测过，点「重新体检」试试")}<br>
        ${esc(st.hint || "不开也能跑 —— 分数会降级为规则初筛，仍然 0 token，只是看不见画面。")}`;
   host.appendChild(live);
 
-  if (mainMode) {
+  {
     const mm = el("div", "callout");
-    mm.innerHTML = `<b>本地 VLM 定稿（主模型模式）</b>：分类、打分、安全预筛、图文兜底都由同一个主视觉模型`
-      + ` 一次完整流程完成（一次调用双段输出：分类初分 + 安全复核），下面不再单独分配`
-      + `「裁判 / 安全预筛 / 图文兜底」三个分角色。`
-      + `<br><span style="color:var(--muted)">只有它自己明确报「拿不准」（置信度低于 safe 线 / 无法判断）且已配置云端 API 时，`
-      + `才把这一条转交云端复核；否则一切以本地主模型为准，不花云端 Token。`
-      + `想改回分角色 / 云端定稿，去「参数 → 本地模型 → 谁来定稿」选「本地只做联合预筛」。</span>`;
+    mm.innerHTML = `<b>一个本地模型兼任全部角色</b>：你手动点「载入」或程序识别到的那一个本地模型，`
+      + `自动担任裁判（分类/打分）、安全预筛、图文兜底，不用逐个指派；`
+      + `也不建议一次载入好几个模型互相挤显存。`
+      + (mainMode
+        ? `<br><span style="color:var(--muted)">当前是「本地 VLM 定稿（主模型）」：分类、打分、安全预筛、图文兜底`
+          + `由它一次完整流程完成（双段输出：分类初分 + 安全复核）；只有它自己明确报「拿不准」`
+          + `（置信度低于线 / 无法判断）且已配置云端 API 才转交云端复核，否则不花云端 Token。</span>`
+        : `<br><span style="color:var(--muted)">当前是「本地只做联合预筛」：同一个模型一次调用给出分类初分与安全复核，`
+          + `再按分数和峰谷档位决定哪些送云端定稿。</span>`);
     host.appendChild(mm);
   }
 
@@ -4624,21 +4619,20 @@ function renderModels(host) {
     host.appendChild(box);
   }
 
-  // 本地鉴图漏斗：和对话模型是两套完全不同的东西（风格/图片分类模型/NSFW），
+  // 本地鉴图漏斗：和对话模型是两套完全不同的东西（风格 / 人形 / 器官检测），
   // 但用户只会来这一页找「本地到底能干什么」，所以状态也放这里。
   const vt = MODELS_CACHE.vision || {};
   if (vt.enabled !== false) {
     const vb = el("div", "callout");
     const tick = (ok, label, tip) => `<span title="${esc(tip)}" style="margin-right:12px">${ok ? "✓" : "✗"} ${esc(label)}</span>`;
     vb.innerHTML = `<b>本地判图漏斗（0 token）</b>　
-      <div style="color:var(--yellow);margin:6px 0 8px;line-height:1.6">⚠ 鉴黄不是保险箱：本地模型会漏（远景、半身、被手挡住），云端也会漏（模糊、画风、审核口径）。<b>要绝对稳妥，就把投放只留在中转群和审核群</b>，别直接发目标群——器官检测判干净不等于真的干净。</div>
+      <div style="color:var(--yellow);margin:6px 0 8px;line-height:1.6">⚠ 本地模型和云端模型都可能误判或漏判。<b>要绝对稳妥，就把投放只留在中转群和审核群</b>，别直接发目标群。</div>
       ${tick(!!S.cfg["shop.enabled"], "⓪ 界面闸门", "商品页 / 配置单 / 硬件清单 / 行情 / 票务 / 小说阅读页，先按 OCR 文字拦掉，模型一个都不用起。判据在参数页「界面截图拦截」")}
-      ${tick(vt.style, "① 风格 anime/rendered/real", "EfficientNetV2-S，约 60ms；只决定后面采信哪些图片分类模型标签，不判内容")}
-      ${tick(vt.gallery, "② 图片分类模型 SigLIP 23 类", "你自己训练的模型（22 个栏目 + 不符合审美）：不符合审美/语录刷屏直接丢；内容派·壁纸、其余二次元栏目按 7.0 抬分；<b>趣图 / 短篇_单图 / 思维视野</b> 这三类实测判不准，不抬分、直接交云端。真人照片也过这一层，但只采信跨风格结论，阈值高 5 个点")}
+      ${tick(vt.style, "① 风格 anime/rendered/real", "EfficientNetV2-S，约 60ms；只用来决定后面走真人轨还是二次元轨的检测，不判内容")}
       ${(() => {
         const og = vt.organ || {};
         if (!og.enabled) {
-          return `<span title="关着：真人/二次元裸露检测整段不跑，日志会写明「未启用」">○ ③ 双轨器官检测（关）</span>`;
+          return `<span title="关着：真人/二次元裸露检测整段不跑，日志会写明「未启用」">○ ② 双轨器官检测（关）</span>`;
         }
         const ms = og.models || {};
         const rn = S.cfg["vision_triage.organ_real_model"] || "nudenet320";
@@ -4646,7 +4640,7 @@ function renderModels(host) {
         const r = ms[rn] || {}, a = ms[an] || {};
         const miss = [r.exists === false ? rn : "", a.exists === false ? an : ""].filter(Boolean);
         return `<span title="真人实拍走 NudeNet / hotscreen 真人版；插画、3D 走 anime_censor / hotscreen 二次元版。它输出部位框（胸/生殖器/臀），不判「整图像不像色情」；「没露点的性行为」交给本地 VLM 的安全预筛">`
-          + `${miss.length ? "✗" : "✓"} ③ 器官检测 · 真人 ${esc(rn)} ${r.exists ? "✓" : "✗"} · 二次元 ${esc(an)} ${a.exists ? "✓" : "✗"}`
+          + `${miss.length ? "✗" : "✓"} ② 器官检测 · 真人 ${esc(rn)} ${r.exists ? "✓" : "✗"} · 二次元 ${esc(an)} ${a.exists ? "✓" : "✗"}`
           + (miss.length
             ? `<br><span style="color:var(--red)">缺模型：${esc(miss.join("、"))}　下载：<code>python tools/fetch_organ_models.py --only ${esc(miss.join(","))}</code></span>`
             : "")
@@ -4664,12 +4658,6 @@ function renderModels(host) {
         return `<span style="color:var(--muted)">视觉进程未启动${at ? `（上次用到 ${esc(when)}，空闲已退出，属于正常）` : "（第一次遇到图会起进程并载入，约 20 秒）"}</span>`;
       })()}
       <br><span style="color:var(--muted)">视觉兜底 / 安全预筛用的多模态模型不自动拉起：先在这里点「载入」（LM Studio 就先 Load），否则这一步直接跳过。</span>`;
-    const rel = mkBtn("释放鉴图内存", "", async () => {
-      await api("/api/action", { method: "POST", body: JSON.stringify({ action: "vision_release" }) });
-      openModelsTab(false, true);
-    });
-    rel.title = "直接退出视觉子进程，SigLIP 占的 2G 多内存整块还给系统；下次遇到图会重新起进程";
-    vb.appendChild(rel);
     // 自检：子进程秒退、日志只写「进程提前退出」时，点这里一次问清是环境还是 worker 自己的问题
     const st = mkBtn("鉴图自检", "", () => runAction("vision_selftest"));
     st.title = "起一个最小子进程 + 真 worker，看谁先死、退出码多少；查「视觉进程无响应」用";
@@ -4736,10 +4724,7 @@ function renderModels(host) {
     const sizeGb = m.size_gb != null ? Number(m.size_gb)
       : (m.size_mb != null ? Number(m.size_mb) / 1024 : null);
     const isActive = !!srv.running && (srv.model || "") === (m.name || "");
-    // 角色：优先用服务端解析结果（auto 也能知道最终落到谁头上），否则回落到配置
-    const rj = roles.judge || "";
-    const rs = roles.safety || "";
-    const ro = roles.ocr_fallback || "";
+    // 单模型兼任全部角色：服务端解析出的主模型（或服务正在跑的那个）就是唯一模型
     const row = el("div", "model-row" + (isActive ? " active" : ""));
 
     const chips = [];
@@ -4760,12 +4745,8 @@ function renderModels(host) {
             : "只能放个零头，基本等于 CPU 推理，别指望它干活";
       chips.push(`<span class="chip est ${lv}" title="${t}">约 ${Number(m.est_vram).toFixed(1)}G</span>`);
     }
-    if (mainMode) {
-      if (rj === m.name) chips.push(`<span class="chip role" title="本地 VLM 主模型：分类/打分/安全预筛/兜底一次完成">主模型</span>`);
-    } else {
-      if (rj === m.name) chips.push(`<span class="chip role" title="打分裁判">裁判</span>`);
-      if (rs === m.name) chips.push(`<span class="chip role" title="安全预筛">安全预筛</span>`);
-      if (ro === m.name) chips.push(`<span class="chip role" title="OCR 读不出字时看图">图文兜底</span>`);
+    if (mainModel && m.name === mainModel) {
+      chips.push(`<span class="chip role" title="本地唯一模型：自动兼任裁判（分类/打分）、安全预筛、图文兜底">本地主模型 · 兼任全部角色</span>`);
     }
 
     row.innerHTML = `<div class="mi">${m.vision ? "👁" : "🧠"}</div>
@@ -4782,20 +4763,6 @@ function renderModels(host) {
       act.appendChild(mkBtn("日志", "", () => showModelLog()));
     } else {
       act.appendChild(mkBtn("载入", "primary", () => doModel("model_load", { path: m.path })));
-    }
-    // 三个角色。裁判纯文本就能干，视觉两个必须多模态，所以按能力放按钮。
-    // 本地 VLM 定稿主模型模式下不显示分角色按钮（它们不参与判断）。
-    if (!mainMode) {
-      const roleBtns = [
-        { key: "judge", text: "裁判", on: rj === m.name },
-        { key: "safety", text: "预筛", on: rs === m.name },
-        { key: "ocr_fallback", text: "兜底", on: ro === m.name },
-      ];
-      roleBtns.forEach((b) => {
-        if (b.key !== "judge" && !m.vision) return;
-        act.appendChild(mkBtn(b.on ? "✓ " + b.text : b.text, b.on ? "" : "ghost",
-          () => setRole(b.key, m)));
-      });
     }
     row.appendChild(act);
     host.appendChild(row);
@@ -4870,31 +4837,6 @@ async function doModel(action, payload) {
     refreshStats();
   } catch (e) {
     toast("执行失败", "err", e.message, 8000);
-  }
-}
-
-/* 角色分配：三个槽各自独立，auto 时由服务端按「多模态优先 / 中文词表 / 体量」挑。
-   写死但服务端没在跑它 → 服务端会退回 auto，这里给一次 warn，别让人以为改完就生效了。 */
-const ROLE_LABEL = { judge: "裁判", safety: "安全预筛", ocr_fallback: "图文兜底" };
-async function setRole(kind, m) {
-  const key = "local_model.roles." + kind;
-  try {
-    const r = await api("/api/config", {
-      method: "POST",
-      body: JSON.stringify({ patch: { [key]: m.name } }),
-    });
-    if (r.config) S.cfg = r.config;
-    const live = (MODELS_CACHE.status || {}).models || [];
-    const miss = live.length && !live.some((n) => String(n).toLowerCase().includes(String(m.name).toLowerCase()));
-    if (miss) {
-      toast(`已记为${ROLE_LABEL[kind]}`, "warn",
-        `但本地服务当前提供的是 ${live.slice(0, 3).join("、")}，先「载入」它才会真正生效`, 9000);
-    } else {
-      toast(`已设为${ROLE_LABEL[kind]}`, "ok", m.name, 4000);
-    }
-    openModelsTab(false);   // 角色变了要重画，服务端会按新配置重算落点
-  } catch (e) {
-    toast("设置失败", "err", e.message, 7000);
   }
 }
 
@@ -5639,7 +5581,7 @@ async function loadQuarantine() {
     $("q-desc").textContent = (enf === "quarantine"
       ? "当前档位 quarantine：不往任何目标群 / 中转群发；配了审核群的话只推一份到审核群给人看，"
         + "没配就只在本机留一条脱敏记录。"
-      : `当前档位 ${enf}：命中的内容会按档位处理。能停在这里的多半是 never_release_kinds 命中或被降级的条目。`)
+      : `当前档位 ${enf}：命中的内容会按档位处理。能停在这里的多半是被降级/待人工复核的条目。`)
       + (blockedN ? `　其中 ${blockedN} 条是「已拦截」：只留了脱敏记录，没有原文和图。` : "")
       + `　保留 ${keepDays} 天，过期连图一起删。`;
     if (!items.length) {
@@ -7079,19 +7021,16 @@ function stratSandbox(cfg) {
   if (on("aggregate.flood_enabled")) r += 4;
   const band = n(cfg["share.border_band"], 0);
   if (band > 0) r += Math.min(20, Math.round(band * 12));
-  const white = (cfg["sensitive.side_allow_kinds"] || []).length;
-  if (white) r -= Math.min(12, white * 4);
   if (enf === "allow") r -= 8;
   r = Math.max(0, Math.min(100, r));
   const rev = r >= 62 ? { label: "滴滴滴 · 群友陪审团加班", cls: "bad" }
     : r >= 34 ? { label: "正常营业 · 偶尔响一下", cls: "warn" }
     : { label: "清静 · 基本不打扰", cls: "ok" };
-  rev.desc = `执法档位：${ENF[enf] || enf} · 审核消息类型 ${rmFull}/${RM_TYPES.length}（${RM_TYPES.filter((t) => _rmResolved(t.key) === "full").map((t) => RM_LABELS[t.key] || t.label).join("、") || "无"}）· 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 连发密集转审${on("aggregate.flood_enabled") ? "开" : "关"} · 擦线复核带 ${band} 分 · 直投白名单 ${white} 类`;
+  rev.desc = `执法档位：${ENF[enf] || enf} · 审核消息类型 ${rmFull}/${RM_TYPES.length}（${RM_TYPES.filter((t) => _rmResolved(t.key) === "full").map((t) => RM_LABELS[t.key] || t.label).join("、") || "无"}）· 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 连发密集转审${on("aggregate.flood_enabled") ? "开" : "关"} · 擦线复核带 ${band} 分`;
 
   let l = 12;
   if (enf === "allow") l += 30;
   if (enf === "staging") l += 10;
-  l += white * 14;
   if (!on("privacy.anonymize_sender")) l += 8;
   if (!on("privacy.strip_qq_number")) l += 6;
   if (on("privacy.keep_raw_source_text")) l += 10;
@@ -7101,7 +7040,7 @@ function stratSandbox(cfg) {
   const leg = l >= 58 ? { label: "高 · 擦边项能直投，出事自己扛", cls: "bad" }
     : l >= 30 ? { label: "中 · 有人工兜底但别浪", cls: "warn" }
     : { label: "低 · 稳稳的幸福", cls: "ok" };
-  leg.desc = `执法：${ENF[enf] || enf} · 直投白名单：${white ? white + " 类" : "空"} · 发送者${on("privacy.anonymize_sender") ? "匿名" : "露名"} / 号码${on("privacy.strip_qq_number") ? "抹掉" : "保留"} · 原始聊天${on("privacy.keep_raw_source_text") ? "落盘" : "不落盘"}`;
+  leg.desc = `执法：${ENF[enf] || enf} · 发送者${on("privacy.anonymize_sender") ? "匿名" : "露名"} / 号码${on("privacy.strip_qq_number") ? "抹掉" : "保留"} · 原始聊天${on("privacy.keep_raw_source_text") ? "落盘" : "不落盘"}`;
 
   return {
     tiles: [
@@ -7503,6 +7442,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   // 切前台/后台都报一次：让服务端知道人还在，只是页面被切到后台了
   document.addEventListener("visibilitychange", () => {
+    if (HEARTBEAT.closed) return;   // 正在关闭，别再补心跳
     heartbeatOnce();
   });
   document.addEventListener("keydown", (e) => {

@@ -149,8 +149,9 @@ def local_main_mode(cfg: dict | None = None) -> bool:
     """2026-12-26：decide=local 时本地 VLM 就是主模型。
 
     分类、打分、安全预筛、图文兜底都在同一套完整提示词/流程里完成；
-    三个分角色配置（roles.*）不再单独指派或参与判断，除非本地自报拿不准
-    且配置了云端 API 才转交云端复核（路由层负责）。
+    只认一个本地模型（你手动载入 / 程序识别到的那个），三个角色全部由它自动兼任，
+    不再单独指派（旧 roles.* 配置已删）。只有它自己自报拿不准且配置了云端 API
+    才转交云端复核（路由层负责）。
     """
     lm = (cfg or {}).get("local_model") or {}
     if not lm.get("enabled", True):
@@ -236,8 +237,10 @@ def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) ->
 
     backend = str(lm.get("backend", "auto"))
     base = str(lm.get("base") or "http://127.0.0.1:11434").rstrip("/")
-    _rj = str(((lm.get("roles") or {}).get("judge")) or "").strip()
-    model = _rj if (_rj and _rj != "auto") else "qwen2.5:3b"
+    # 单模型模式：不再读 roles.*；旧配置里如果还残留 local_model.model 就当候选提示。
+    model = str(lm.get("model") or "").strip()
+    if model == "auto":
+        model = ""
     timeout = min(3.0, max(1.5, float(lm.get("timeout", 25)) / 8))
     tried = []
     result = {"ok": False, "error": "", "backend": "", "model": model, "base": base, "tried": tried,
@@ -250,8 +253,9 @@ def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) ->
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
         names = [m.get("name", "") for m in (r.json().get("models") or [])]
-        hit = next((n for n in names if n.split(":")[0] == model.split(":")[0]), None)
-        return {"backend": "ollama", "base": b, "model": hit or model, "models": names}
+        hit = next((n for n in names if n.split(":")[0] == model.split(":")[0]), None) if model else None
+        pick = hit or model or pick_model(names, "vision") or pick_model(names, "text") or (names[0] if names else "")
+        return {"backend": "ollama", "base": b, "model": pick, "models": names}
 
     def try_openai(b):
         url = f"{b}/v1/models"
@@ -260,8 +264,9 @@ def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) ->
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
         names = [m.get("id", "") for m in (r.json().get("data") or [])]
-        hit = next((n for n in names if n.split(":")[0] == model.split(":")[0]), None)
-        return {"backend": "openai", "base": b, "model": hit or model, "models": names}
+        hit = next((n for n in names if n.split(":")[0] == model.split(":")[0]), None) if model else None
+        pick = hit or model or pick_model(names, "vision") or pick_model(names, "text") or (names[0] if names else "")
+        return {"backend": "openai", "base": b, "model": pick, "models": names}
 
     candidates = []
     if backend == "ollama":
@@ -288,11 +293,12 @@ def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) ->
             # 挑中一个没加载的，服务会现场拉起它（8G 卡上一分多钟），
             # 用户看到的就是「明明载入了 3B，却在等 7B」。
             loaded = loaded_models(got["base"])
-            # 三个角色各自落到哪个模型。text_model / vision_model 只是展示用派生值，
-            # 保证「同一件事只有一个答案」，不会出现两处说法不一致。
+            # 单模型兼任三个角色：text_model / vision_model 只是展示用派生值，
+            # 都是同一个主模型，不会出现两处说法不一致。
             roles = resolve_roles({"local_model": lm}, names, with_meta=True)
-            text_model = roles.get("judge") or pick_model(names, "text", None)
-            vision_model = roles.get("ocr_fallback") or pick_model(names, "vision", None)
+            main_model = (roles.get("main") or pick_model(names, "vision", None)
+                          or pick_model(names, "text", None) or (names[0] if names else ""))
+            text_model = vision_model = main_model
             # 探活就用真正会去干活的第一个候选：配置的裁判没加载时它会换人，
             # 拿一个要现拉的模型试聊，会把「服务正常」误判成超时离线。
             warm = _judge_candidates({"loaded": loaded}, text_model, got["base"])[0] or text_model
@@ -448,10 +454,12 @@ def pick_model(models: list, kind: str = "text", prefer: str = "") -> str:
 
 
 # ---------------------------------------------------------------- 角色分配
-# 三件事分别由谁干。以前是"文本槽 + 视觉槽"两个隐式位置，说不清也没法换：
-#   judge         打分裁判，纯文本模型就够，7B 比 VL 快一倍
-#   safety        安全预筛，必须多模态（要先看得见画面才知道该不该拦）
-#   ocr_fallback  OCR 读不出字时的图文兜底，也要多模态
+# 2026-12-26：单模型兼任三个角色。本地不再按角色指派不同模型——
+# 用户手动载入 / 程序识别到的那一个本地模型，自动同时担任：
+#   judge         裁判：打分、定分类、报置信度
+#   safety        安全预筛：看图查四类（性暗示/人体特写/幼化/血腥）
+#   ocr_fallback  图文兜底：OCR 读不出字时看图描述、提关键词
+# 不再建议一次载入多个模型（8G 卡上互相挤显存、还慢），旧 roles.* 字段已删。
 ROLE_KEYS = ("judge", "safety", "ocr_fallback")
 ROLE_LABEL = {"judge": "裁判", "safety": "安全预筛", "ocr_fallback": "图文兜底"}
 _VISION_HINTS = ("-vl", "vl-", "vl_", "_vl", "vision", "llava", "minicpm-v", "multimodal",
@@ -538,42 +546,30 @@ def _auto_pick(role: str, live: list, meta: dict) -> str:
 def resolve_roles(cfg: dict | None = None, live: list | None = None,
                   with_meta: bool = False) -> dict:
     """
-    三个角色各落到哪个模型。
+    单模型兼任三角色：本地只认一个主模型（手动载入 / 程序识别到的那个），
+    裁判（初分/分类）、安全预筛、图文兜底全部由它自动担任；不再按 roles.* 分角色指派。
 
-    优先级：roles.<角色> 写死 > auto 自动挑。
-    （2026-12-25：老字段 local_model.model / vision_model 已删，旧配置在
-    sc_config.normalize 里自动迁移到 roles.judge / roles.ocr_fallback。）
-    返回 {role: model, ...}，另带 `_src` / `_why` 供面板解释；挑不出来就是空串。
+    优先级：多模态在线模型（安全预筛/兜底要看图）> 中文/体量合适的文本模型 > 第一个在线模型。
+    返回 {judge, safety, ocr_fallback, judge_src..., main}；挑不出来就是空串。
     """
     lm = (cfg or {}).get("local_model") or {}
     live = [str(x) for x in (live or []) if x]
-    roles_cfg = lm.get("roles") or {}
     meta = _meta_index(lm) if (with_meta and live) else {}
-    out: dict = {}
-    if local_main_mode(cfg):
-        # 2026-12-26：本地定稿模式下它本身就是主模型（相当于云端主模型的本地版），
-        # 三个角色统一落到同一个主视觉模型（有多模态优先；没有才退文本模型），
-        # 不再按 roles.* 分角色指派——面板上这些项在该模式下也不显示/不参与判断。
+    if not lm.get("enabled", True):
+        main = ""
+    else:
         main = (_auto_pick("safety", live, meta) or _auto_pick("judge", live, meta)
                 or (live[0] if live else ""))
-        for role in ROLE_KEYS:
-            out[role] = main
-            out[f"{role}_src"] = "main"
-        out["main"] = main
-        return out
+    # 只有多模态模型才兼任得了安全预筛/图文兜底；纯文本模型只担裁判，看图两步跳过。
+    info = meta.get(main.lower()) if main else None
+    vision_ok = bool(main) and (is_vision_name(main) or bool((info or {}).get("vision")))
+    out: dict = {}
     for role in ROLE_KEYS:
-        want = str(roles_cfg.get(role) or "auto").strip()
-        src = "roles"
-        if want in ("", "auto"):
-            want, src = "", "auto"
-        hit = _match_live(want, live)
-        if not hit and want:
-            out[f"{role}_why"] = f"写了「{want}」但服务端没在跑它，已退回 auto"
-            src = "fallback"
-        if not hit:
-            hit = _auto_pick(role, live, meta)
-        out[role] = hit
-        out[f"{role}_src"] = src
+        val = main if (role == "judge" or vision_ok) else ""
+        out[role] = val
+        out[f"{role}_src"] = ("main" if main else "none") if val else "none"
+    out["main"] = main
+    out["vision_ok"] = vision_ok
     return out
 
 
@@ -651,7 +647,7 @@ def _safety_prompt_for(scope) -> str:
         "误判可能=多半是误报（衣物纹理、玩偶、海报、器官框误触等）；无法判断=看不清/信息不足；\n"
         "- conf：0-1 把握；why：20 字内依据（哪一项、画面什么特征）。"
     )
-# 命中的类别 → 落到既有的敏感种类上（这样档位、never_release_kinds 全部复用）
+# 命中的类别 → 落到既有的敏感种类上（档位 / 必拦规则全部复用）
 SAFETY_TO_KIND = {"minor": "色情", "nude": "色情", "gore": "血腥",
                   "violence": "暴力", "drugs": "毒品", "hate": "邪教"}
 
@@ -1733,7 +1729,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     # 缓存键要带上分类规则：改了「某分类 score<=2」这种口径，旧分立刻作废。
     # 不带的话，用户改完规则还得等 30 分钟 TTL 才生效，会以为改了没用。
     rule_sig = _sha(json.dumps(rules or {}, sort_keys=True, ensure_ascii=False))[:10]
-    _rj2 = str(((lm.get("roles") or {}).get("judge")) or "").strip()
+    _rj2 = str(lm.get("model") or "").strip()
     cache_key = _sha(text, ocr_text, _rj2, lm.get("base"), rule_sig, meme_ref, _ptype)
     ttl = float(lm.get("cache_ttl_minutes", 30)) * 60
     with _LOCK:
@@ -1760,9 +1756,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
         out = heuristic(text, ocr_text, keywords, category_hint, recent, cfg)
         err = str(st.get("error") or "")[:60]
         # 说清楚是谁没答话：这一票是「本地视觉语言模型（VLM，Ollama/LM Studio 里那个
-        # Qwen-VL 之类）」给的，不是「本地图片分类（SigLIP 图片分类模型 + 风格 + NSFW）」。
-        # 两者一起叫「本地模型」时，用户看到「本地模型离线」但图片分类模型明明在跑，
-        # 只会以为程序在瞎说。
+        # Gemma/Qwen-VL 之类）」给的，不是「本地鉴图官（风格 + 人形 + 器官检测）」。两者一起叫「本地模型」时，
+        # 用户看到「本地模型离线」但鉴图明明在跑，只会以为程序在瞎说。
         out["engine"] = ("heuristic(本地视觉语言模型已卸载)" if is_detached()
                          else f"heuristic(本地视觉语言模型未连接{(':' + err) if err else ''})")
         out["fail"] = err

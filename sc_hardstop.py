@@ -11,7 +11,7 @@
   · 这条规则写死在代码里，不读 config.yaml 的任何开关——
     categories.血腥.enabled（关=一刀切拦截 / 开=allow 档打分）、
     sensitive.enforcement（quarantine/staging/allow/review/off）、
-    never_release_kinds、白名单放行记录，全都不影响它。
+    白名单放行记录，全都不影响它。
   · 触发条件（全部满足）：
       1) 判定类别为「血腥」（或命中 gore 行为规则）；
       2) 不是「虚构」（fictional=False；虚构血浆/动漫/游戏画面不归血腥）；

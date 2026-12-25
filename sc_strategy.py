@@ -86,8 +86,6 @@ _BALANCED_BASE = {
 
 _STRICT_CORE = {
     "sensitive.enforcement": "quarantine",
-    "sensitive.never_release_kinds": ["色情", "毒品", "赌博", "血腥"],
-    "sensitive.side_allow_kinds": [],
     "sensitive.political_quarantine": True,
     "sensitive.minor_news_quarantine": True,
     "sensitive.porn_main_quarantine": True,
@@ -158,7 +156,7 @@ MAIN = [
         "id": "taihu",
         "kind": "main",
         "name": "神威太湖之光 · 本地模型拉满",
-        "slogan": "本地 OCR、SigLIP、器官检测全开，懒加载用完就卸，峰谷调度拉满，谷时才让云端出血。",
+        "slogan": "本地 OCR、风格/人形检测、器官检测全开，懒加载用完就卸，峰谷调度拉满，谷时才让云端出血。",
         "detail": (
             "本地模型全量接管：风格 / 人形 / 双轨器官检测全开，梗图先本地描述再走免费搜索考据，"
             "本地定稿、能本地判就不上云；峰时门槛抬到 9 分、谷时 7.5 分，"
@@ -236,8 +234,8 @@ MAIN = [
         "badge": "★ 出厂默认推荐",
         "slogan": "器官检测、安全预筛、规则引擎全开，敏感一律送审核群，擦线宁可多看一遍。审核群滴滴滴，人工变成赛博流水线质检员。",
         "detail": (
-            "成本走均衡档，但敏感全部上锁：执法档位隔离、色情/毒品/赌博/血腥直接拦死、"
-            "直投白名单清空、必拦规则全开、图内链接走本地预筛＋云端复核：高风险直接拦截跳过、"
+            "成本走均衡档，但敏感全部上锁：执法档位隔离（敏感命中一律进隔离区、不自动发）、"
+            "必拦规则全开、图内链接走本地预筛＋云端复核：高风险直接拦截跳过、"
             "低风险或没结论/抓不到一律转审、无风险才进判分；涉未成年按第 16 条最高优先级处理"
             "（三次元观感未成年/二次元3D AI虚拟幼态带性化、文字涉未成年带性化直接拦截不存原图；"
             "报道科普打码/正常合影/纯可爱Q版进隔离区人工确认、绝不自动投放）；国内负面一律隔离；"
@@ -367,7 +365,7 @@ SUBS = [
         "slogan": "差不多得了，能发就发，主打一个松弛感；分低一点怎么了，过日子嘛。",
         "detail": (
             "及格线降到 4 分、最低送云端分同步降到 4 分、搞笑乐分下限降到 1.5、擦线复核带清零；"
-            "执法档位放宽到「擦边项可直投目标群」——但直投白名单不替你勾，想放哪类自己加。"
+            "执法档位放宽到「擦边项可直投目标群」——主体、涉未成年、硬规则仍照拦隔离，别把群当垃圾桶。"
         ),
         "suits": (
             "小群自娱自乐、都是自己人，发错一条大不了撤回；"
@@ -390,7 +388,7 @@ SUBS = [
         "name": "严格审核 · 赛博锦衣卫",
         "slogan": "宁可错杀一千，不可放过一条；审核群就是我的赛博法庭，群友陪审团速来。",
         "detail": (
-            "执法档位隔离，色情/毒品/赌博/血腥直接拦死，直投白名单清零，必拦规则全开，"
+            "执法档位隔离，色情/毒品/赌博/血腥等敏感命中一律隔离不自动发，必拦规则全开，"
             "涉未成年按第 16 条最高优先级判定（性化/裸露确认即拦截不存原图；报道科普打码、正常合影、"
             "纯可爱Q版进隔离区人工确认、绝不自动投放），国内负面一律隔离；擦线复核带拉到 1 分，"
             "审核群默认 📋 审核消息（带指令带原内容）、带原图带视频、真人成批 2 张就送；"
@@ -836,7 +834,7 @@ ALL_BY_ID = {s["id"]: s for s in MAIN + SUBS}
 
 # 策略绝不能碰的字段（连接、群号、密钥、路径、端口、管理员、提示词正文）
 _FORBIDDEN_PREFIXES = (
-    "snowluma_", "vlm_api.", "local_model.roles.", "panel.", "data.", "legal",
+    "snowluma_", "vlm_api.", "panel.", "data.", "legal",
 )
 _FORBIDDEN_EXACT = {
     "source_groups", "ignore_senders", "targets", "staging_group", "review_group",
@@ -948,10 +946,6 @@ def _field_types_ok(f: dict, v) -> str:
     elif t == "multiselect":
         if not isinstance(v, list):
             return "应为列表"
-        if path in ("sensitive.never_release_kinds", "sensitive.side_allow_kinds"):
-            bad = [x for x in v if str(x) not in sc_safety.KINDS]
-            if bad:
-                return f"未知敏感类别 {bad}（合法：{list(sc_safety.KINDS)}）"
         return ""
     elif t in ("strlist", "intlist"):
         if not isinstance(v, list):
@@ -1100,10 +1094,6 @@ def validate() -> list:
         v = r["values"]
         if v.get("sensitive.enforcement") != "quarantine":
             problems.append("默认方案执法档位不是隔离档")
-        if v.get("sensitive.side_allow_kinds"):
-            problems.append("默认方案直投白名单应为空")
-        if v.get("sensitive.never_release_kinds") != ["色情", "毒品", "赌博", "血腥"]:
-            problems.append("默认方案 never_release_kinds 不符合预期")
     except Exception as exc:  # noqa: BLE001
         problems.append(f"默认方案解析失败：{exc}")
 

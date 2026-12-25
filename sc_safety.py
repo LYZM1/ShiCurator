@@ -25,8 +25,8 @@ sc_safety —— 敏感内容的「二维判定」：看的是主体还是附带
   3. 本地 VL：只回答「有没有」，附带 role 与 fictional
   4. 云端：只在边界样本上复核 role=main
 
-`never_release_kinds` 里的类别不受「附带内容」辩护保护 —— 这一条是给分发版兜底的：
-平台审核不认「它只是附带内容」这个理由。
+（2026-12-26：「永不发送名单」never_release_kinds 与「直投白名单」side_allow_kinds 已删——
+敏感类别统一走下面的执法档位：隔离 / 中转 / 审核 / 直投；allow 档即擦边项可直投目标群。）
 """
 
 from __future__ import annotations
@@ -688,12 +688,11 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
             · 报道/科普打码、正常合影亲子校园、纯可爱 Q 版、拿不准 → quarantined，
               送审核群人工复核，绝不自动投放
       1. 命中窄硬规则（行为性信号）      → blocked + 理由码（连类别都不用判）
-      2. kind 在 never_release_kinds     → blocked（附带内容辩护不生效）
-      3. role=main                       → blocked
-      4. enforcement=off                 → pending（裸奔，用户自担）
-      5. enforcement=quarantine          → quarantined
-      6. enforcement=staging             → staged / quarantined(unknown)
-      7. enforcement=allow               → pending / staged / quarantined
+      2. role=main                       → blocked
+      3. enforcement=off                 → pending（裸奔，用户自担）
+      4. enforcement=quarantine          → quarantined
+      5. enforcement=staging             → staged / quarantined(unknown)
+      6. enforcement=allow               → pending / staged / quarantined
 
     news / minor_from_image 是给「涉未成年」这一条用的：
     - news=True 说明文字是报道体（检方、起诉、通报、案件这类词），报道案件/科普打码
@@ -715,7 +714,6 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
     codes = [str(c) for c in (codes or []) if str(c)]
     minor = bool(minor) or ("minor" in codes)
     enf = str(sens.get("enforcement") or "quarantine")
-    never = [str(x) for x in (sens.get("never_release_kinds") or [])]
 
     def out(status, code="", why=""):
         return {"status": status, "code": code, "why": why,
@@ -777,24 +775,7 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
         return out("quarantined", "political_negative",
                    "政治负面（点名+动作），进隔离区等你看一眼")
 
-    # 1. 永不放开
-    # 医学语境只豁免「露骨性描述」这一条，所以这里要放它过去，
-    # 让下面的 codes 分支给它一个隔离区（而不是删图）。
-    _med_explicit = bool(medical and codes == ["explicit"])
-    if kind and kind in never and not minor_news and not _med_explicit:
-        if codes:
-            # 命中具体理由码时说清是哪一条：只写「色情·永不发送」会让人
-            # 以为闯的是色情这一关，实际是「涉未成年」——处理方式完全不同。
-            label = CODES.get(codes[0], (codes[0], "", ""))[0]
-            return out("blocked", codes[0], f"因【{label}】被拦")
-        # 「永不发送」管的是**发不发**，不是**删不删**。色情这一类默认留着原图
-        # 进隔离区：删了就再也看不到，你连"这条判得对不对"都没法复核。
-        # 出口照样封死 —— stage_candidates / release_candidate 都认这份名单。
-        if kind == "色情" and bool(sens.get("porn_main_quarantine", True)):
-            return out("quarantined", "", "色情·永不发送·隔离区留档")
-        return out("blocked", "", f"{kind}·永不发送（配置）")
-
-    # 2. 行为性硬信号：命中即拦，不看类别也看档位
+    # 1. 行为性硬信号：命中即拦，不看类别也看档位
     if codes:
         hit = codes[0]
         label = CODES.get(hit, (hit, "", ""))[0]
@@ -887,13 +868,8 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
             return out("staged", "", f"{kind}·{ROLE_LABEL[role]}·仅中转")
         return out("quarantined", "", f"{kind}·判不准·本地隔离")
 
-    # 7. allow 档
+    # 7. allow 档：擦边项 / 只是提到 → 按主看点打分直投（「擦边项可直投目标群」就是这一档的语义）
     if role in ("side", "mention"):
-        allow = [str(x) for x in (sens.get("side_allow_kinds") or [])]
-        # 选「allow=擦边项可直投目标群」本身就等于打开了直投开关（旧 bool 已删）。
-        # 但仍要 kind 在「直投白名单」里、且不在 never 清单里，才真的放行。
-        if kind in allow and kind not in never:
-            return out("pending", "", f"{kind}·擦边项·按主看点打分")
         # 政治：按 2026-12-16 口径，国际/非国内负面（没命中国内词表）放行打分；
         # 国内负面仍进隔离区（political_quarantine 开着时），否则只走中转。
         if kind == "政治":
@@ -901,7 +877,7 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
                 return out("pending", "", f"政治·{ROLE_LABEL[role]}·国际/非国内负面·按主看点打分")
             if bool(sens.get("political_quarantine", True)):
                 return out("quarantined", "", f"政治·{ROLE_LABEL[role]}·进隔离区待人工")
-        return out("staged", "", f"{kind}·{ROLE_LABEL[role]}·仅中转")
+        return out("pending", "", f"{kind}·{ROLE_LABEL[role]}·按主看点打分")
     return out("quarantined", "", f"{kind}·判不准·本地隔离")
 
 
