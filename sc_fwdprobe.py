@@ -75,24 +75,42 @@ def _is_unsupported(exc: Exception) -> bool:
     return bool(_UNSUPPORTED_PAT.search(msg))
 
 
+def _looks_like_node(x) -> bool:
+    """合并记录节点 vs 普通消息段：节点带 message / sender / user_id（或 node 包装）。"""
+    if not isinstance(x, dict):
+        return False
+    return ("message" in x or "sender" in x or "user_id" in x
+            or x.get("type") == "node")
+
+
 def _nodes_of(data) -> list:
     """从协议端返回里找 messages 节点列表；找不到回 []。"""
     if data is None:
         return []
     if isinstance(data, list):
-        return [x for x in data if isinstance(x, dict)]
+        got = [x for x in data if _looks_like_node(x)]
+        return got
     if not isinstance(data, dict):
+        return []
+    # get_msg 的回包是一条消息对象（带 message_id / message_type / sender），
+    # 里面的 message 是「消息段列表」不是合并记录节点列表——2026-12-26 实测：
+    # 把它当节点喂给 compress_forward 会把消息段当节点，'NoneType' object is not iterable。
+    # 这种回包交给调用方走 _forward_ids_in 找 forward 段 id，不能当节点返回。
+    if ("message_id" in data and ("message_type" in data or "post_type" in data or "sender" in data)):
         return []
     for k in ("messages", "message", "nodes", "msgs"):
         v = data.get(k)
-        if isinstance(v, list) and v and any(isinstance(x, dict) for x in v):
-            # get_msg 的 message 是「段列表」，其中 type=forward 的段只是引用，不是节点
-            if any(isinstance(x, dict) and x.get("type") in ("forward", "node", "xml")
-                   for x in v) and not any(
-                    isinstance(x, dict) and (x.get("sender") is not None or "message" in x)
-                    for x in v):
-                continue
-            return [x for x in v if isinstance(x, dict)]
+        if not isinstance(v, list) or not v:
+            continue
+        got = [x for x in v if _looks_like_node(x)]
+        # 全是消息段（type/data 结构、无 sender/message）→ 不是节点列表，跳过
+        if not got:
+            continue
+        # get_msg 的 message 是「段列表」里的 forward 引用（带 type=forward/node/xml 无 sender）
+        if (any(isinstance(x, dict) and x.get("type") in ("forward", "node", "xml") for x in v)
+                and not any(isinstance(x, dict) and x.get("sender") is not None for x in v)):
+            continue
+        return got
     inner = data.get("data")
     if isinstance(inner, (dict, list)):
         return _nodes_of(inner)
@@ -104,6 +122,9 @@ def _forward_ids_in(data) -> list:
     out: list = []
     if not isinstance(data, dict):
         return out
+    # 兼容 {"data": {...}} 包装
+    if not isinstance(data.get("message"), list) and isinstance(data.get("data"), dict):
+        data = data["data"]
     msg = data.get("message")
     if isinstance(msg, list):
         for s in msg:
@@ -114,6 +135,14 @@ def _forward_ids_in(data) -> list:
                 fid = d.get("id") or d.get("forward_id")
                 if fid:
                     out.append(str(fid))
+            elif s.get("type") == "xml":
+                # 嵌套 XML 预览卡也带 m_resid/m_fileName，尝试用它们再取一次
+                d = s.get("data") or {}
+                raw = str(d.get("data") or d.get("xml") or "")
+                for pat in (r'm_resid="([^"]+)"', r'm_fileName="([^"]+)"'):
+                    m = re.search(pat, raw)
+                    if m and m.group(1):
+                        out.append(m.group(1))
     return out
 
 

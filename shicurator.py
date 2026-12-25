@@ -3443,6 +3443,11 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
     lines, imgs, vids, out_nodes = [], [], [], []
     for node in raw_nodes:
         segs = node.get("message") if isinstance(node, dict) else node
+        if node is not None and not isinstance(node, dict) and not isinstance(node, (str, list)):
+            continue
+        if segs is None:
+            # 协议端给的节点没有 message（或 get_msg 回包被误当节点）→ 跳过，别让整条处理崩掉
+            continue
         sender = (node.get("sender") or {}) if isinstance(node, dict) else {}
         uid = str(sender.get("user_id") or 0)
         if anon:
@@ -3465,6 +3470,8 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
         if isinstance(segs, str):
             _flat = " ".join(x.strip() for x in str(CQ_RE.sub('', segs)).splitlines() if x.strip())
             lines.append(f"{name}：{_flat}")
+            continue
+        if not isinstance(segs, list):
             continue
         t = text_norm(seg_text(segs))
         if t:
