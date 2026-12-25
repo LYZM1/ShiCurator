@@ -1097,6 +1097,29 @@ input::placeholder { color: #4e5b6d; }
 
 /* Token 消耗页 */
 .tk-intro { background: #0f1520; }
+/* 2026-12-26：汇总页（Token / 审核）每组可折叠 + 一键全折叠按钮 */
+.lexhead .tk-fold-btn { margin-left: auto; height: 24px; padding: 0 9px; font-size: 11px; }
+.tk-sec > .section-head { position: static; padding: 9px 11px; border-radius: 9px; }
+.tk-sec > .section-head h3 { font-size: 12px; }
+.tk-sec.closed > .section-head { border-bottom-color: transparent; }
+.tk-sec .section-desc { padding-left: 30px; }
+/* 审核汇总页：审核通知模式卡片 + 5 组横向切三段并排（横向空间够，省竖向空间） */
+.audit-rm { margin-top: 10px; }
+.audit-rm .rm-card { margin: 0; }
+.audit-cols {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 12px; align-items: start; margin-top: 10px;
+}
+.audit-cols > .tk-sec {
+  margin-top: 0; border: 1px solid var(--line-soft); border-radius: 10px;
+  background: rgba(255, 255, 255, .012); box-shadow: none; overflow: hidden;
+}
+.audit-cols .section-head { position: static; }
+.audit-cols .section-desc { padding: 0 11px 8px 28px; font-size: 11px; }
+.audit-cols .fields { padding: 0 11px 10px; gap: 10px; }
+.audit-cols .field { margin-left: 0; padding-left: 7px; }
+@media (max-width: 1180px) { .audit-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 820px) { .audit-cols { grid-template-columns: 1fr; } }
 .tkpis {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 8px; margin-top: 10px;
@@ -1584,7 +1607,7 @@ select.tw-in {
 .cand-title { display: flex; align-items: center; gap: 6px; }
 .cand-title b { font-size: 13px; line-height: 1.35; }
 .cand-sel { font-size: 10.5px; color: var(--muted); padding: 0 6px; line-height: 16px; border: 1px solid var(--line-soft); border-radius: 8px; white-space: nowrap; }
-.cand-info #cbar-desc { font-size: 11px; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cand-info #cbar-desc { font-size: 11px; line-height: 1.45; white-space: normal; overflow: visible; text-overflow: clip; word-break: break-word; }
 .cand-sbox { flex: 0 1 220px; min-width: 110px; max-width: 260px; margin-left: 0; display: flex; align-items: center; gap: 4px; }
 .cand-sbox .cand-search { flex: 1; min-width: 0; max-width: none; margin-left: 0; height: 26px; padding: 0 8px; font-size: 11.5px; background: #0a0f16; }
 .cand-sbox .snav { flex: none; }
@@ -1604,6 +1627,8 @@ select.tw-in {
   .cand-bar { flex-wrap: wrap; }
   .cand-info { flex-basis: 100%; }
   .cand-sbox { flex: 1 1 160px; max-width: none; }
+  .qbar.cand-bar .cand-info { flex-basis: 100%; }
+  .qbar.cand-bar .cand-sbox { flex: 1 1 160px; width: auto; max-width: none; }
 }
 
 /* ==========================================================================
@@ -1627,6 +1652,11 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .logbar .sbox input { flex: 1; min-width: 0; }
 .qbar .sbox { flex: 1 1 240px; max-width: 470px; display: flex; align-items: center; gap: 6px; min-width: 200px; }
 .qbar .sbox .cand-search { flex: 1; min-width: 0; max-width: none; margin-left: 0; }
+/* 2026-12-26 候选队列：搜索框收窄，左侧标题/说明给足宽度
+   （此前 .qbar .sbox 选择器优先级更高，把候选栏搜索框撑到 470px + 左侧说明 nowrap 截断） */
+.qbar.cand-bar .cand-sbox { flex: 0 1 260px; width: 260px; min-width: 150px; max-width: 260px; gap: 4px; }
+.qbar.cand-bar .cand-sbox .cand-search { flex: 1 1 auto; min-width: 0; width: 100%; }
+.qbar.cand-bar .cand-info { flex: 1 1 0; min-width: 0; }
 .doctor-filter .snav { margin-left: 2px; }
 .usage-srow { display: flex; align-items: center; gap: 4px; margin: 10px 10px 8px; }
 .usage-srow .usage-search { flex: 1; min-width: 0; margin: 0; }

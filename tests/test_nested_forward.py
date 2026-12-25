@@ -54,6 +54,9 @@ def main():
         class FakeOB:
             def call(self, act, data, timeout=30):
                 assert act == "get_forward_msg", act
+                if str((data or {}).get("id")) != "outer123":
+                    # 模拟真实协议端（SnowLuma）：拿 m_fileName / m_resid 去取内层一律报错
+                    raise RuntimeError("get_forward_msg 失败: download forward message payload is empty")
                 return outer_payload
 
         old_ob = S.OB
@@ -65,6 +68,7 @@ def main():
             assert "听我娓娓道来" in txt, txt
             assert stats.get("xml_forwards") == 1 and stats.get("incomplete") is True, stats
             assert stats.get("xml_titles") == ["目闰三水的聊天记录（76 条）"], stats
+            assert not stats.get("probed_expanded"), stats
             assert len(imgs) == 1
         finally:
             S.OB = old_ob

@@ -3346,7 +3346,8 @@ def download_images(segments, budget):
 
 
 def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
-                     budget: list | None = None, stats: dict | None = None) -> tuple[str, list, list, list]:
+                     budget: list | None = None, stats: dict | None = None,
+                     ctx: dict | None = None) -> tuple[str, list, list, list]:
     """把合并转发压成「昵称：内容」的文本，并返回里面所有图片段。
 
     alias 是「发送者 → 用户1/用户2」的映射表，随递归传下去：
@@ -3366,40 +3367,63 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
     # 嵌套聊天记录被协议端塞成 XML 预览卡：没有可展开的 id，只能保留标题/预览，
     # 并记进 stats 让上层决定转审核群（默认）还是带着预览照常发。
     _xf = _xml_forward_info(seg)
+    _probed_nodes = None
     if _xf:
-        if stats is not None:
-            stats["xml_forwards"] = int(stats.get("xml_forwards") or 0) + 1
-            stats["incomplete"] = True
-            stats.setdefault("xml_titles", []).append(
-                _xf["title"] + (f"（{_xf['count']} 条）" if _xf.get("count") else ""))
-        _head = (f"〔聊天记录·未展开〕{_xf['title']}"
-                 + (f"（共 {_xf['count']} 条）" if _xf.get("count") else "")
-                 + "〔协议端只给了 XML 预览卡，取不回内层消息〕")
-        _lines = [_head] + [f"  {x}" for x in (_xf.get("preview") or [])]
-        log(f"[fwd] 嵌套聊天记录是 XML 预览卡（{_xf['title']}，共 {_xf.get('count') or '?'} 条），"
-            f"协议端没给可展开的 id → 保留标题/预览并标记 incomplete")
-        return "\n".join(_lines), [], [], []
-    fid = data.get("id") or data.get("forward_id")
-    if not fid:
-        raw = data.get("content")
-        return (dedupe_lines(str(raw)) if raw else ""), [], [], []
-    if budget[0] <= 0:
-        log(f"[fwd] 本次解包已达到 {fo.get('max_calls', 8)} 次请求上限，更深的转发不再取")
-        if stats is not None:
-            stats["incomplete"] = True
-        return "", [], [], []
-    budget[0] -= 1
-    payload = None
-    for attempt in (1, 2):
-        try:
-            payload = OB.call("get_forward_msg", {"id": fid}, timeout=120) or {}
-            break
-        except Exception as exc:  # noqa: BLE001
-            log(f"[fwd] 第 {attempt} 次取转发失败: {exc}（id={str(fid)[:30]}）")
-            time.sleep(2)
-    if payload is None:
-        return "", [], [], []
-    raw_nodes = payload.get("messages") or payload.get("message") or []
+        # 2026-12-26 实验：先探一下协议端有没有扩展能力（getMultiMsg / get_forward_msg 变体）
+        # 能把这张 XML 预览卡的内层节点取回来；取不到/协议端不支持 → 自动降级回下面老逻辑。
+        if bool(fo.get("nested_probe", True)):
+            try:
+                import sc_fwdprobe as _fp
+                _probed_nodes = _fp.expand_xml_forward(
+                    seg, _xf, ctx=(ctx or {}), ob=OB,
+                    cfg={"timeout": float(fo.get("nested_probe_timeout_seconds", 4.0) or 4.0)},
+                    log_fn=log)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[fwd-probe] 探测异常（降级为原逻辑）：{type(exc).__name__}: {str(exc)[:80]}")
+                _probed_nodes = None
+        if _probed_nodes:
+            if stats is not None:
+                stats["probed_expanded"] = int(stats.get("probed_expanded") or 0) + 1
+            log(f"[fwd-probe] 取回嵌套聊天记录内层 {len(_probed_nodes)} 个节点（{_xf['title']}）"
+                f" → 当普通合并记录继续展开，不再按「取不回」转审")
+        else:
+            if stats is not None:
+                stats["xml_forwards"] = int(stats.get("xml_forwards") or 0) + 1
+                stats["incomplete"] = True
+                stats.setdefault("xml_titles", []).append(
+                    _xf["title"] + (f"（{_xf['count']} 条）" if _xf.get("count") else ""))
+            _head = (f"〔聊天记录·未展开〕{_xf['title']}"
+                     + (f"（共 {_xf['count']} 条）" if _xf.get("count") else "")
+                     + "〔协议端只给了 XML 预览卡，取不回内层消息〕")
+            _lines = [_head] + [f"  {x}" for x in (_xf.get("preview") or [])]
+            log(f"[fwd] 嵌套聊天记录是 XML 预览卡（{_xf['title']}，共 {_xf.get('count') or '?'} 条），"
+                f"协议端没给可展开的 id → 保留标题/预览并标记 incomplete")
+            return "\n".join(_lines), [], [], []
+    raw_nodes = None
+    if _probed_nodes is not None:
+        raw_nodes = _probed_nodes
+    else:
+        fid = data.get("id") or data.get("forward_id")
+        if not fid:
+            raw = data.get("content")
+            return (dedupe_lines(str(raw)) if raw else ""), [], [], []
+        if budget[0] <= 0:
+            log(f"[fwd] 本次解包已达到 {fo.get('max_calls', 8)} 次请求上限，更深的转发不再取")
+            if stats is not None:
+                stats["incomplete"] = True
+            return "", [], [], []
+        budget[0] -= 1
+        payload = None
+        for attempt in (1, 2):
+            try:
+                payload = OB.call("get_forward_msg", {"id": fid}, timeout=120) or {}
+                break
+            except Exception as exc:  # noqa: BLE001
+                log(f"[fwd] 第 {attempt} 次取转发失败: {exc}（id={str(fid)[:30]}）")
+                time.sleep(2)
+        if payload is None:
+            return "", [], [], []
+        raw_nodes = payload.get("messages") or payload.get("message") or []
     if stats is not None:
         stats["forwards"] = int(stats.get("forwards") or 0) + 1
         stats["depth"] = max(int(stats.get("depth") or 0), depth + 1)
@@ -3494,7 +3518,7 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
                     stats["incomplete"] = True
                 break
             sub_text, sub_imgs, sub_vids, sub_nodes = compress_forward(
-                inner, depth + 1, alias, budget, stats)
+                inner, depth + 1, alias, budget, stats, ctx=ctx)
             if sub_text:
                 lines.append("〔内嵌转发〕" + sub_text)
             imgs.extend(sub_imgs)
@@ -5656,6 +5680,12 @@ def _review_text(vd: dict | None = None, category: str = "", score=None,
     _ev_brief = _ev_in or str(vd.get("evidence_brief") or "").strip()
     _layer = _review_norm_layer(_layer_raw, _rule)
     _layer_short = _review_source_short(_layer_raw, _rule)
+    if vd.get("suspect_only"):
+        # 2026-12-26：本地安全复核疑似触发的隔离——云端/本地模型只是打分定稿，
+        # 真正把这条拦在人工这里的是本地安全复核，来源照实写。
+        _no_cloud = re.sub(r"(未|没|不)(调|走|用)?\s*云端|未调云端|未调用云端模型", "", _layer_raw)
+        _layer_short = ("本地安全复核（云端仅打分）"
+                        if "云端" in _no_cloud else "本地安全复核")
     _disp = str(disp or "").strip() or _review_disposition(vd, title=title, category=category, reason=reason)
     # 编号/类型 放第一行；条目号必须留在卡片上（引用映射丢失时还能照编号手打 /发 1357）
     cid_txt = f"编号 #{int(cid)} · " if cid else ""
@@ -6213,6 +6243,12 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0) -> str:
         sc_vlmapi.note_failure(base, None)
     raise RuntimeError(f"云端全部不可用：{last_err}")
 
+# 2026-12-26（R3）：链接审查的云端复核结果缓存：同一链接 + 同一网页片段 30 分钟内不重复花钱判；
+# 打分上下文里已带过外链提示的，这层仍按配置兜底（拿不准照旧转审），只是不重复问同一个问题。
+_LINK_CLOUD_CACHE: dict = {}
+_LINK_CLOUD_CACHE_TTL = 1800.0
+
+
 def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
     """链接审查漏斗主入口（只判定，不落库不推送）。返回
     {"action": "pass|block|veto|review", "why": str, "links": [...]}。
@@ -6341,12 +6377,28 @@ def _link_gate_run(links: list, body: str = "", ocr_all: str = "") -> dict:
                 if fr.get("status") != "ok":
                     unreachable[u] = f"{fr.get('status')}：{fr.get('reason')}"
                     continue
+                # R3：同一链接 + 同一网页正文片段走缓存（30 分钟），重复内容不再花第二次云端钱
+                _page_txt = str(fr.get("content") or "")
+                _ckey = hashlib.sha1((str(u) + "|" + _page_txt[:600]).encode("utf-8")).hexdigest()
+                _chit = _LINK_CLOUD_CACHE.get(_ckey)
+                if _chit and time.time() - float(_chit[0]) < _LINK_CLOUD_CACHE_TTL:
+                    jd = {"risk": _chit[1], "why": _chit[2]}
+                    log(f"[link] 云端复核命中缓存（{h}）：{_chit[1]}")
+                else:
+                    try:
+                        raw = _link_cloud_chat(
+                            f"消息上下文：{(body or ocr_all or '')[:200] or '（无）'}\n"
+                            f"链接：{u}\n网页正文（截断）：\n{fr.get('content')}",
+                            _LINK_REVIEW_SYS, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8) * 2)
+                        jd = _parse_risk_json(raw)
+                        if len(_LINK_CLOUD_CACHE) > 256:
+                            _LINK_CLOUD_CACHE.clear()
+                        _LINK_CLOUD_CACHE[_ckey] = (time.time(), _norm_link_risk(jd.get("risk")),
+                                                    str(jd.get("why") or "")[:120])
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[link] 云端复核失败：{exc}")
+                        break  # 云端全挂，剩下的交给兜底
                 try:
-                    raw = _link_cloud_chat(
-                        f"消息上下文：{(body or ocr_all or '')[:200] or '（无）'}\n"
-                        f"链接：{u}\n网页正文（截断）：\n{fr.get('content')}",
-                        _LINK_REVIEW_SYS, timeout=float(lp.get("fetch_timeout_seconds", 8) or 8) * 2)
-                    jd = _parse_risk_json(raw)
                     verdict = _norm_link_risk(jd.get("risk"))
                     vwhy = str(jd.get("why") or "")[:120]
                     if verdict == "high":
@@ -8894,9 +8946,8 @@ def _burst_split_groups(judges: list, ocr_texts: list) -> list:
     return groups if len(groups) > 1 else []
 
 
-def _maybe_split_burst(evt: dict, images: list, segments: list, group: int,
-                       group_name: str, body: str, fwd_seg) -> bool:
-    """连发纯图多张、且逐张判出来是不同史 → 拆成多个独立子事件各自处理。返回 True=已拆。"""
+def _burst_split_ready(evt: dict, images: list, segments: list, body: str, fwd_seg) -> bool:
+    """拆分闸的前置条件（满足才可能拆）：纯图连发、正文为空、≥2 张图、非合并记录/flood/已拆子事件。"""
     agg = evt.get("_agg") or {}
     try:
         _parts = int(agg.get("parts") or 0)
@@ -8911,9 +8962,88 @@ def _maybe_split_burst(evt: dict, images: list, segments: list, group: int,
     if not bool((_cfg.get("local_model") or {}).get("enabled", True)):
         return False
     img_segs = [s for s in (all_image_segs(segments) or []) if isinstance(s, dict)]
-    if len(img_segs) != len(images):
-        # 有图片没下载下来：下标对不上就别拆，免得把图配错
+    return len(img_segs) == len(images)
+
+
+def _pre_split_hard_drop(evt: dict, images: list, segments: list, group: int,
+                         group_name: str, body: str, fwd_seg) -> bool:
+    """R1（2026-12-26）：把 0-token 硬丢闸提前到拆分闸之前（只对本来会进拆分闸的纯图连发生效）。
+
+    以前纯图连发一律先逐张跑一遍本地 VLM 联合复核再拆，之后才轮到表情包 / 图内广告 /
+    拉人头 / 图内文字重复 / 整条商品页这些 0-token 闸——整包本来要直接丢的，也得先烧一轮
+    本地算力。这里把这些「不需要分类就能判死」的闸提前：命中就整包丢弃（结论与主流程一致），
+    没命中就原样往下走，拆分闸照旧。非纯图连发 / 其它路径完全不走这里。
+    """
+    if not _burst_split_ready(evt, images, segments, body, fwd_seg):
         return False
+    if (_cfg.get("images") or {}).get("drop_meme", True):
+        try:
+            _mw = meme_check(images, body)
+        except Exception:  # noqa: BLE001
+            _mw = None
+        if _mw:
+            log(f"[skip] {group_name} 连发纯图表情包（尺寸判据·{_mw}），0 token 丢弃")
+            sc_bus.bump("skipped")
+            sc_bus.drop(group_name, "表情包")
+            _day_bump("meme")
+            return True
+    ocr_cfg = _cfg.get("ocr") or {}
+    if not (images and ocr_cfg.get("enabled", True)):
+        return False
+    try:
+        _rc = sc_ocr.recon_many(images, _cfg, safety_all=True)
+    except Exception:  # noqa: BLE001
+        return False
+    _ot = str(_rc.get("text") or "")
+    _oa = str(_rc.get("text_all") or _ot)
+    if ocr_cfg.get("ad_filter", True) and sc_ocr.looks_like_ad(_ot, _cfg):
+        try:
+            _rr = _rule_vlm_review(_ot or _oa, [{"code": "广告词"}], group_name, "图内广告词")
+        except Exception:  # noqa: BLE001
+            _rr = {}
+        if not (_rr.get("applied") and _rr.get("downgrade")):
+            log(f"[skip] {group_name} 连发图内文字命中广告（{_ot[:24]}…），0 token 丢弃（拆分闸之前）")
+            sc_bus.bump("skipped")
+            sc_bus.drop(group_name, "图内广告")
+            return True
+    try:
+        _bst = sc_lex.boost_hit(_oa or _ot)
+    except Exception:  # noqa: BLE001
+        _bst = {"hit": False}
+    if _bst.get("hit"):
+        log(f"[skip] {group_name} 连发图内文字命中拉人头/活动助力（{_bst.get('why')}："
+            f"{(_oa or _ot)[:24]}…），0 token 丢弃（拆分闸之前）")
+        sc_bus.bump("skipped")
+        sc_bus.drop(group_name, "图内拉人头/活动助力")
+        _day_bump("ad")
+        return True
+    if _rc.get("hash"):
+        with db() as conn:
+            if conn.execute("SELECT 1 FROM image_texts WHERE hash=?", (_rc["hash"],)).fetchone():
+                log(f"[skip] {group_name} 连发图内文字重复（同款梗图），0 token 丢弃（拆分闸之前）")
+                sc_bus.bump("skipped")
+                sc_bus.drop(group_name, "图内文字重复")
+                return True
+    try:
+        _sp = sc_shop.screen_many(_rc, images, _cfg) if images else {"hit": False}
+    except Exception:  # noqa: BLE001
+        _sp = {"hit": False}
+    if _sp.get("hit") and _sp.get("all_shop"):
+        log(f"[shop] {group_name} {_sp.get('why')} → 连发整条丢弃（0 token，拆分闸之前）")
+        sc_bus.bump("skipped")
+        sc_bus.drop(group_name, "商品页")
+        return True
+    return False
+
+
+def _maybe_split_burst(evt: dict, images: list, segments: list, group: int,
+                       group_name: str, body: str, fwd_seg) -> bool:
+    """连发纯图多张、且逐张判出来是不同史 → 拆成多个独立子事件各自处理。返回 True=已拆。"""
+    if not _burst_split_ready(evt, images, segments, body, fwd_seg):
+        return False
+    agg = evt.get("_agg") or {}
+    _parts = int(agg.get("parts") or 0)
+    img_segs = [s for s in (all_image_segs(segments) or []) if isinstance(s, dict)]
     try:
         _pc = prompt_categories(has_images=True)
         _rules = cat_rules_map(_pc)
@@ -9197,7 +9327,10 @@ def process_source_event(evt: dict) -> None:
         _fo = _cfg.get("forward") or {}
         fwd_budget = [max(1, int(_fo.get("max_calls", 8) or 8))]
         for one in all_forward_segs(segments):
-            t_, i_, v_, n_ = compress_forward(one, budget=fwd_budget, stats=fwd_stats)
+            t_, i_, v_, n_ = compress_forward(
+                one, budget=fwd_budget, stats=fwd_stats,
+                ctx={"group": group, "message_id": evt.get("message_id"),
+                     "user_id": evt.get("user_id"), "group_name": group_name})
             if t_:
                 fwd_texts.append(t_)
             fwd_img_segs.extend(i_)
@@ -9343,6 +9476,11 @@ def process_source_event(evt: dict) -> None:
     if _agg_fl.get("flood"):
         _handle_flood_bundle(evt, _agg_fl, group, group_name, sender, nickname,
                              body, images, segments, top_imgs)
+        return
+
+    # 2026-12-26（R1）：整包级 0-token 硬丢闸提前到拆分闸之前——表情包/图内广告/拉人头/
+    # 图内文字重复/整条商品页，命中直接丢，不必先逐张跑一遍本地 VLM 联合复核才发现该丢。
+    if _pre_split_hard_drop(evt, images, segments, group, group_name, body, fwd_seg):
         return
 
     # 2026-12-26：连发纯图但逐张不是同一类史（如一张擦边 + 一张二次元美图 + 一张公告截图）
@@ -10782,6 +10920,24 @@ def process_source_event(evt: dict) -> None:
         log(f"[vision] {group_name} 同图复用历史分类「{mem}」，这次不传图")
         sc_bus.bump("vision_skipped")
     extra_brief = _extra_brief(recon, keywords, vl, agg, ss, role_text=anime_ref)
+    # 2026-12-26（R3）：把正文/图内文字里的外链抽出来当提示交给云端打分——
+    # 以前云端打分完全不知道内容带了链接，后面的链接审查又要为同一批链接再调一次云端复核。
+    # 现在打分上下文里写明「带了哪些外链 + 该怎么看」，云端在 reason 里就会点出引流/资源包/风险；
+    # 链接审查那层仍按配置兜底（本地预筛 + 可选云端复核且结果有 30 分钟缓存，同链接不重复花钱）。
+    _cloud_links: list = []
+    try:
+        _lgt_txt = _strip_card_text(body or "", segments)
+        _cloud_links = list(_urls_in_text(_lgt_txt + "\n" + (ocr_all or ocr_text)) or [])[:3]
+        if not _cloud_links and _card_links_of(segments):
+            _cloud_links = []      # 分享卡片自带的平台链接按卡片处理，不算外链
+    except Exception:  # noqa: BLE001
+        _cloud_links = []
+    if _cloud_links:
+        extra_brief = ("外链提示：正文/图内文字里有 " + str(len(_cloud_links)) + " 个外链（"
+                       + "；".join(u[:90] for u in _cloud_links)
+                       + "）。普通分享/资讯/科普链接不要因为带链接就压低分数；"
+                         "若明显是引流、色情、赌博、网盘资源包类，请在 reason 里点明。\n" + extra_brief)
+        log(f"[link] {group_name} 抽到 {len(_cloud_links)} 个外链 → 已作为提示写进云端打分上下文（不另加一次调用）")
     if mem:
         extra_brief += (f"\n同一张图以前云端判过：{mem}。除非这次配文明显改变了看点，"
                         f"否则按这个分类判。")
@@ -13147,6 +13303,10 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
     _code = d.get("code") or ""
     if _code:
         _rule = f"{sc_safety.code_label(_code)}（{_code}）"
+    elif suspect_only:
+        # 2026-12-26：隔离依据是「本地安全复核疑似」（VLM 确认性暗示/器官疑似等），
+        # 不是角色给了 main + 云端标了色情——别再写成「主体·色情」让人以为云端判的。
+        _rule = f"本地安全复核疑似·{kind or '敏感'}"
     elif kind:
         _rule = f"{sc_safety.ROLE_LABEL.get(role, role)}·{kind}"
     else:
@@ -13156,15 +13316,20 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
     # 审核消息里像日志。完整明细仍保留在 evidence / evidence_detail。
     bp: list = []
     _jk = sc_safety.norm_kind(judged.get("sensitive_kind"))
-    _jrole2 = sc_safety.ROLE_LABEL.get(sc_safety.norm_role(judged.get("role")), "")
+    # 2026-12-26：云端/本地模型没标敏感属性（sensitive_kind 空）时，只写「模型理由：…」，
+    # 不再把 role=unknown 渲染成「模型判定：没判出来」——那句会让审核员以为模型判失败了；
+    # 实际 没标敏感项 ≠ 没判，隔离可能是本地安全复核疑似触发的（见下一条「本地安全复核疑似」）。
+    _jraw = sc_safety.norm_role(judged.get("role"))
+    _jrole2 = "" if _jraw == "unknown" else sc_safety.ROLE_LABEL.get(_jraw, "")
     _jr_s = re.sub(r"\s+", " ", _jr).strip()[:44]
-    _jt = "·".join(x for x in (_jrole2, _jk) if x)
+    _jt = "·".join(x for x in ((_jrole2 or "身份没判出来") if _jk else "", _jk) if x)
     if _jt and _jr_s:
         bp.append(f"模型判定：{_jt}（{_jr_s}）")
     elif _jt:
         bp.append(f"模型判定：{_jt}")
     elif _jr_s:
-        bp.append(f"模型理由：{_jr_s}")
+        bp.append(f"模型理由：{_jr_s}"
+                  + ("（云端没标敏感属性）" if any("云端" in str(x) for x in src_parts) else ""))
     if _layers:
         _hit_bits, _n_ok = [], 0
         for _ly in _layers[:9]:
@@ -13215,7 +13380,7 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
             _cl = sc_safety.CODES.get(_td.get("code"), (_td.get("code"), "", ""))[0]
             bp.append(f"文本命中{_cl}" + (f"「{_hw}」" if _hw else ""))
     if suspect_hits:
-        bp.append("低置信疑似：" + "、".join(suspect_hits))
+        bp.append("本地安全复核疑似：" + "、".join(suspect_hits))
     _ev_brief = "；".join(bp)
     if len(_ev_brief) > 150:
         _ev_brief = _ev_brief[:149].rstrip("；，,。") + "…"
@@ -14202,6 +14367,38 @@ def _policy_has_independent(obj, score: float = 0.0) -> bool:
 # （一次判完该目标下所有规则，结果带缓存，避免重复花 token）。模型不可用/失败时退回字面匹配。
 _POLICY_LLM_CACHE: dict = {}
 _POLICY_LLM_TTL = 1800.0
+# R5（2026-12-26）：失败也缓存一小会儿（负缓存）——模型/云端挂了时，同一条内容对每个目标群、
+# 每轮重试都会再打一次（白等超时）；120 秒内直接复认「这次没结论」，调用方照旧回退字面匹配。
+_POLICY_LLM_FAIL_TTL = 120.0
+
+
+def _policy_cache_get(key: str, now: float):
+    """返回 (命中?, 值)。值为 set 表示模型判定结果；None 表示上次失败（负缓存）。"""
+    hit = _POLICY_LLM_CACHE.get(key)
+    if not hit:
+        return False, None
+    try:
+        ts = float(hit[0])
+        val = hit[1]
+        ttl = float(hit[2]) if len(hit) > 2 else _POLICY_LLM_TTL
+    except Exception:  # noqa: BLE001
+        return False, None
+    if now - ts >= ttl:
+        return False, None
+    return True, (None if val is None else set(val))
+
+
+def _policy_cache_put(key: str, now: float, value, ttl: float) -> None:
+    if len(_POLICY_LLM_CACHE) > 256:
+        dead = [k for k, v in _POLICY_LLM_CACHE.items()
+                if now - float(v[0]) >= float(v[2] if len(v) > 2 else _POLICY_LLM_TTL)]
+        for k in dead:
+            _POLICY_LLM_CACHE.pop(k, None)
+        if len(_POLICY_LLM_CACHE) > 256:
+            _POLICY_LLM_CACHE.clear()
+    _POLICY_LLM_CACHE[key] = (now, None if value is None else set(value), float(ttl))
+
+
 _POLICY_LLM_SYS = (
     "你是群聊投放策略的语义规则判定器。给你一条群消息内容，以及若干条规则描述。"
     "判断哪些规则在语义上命中了这条内容：看主题、意图、指涉、圈内梗，不是字面包含；"
@@ -14222,9 +14419,9 @@ def _policy_llm_hits(label: str, rules: list, text: str):
     cache_key = hashlib.sha1(json.dumps(
         {"label": label, "rules": items, "text": blob}, ensure_ascii=False).encode("utf-8")).hexdigest()
     now = time.time()
-    hit = _POLICY_LLM_CACHE.get(cache_key)
-    if hit and now - float(hit[0]) < _POLICY_LLM_TTL:
-        return set(hit[1])
+    hit_ok, hit_val = _policy_cache_get(cache_key, now)
+    if hit_ok:
+        return hit_val            # set（模型判定）或 None（上次失败的负缓存）
     prompt = ("【规则】\n" + "\n".join(f"{n}. {txt}" for n, (_, txt) in enumerate(items, 1))
               + "\n\n【内容】\n" + blob)
     raw, via = "", ""
@@ -14255,6 +14452,7 @@ def _policy_llm_hits(label: str, rules: list, text: str):
             raw = ""
             log(f"[policy] 语义规则云端判定失败（回退字面匹配）：{type(exc).__name__}: {str(exc)[:60]}")
     if not str(raw or "").strip():
+        _policy_cache_put(cache_key, now, None, _POLICY_LLM_FAIL_TTL)
         return None
     hits = set()
     parsed = False
@@ -14275,10 +14473,11 @@ def _policy_llm_hits(label: str, rules: list, text: str):
     except Exception as exc:  # noqa: BLE001
         log(f"[policy] 语义规则判定结果解析失败（回退字面匹配）：{type(exc).__name__}: {str(raw)[:60]}")
     if not parsed:
+        _policy_cache_put(cache_key, now, None, _POLICY_LLM_FAIL_TTL)
         return None
     if len(_POLICY_LLM_CACHE) > 256:
         _POLICY_LLM_CACHE.clear()
-    _POLICY_LLM_CACHE[cache_key] = (now, hits)
+    _policy_cache_put(cache_key, now, hits, _POLICY_LLM_TTL)
     log(f"[policy] {label} 语义规则 AI 判定（{via}）：命中 {len(hits)}/{len(items)} 条")
     return hits
 

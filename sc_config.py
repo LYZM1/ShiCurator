@@ -1343,6 +1343,18 @@ SECTIONS = [
               options=["review", "preview"],
               labels={"review": "转审核群人工处理（不自动发残缺内容）",
                       "preview": "带标题预览照常发第一层"}),
+            F("forward.nested_probe", "嵌套记录先自动探测协议端能不能取回（实验）", "bool", True,
+              "遇到「嵌套聊天记录被协议端给成 XML 预览卡」时，先自动试几种扩展取法"
+              "（NapCat 的 getMultiMsg、get_forward_msg 换 m_fileName、get_msg 顺藤摸瓜），"
+              "默认短超时 4 秒、单张卡最多 6 次尝试，协议端报「不支持」就记 30 分钟不再试它。\n"
+              "取回内层节点 → 当普通合并记录继续展开（不再按「无法展开」转审）；"
+              "全部失败 / 协议端不支持 → 自动降级回上面的「无法展开时」老规则（默认转审），不报错不丢消息。\n"
+              "实验性质：只有遇到嵌套 XML 卡片时才会真去探测，平时不产生任何额外请求。",
+              "保持开启即可；嫌慢或协议端挂起可疑就关掉，退回老行为。"),
+            F("forward.nested_probe_timeout_seconds", "嵌套探测每次尝试的超时（秒）", "float", 4.0,
+              "上一条实验探测里，每一次协议端请求等多久算超时（默认 4 秒，可调 1–10 秒）。\n"
+              "协议端不支持某个 action 时通常立刻回错（不占超时）；超时只发生在协议端卡住的情况。",
+              "4 秒。网络/协议端慢可调到 6–8。", min=1.0, max=10.0, step=0.5),
             F("forward.review_image_threshold", "合并记录/单条多图超几张直接转审", "int", 10,
               "合并聊天记录（含嵌套）或单条多图消息，图片数超过这个数时不调云端/本地模型，"
               "直接整条打包成合并聊天记录卡推审核群，卡片带源群/发送人/时间/总消息数/图片数/嵌套层数。"
@@ -2593,7 +2605,8 @@ AUDIT_GROUPS = [
         "paths": ["aggregate.flood_enabled", "aggregate.flood_min_parts",
                   "aggregate.flood_distinct_max", "aggregate.flood_cooldown_min",
                   "review_under_threshold", "forward.review_image_threshold",
-                  "forward.nested_xml_action", "stage_first", "staging_recall",
+                  "forward.nested_xml_action", "forward.nested_probe",
+                  "forward.nested_probe_timeout_seconds", "stage_first", "staging_recall",
                   "beauty_skip"],
     },
     {

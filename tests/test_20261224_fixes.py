@@ -129,7 +129,8 @@ appj = read("web/app.js")
 chk('if (f.path === "review.default_mode")' in appj and "reviewModesCard()" in appj,
     "前端在 review.default_mode 字段处渲染整张卡片")
 chk('indexOf("review.modes.") === 0) return;' in appj, "前端跳过 review.modes.* 平铺字段")
-chk('id = "review-mode-card"' in appj, "卡片内含审核通知模式（全局默认 / 可进审核群 / 敏感细分）")
+chk('"review-mode-card"' in appj and 'wrap.id = (opts && opts.id) || "review-mode-card"' in appj,
+    "卡片内含审核通知模式（全局默认 / 可进审核群 / 敏感细分）")
 
 
 # ============================================================

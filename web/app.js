@@ -2681,6 +2681,7 @@ function renderCands(force = false) {
     desc.textContent = S.candQ
       ? `搜索「${S.candQ}」：共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : "（继续向下滚动加载）"}${tail}`
       : `共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : " · 向下滚动加载更早的候选"}${tail}`;
+    desc.title = desc.textContent;
   }
   if (!S.cands.length) {
     host.innerHTML = `<div class="empty-c">候选池还是空的。等源群有新消息，这里会一条条冒出来。</div>`;
@@ -5177,14 +5178,26 @@ function _rmResolved(key) {
   if (v === "full" || v === "ping" || v === "silent") return v;
   return _rmDefMode();
 }
+/* 2026-12-26：审核通知模式卡片现在同时出现在左栏「敏感内容与隐私」页与「审核配置项汇总」页，
+   两处是同一份配置：任何一处改动都要把所有还在页面上的实例一起重画，这里统一登记实例。 */
+const RM_INSTANCES = [];
+function _rmRedrawAll() {
+  if (!RM_INSTANCES.length) return;
+  for (let i = RM_INSTANCES.length - 1; i >= 0; i--) {
+    const it = RM_INSTANCES[i];
+    if (!it || !it.host || !it.host.isConnected) { RM_INSTANCES.splice(i, 1); continue; }
+    try { it.draw(); } catch (e) {}
+  }
+}
 function _rmSet(path, v, redraw) {
   setValue({ path: path }, v);
-  if (typeof redraw === "function") redraw();
+  if (RM_INSTANCES.length) _rmRedrawAll();
+  else if (typeof redraw === "function") redraw();
 }
 
-function reviewModesCard() {
+function reviewModesCard(opts) {
   const wrap = el("div", "tp-card rm-card");
-  wrap.id = "review-mode-card";
+  wrap.id = (opts && opts.id) || "review-mode-card";
   const draw = () => {
     wrap.innerHTML = "";
     const def = _rmDefMode();
@@ -5251,7 +5264,7 @@ function reviewModesCard() {
           b.title = "把这一组的类型都设为：" + l;
           b.onclick = () => {
             g.items.forEach((t) => setValue({ path: "review.modes." + t.key }, v));
-            draw();
+            _rmRedrawAll();
           };
           batch.appendChild(b);
         });
@@ -5296,7 +5309,8 @@ function reviewModesCard() {
       + ` 敏感细分不复用时可在上方「可进审核群」取消勾选。`;
     wrap.appendChild(tip);
   };
-  S._rmRedraw = draw;
+  RM_INSTANCES.push({ host: wrap, draw });
+  S._rmRedraw = _rmRedrawAll;
   draw();
   return wrap;
 }
@@ -5472,6 +5486,82 @@ function updateTokenKpis() {
   if (host) host.innerHTML = tokenKpisHtml();
 }
 
+/* ------------------------------------------------------------------ 汇总页分组折叠
+   2026-12-26：Token / 审核两页的配置组可单独点标题折叠，页头「全部收起 / 全部展开」一键切换。
+   折叠状态存 localStorage，重开面板还记得；收起时不建字段 DOM（和左栏一样懒渲染）。 */
+function _sumClosed(page) {
+  if (!S.sumClosed) S.sumClosed = {};
+  if (!S.sumClosed[page]) {
+    let got = {};
+    try { got = JSON.parse(localStorage.getItem("shicurator." + page + "Closed") || "{}") || {}; }
+    catch (e) { got = {}; }
+    S.sumClosed[page] = got;
+  }
+  return S.sumClosed[page];
+}
+function _sumPersist(page) {
+  try { localStorage.setItem("shicurator." + page + "Closed", JSON.stringify(_sumClosed(page) || {})); } catch (e) {}
+}
+function _sumSection(page, gid, title, count, desc, fill) {
+  const closed = _sumClosed(page);
+  const id = String(gid || title || "");
+  const wrap = el("div", "section tk-sec" + (closed[id] ? " closed" : ""));
+  wrap.dataset.sumId = id;
+  const head = el("div", "section-head");
+  head.innerHTML = `<span class="caret">▾</span><h3>${esc(title)}</h3><span class="badge">${count}</span>`;
+  const fields = el("div", "fields");
+  const fillFields = () => {
+    if (fields.dataset.filled === "1") return;
+    fields.dataset.filled = "1";
+    try { fill(fields); }
+    catch (e) { fields.innerHTML = `<div class="callout warn">这一组渲染失败：${esc(e.message || e)}</div>`; }
+  };
+  const setTip = (isClosed) => { head.title = isClosed ? "单击展开这一组" : "单击收起这一组"; };
+  setTip(wrap.classList.contains("closed"));
+  head.onclick = () => {
+    const opening = wrap.classList.contains("closed");
+    wrap.classList.toggle("closed", !opening);
+    if (opening) fillFields();
+    closed[id] = !opening;
+    _sumPersist(page);
+    setTip(!opening);
+    _sumSyncFoldBtn(page);
+  };
+  wrap.appendChild(head);
+  if (desc) wrap.appendChild(el("div", "section-desc", esc(desc).replace(/\n/g, "<br>")));
+  wrap.appendChild(fields);
+  wrap._sumFill = fillFields;
+  if (!closed[id]) fillFields();
+  return wrap;
+}
+function _sumSyncFoldBtn(page) {
+  const root = $(page + "-page");
+  if (!root) return;
+  const btn = root.querySelector(`.tk-fold-btn[data-page="${page}"]`);
+  if (!btn) return;
+  const wraps = Array.from(root.querySelectorAll(".section.tk-sec"));
+  const anyOpen = wraps.some((w) => !w.classList.contains("closed"));
+  btn.textContent = anyOpen ? "全部收起" : "全部展开";
+  btn.title = anyOpen ? "把这一页所有配置组一键收起（再点一次全部展开）" : "把这一页所有配置组一键展开";
+}
+function _sumToggleAll(page) {
+  const root = $(page + "-page");
+  if (!root) return;
+  const closed = _sumClosed(page);
+  const wraps = Array.from(root.querySelectorAll(".section.tk-sec"));
+  const anyOpen = wraps.some((w) => !w.classList.contains("closed"));
+  wraps.forEach((w) => {
+    const id = w.dataset.sumId || "";
+    w.classList.toggle("closed", anyOpen);
+    closed[id] = anyOpen;
+    const head = w.querySelector(".section-head");
+    if (head) head.title = anyOpen ? "单击展开这一组" : "单击收起这一组";
+    if (!anyOpen && typeof w._sumFill === "function") w._sumFill();
+  });
+  _sumPersist(page);
+  _sumSyncFoldBtn(page);
+}
+
 function renderTokenPage() {
   const host = $("token-page");
   if (!host) return;
@@ -5483,30 +5573,28 @@ function renderTokenPage() {
   const intro = el("div", "lexcard tk-intro");
   intro.innerHTML = `
     <div class="lexhead"><h3>Token消耗配置项汇总</h3>
-      <span class="badge-sm">${(S.tokenGroups || []).reduce((n, g) => n + g.fields.length, 0)} 项 · ${(S.tokenGroups || []).length} 组</span></div>
+      <span class="badge-sm">${(S.tokenGroups || []).reduce((n, g) => n + g.fields.length, 0)} 项 · ${(S.tokenGroups || []).length} 组</span>
+      <button class="btn sm ghost tk-fold-btn" data-page="token" type="button" title="把这一页所有配置组一键收起">全部收起</button></div>
     <p class="lexhint">
       凡是会让 Token <b>花多 / 花少</b>的参数都集中在这一页，按花钱链路分成 8 组：
       ① 过门槛 → ② 峰谷时段 → ③ 云端带图 → ④ 本地先筛（调用前挡掉，0 Token）→
       ⑤ 本地增强（角色识别 / 梗图，0 Token）→ ⑥ 输出长度与提示词 → ⑦ 链接复核 → ⑧ 每日上限与总开关。
+      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页。
       每个分节标题都标了「（省）/（花）」方向；想看全部参数（含连接、发送节奏等不直接影响 Token 的）回左栏，
       两边改的是同一份配置，保存共用底部那条。
     </p>
     <div class="tkpis" id="tk-kpis">${tokenKpisHtml()}</div>
     <p class="lexhint">这些数字来自本地调用日志，<b>仅作参考</b>；
       准确用量和扣费请到你所用模型服务的控制台查看。</p>`;
+  const tkFold = intro.querySelector(".tk-fold-btn");
+  if (tkFold) tkFold.onclick = () => _sumToggleAll("token");
   host.appendChild(intro);
 
   (S.tokenGroups || []).forEach((g) => {
-    const wrap = el("div", "section tk-sec");
-    const head = el("div", "section-head");
-    head.innerHTML = `<h3>${esc(g.title)}</h3><span class="badge">${g.fields.length}</span>`;
-    wrap.appendChild(head);
-    if (g.desc) wrap.appendChild(el("div", "section-desc", esc(g.desc).replace(/\n/g, "<br>")));
-    const fields = el("div", "fields");
-    g.fields.forEach((f) => fields.appendChild(renderField(f)));
-    wrap.appendChild(fields);
-    host.appendChild(wrap);
+    host.appendChild(_sumSection("token", g.id || g.title, g.title, g.fields.length, g.desc || "",
+      (fields) => { g.fields.forEach((f) => fields.appendChild(renderField(f))); }));
   });
+  _sumSyncFoldBtn("token");
 
   const foot = el("div", "callout");
   foot.innerHTML = "⚠️ 出厂口径是「本地能定的本地定，拿不准的才上云，且只在谷时上云」——"
@@ -5586,26 +5674,34 @@ function renderAuditPage() {
   const intro = el("div", "lexcard tk-intro");
   intro.innerHTML = `
     <div class="lexhead"><h3>审核相关配置项汇总</h3>
-      <span class="badge-sm">${nItems} 项 · ${(S.auditGroups || []).length} 组</span></div>
+      <span class="badge-sm">${nItems} 项 · ${(S.auditGroups || []).length} 组</span>
+      <button class="btn sm ghost tk-fold-btn" data-page="audit" type="button" title="把这一页所有配置组一键收起">全部收起</button></div>
     <p class="lexhint">
       与<b>审核 / 转人工 / 进审核群 / 链接审查</b>有关的参数都集中在这一页，按审核链路分成 5 组：
       ① 审核推给谁 → ② 哪些情况会进审核/隔离 → ③ 连发与嵌套记录转审 →
       ④ 链接审查 → ⑤ 隐私与原始素材。
-      这里改的和左栏「配置」是同一份配置，保存共用底部那条；审核群通知按类型单独设模式
-      仍在左栏「敏感内容与隐私」页的审核通知模式卡片里。
+      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；5 组横向分三栏并排，一眼能看得更全。
+      这里改的和左栏「配置」是同一份配置，保存共用底部那条；
+      下方「审核通知模式」卡片（按类型单独设模式）也在左栏「敏感内容与隐私」页同步显示。
     </p>`;
+  const af = intro.querySelector(".tk-fold-btn");
+  if (af) af.onclick = () => _sumToggleAll("audit");
   host.appendChild(intro);
+
+  // 2026-12-26 第 2 条：审核通知模式卡片（按类型选静默/提醒/审核消息、敏感细分）收进本页，
+  // 独立实例 id，和左栏那份共用同一份配置并互相联动重绘。
+  const rmWrap = el("div", "audit-rm");
+  rmWrap.appendChild(reviewModesCard({ id: "review-mode-card-audit" }));
+  host.appendChild(rmWrap);
+
+  const cols = el("div", "audit-cols");
   (S.auditGroups || []).forEach((g) => {
-    const wrap = el("div", "section tk-sec");
-    const head = el("div", "section-head");
-    head.innerHTML = `<h3>${esc(g.title)}</h3><span class="badge">${(g.fields || []).length}</span>`;
-    wrap.appendChild(head);
-    if (g.desc) wrap.appendChild(el("div", "section-desc", esc(g.desc).replace(/\n/g, "<br>")));
-    const fields = el("div", "fields");
-    (g.fields || []).forEach((f) => fields.appendChild(renderField(f)));
-    wrap.appendChild(fields);
-    host.appendChild(wrap);
+    cols.appendChild(_sumSection("audit", g.id || g.title, g.title, (g.fields || []).length, g.desc || "",
+      (fields) => { (g.fields || []).forEach((f) => fields.appendChild(renderField(f))); }));
   });
+  host.appendChild(cols);
+  _sumSyncFoldBtn("audit");
+
   const foot = el("div", "callout");
   foot.innerHTML = "⚠️ 默认口径最保守：命中的内容不出本机/只进审核群，人点了才发。"
     + "要放宽任何一档，先在左栏「敏感内容与隐私」看清「执法档位」和「审核通知模式」。";
