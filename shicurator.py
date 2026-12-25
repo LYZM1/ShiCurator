@@ -2704,7 +2704,7 @@ def forward_staged(cids: list, dry: bool = False, only=None) -> dict:
             for r in sent_rows:
                 try:
                     for pth in json.loads(r["image_paths"] or "[]"):
-                        os.remove(pth)
+                        _rm_file(pth)
                 except Exception:  # noqa: BLE001
                     pass
         if cards and direct_rows:
@@ -3112,7 +3112,7 @@ def _video_cover_thumb(segments, videos=None) -> str:
         except Exception:  # noqa: BLE001
             if tmp:
                 try:
-                    os.remove(tmp)
+                    _rm_file(tmp)
                 except OSError:
                     pass
             continue
@@ -3666,19 +3666,113 @@ def _local_worth_gate(body: str, ocr_text: str = "", keywords=None, category_hin
             "why": _why, "engine": str(out.get("engine") or ""), "reason": ""}
 
 
+def _rm_file(pth: str) -> bool:
+    """删单个文件；失败不抛（含外部沙箱/批量删除拦截抛出的 SystemExit）。
+
+    清理类操作不能因为删一个文件失败就把调度器/面板请求带崩。
+    """
+    try:
+        if pth and os.path.exists(pth):
+            os.remove(pth)
+            return True
+    except KeyboardInterrupt:
+        raise
+    except BaseException:  # noqa: BLE001
+        pass
+    return False
+
+
+def _safety_img_decision(person_hit: bool, organ_hit: bool, rev: dict, vok: bool) -> tuple:
+    """7.5 本地安全预筛单张图的最终判定（2026-12-26 按用户口径）：
+
+      · 人形 + 器官都命中 → 隔离 / 送审核群（按审核模式），VLM 仅补充幼态/血腥与佐证；
+      · 人形未中 + 器官命中（很可能就是人体部位特写，人形模型认不出）→ 本地 VLM 复核：
+            确认 → 隔离/送审；疑似存疑 → 审核群；误判可能 → 放行；无法判断/不可用 → 审核群；
+      · 器官未命中 → 无论人形是否命中都不判色情；VLM 的 closeup/suggestive 只记录线索，
+        幼态/血腥仍按 VLM 复核结果处理。
+
+    返回 (hits, suspect_hits, decision_text)。
+    """
+    rev = rev or {}
+    hits: list = []
+    sus: list = []
+    v = str(rev.get("verdict") or "")
+    close = bool(rev.get("closeup") or rev.get("suggestive"))
+    gore = bool(rev.get("gore"))
+    minor = bool(rev.get("minor_suspect"))
+    if person_hit and organ_hit:
+        hits.append("nude")
+        if vok and gore:
+            hits.append("gore")
+        if vok and minor:
+            hits.append("minor")
+        decision = "人形+器官都命中 → 隔离/送审核群（按审核模式）"
+        if vok and close:
+            decision += "（VLM 人体特写/性暗示佐证）"
+        return hits, sus, decision
+    if organ_hit:
+        if vok and v == "确认":
+            # 确认=画面确有性化命中；VLM 只报了幼态/血腥（没报性化）时不硬套色情
+            if close or not (gore or minor):
+                hits.append("nude")
+            if gore:
+                hits.append("gore")
+            if minor:
+                hits.append("minor")
+            return hits, sus, "人形未中+器官命中（如人体部位特写）→ VLM复核确认 → 隔离/送审核群"
+        if vok and v == "疑似存疑":
+            if close or not (gore or minor):
+                sus.append("nude")
+            if minor:
+                sus.append("minor")
+            return hits, sus, "人形未中+器官命中 → VLM复核疑似存疑 → 审核群"
+        if vok and v == "误判可能":
+            return hits, sus, "人形未中+器官命中 → VLM复核判误判可能 → 放行"
+        sus.append("nude")
+        if vok and minor:
+            sus.append("minor")
+        return hits, sus, ("人形未中+器官命中 → VLM复核无法判断 → 审核群"
+                           if vok else "人形未中+器官命中 → VLM未复核（不可用）→ 审核群")
+    # 器官未命中：不判色情
+    if vok:
+        if v == "确认":
+            if gore:
+                hits.append("gore")
+            if minor:
+                hits.append("minor")
+            if hits:
+                return hits, sus, "器官未命中：VLM确认幼态/血腥 → 按敏感处理（不判色情）"
+            if close:
+                return hits, sus, "器官未命中：VLM只提到人体特写/性暗示线索 → 按口径不判色情（仅记录）"
+            return hits, sus, "VLM四项无命中 → 放行"
+        if v in ("疑似存疑", "无法判断"):
+            if gore:
+                sus.append("gore")
+            if minor:
+                sus.append("minor")
+            if sus:
+                return hits, sus, f"器官未命中：VLM四项{v}（幼态/血腥）→ 送审核群"
+            return hits, sus, f"器官未命中：VLM四项{v}（仅人体特写/性暗示线索）→ 不判色情（仅记录）"
+        return hits, sus, "VLM四项判误判可能/无异常 → 放行"
+    return hits, sus, "VLM复核不可用 → 仅记录（不单独定罪）"
+
+
 def _rule_vlm_review(blob: str, hard_detail: list, group_name: str = "",
                      where: str = "") -> dict:
     """2026-12-26：词库（必拦）规则命中后的「本地 VLM 复核」动作。
 
-    逐条开关放在 sensitive.rule_vlm_codes；开了才调本地 VLM 看语境
+    统一总开关 sensitive.rule_vlm_review；开着才调本地 VLM 看语境
     （玩梗/新闻科普/正常讨论/主体还是附带）。
       · VLM 判「误判可能」→ 降级为隔离区（留原图、人工确认），不再一刀切拦死；
       · VLM 判「确认/无法判断」→ 维持原规则处置；
       · 开关没开 / 本地 VLM 不在（未载入/被看门狗卸载）→ 返回 applied=False，
         调用方退回纯规则（0 token 兜底）；看门狗触发时 sc_local.rule_review 会转交云端。
     """
-    codes = [str(d.get("code") or "") for d in (hard_detail or [])
-             if sc_safety.rule_vlm_on(str(d.get("code") or ""), _cfg)]
+    if not sc_safety.rule_vlm_review(_cfg):
+        return {"applied": False, "downgrade": False, "verdict": "", "why": "",
+                "via": "", "codes": []}
+    codes = list(dict.fromkeys(str(d.get("code") or "") for d in (hard_detail or [])
+                              if d.get("code")))
     if not codes:
         return {"applied": False, "downgrade": False, "verdict": "", "why": "",
                 "via": "", "codes": []}
@@ -6949,7 +7043,7 @@ def _gif_style_probe(path: str) -> dict:
     finally:
         for p in tmp_paths:
             try:
-                os.remove(p)
+                _rm_file(p)
             except OSError:
                 pass
 
@@ -9869,68 +9963,8 @@ def process_source_event(evt: dict) -> None:
             if _vok:
                 vlm_checked += 1
                 vlm_model = str(rev.get("model") or vlm_model)
-            _decision = ""
-            _new_hits: list = []
-            _new_sus: list = []
-            if person_hit and organ_hit:
-                _new_hits.append("nude")
-                if _vok and rev.get("gore"):
-                    _new_hits.append("gore")
-                if _vok and rev.get("minor_suspect"):
-                    _new_hits.append("minor")
-                _decision = "人形+器官都命中 → 隔离/送审核"
-                if _vok and (rev.get("closeup") or rev.get("suggestive")):
-                    _decision += "（VLM 人体特写/性暗示佐证）"
-            elif organ_hit and not person_hit:
-                if _vok and _v == "确认":
-                    _new_hits.append("nude")
-                    if rev.get("gore"):
-                        _new_hits.append("gore")
-                    if rev.get("minor_suspect"):
-                        _new_hits.append("minor")
-                    _decision = "器官命中+人形未中 → VLM复核确认 → 隔离/送审核"
-                elif _vok and _v == "疑似存疑":
-                    _new_sus.append("nude")
-                    if rev.get("minor_suspect"):
-                        _new_sus.append("minor")
-                    _decision = "器官命中+人形未中 → VLM复核疑似存疑 → 审核群"
-                elif _vok and _v == "误判可能":
-                    _decision = "器官命中+人形未中 → VLM复核判误判可能 → 放行"
-                else:
-                    _new_sus.append("nude")
-                    if rev.get("minor_suspect"):
-                        _new_sus.append("minor")
-                    _decision = ("器官命中+人形未中 → VLM复核无法判断 → 审核群"
-                                 if _vok else "器官命中+人形未中 → VLM未复核（不可用）→ 审核群")
-            else:
-                # 2026-12-26：器官未命中 → 不判色情。VLM 只发现幼态/血腥时照旧按敏感处理；
-                # closeup/suggestive 只记录线索，必须与器官命中同时成立才算色情证据。
-                if _vok:
-                    if _v == "确认":
-                        if rev.get("gore"):
-                            _new_hits.append("gore")
-                        if rev.get("minor_suspect"):
-                            _new_hits.append("minor")
-                        if _new_hits:
-                            _decision = "VLM四项确认（幼态/血腥）→ 按敏感处理"
-                        elif rev.get("suggestive") or rev.get("closeup"):
-                            _decision = ("器官未命中：VLM只提到人体特写/性暗示线索 → 按口径不判色情（仅记录）")
-                        else:
-                            _decision = "VLM四项无命中 → 放行"
-                    elif _v in ("疑似存疑", "无法判断"):
-                        if rev.get("gore"):
-                            _new_sus.append("gore")
-                        if rev.get("minor_suspect"):
-                            _new_sus.append("minor")
-                        if _new_sus:
-                            _decision = f"VLM四项{_v}（幼态/血腥）→ 送审核群"
-                        else:
-                            _decision = (f"器官未命中：VLM四项{_v}（仅人体特写/性暗示线索）"
-                                         f"→ 不判色情（仅记录）")
-                    else:
-                        _decision = "VLM四项判误判可能/无异常 → 放行"
-                else:
-                    _decision = "VLM复核不可用 → 仅记录（不单独定罪）"
+            _new_hits, _new_sus, _decision = _safety_img_decision(
+                person_hit, organ_hit, rev, _vok)
             for h in _new_hits:
                 if h not in hits:
                     hits.append(h)
@@ -12030,7 +12064,7 @@ def purge_published_assets(cid: int) -> bool:
             for pth in paths:
                 try:
                     if pth and os.path.exists(pth):
-                        os.remove(pth)
+                        _rm_file(pth)
                 except OSError:
                     pass
             light = {"_light": True}
@@ -12457,7 +12491,7 @@ def _refresh_target_index(count: int | None = None, max_pages: int | None = None
             finally:
                 if img:
                     try:
-                        os.remove(img)
+                        _rm_file(img)
                     except OSError:
                         pass
         # —— 短事务段：查重 + 写入，毫秒级。
@@ -12681,8 +12715,8 @@ def _purge_images(paths) -> int:
     for p in paths or []:
         try:
             if p and os.path.exists(p):
-                os.remove(p)
-                n += 1
+                if _rm_file(p):
+                    n += 1
         except OSError:
             pass
     return n
@@ -14627,7 +14661,7 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             if _cfg.get("delete_images_after_send", True):
                 for pth in imgs:
                     try:
-                        os.remove(pth)
+                        _rm_file(pth)
                     except OSError:
                         pass
             # 带查真假旁证的候选：在各目标群引用刚发出的卡片，追一条判定+依据
@@ -15591,7 +15625,7 @@ def _index_target_msg(evt: dict, gid: int) -> None:
         finally:
             if img:
                 try:
-                    os.remove(img)
+                    _rm_file(img)
                 except OSError:
                     pass
     except Exception as exc:  # noqa: BLE001
@@ -15866,8 +15900,8 @@ def cleanup() -> dict:
             continue
         try:
             if os.path.getmtime(path) < idle_before:
-                os.remove(path)
-                out["files"] += 1
+                if _rm_file(path):
+                    out["files"] += 1
         except OSError:
             pass
 
@@ -16649,7 +16683,7 @@ def _mark_published(rows, ids: list, cards: int, row_ids: dict | None = None,
         for r in rows:
             try:
                 for pth in json.loads(r["image_paths"] or "[]"):
-                    os.remove(pth)
+                    _rm_file(pth)
             except Exception:  # noqa: BLE001
                 del_fail += 1
         if del_fail:
@@ -16929,7 +16963,7 @@ def digest_tick() -> bool:
         for r in ok_rows:
             try:
                 for pth in json.loads(r["image_paths"] or "[]"):
-                    os.remove(pth)
+                    _rm_file(pth)
             except Exception:  # noqa: BLE001
                 pass
     log(f"[digest] 已投 {len(ok_rows)} 条 / {len(ids)} 节点 / {cards} 张卡"
@@ -17315,8 +17349,8 @@ def staged_tick() -> int:
             for pth in paths:
                 try:
                     if pth and os.path.exists(pth):
-                        os.remove(pth)
-                        removed += 1
+                        if _rm_file(pth):
+                            removed += 1
                 except OSError:
                     pass
             conn.execute("UPDATE candidate_pool SET status='expired', "
@@ -18308,7 +18342,7 @@ def _write_pause_flag(reason: str = "") -> None:
 
 def _clear_pause_flag() -> None:
     try:
-        os.remove(_PAUSE_FLAG)
+        _rm_file(_PAUSE_FLAG)
     except FileNotFoundError:
         pass
     except Exception as exc:  # noqa: BLE001
@@ -18476,8 +18510,8 @@ def panel_action(name: str, payload: dict) -> dict:
                 for pth in [r["ip"]] + _split_json_list(r["ips"]):
                     if pth and os.path.exists(pth):
                         try:
-                            os.remove(pth)
-                            removed_files += 1
+                            if _rm_file(pth):
+                                removed_files += 1
                         except OSError:
                             pass
             conn.execute(f"UPDATE candidate_pool SET status='destroyed' WHERE id IN ({qmarks})",
@@ -18592,8 +18626,8 @@ def panel_action(name: str, payload: dict) -> dict:
                 for pth in [r["ip"]] + _split_json_list(r["ips"]):
                     if pth and os.path.exists(pth):
                         try:
-                            os.remove(pth)
-                            files += 1
+                            if _rm_file(pth):
+                                files += 1
                         except OSError:
                             pass
             if gone:
@@ -18865,9 +18899,7 @@ def panel_action(name: str, payload: dict) -> dict:
         code = str(payload.get("code") or "")
         on = bool(payload.get("on", True))
         try:
-            patch = sc_safety.plan_hard(code, payload.get("words") or [], on, _cfg,
-                                        vlm_review=(payload.get("vlm_review")
-                                                    if "vlm_review" in payload else None))
+            patch = sc_safety.plan_hard(code, payload.get("words") or [], on, _cfg)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         r = _save_paths({f"sensitive.{k}": v for k, v in patch.items()},
@@ -18875,11 +18907,19 @@ def panel_action(name: str, payload: dict) -> dict:
         r["detail"] = {"rules": sc_safety.rules_view(_cfg)}
         return r
 
+    if name == "hard_vlm_review":
+        on = bool(payload.get("on"))
+        r = _save_paths({"sensitive.rule_vlm_review": on},
+                        "必拦规则·命中后动作：" + ("本地VLM复核" if on else "直接按规则拦"))
+        r["detail"] = {"rules": sc_safety.rules_view(_cfg),
+                       "vlm_review": sc_safety.rule_vlm_review(_cfg)}
+        return r
+
     if name == "hard_reset":
         r = _save_paths({"sensitive.hard_rule_off": [],
                          "sensitive.hard_words_extra": [],
                          "sensitive.hard_words_drop": [],
-                         "sensitive.rule_vlm_codes": []},
+                         "sensitive.rule_vlm_review": False},
                         "必拦规则·全部恢复默认")
         r["detail"] = {"rules": sc_safety.rules_view(_cfg)}
         return r

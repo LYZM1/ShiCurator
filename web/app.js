@@ -3231,7 +3231,7 @@ function hardCard() {
   card.innerHTML = `
     <div class="lexhead">
       <b>必拦规则</b>
-      <span class="chip manual">命中就直接拦</span>
+      <span class="chip manual">命中后动作：统一开关</span>
       <span class="chip">${onN}/${rules.length} 条开着</span>
     </div>
     <div class="lexhint prompt-why">
@@ -3243,17 +3243,13 @@ function hardCard() {
       ——广告要「拉人 + 给好处」凑齐，敏感词看「这词是不是结论」，政治类看「点名 + 动作」。
     </div>
     <div class="lexhint">
-      每条都能展开看它认哪些词、能单独关掉某个词。关掉整条 = 允许那种行为以「擦边项」身份流出去，
-      一般不建议。改动即时生效，下一轮就按新的来。
+      每条都能展开看它认哪些词、能单独关掉某个词；规则本身始终启用。改动即时生效，下一轮就按新的来。
     </div>
     <div class="lexhint">
-      <b>命中后动作可选「本地 VLM 复核」</b>（每条规则展开后单独开关，默认关）：
-      开了以后规则命中先让本地 VLM 看语境（玩梗 / 新闻科普 / 正常讨论 / 主体还是附带），
-      判误伤则<b>降级为隔离区待人工</b>，不再一刀切拦死；判确认仍按原规则拦。
-      本地 VLM 不在/未载入/被资源看门狗卸载时开关注同关闭，自动退回纯规则（0 Token 兜底），
-      看门狗触发时该复核会转交云端。当前本地 VLM：${LEX.hardVlm && LEX.hardVlm.ready
-        ? `<b>就绪</b>（${esc(LEX.hardVlm.model || "")}）`
-        : `<span style="color:var(--yellow)">未就绪</span>${LEX.hardVlm && LEX.hardVlm.why ? "（" + esc(LEX.hardVlm.why) + "）" : ""} —— 复核开关暂不生效`}
+      <b>命中后动作只有一个统一开关</b>（就在下面，不再每条规则各挂一个）：
+      默认「直接按规则拦」（纯规则 0 Token）；打开「先交本地 VLM 复核」后，任意一条必拦规则命中都会先让本地 VLM
+      看语境（玩梗 / 新闻科普 / 正常讨论 / 主体还是附带）：判误判可能则<b>降级隔离区待人工</b>，确认/无法判断仍按规则拦。
+      本地 VLM 不在/未载入/被资源看门狗卸载时视同关闭，自动退回纯规则（0 Token 兜底），看门狗触发时该复核转交云端。
     </div>
     <div class="lexhint">
       <b>它和下面的「敏感词」不是二选一，是两种粒度的筛子：</b>
@@ -3280,6 +3276,50 @@ function hardCard() {
   const polRule = rules.find((r) => r.code === "political_negative");
   if (polRule) list2.appendChild(hardRow(polRule));
   card.appendChild(list2);
+
+  // 统一「命中后动作」总开关（2026-12-26）：直拦 / 本地 VLM 复核，整张卡只有这一个。
+  let vlmReview = !!(LEX.hardVlm && LEX.hardVlm.review === true);
+  const vlmReady = !(LEX.hardVlm && LEX.hardVlm.ready === false);
+  const actRow = el("div", "hard-sw hard-action-sw");
+  const paintAct = () => {
+    const V = LEX.hardVlm || {};
+    const why = vlmReview
+      ? (vlmReady
+          ? `先交本地 VLM 复核语境（${esc(V.model || "本地 VLM")}）：判误判可能（玩梗/科普/正常讨论）→ 降级隔离待人工；确认/无法判断 → 维持规则处置`
+          : `需本地 VLM 就绪才生效：当前未就绪${V.why ? "（" + esc(V.why) + "）" : ""}，此刻视同关闭、命中仍直接按规则处理；载入后自动生效`)
+      : "直接按规则处置（纯规则 0 Token 兜底）";
+    actRow.innerHTML = `<b>命中后动作</b><span class="lexhint">${why}</span>`;
+    const sw = el("label", "switch");
+    const inp = el("input");
+    inp.type = "checkbox";
+    inp.checked = vlmReview;
+    inp.onchange = async () => {
+      const next = inp.checked;
+      try {
+        const res = await api("/api/action", {
+          method: "POST",
+          body: JSON.stringify({ action: "hard_vlm_review", payload: { on: next } }),
+        });
+        if (res.ok === false) { inp.checked = vlmReview; return toast("没保存", "err", res.error || "", 7000); }
+        if (res.config) Object.assign(S.cfg, res.config);
+        vlmReview = next;
+        if (LEX.hardVlm) LEX.hardVlm.review = vlmReview;
+        toast(res.title || "已保存", "ok", res.message || "", 4000);
+        paintAct();
+      } catch (e) {
+        inp.checked = vlmReview;
+        toast("保存失败", "err", String((e && e.message) || e), 7000);
+      }
+    };
+    sw.appendChild(inp);
+    sw.appendChild(el("span", "track"));
+    sw.appendChild(el("span", "state", vlmReview ? "复核" : "直拦"));
+    actRow.appendChild(sw);
+  };
+  paintAct();
+  const listNode = card.querySelector(".hardlist");
+  if (listNode) card.insertBefore(actRow, listNode);
+  else card.appendChild(actRow);
   return card;
 }
 
@@ -3635,9 +3675,7 @@ function hardRow(r) {
   // 去重保序：组合规则里两组可能有同一个词
   words = words.filter((w, i) => words.indexOf(w) === i);
   let on = !!r.on;
-  let vlmReview = !!r.vlm_review;
   let dirty = false;
-  const vlmReady = !(LEX.hardVlm && LEX.hardVlm.ready === false);
 
   const paintHead = () => {
     // 政治类这一行显示的是「政治类」而不是「政治负面」：它下面挂的三个开关
@@ -3651,8 +3689,7 @@ function hardRow(r) {
          <span class="chip">点名对象 ${polN} 个</span>`
       : `${(r.kinds || []).map((k) => `<span class="chip">${esc(k)}</span>`).join("")}
          <span class="chip">${r.mode === "all" ? "两类词同时出现才拦" : "命中任一词就拦"}</span>
-         <span class="chip">${words.length} 个词</span>
-         ${vlmReview ? `<span class="chip manual">命中后VLM复核${vlmReady ? "" : "（未就绪）"}</span>` : ""}`;
+         <span class="chip">${words.length} 个词</span>`;
     head.innerHTML = `
       <span class="harddot ${on ? "on" : "off"}"></span>
       <b>${esc(isPol ? "政治类" : r.name)}</b>
@@ -3678,54 +3715,6 @@ function hardRow(r) {
     body.appendChild(el("div", "lexhint", `<b>拦什么：</b>${esc(r.what || r.desc || "")}`));
     if (r.safe) body.appendChild(el("div", "lexhint", `<b>不会误伤：</b>${esc(r.safe)}`));
 
-    // 整条开关
-    const swRow = el("div", "hard-sw");
-    swRow.innerHTML = `<b>这条规则</b><span class="lexhint">${on ? "开着：命中就拦" : "关着：这条不生效"}</span>`;
-    const sw = el("label", "switch");
-    const inp = el("input");
-    inp.type = "checkbox";
-    inp.checked = on;
-    inp.onchange = async () => {
-      const next = inp.checked;
-      if (!next) {
-        const res = await _askRiskOne("hard:" + r.code + ":off",
-          "必拦规则 · " + (r.name || r.code), "开 → 关",
-          _hardRiskText(r, "off"),
-          `以后关闭「${r.name || r.code}」规则时不再提示`);
-        if (!res.ok) { inp.checked = on; return; }
-      }
-      on = next;
-      await saveHard(r.code, words, on);
-    };
-    sw.appendChild(inp);
-    sw.appendChild(el("span", "track"));
-    sw.appendChild(el("span", "state", on ? "开" : "关"));
-    swRow.appendChild(sw);
-    body.appendChild(swRow);
-
-    // 命中后动作（2026-12-26）：直接按规则处置（默认，纯规则 0 Token）或先交本地 VLM 复核语境。
-    const vRow = el("div", "hard-sw");
-    vRow.innerHTML = `<b>命中后动作</b><span class="lexhint">${vlmReview
-      ? "先交本地 VLM 复核语境：判误伤（玩梗/科普/正常讨论）→ 降级隔离待人工；判确认仍按原规则拦"
-      : "直接按规则处置（纯规则 0 Token 兜底）"}</span>`;
-    const vsw = el("label", "switch");
-    const vinp = el("input");
-    vinp.type = "checkbox";
-    vinp.checked = vlmReview;
-    vinp.onchange = async () => {
-      vlmReview = vinp.checked;
-      await saveHard(r.code, words, on, vlmReview);
-    };
-    vsw.appendChild(vinp);
-    vsw.appendChild(el("span", "track"));
-    vsw.appendChild(el("span", "state", vlmReview ? "复核" : "直拦"));
-    vRow.appendChild(vsw);
-    body.appendChild(vRow);
-    body.appendChild(el("div", "lexhint",
-      vlmReady
-        ? "本地 VLM 已就绪：复核会消耗一点本地推理时间（0 云端 Token）。"
-        : `本地 VLM 当前未就绪${LEX.hardVlm && LEX.hardVlm.why ? "（" + esc(LEX.hardVlm.why) + "）" : ""}：`
-          + "复核开关此刻视同关闭，命中仍按纯规则直接处理；等本地 VLM 载入后自动生效。"));
 
     // 政治负面：这条规则的「词」就是下面的点名对象，不另开一个词表框。
     // 以前这里有一个空词表 + 左栏另有一份「点名对象」，两边都写着政治负面，
@@ -3791,17 +3780,17 @@ function hardRow(r) {
     }));
     bar.appendChild(mkBtn("保存", "primary", async () => {
       dirty = false;
-      await saveHard(r.code, words, on, vlmReview);
+      await saveHard(r.code, words);
     }));
     body.appendChild(bar);
   };
 
-  async function saveHard(code, ws, isOn, vlmOn = vlmReview) {
+  async function saveHard(code, ws) {
     try {
       const res = await api("/api/action", {
         method: "POST",
         body: JSON.stringify({ action: "hard_save", payload: {
-          code, words: ws, on: isOn, vlm_review: !!vlmOn } }),
+          code, words: ws, on: true } }),
       });
       if (res.ok === false) return toast("没保存", "err", res.error || "", 7000);
       if (res.config) Object.assign(S.cfg, res.config);
@@ -3815,7 +3804,6 @@ function hardRow(r) {
         words = [...(nr.any || []), ...((nr.all || []).flat())]
           .filter((w, i, a) => a.indexOf(w) === i);
         on = !!nr.on;
-        vlmReview = !!nr.vlm_review;
         Object.assign(r, nr);
       }
       dirty = false;
@@ -3841,7 +3829,6 @@ function hardRow(r) {
         words = [...(nr.any || []), ...((nr.all || []).flat())]
           .filter((w, i, a) => a.indexOf(w) === i);
         on = !!nr.on;
-        vlmReview = !!nr.vlm_review;
         Object.assign(r, nr);
       }
       dirty = false;

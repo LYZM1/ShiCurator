@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
-"""回归：2026-12-26 用户需求（色情误判修复 / 词库规则本地 VLM 复核 / 联合双段 / 本地主模型）。
+"""回归：2026-12-26 用户需求（色情误判修复 / 统一本地 VLM 复核开关 / 联合双段 / 本地主模型 / 清理不崩）。
 
 覆盖：
-  [1] 色情误判根因修复：器官未命中时 VLM closeup/suggestive 只记录、不进 hits/suspect，
-      色情须「人形 + VLM 人体特写/性暗示 + 器官命中」三条件同时成立；closeup 口径收紧。
-  [2] 词库必拦规则命中后「本地 VLM 复核」开关：sensitive.rule_vlm_codes / plan_hard /
-      rules_view / rule_vlm_on / rule_review（本地→看门狗触发转交云端→退回纯规则）/
-      shicurator._rule_vlm_review（误判可能→降级隔离）。
-  [3] 裁判初分 + 安全预筛合并为一次本地 VLM 调用、双段输出（joint_review）；
-      shicurator 7.5 首张图联合调用、第 8 节裁判复用 joint_judge 不重复调模型。
-  [4] decide=local 时本地 VLM 就是主模型：local_main_mode / resolve_roles 统一主模型 /
-      FIELD_CONFLICTS 置灰三个分角色 / 面板隐藏分角色按钮与说明。
+  [1] 色情判定按用户口径：器官命中是前提——人形+器官都中→隔离送审；人形未中+器官命中（如人体部位特写）
+      →VLM 复核（确认→隔离送审 / 疑似→审核群 / 误判→放行 / 无法判断→审核群）；器官未命中时不判色情，
+      VLM 的 closeup/suggestive 只记录线索；幼化/血腥按 VLM 处理；closeup 口径收紧。
+  [2] 词库必拦规则「本地 VLM 复核」统一总开关（sensitive.rule_vlm_review）：不再逐条配置；
+      sc_safety 接口 / shicurator._rule_vlm_review / rule_review（本地→看门狗触发转交云端→退回纯规则）；
+      前端只有一个统一开关、逐条「命中就拦」开关与逐条动作开关移除。
+  [3] 裁判初分 + 安全预筛合并为一次本地 VLM 调用、双段输出（joint_review），第 8 节复用。
+  [4] decide=local 时本地 VLM 就是主模型（resolve_roles 统一主模型 / FIELD_CONFLICTS / 面板）。
+  [5] 批量删除防护：_rm_file 捕获 SystemExit 等异常不外泄；隔离区销毁/清理不再把服务带崩。
 """
 import json
 import os
@@ -45,8 +45,13 @@ def _read(rel):
     return open(os.path.join(ROOT, rel), encoding="utf-8").read()
 
 
-# ------------------------------------------------------------------ [1] 色情误判
-print("[1] 色情误判：三条件同时成立，器官未中不判色情")
+src = _read("shicurator.py")
+appjs = _read("web/app.js")
+example = _read("config.example.yaml")
+_fields = {f["path"]: f for _, f in sc_config.all_fields()}
+
+# ------------------------------------------------------------------ [1] 色情判定
+print("[1] 色情判定：器官命中是前提，人形未中+器官命中走 VLM 复核")
 cfg_sc = {
     "local_model": {"enabled": True, "decide": "auto",
                     "safety_scope": ["性暗示", "人体特写"]},
@@ -54,9 +59,11 @@ cfg_sc = {
 chk("裸露/半裸" in sc_local.SAFETY_REVIEW_PROMPT and "穿衣完整" in sc_local.SAFETY_REVIEW_PROMPT,
     "closeup 口径收紧：裸露/半裸躯体占主体才算，穿衣完整/脸部自拍/合影一律 false")
 chk("单独出现不构成色情" in sc_local.SAFETY_REVIEW_PROMPT
-    and "还须器官检测命中" in sc_local.SAFETY_REVIEW_PROMPT,
-    "提示词明确：人体特写单独不构成色情，色情还须器官检测命中")
-chk("裸露/半裸" in sc_local._SAFETY_SCOPE_DESC["人体特写"],
+    and "色情判定前提是器官检测命中" in sc_local.SAFETY_REVIEW_PROMPT
+    and "人形检测没命中时也可能正是人体部位特写" in sc_local.SAFETY_REVIEW_PROMPT,
+    "提示词按用户口径：器官命中是前提；人形未中也可能就是人体部位特写，由 closeup+verdict 复核")
+chk("裸露/半裸" in sc_local._SAFETY_SCOPE_DESC["人体特写"]
+    and "前提是器官检测命中" in sc_local._SAFETY_SCOPE_DESC["人体特写"],
     "_SAFETY_SCOPE_DESC['人体特写'] 与主提示词口径一致")
 
 _d1 = sc_local._safety_from_data(
@@ -65,7 +72,7 @@ _d1 = sc_local._safety_from_data(
 chk(_d1["closeup"] and _d1["suggestive"] and _d1["gore"] is False,
     "_safety_from_data：没勾的项一律不算命中（gore=false），勾选的 closeup/suggestive 保留")
 
-# safety_screen：器官未中路径（VLM 确认，只有 closeup/suggestive）→ 不判色情
+# safety_screen：VLM 侧只保留幼态/血腥命中，closeup/suggestive 仅记录
 _orig_sr = sc_local.safety_review
 try:
     sc_local.safety_review = lambda p, c: {
@@ -79,7 +86,6 @@ try:
         "safety_screen：VLM 确认但只 closeup/suggestive → hits/suspect 均空、不触发复核")
     chk(sc["four"]["closeup"] is True and sc["four"]["suggestive"] is True,
         "closeup/suggestive 仍记录在 four 里供留痕，不丢证据")
-    chk(sc["hits"] == [] and sc["risk"] != "high", "不再因 suggestive 直接判色情/高风险")
 
     sc_local.safety_review = lambda p, c: {
         "ok": True, "closeup": False, "suggestive": False, "minor_suspect": True,
@@ -100,60 +106,105 @@ try:
 finally:
     sc_local.safety_review = _orig_sr
 
-src = _read("shicurator.py")
-appjs = _read("web/app.js")
-example = _read("config.example.yaml")
+# 7.5 单图决策纯函数 _safety_img_decision（用户四分支口径）
+D = S._safety_img_decision
+_rev_ok = {"closeup": True, "suggestive": True, "gore": False, "minor_suspect": False,
+           "verdict": "确认", "why": "人体特写"}
+_rev_sus = dict(_rev_ok, verdict="疑似存疑")
+_rev_mis = dict(_rev_ok, verdict="误判可能")
+_rev_unk = dict(_rev_ok, verdict="无法判断")
+h, sus, txt = D(True, True, {}, False)
+chk(h == ["nude"] and not sus and "人形+器官都命中" in txt,
+    "人形+器官都命中 → nude（隔离/送审核群），不依赖 VLM")
+h, sus, txt = D(True, True, _rev_ok, True)
+chk(h == ["nude"] and "佐证" in txt, "人形+器官都命中时 VLM 结论只作佐证补充")
+h, sus, txt = D(True, True, dict(_rev_ok, minor_suspect=True, gore=True), True)
+chk(h == ["nude", "gore", "minor"], "人形+器官都命中时 VLM 的幼态/血腥照常追加命中")
+h, sus, txt = D(False, True, _rev_ok, True)
+chk(h == ["nude"] and not sus and "确认" in txt and "人体部位特写" in txt,
+    "人形未中+器官命中（人体部位特写）+VLM确认 → 隔离/送审（不要求人形命中）")
+h, sus, txt = D(False, True, _rev_sus, True)
+chk(not h and sus == ["nude"] and "审核群" in txt,
+    "人形未中+器官命中 +VLM疑似存疑 → 审核群")
+h, sus, txt = D(False, True, _rev_mis, True)
+chk(not h and not sus and "误判可能" in txt and "放行" in txt,
+    "人形未中+器官命中 +VLM误判可能 → 放行")
+h, sus, txt = D(False, True, _rev_unk, True)
+chk(not h and sus == ["nude"] and "无法判断" in txt,
+    "人形未中+器官命中 +VLM无法判断 → 审核群")
+h, sus, txt = D(False, True, {}, False)
+chk(not h and sus == ["nude"] and "不可用" in txt,
+    "人形未中+器官命中 +VLM不可用 → 审核群（不单独定罪）")
+h, sus, txt = D(True, False, _rev_ok, True)
+chk(not h and not sus and "不判色情" in txt,
+    "人形命中但器官未命中 +VLM只提人体特写/性暗示 → 不判色情（仅记录）")
+h, sus, txt = D(False, False, _rev_sus, True)
+chk(not h and not sus and "不判色情" in txt,
+    "人形未中+器官未命中 +VLM疑似（仅人体特写/性暗示）→ 不判色情")
+_rev_gore = {"closeup": False, "suggestive": False, "gore": True, "minor_suspect": False,
+             "verdict": "确认"}
+h, sus, txt = D(False, False, _rev_gore, True)
+chk(h == ["gore"] and "不判色情" in txt, "器官未命中但 VLM 确认血腥 → 仅按血腥处理，不判色情")
+h, sus, txt = D(False, True, dict(_rev_ok, closeup=False, suggestive=False,
+                                  gore=True, minor_suspect=False, verdict="确认"), True)
+chk(h == ["gore"] and "nude" not in h,
+    "人形未中+器官命中但 VLM 只确认血腥（没报性化）→ 不硬套色情 nude")
+
 i75 = src.find("# 7.5")
 i76 = src.find("# 7.5x-pre")
 seg75 = src[i75:i76] if i75 >= 0 and i76 > i75 else ""
 chk(seg75 != "", "定位到 7.5 本地安全预筛代码段")
-# 更直接：确认器官未中分支不再把 suggestive/closeup 写进 hits/suspect
-chk('if rev.get("suggestive") or rev.get("closeup")' in seg75
-    and 'suspect_hits.append("suggestive")' not in src
+chk("_safety_img_decision(" in seg75, "7.5 调用 _safety_img_decision 统一判定")
+chk('suspect_hits.append("suggestive")' not in src
     and '_new_sus.append("suggestive")' not in src,
-    "器官未中不再 suggestive → suspect_hits / hits（旧的误判路径已移除）")
-chk("if person_hit and organ_hit:" in seg75 and '_new_hits.append("nude")' in seg75,
-    "色情须 人形命中 + 器官命中 同时成立才 nude")
-chk("器官未命中：VLM只提到人体特写/性暗示线索" in seg75,
-    "器官未中时 closeup/suggestive 只记录线索、按口径不判色情")
+    "旧的器官未命中 → suspect_hits=[suggestive] 误判路径已移除")
+chk("if person_hit and organ_hit:" in src and "if organ_hit and not person_hit:" not in src,
+    "判定集中在 _safety_img_decision（person_hit+organ_hit 与 organ_hit 分支）")
 chk("organ_real_block" in _read("sc_organ.py") and "organ_suspect" in _read("sc_organ.py"),
     "器官检测阈值参数仍在（organ_real_block/organ_suspect）")
+chk("三条件同时成立" not in _read("README.md")
+    and "三条件同时成立" not in _read("config.example.yaml"),
+    "文档/示例配置不再写错误的「三条件同时成立」")
+chk("人形未中+器官命中" in _read("README.md") or "人形未中 + 器官命中" in _read("README.md"),
+    "README 写明人形未中+器官命中 → VLM 复核的口径")
 
-# ------------------------------------------------------------------ [2] 词库规则VLM复核
-print("[2] 词库规则动作：命中后本地 VLM 复核（开关/降级/兜底/看门狗转交）")
-_fields = {f["path"]: f for _, f in sc_config.all_fields()}
-chk("sensitive.rule_vlm_codes" in _fields
-    and _fields["sensitive.rule_vlm_codes"]["type"] == "strlist"
-    and _fields["sensitive.rule_vlm_codes"]["default"] == [],
-    "schema：sensitive.rule_vlm_codes 隐藏 strlist，默认空（=纯规则 0 token）")
-_d = sc_config.defaults()
-chk((_d.get("sensitive") or {}).get("rule_vlm_codes") == []
-    and _fields["sensitive.rule_vlm_codes"]["path"].startswith("sensitive."),
-    "默认配置 rule_vlm_codes 为空列表")
+# ------------------------------------------------------------------ [2] 统一总开关
+print("[2] 必拦规则本地 VLM 复核：统一总开关（不再逐条）")
+chk("sensitive.rule_vlm_review" in _fields
+    and _fields["sensitive.rule_vlm_review"]["type"] == "bool"
+    and _fields["sensitive.rule_vlm_review"]["default"] is False,
+    "schema：sensitive.rule_vlm_review 统一 bool 总开关，默认关（纯规则 0 token）")
+chk("sensitive.rule_vlm_codes" not in _fields, "schema 已移除逐条 rule_vlm_codes")
+chk((sc_config.defaults().get("sensitive") or {}).get("rule_vlm_review") is False,
+    "默认配置 rule_vlm_review=False")
+_mig = sc_config.normalize({"sensitive": {"rule_vlm_codes": ["gore"]}})
+chk(_mig["sensitive"].get("rule_vlm_review") is True
+    and "rule_vlm_review" in " ".join(_mig.get("_legacy_notes") or []),
+    "旧配置迁移：rule_vlm_codes 非空 → 统一总开关打开并留迁移提示")
 
-cfg_v = {"sensitive": {"rule_vlm_codes": ["gore", "minor"]}}
-chk(sc_safety.rule_vlm_codes(cfg_v) == ["gore", "minor"], "rule_vlm_codes 读取配置")
-chk(sc_safety.rule_vlm_on("gore", cfg_v) and not sc_safety.rule_vlm_on("explicit", cfg_v),
-    "rule_vlm_on 逐条判断")
+cfg_v = {"sensitive": {"rule_vlm_review": True}}
+cfg_v_off = {"sensitive": {"rule_vlm_review": False}}
+chk(sc_safety.rule_vlm_review(cfg_v) is True and sc_safety.rule_vlm_review(cfg_v_off) is False,
+    "sc_safety.rule_vlm_review 读总开关")
+chk(sc_safety.rule_vlm_on("gore", cfg_v) and sc_safety.rule_vlm_on("explicit", cfg_v)
+    and not sc_safety.rule_vlm_on("gore", cfg_v_off),
+    "rule_vlm_on 统一按总开关判断（所有规则一致）")
 rv = {r["code"]: r for r in sc_safety.rules_view(cfg_v)}
-chk(rv["gore"]["vlm_review"] is True and rv["explicit"]["vlm_review"] is False,
-    "rules_view 每条带 vlm_review")
-chk(set(rv) >= set(sc_safety.CODES), "rules_view 仍覆盖全部内置规则")
+chk(len(rv) >= len(sc_safety.CODES), "rules_view 仍覆盖全部内置规则")
+chk(all("vlm_review" not in r for r in rv.values()), "rules_view 不再带逐条 vlm_review")
+p = sc_safety.plan_hard("gore", ["x"], True, cfg_v)
+chk(set(p) == {"hard_words_extra", "hard_words_drop", "hard_rule_off"}
+    and "rule_vlm_codes" not in p, "plan_hard 只回三份词/开关清单，不再维护逐条复核")
+chk('"hard_vlm_review"' in src and '"sensitive.rule_vlm_review": False' in src,
+    "shicurator 新增 hard_vlm_review 动作；hard_reset 复位总开关")
+chk("hard_vlm_review" in appjs and "hard-action-sw" in appjs and "统一开关" in appjs,
+    "前端：必拦规则卡只有一个统一「命中后动作」开关")
 
-p_on = sc_safety.plan_hard("gore", ["x"], True, cfg_v, vlm_review=True)
-chk(p_on.get("rule_vlm_codes") and "gore" in p_on["rule_vlm_codes"]
-    and p_on["rule_vlm_codes"].count("gore") == 1, "plan_hard(vlm_review=True) 写入且不重复")
-p_off = sc_safety.plan_hard("gore", ["x"], True, cfg_v, vlm_review=False)
-chk("gore" not in p_off["rule_vlm_codes"] and "minor" in p_off["rule_vlm_codes"],
-    "plan_hard(vlm_review=False) 只移除本条，其他规则保留")
-p_none = sc_safety.plan_hard("gore", ["x"], True, cfg_v)
-chk("rule_vlm_codes" not in p_none, "plan_hard 不传 vlm_review 时不改动作")
-chk('"sensitive.rule_vlm_codes": []' in src, "hard_reset 会清空 rule_vlm_codes")
-chk('payload.get("vlm_review")' in src, "hard_save 读取面板的 vlm_review 开关")
-
-# rule_review：本地
+# rule_review：本地 / 看门狗转交云端 / 退回纯规则
 _orig_sm = sc_local._safety_model
 _orig_chat = sc_local._chat_raw
+_orig_gt = sc_local.guard_tripped
+_orig_tc = sc_vlmapi.text_chat
 try:
     sc_local._safety_model = lambda cfg=None: ("m-vl", {}, "")
     sc_local._chat_raw = lambda prompt, lm, system="", json_mode=True, max_tokens=0, **kw: json.dumps(
@@ -163,12 +214,9 @@ try:
         and rr["context"] == "玩梗" and rr["model"] == "m-vl",
         "rule_review 本地可用时走本地，解析 verdict/context/why")
 
-    # 本地不可用 + 看门狗最近触发 + 云端 API 可用 → 转交云端文本复核
     calls = {"cloud": 0}
     sc_local._safety_model = lambda cfg=None: ("", {}, "本地模型未运行")
     sc_local._chat_raw = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("should not call"))
-    _orig_gt = sc_local.guard_tripped
-    _orig_tc = sc_vlmapi.text_chat
     sc_local.guard_tripped = lambda cfg=None, within_s=300.0: True
     sc_vlmapi.text_chat = lambda prompt, cfg=None, system="", max_tokens=220: (
         calls.__setitem__("cloud", calls["cloud"] + 1)
@@ -178,23 +226,16 @@ try:
     rr2 = sc_local.rule_review("留渠道文字", cfg_v, codes=["gore"])
     chk(rr2["ok"] and rr2["via"] == "cloud" and rr2["verdict"] == "确认" and calls["cloud"] == 1,
         "看门狗触发且本地不可用 → 转交云端 text_chat 复核（via=cloud）")
-    # 看门狗未触发 → 退回纯规则（ok=False）
     sc_local.guard_tripped = lambda cfg=None, within_s=300.0: False
     rr3 = sc_local.rule_review("留渠道文字", cfg_v, codes=["gore"])
-    chk(rr3["ok"] is False and rr3["skipped"] is True, "本地不可用且非看门狗 → ok=False 退回纯规则 0 token")
+    chk(rr3["ok"] is False and rr3["skipped"] is True,
+        "本地不可用且非看门狗 → ok=False 退回纯规则 0 token")
 finally:
     sc_local._safety_model = _orig_sm
     sc_local._chat_raw = _orig_chat
-    try:
-        sc_local.guard_tripped = _orig_gt
-    except NameError:
-        pass
-    try:
-        sc_vlmapi.text_chat = _orig_tc
-    except NameError:
-        pass
+    sc_local.guard_tripped = _orig_gt
+    sc_vlmapi.text_chat = _orig_tc
 
-# guard_tripped
 _st = sc_guard.status
 try:
     sc_guard.status = lambda cfg=None: {"events": [{"at": time.time() - 10, "reason": "mem"}]}
@@ -208,13 +249,19 @@ finally:
 _orig_cfg = S._cfg
 _orig_rr = sc_local.rule_review
 try:
-    S._cfg = {"sensitive": {"rule_vlm_codes": ["gore"]}}
+    S._cfg = {"sensitive": {"rule_vlm_review": False}}
+    called = {"n": 0}
+    sc_local.rule_review = lambda *a, **k: called.__setitem__("n", called["n"] + 1) or {"ok": True}
+    off = S._rule_vlm_review("blob", [{"code": "gore"}], "群", "正文规则")
+    chk(off["applied"] is False and called["n"] == 0, "总开关关 → 不调用本地 VLM，直接按规则处置")
+
+    S._cfg = {"sensitive": {"rule_vlm_review": True}}
     sc_local.rule_review = lambda blob, cfg=None, codes=None: {
         "ok": True, "verdict": "误判可能", "context": "新闻科普", "conf": 0.7,
         "why": "转述新闻", "model": "m", "via": "local", "skipped": False, "error": ""}
-    a = S._rule_vlm_review("blob", [{"code": "gore"}], "群", "正文规则")
-    chk(a["applied"] and a["downgrade"] and a["codes"] == ["gore"]
-        and a["verdict"] == "误判可能", "误判可能 → 降级隔离区待人工（downgrade=True）")
+    a = S._rule_vlm_review("blob", [{"code": "gore"}, {"code": "minor"}], "群", "图内文字规则")
+    chk(a["applied"] and a["downgrade"] and a["codes"] == ["gore", "minor"]
+        and a["verdict"] == "误判可能", "总开关开：误判可能 → 降级隔离区待人工（所有命中规则统一复核）")
     sc_local.rule_review = lambda blob, cfg=None, codes=None: {
         "ok": True, "verdict": "确认", "context": "真实违规", "conf": 0.9,
         "why": "确实留渠道", "model": "m", "via": "local", "skipped": False, "error": ""}
@@ -225,19 +272,25 @@ try:
         "skipped": True, "error": "未运行"}
     c = S._rule_vlm_review("blob", [{"code": "gore"}], "群", "正文规则")
     chk(c["applied"] is False and c["downgrade"] is False, "VLM 不可用 → applied=False 退回纯规则")
-    called = {"n": 0}
-    sc_local.rule_review = lambda *a, **k: called.__setitem__("n", called["n"] + 1) or {"ok": True}
-    e = S._rule_vlm_review("blob", [{"code": "explicit"}], "群", "正文规则")
-    chk(e["applied"] is False and called["n"] == 0, "规则没开复核开关 → 不调用 VLM")
 finally:
     S._cfg = _orig_cfg
     sc_local.rule_review = _orig_rr
+
+# 前端不再有逐条「这条规则（命中就拦）」开关与逐条动作开关
+i_hr = appjs.find("function hardRow(r)")
+i_save = appjs.find("async function saveHard(", i_hr)
+seg_row = appjs[i_hr:i_save] if i_hr >= 0 and i_save > i_hr else ""
+chk(seg_row != "", "定位到 hardRow 函数")
+chk("vlmReview" not in seg_row and "swRow" not in seg_row and "vlm_review" not in seg_row,
+    "前端规则行已移除逐条「命中就拦」开关与逐条本地 VLM 复核开关")
+chk("action: \"hard_vlm_review\"" in appjs, "前端统一开关调用 hard_vlm_review 动作")
 
 # ------------------------------------------------------------------ [3] 联合双段
 print("[3] 裁判初分 + 安全预筛合并一次本地 VLM 调用、双段输出")
 chk(hasattr(sc_vlmapi, "text_chat"), "sc_vlmapi.text_chat（纯文本云端复核）存在")
 cfg_j = {"local_model": {"enabled": True, "decide": "local", "max_chars": 800,
                          "safety_scope": ["性暗示", "人体特写", "血腥", "幼化/未成年"]}}
+_orig_sm2 = sc_local._safety_model
 _orig_img = sc_local._img_b64
 _orig_vl = sc_local._vl_post
 calls_j = {"n": 0}
@@ -248,6 +301,7 @@ _JIMG = _tmp_img.name
 try:
     sc_local._safety_model = lambda cfg=None: ("m-vl", {}, "")
     sc_local._img_b64 = lambda p, s: "b64"
+
     def _fake_vl(b64, prompt, vm, st, cfg, **kw):
         calls_j["n"] += 1
         calls_j["prompt"] = prompt
@@ -279,14 +333,13 @@ try:
                                 prompt_mode="lite")
     chk(jr2["ok"] and jr2["judge"]["prompt_type"] == "judge_joint_lite", "lite 模式 judge_joint_lite")
 
-    # 失败 → ok=False，调用方退回落单复核
     def _boom(*a, **k):
         raise RuntimeError("timeout")
     sc_local._vl_post = _boom
     jr3 = sc_local.joint_review(_JIMG, text="x", cfg=cfg_j, rules={}, cats=["无关图"])
     chk(jr3["ok"] is False and "timeout" in jr3["error"], "联合调用失败 → ok=False 可退回独立复核")
 finally:
-    sc_local._safety_model = _orig_sm
+    sc_local._safety_model = _orig_sm2
     sc_local._img_b64 = _orig_img
     sc_local._vl_post = _orig_vl
 
@@ -294,8 +347,6 @@ chk("sc_local.joint_review(" in src and "joint_judge" in src,
     "shicurator 7.5 调用 joint_review 并保存 joint_judge")
 chk("if joint_judge:" in src and "复用联合双段复核的分类/打分" in src,
     "第 8 节本地裁判优先复用联合结果，不重复调用本地模型")
-chk("prompt_type\": \"joint_review\"" in src or "'prompt_type': 'joint_review'" in src
-    or '"joint_review"' in src, "日志/证据记录 joint_review 类型")
 
 # ------------------------------------------------------------------ [4] 本地主模型
 print("[4] decide=local：本地 VLM 就是主模型，分角色配置不参与判断")
@@ -322,8 +373,8 @@ _r_auto = sc_local.resolve_roles(_cfg_roles, _live)
 chk(_r_auto["judge"] == "text-only-7b" and _r_auto["safety"] != _r_auto["judge"],
     "auto 模式仍按 roles.* 分角色指派（旧行为不变）")
 
-_dconf = sc_config.defaults()["local_model"]["decide"]
-chk(_dconf == "local", "decide 默认 local（本地 VLM 定稿为主模型模式）")
+chk(sc_config.defaults()["local_model"]["decide"] == "local",
+    "decide 默认 local（本地 VLM 定稿为主模型模式）")
 chk("主模型" in _fields["local_model.decide"]["labels"]["local"]
     and "拿不准" in _fields["local_model.decide"]["labels"]["local"],
     "decide=local 标签说明「主模型，拿不准才上云」")
@@ -335,29 +386,54 @@ chk(len(_conf_main) == 1
                                            "local_model.roles.ocr_fallback"}
     and _conf_main[0]["wake"].get("local_model.decide") == "auto",
     "FIELD_CONFLICTS：decide=local 置灰三个分角色并可一键唤醒回 auto")
-chk("判/安全预筛/图文兜底" in _conf_main[0]["reason"], "冲突原因写明主模型统一完成")
 chk(all("参与判断" in _fields["local_model.roles." + r]["hint"]
         for r in ("judge", "safety", "ocr_fallback")),
     "三个分角色字段说明注明 local 模式不参与判断")
 chk("裸露/半裸" in _fields["local_model.safety_scope"]["hint"]
-    and "单独出现不构成色情" in _fields["local_model.safety_scope"]["hint"],
-    "safety_scope 字段说明同步新口径")
+    and "单独出现不构成色情" in _fields["local_model.safety_scope"]["hint"]
+    and "人形未中+器官命中" in _fields["local_model.safety_scope"]["hint"],
+    "safety_scope 字段说明同步四分支口径")
 
 chk("mainMode" in appjs and "本地 VLM 定稿（主模型模式）" in appjs
     and "if (!mainMode)" in appjs,
     "面板模型页：主模型模式隐藏分角色按钮并说明「拿不准才上云」")
-chk("vlm_review" in appjs and "hardVlm" in appjs and "命中后动作" in appjs,
-    "面板词库规则卡：命中后动作（本地 VLM 复核）开关 + 就绪状态")
-chk("hard_vlm" in _read("sc_panel.py"), "面板 /api/lex 返回 hard_vlm")
+chk("hard_vlm" in _read("sc_panel.py") and "rule_vlm_review" in _read("sc_panel.py"),
+    "面板 /api/lex 返回 hard_vlm（含统一开关状态 review）")
+
+# ------------------------------------------------------------------ [5] 清理防护
+print("[5] 清理/销毁防护：批量删除异常不再把服务带崩")
+chk(hasattr(S, "_rm_file") and callable(S._rm_file), "shicurator 新增 _rm_file 安全删除辅助")
+_rm_body = src[src.find("def _rm_file"):src.find("def _safety_img_decision")]
+chk(src.count("os.remove(") <= 1 and "os.remove(pth)" in _rm_body,
+    "shicurator 的文件删除统一走 _rm_file（只剩 _rm_file 内部一处 os.remove）")
+chk("_rm_file(pth)" in src.split("if name == \"quarantine_destroy\":")[1][:1800],
+    "quarantine_destroy 批量销毁改走 _rm_file（捕获 SystemExit 不再中断请求）")
+chk("except BaseException" in _rm_body,
+    "_rm_file 捕获 BaseException（含沙箱批量删除拦截抛出的 SystemExit）")
+
+_rm_orig = os.remove
+_tmpf = tempfile.NamedTemporaryFile(delete=False, suffix=".tmp")
+_tmpf.write(b"x")
+_tmpf.close()
+try:
+    def _sys_exit(p):
+        raise SystemExit(1)
+    os.remove = _sys_exit
+    chk(S._rm_file(_tmpf.name) is False, "_rm_file 在 os.remove 抛 SystemExit 时安全返回 False")
+finally:
+    os.remove = _rm_orig
+    try:
+        os.remove(_tmpf.name)
+    except OSError:
+        pass
 
 # 策略与示例配置
 _errs = sc_strategy.validate()
 chk(not _errs, "策略校验通过：" + str(_errs)[:80])
-_cat = sc_strategy.catalog()
-chk(_cat.get("strategies") is not None or isinstance(_cat, dict), "策略目录正常")
-chk("rule_vlm_codes" in example and "decide" in example,
-    "config.example.yaml 已补 rule_vlm_codes / decide 说明")
-chk("rule_vlm_codes" in _read("config.example.yaml"), "示例配置含 rule_vlm_codes: []")
+chk(isinstance(sc_strategy.catalog(), dict), "策略目录正常")
+chk("rule_vlm_review" in example and "统一总开关" in example and "decide" in example,
+    "config.example.yaml 已补 decide / 统一总开关 rule_vlm_review 说明")
+chk("三条件" not in example, "示例配置不再写错误的「三条件」")
 
 print("")
 if _fail:

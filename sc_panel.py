@@ -880,9 +880,12 @@ class Handler(BaseHTTPRequestHandler):
                                              "rules": sc_safety.rules_view(_cfg())},
                                     # 2026-12-26：本地 VLM 当前是否就绪——词库规则的「本地VLM复核」
                                     # 开关只有在它就绪时才真正生效；不在/被看门狗卸载时自动退回纯规则。
+                                    # 2026-12-26：统一总开关（sensitive.rule_vlm_review）——
+                                    # 本地 VLM 不在/未载入/被看门狗卸载时视同关闭，退回纯规则。
                                     "hard_vlm": (lambda _v: {"ready": bool(_v[0]),
                                                              "model": str(_v[0] or ""),
-                                                             "why": str(_v[2] or "")})(
+                                                             "why": str(_v[2] or ""),
+                                                             "review": bool(sc_safety.rule_vlm_review(_cfg()))})(
                                         _scl._safety_model(_cfg())),
                                     "reveal": _reveal,
                                     "sensitive_words": (sc_lex.words("sensitive", _cfg())
