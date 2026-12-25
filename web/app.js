@@ -5165,14 +5165,15 @@ const RM_TYPES = [
   { key: "policy", name: "目标群策略送审", group: "其他", desc: "目标群投放策略要求人工复核" },
   { key: "other", name: "其他", group: "其他", desc: "不属于以上类型的审核推送（兜底）" },
 ];
-const RM_LABELS = { full: "📋 审核消息", ping: "🔔 消息提醒", silent: "🚫 静默拦截", inherit: "↪ 跟随全局默认" };
-const RM_ICON = { full: "📋", ping: "🔔", silent: "🚫" };
+const RM_LABELS = { full: "📋 审核消息", ping: "🔔 消息提醒", silent: "🚫 静默拦截", content: "📄 只发原内容", inherit: "↪ 跟随全局默认" };
+const RM_ICON = { full: "📋", ping: "🔔", silent: "🚫", content: "📄" };
 const RM_SENS_KINDS = ["政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教", "涉未成年"];
 
 function _rmDefMode() {
   const v = String(S.cfg["review.default_mode"] || "full");
-  return (v === "full" || v === "ping" || v === "silent") ? v : "full";
+  return (v === "full" || v === "ping" || v === "silent" || v === "content") ? v : "full";
 }
+function _rmBase(m) { return m === "content" ? "full" : m; }
 function _rmRaw(key) {
   const v = String(S.cfg["review.modes." + key] || "inherit");
   return v || "inherit";
@@ -5198,31 +5199,6 @@ function _rmSet(path, v, redraw) {
   if (RM_INSTANCES.length) _rmRedrawAll();
   else if (typeof redraw === "function") redraw();
 }
-/* 2026-12-26 第九轮：把「审核群只发原内容（不发审核通知消息）」开关并入「审核群通知默认模式」块，
-   不再单独占一行配置项；审核汇总页与左栏卡片共用这一个控件（同一份配置）。 */
-function reviewContentOnlyCtl(draw) {
-  const box = el("div", "rm-co");
-  const lab = el("label", "rm-co-lab");
-  const chk = el("input");
-  chk.type = "checkbox";
-  chk.className = "rm-co-chk";
-  chk.checked = !!S.cfg["review.group_content_only"];
-  chk.onchange = () => {
-    _rmSet("review.group_content_only", !!chk.checked, draw);
-    _syncContentOnlyChk(!!chk.checked);
-  };
-  lab.appendChild(chk);
-  lab.appendChild(el("span", "", " 审核群只发原内容（不发审核通知消息）"));
-  box.appendChild(lab);
-  const f = _fieldDef("review.group_content_only");
-  if (f && f.hint) {
-    box.appendChild(foldNote("hint", esc(f.hint).replace(/\n/g, "<br>"), f.hint, 110));
-  }
-  return box;
-}
-function _syncContentOnlyChk(v) {
-  document.querySelectorAll(".rm-co-chk").forEach((x) => { x.checked = !!v; });
-}
 
 function reviewModesCard(opts) {
   const wrap = el("div", "tp-card rm-card");
@@ -5232,7 +5208,7 @@ function reviewModesCard(opts) {
     const def = _rmDefMode();
     // 顶部统计：按「最终生效模式」统计（跟随默认的已折算）
     const cnt = { full: 0, ping: 0, silent: 0 };
-    RM_TYPES.forEach((t) => { cnt[_rmResolved(t.key)] += 1; });
+    RM_TYPES.forEach((t) => { cnt[_rmBase(_rmResolved(t.key))] += 1; });
     const head = el("div", "tp-head");
     head.innerHTML = `<h4>审核通知模式 <span class="badge-sm">可进审核群规则</span></h4>
       <span class="rm-stats" title="按最终生效模式统计（跟随全局默认的已折算）">
@@ -5242,24 +5218,20 @@ function reviewModesCard(opts) {
     const note = el("div", "rm-note");
     note.innerHTML = "每个类型可单独选三种模式之一：<b>🚫 静默拦截</b>（不发，只留日志/面板记录）、"
       + "<b>🔔 消息提醒</b>（一行提醒，不带指令、不带原内容）、<b>📋 审核消息</b>（完整推送：指令 + 原图原文 + 查真假旁证）。"
-      + "没单独选就跟随全局默认。";
+      + "没单独选就跟随全局默认；全局默认下拉里还可选 <b>📄 只发原内容</b>（审核群只收原内容，引用原内容即可调出审核消息，再引用审核消息下指令）。";
     wrap.appendChild(note);
 
     // 全局默认
     const defRow = el("div", "rm-row rm-def");
     defRow.innerHTML = `<div class="rm-info"><div class="rm-name">全局默认模式 <span class="rm-tag">未单独选模式的类型都跟随这里</span></div></div>`;
     const defSel = el("select", "rm-sel");
-    [["full", "📋 审核消息（带指令带原内容）"], ["ping", "🔔 消息提醒（无指令无原内容）"], ["silent", "🚫 静默拦截（不发）"]]
+    [["full", "📋 审核消息（带指令带原内容）"], ["ping", "🔔 消息提醒（无指令无原内容）"],
+     ["silent", "🚫 静默拦截（不发）"], ["content", "📄 只发原内容（不发审核通知消息）"]]
       .forEach(([v, l]) => {
         const o = el("option", "", l); o.value = v; if (v === def) o.selected = true; defSel.appendChild(o);
       });
     defSel.onchange = () => _rmSet("review.default_mode", defSel.value, draw);
     defRow.appendChild(defSel);
-    // 2026-12-26 第九轮：「审核群只发原内容」开关并入默认模式块（与左栏同一份配置、同步勾选）
-    const coCtl = reviewContentOnlyCtl(draw);
-    const defBlock = el("div", "rm-defblock");
-    defBlock.appendChild(defRow);
-    defBlock.appendChild(coCtl);
 
     // 敏感细分（可进审核群）
     const sensRow = el("div", "rm-kinds");
@@ -5343,14 +5315,14 @@ function reviewModesCard(opts) {
     if (cols3) {
       const grid = el("div", "rm-cols");
       const c = [el("div", "rm-col"), el("div", "rm-col"), el("div", "rm-col")];
-      // 2026-12-26 第九轮：审核汇总页把「审核群通知默认模式（含只发原内容开关）」移到卡片上面，
-      // 卡片里不再重复一份默认模式；左栏那份仍是 defBlock（默认模式 + 只发原内容开关）。
+      // 2026-12-26 第十轮：审核汇总页把「审核群通知默认模式」（下拉第四项即「只发原内容」）移到卡片上面，
+      // 卡片里不再重复一份默认模式；左栏那份仍是默认模式行。
       c[0].appendChild(sensRow);
       groupEls.forEach((gEl, i) => c[i === 0 ? 0 : Math.min(2, i)].appendChild(gEl));
       c.forEach((x) => grid.appendChild(x));
       wrap.appendChild(grid);
     } else {
-      wrap.appendChild(defBlock);
+      wrap.appendChild(defRow);
       wrap.appendChild(sensRow);
       groupEls.forEach((gEl) => wrap.appendChild(gEl));
     }
@@ -5731,7 +5703,7 @@ function renderAuditPage() {
       与<b>审核 / 转人工 / 进审核群 / 链接审查</b>有关的参数都集中在这一页，按审核链路分成 5 组：
       ① 审核推给谁 → ② 哪些情况会进审核/隔离 → ③ 连发与嵌套记录转审 →
       ④ 链接审查 → ⑤ 隐私与原始素材。
-      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；上方先是「审核群通知默认模式」（含「审核群只发原内容」开关），
+      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；上方先是「审核群通知默认模式」下拉（第四项即「📄 只发原内容（不发审核通知消息）」），
       再是「审核通知模式」卡片（切三段横向并排），下面 5 组配置保持竖排。
       这里改的和左栏「配置」是同一份配置，保存共用底部那条；
       下方「审核通知模式」卡片（按类型单独设模式）也在左栏「敏感内容与隐私」页同步显示。
@@ -5740,7 +5712,7 @@ function renderAuditPage() {
   if (af) af.onclick = () => _sumToggleAll("audit");
   host.appendChild(intro);
 
-  // 2026-12-26 第九轮：「审核群通知默认模式」块（含并入的「只发原内容」开关）移到「审核通知模式」卡片上面
+  // 2026-12-26 第十轮：「审核群通知默认模式」块（下拉第四项即「只发原内容」）在「审核通知模式」卡片上面
   const defWrap = el("div", "audit-def");
   const fdef = _fieldDef("review.default_mode");
   if (fdef) {
@@ -5749,8 +5721,6 @@ function renderAuditPage() {
     const dh = el("div", "field-label", "审核群通知默认模式");
     defWrap.appendChild(dh);
   }
-  const defMain = defWrap.querySelector(".field-main") || defWrap;
-  defMain.appendChild(reviewContentOnlyCtl());
   host.appendChild(defWrap);
 
   // 2026-12-26 第 2 条：审核通知模式卡片（按类型选静默/提醒/审核消息、敏感细分）收进本页，
@@ -7222,7 +7192,7 @@ function stratSandbox(cfg) {
   const enf = cfg["sensitive.enforcement"] || "quarantine";
   const ENF = { quarantine: "隔离（一个群都不发）", staging: "发中转群", allow: "擦边项可直投目标群", review: "全部发审核群（原不判定）" };
   let r = enf === "quarantine" ? 42 : enf === "review" ? 70 : enf === "staging" ? 45 : 18;
-  const rmFull = RM_TYPES.filter((t) => _rmResolved(t.key) === "full").length;
+  const rmFull = RM_TYPES.filter((t) => _rmBase(_rmResolved(t.key)) === "full").length;
   r += Math.min(10, Math.round(rmFull / RM_TYPES.length * 10));
   if (on("review.real_batch")) r += 6;
   if (on("aggregate.flood_enabled")) r += 4;
@@ -7233,7 +7203,7 @@ function stratSandbox(cfg) {
   const rev = r >= 62 ? { label: "滴滴滴 · 群友陪审团加班", cls: "bad" }
     : r >= 34 ? { label: "正常营业 · 偶尔响一下", cls: "warn" }
     : { label: "清静 · 基本不打扰", cls: "ok" };
-  rev.desc = `执法档位：${ENF[enf] || enf} · 审核消息类型 ${rmFull}/${RM_TYPES.length}（${RM_TYPES.filter((t) => _rmResolved(t.key) === "full").map((t) => RM_LABELS[t.key] || t.label).join("、") || "无"}）· 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 连发密集转审${on("aggregate.flood_enabled") ? "开" : "关"} · 擦线复核带 ${band} 分`;
+  rev.desc = `执法档位：${ENF[enf] || enf} · 审核消息类型 ${rmFull}/${RM_TYPES.length}（${RM_TYPES.filter((t) => _rmBase(_rmResolved(t.key)) === "full").map((t) => RM_LABELS[t.key] || t.label).join("、") || "无"}）· 真人成批≥${n(cfg["review.real_batch_min"], 3)} 张 · 连发密集转审${on("aggregate.flood_enabled") ? "开" : "关"} · 擦线复核带 ${band} 分`;
 
   let l = 12;
   if (enf === "allow") l += 30;

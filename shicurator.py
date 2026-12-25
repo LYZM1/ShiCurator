@@ -331,6 +331,7 @@ def apply_config(new_cfg: dict) -> dict:
         _new_rm = dict(((new_cfg.get("review") or {}).get("modes") or {}))
         _new_rdef = str((new_cfg.get("review") or {}).get("default_mode") or "full")
         _m_label = {"full": "📋审核消息", "ping": "🔔消息提醒", "silent": "🚫静默拦截",
+                    "content": "📄只发原内容（不发审核通知消息）",
                     "inherit": "跟随全局默认", "": "跟随全局默认"}
         _who = "面板/控制台配置保存"
         if _old_rdef != _new_rdef:
@@ -3398,6 +3399,8 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
                 stats["incomplete"] = True
                 stats.setdefault("xml_titles", []).append(
                     _xf["title"] + (f"（{_xf['count']} 条）" if _xf.get("count") else ""))
+                stats.setdefault("xml_items", []).append(
+                    {"title": _xf["title"], "count": int(_xf.get("count") or 0)})
             _head = (f"〔聊天记录·未展开〕{_xf['title']}"
                      + (f"（共 {_xf['count']} 条）" if _xf.get("count") else "")
                      + "〔协议端只给了 XML 预览卡，取不回内层消息〕")
@@ -5594,6 +5597,99 @@ _BASIS_LABEL_RX = re.compile(
     r"本地规则|规则引擎|规则|原因|依据|说明|检测|命中词|命中|证据|旁证)\s*[：:]\s*")
 
 
+def _layer1_digest(nodes: list | None, forward_text: str = "", limit: int = 48) -> str:
+    """把合并记录第一层压成一句短概括（辅助判断要不要去源群转发）。
+
+    2026-12-26：嵌套记录转审卡片的「依据」太长刷屏；改为「原消息ID；嵌套内容 N 条；
+    第一层概括：…；当前协议端不支持查看嵌套详细内容」。优先用第一层节点（fwd_nodes），
+    没有节点时退回 forward_text 的第一层行（跳过缩进的嵌套预览行与〔…〕占位行）。
+    """
+    texts: list = []
+    names: list = []
+    n_msg = 0
+    n_img = 0
+    for nd in (nodes or []):
+        d = nd.get("data") if isinstance(nd, dict) else None
+        if not isinstance(d, dict):
+            continue
+        n_msg += 1
+        nm = str(d.get("name") or "").strip()
+        if nm and nm not in names:
+            names.append(nm)
+        ct = d.get("content")
+        if isinstance(ct, list):
+            n_img += sum(1 for s in ct if isinstance(s, dict) and s.get("type") == "image")
+            try:
+                tx = text_norm(seg_text(ct))
+            except Exception:  # noqa: BLE001
+                tx = ""
+            tx = " ".join(str(tx or "").split())
+            if tx:
+                texts.append((nm, tx))
+    if not n_msg:
+        for ln in str(forward_text or "").splitlines():
+            if not ln or ln.startswith("  "):
+                continue
+            s = ln.strip()
+            if not s or s.startswith("〔"):
+                continue
+            n_msg += 1
+            nm, sep, tx = s.partition("：")
+            if not sep:
+                nm, tx = "", s
+            nm = nm.strip()
+            if nm and nm not in names:
+                names.append(nm)
+            if "[图片]" in tx:
+                _m_imgs = re.findall(r"\[图片\](?:×(\d+))?", tx)
+                n_img += sum(int(x) if x else 1 for x in _m_imgs)
+            tx = re.sub(r"\[图片\](?:×\d+)?", "", tx).strip()
+            if tx:
+                texts.append((nm, tx))
+    snip = ""
+    for nm, tx in texts[:4]:
+        part = (f"{nm}：{tx}" if nm else tx)
+        cand = (snip + "；" + part) if snip else part
+        if len(cand) > limit:
+            if not snip:
+                snip = part[:limit] + "…"
+            break
+        snip = cand
+    if not n_msg:
+        return ""
+    meta = f"{len(names)} 人" if names else ""
+    if n_img:
+        meta = (meta + f" · {n_img} 张图") if meta else f"{n_img} 张图"
+    head = f"共 {n_msg} 条" + (f"（{meta}）" if meta else "")
+    return head + (f"：{snip}" if snip else "")
+
+
+def _nested_evidence(xmid, fwd_stats: dict, forward_text: str,
+                     fwd_nodes: list | None = None, xml_n: int = 0) -> str:
+    """无法展开的嵌套聊天记录审核卡「依据」（2026-12-26 精简版：不再长串刷屏）。
+
+    形如：原消息ID：-372283853；嵌套内容：8 条；第一层概括：共 N 条（…）：…；
+    当前协议端不支持查看嵌套详细内容
+    """
+    st = fwd_stats if isinstance(fwd_stats, dict) else {}
+    items = [x for x in (st.get("xml_items") or []) if isinstance(x, dict)]
+    counts = [int(x.get("count") or 0) for x in items if int(x.get("count") or 0) > 0]
+    if counts:
+        nested_txt = (f"嵌套内容：{sum(counts)} 条"
+                      if len(counts) == 1 else
+                      f"嵌套内容：{len(counts)} 张卡共 {sum(counts)} 条")
+    elif items and items[0].get("title"):
+        nested_txt = f"嵌套内容：{items[0]['title']}"
+    else:
+        nested_txt = f"嵌套内容：{xml_n or '?'} 张聊天记录卡"
+    parts = [f"原消息ID：{xmid}", nested_txt]
+    l1 = _layer1_digest(fwd_nodes, forward_text)
+    if l1:
+        parts.append(f"第一层概括：{l1}")
+    parts.append("当前协议端不支持查看嵌套详细内容")
+    return "；".join(parts)
+
+
 def _review_basis(evidence: str, reason: str, skip=(), limit: int = 140) -> str:
     """依据去重合并（2026-12-24 第 5 条 + 追加精简）：证据 + 理由合成一句，子句级去重。
 
@@ -7229,9 +7325,13 @@ def _review_mode(kind: str, category: str = "") -> str:
     modes = rv.get("modes") if isinstance(rv.get("modes"), dict) else {}
     key = _REVIEW_KIND_KEYS.get(str(kind or ""), "other")
     m = str(modes.get(key) or "").strip().lower()
-    if m not in ("full", "ping", "silent"):
+    if m not in ("full", "ping", "silent", "content"):
         m = str(rv.get("default_mode") or "full").strip().lower()
-    if m not in ("full", "ping", "silent"):
+    if m not in ("full", "ping", "silent", "content"):
+        m = "full"
+    # 2026-12-26：「📄 只发原内容（不发审核通知消息）」是默认模式下拉里的第四项，
+    # 走完整审核链路（full），审核群那侧改由 _review_content_only_on() 只发原内容。
+    if m == "content":
         m = "full"
     # 第 15 条：「可进审核群」的敏感细分勾选（只对敏感类型生效；显式指定 📋/🔔 的细分模式优先于未勾）
     if key == "sensitive" and m != "silent" and "sensitive_kinds" in rv:
@@ -7248,8 +7348,14 @@ def _review_mode(kind: str, category: str = "") -> str:
 
 
 def _review_content_only_on() -> bool:
-    """审核群是否「只发原内容（不发审核通知消息）」。默认关 = 正常发审核通知消息。"""
+    """审核群是否「只发原内容（不发审核通知消息）」。
+
+    2026-12-26：已并入「审核群通知默认模式」下拉（default_mode == "content"）；
+    旧配置里的 review.group_content_only: true 继续兼容（任一为真即开）。
+    """
     rv = _cfg.get("review") or {}
+    if str(rv.get("default_mode") or "").strip().lower() == "content":
+        return True
     v = rv.get("group_content_only", False)
     if isinstance(v, str):
         return v.strip().lower() in ("1", "true", "yes", "on", "是")
@@ -9608,7 +9714,6 @@ def process_source_event(evt: dict) -> None:
         if _xml_n > 0:
             _xact = str(_fo.get("nested_xml_action") or "review")
             if _xact != "preview":
-                _xtitles = list(fwd_stats.get("xml_titles") or [])[:5]
                 _xmid = evt.get("message_id") or "未知"
                 _xmsg = _review_text(
                     category="嵌套记录", score=None,
@@ -9617,10 +9722,7 @@ def process_source_event(evt: dict) -> None:
                     sent_at=_evt_sent_at(evt),
                     layer="规则引擎（合并记录解析）",
                     rule="嵌套聊天记录无法展开 → 转人工",
-                    evidence=(f"原消息ID：{_xmid}；嵌套：{'、'.join(_xtitles) or f'{_xml_n} 张聊天记录卡'}；"
-                              f"协议端把内层记录发成 XML 预览卡（没有转发 id），自动搬只能拿到第一层，继续发会缺内容。"
-                              f"替代做法：源群长按「逐条转发」成普通聊天记录再发一次，或截图关键内容；"
-                              f"或配置 forward.nested_xml_action=preview 照常发第一层+标题预览（内容不全）"),
+                    evidence=_nested_evidence(_xmid, fwd_stats, forward_text, fwd_nodes, _xml_n),
                     disp="已跳过自动搬运（未发任何群）· 请前往源群手动转发完整卡片",
                 )
                 log(f"[人工介入] {group_name} 合并记录含 {_xml_n} 个无法展开的嵌套聊天记录 → 转审核群")

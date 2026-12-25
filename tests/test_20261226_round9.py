@@ -170,21 +170,17 @@ def main():
     print("=== 6. 面板：只发原内容开关并入默认模式块 + 默认模式块移到卡片上面 ===")
     appjs = _read("web/app.js")
     css = _read("web/style.css")
-    chk("function reviewContentOnlyCtl(" in appjs
-        and "reviewContentOnlyCtl(draw)" in appjs and "reviewContentOnlyCtl()" in appjs
-        and "_syncContentOnlyChk" in appjs and ".rm-co {" in css,
-        "新增只发原内容开关控件（复选框 + 说明折叠），左栏卡片与审核页共用")
-    chk("const defBlock = el(\"div\", \"rm-defblock\")" in appjs
-        and "defBlock.appendChild(defRow)" in appjs
-        and "defBlock.appendChild(coCtl)" in appjs
-        and "c[0].appendChild(defRow)" not in appjs,
-        "左栏卡片：开关并入默认模式块（defBlock）；审核页三栏卡片不再重复默认模式")
+    chk("reviewContentOnlyCtl" not in appjs, "第十轮：只发原内容已并入下拉，不再单列复选框控件")
+    chk('["content", "📄 只发原内容（不发审核通知消息）"]' in appjs
+        and "defBlock.appendChild(coCtl)" not in appjs
+        and "wrap.appendChild(defRow)" in appjs,
+        "左栏卡片：默认模式下拉含「📄 只发原内容」选项；审核页三栏卡片不重复默认模式")
     _i_aud = appjs.find("function renderAuditPage()")
     _i_def = appjs.find("host.appendChild(defWrap)", _i_aud)
     _i_rm = appjs.find("host.appendChild(rmWrap)", _i_aud)
     _i_grp = appjs.find('_sumSection("audit"', _i_aud)
     chk(0 < _i_aud < _i_def < _i_rm < _i_grp,
-        "审核汇总页顺序：审核群通知默认模式块（含只发原内容开关）→ 审核通知模式卡片 → 5 组配置")
+        "审核汇总页顺序：审核群通知默认模式下拉（含只发原内容选项）→ 审核通知模式卡片 → 5 组配置")
     chk('_fieldDef("review.default_mode")' in appjs and ".audit-def" in css,
         "审核页默认模式块用 schema 字段渲染，样式已加")
     _ap = [f["path"] for g in sc_config.audit_schema() for f in g["fields"]]
@@ -192,7 +188,7 @@ def main():
         "这两个字段不再作为普通配置行出现在 5 组里（已挪到顶部默认模式块）")
     _fields = {f["path"]: f for _, f in sc_config.all_fields()}
     chk(_fields["review.group_content_only"].get("hidden") is True,
-        "group_content_only 设 hidden（由自定义控件渲染，不重复露脸）")
+        "group_content_only 设 hidden（仅兼容旧配置，不重复露脸）")
 
     print()
     if FAILS:

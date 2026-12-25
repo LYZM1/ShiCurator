@@ -59,22 +59,23 @@ def main():
     try:
         # ---------- 1. 配置默认值 ----------
         d = sc_config.defaults()
-        chk(d["review"]["group_content_only"] is False,
-            "配置默认：review.group_content_only=False（默认发审核通知消息）")
-        # 2026-12-26 第九轮：开关并入「审核群通知默认模式」块，不再单列成配置行
+        chk(d["review"]["default_mode"] == "full" and not d["review"].get("group_content_only"),
+            "配置默认：default_mode=full（发审核通知消息）、group_content_only 兼容字段默认 False")
+        # 2026-12-26 第十轮：「只发原内容」并入「审核群通知默认模式」下拉（第四项），不再单列复选框
         _sf = {f["path"]: f for _, f in sc_config.all_fields()}
+        _dm = _sf.get("review.default_mode") or {}
+        chk("content" in (_dm.get("options") or [])
+            and "只发原内容" in str((_dm.get("labels") or {}).get("content") or "")
+            and "引用" in str(_dm.get("hint") or ""),
+            "「审核群通知默认模式」下拉含「📄 只发原内容（不发审核通知消息）」第四项，说明写清引用流程")
         _gc = _sf.get("review.group_content_only") or {}
-        chk("只发原内容" in _gc.get("label", "")
-            and "引用" in str(_gc.get("hint") or "")
-            and _gc.get("hidden") is True,
-            "「审核群只发原内容（不发审核通知消息）」开关说明清晰，且已并入默认模式块（不单列）")
+        chk("只发原内容" in _gc.get("label", "") and _gc.get("hidden") is True,
+            "旧开关 review.group_content_only 保留为 hidden 兼容字段")
         _appj7 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "app.js"), encoding="utf-8").read()
-        chk("function reviewContentOnlyCtl(" in _appj7
-            and "reviewContentOnlyCtl(draw)" in _appj7
-            and "reviewContentOnlyCtl()" in _appj7
-            and "review.group_content_only" in _appj7
+        chk("reviewContentOnlyCtl" not in _appj7
+            and '["content", "📄 只发原内容（不发审核通知消息）"]' in _appj7
             and "review.group_content_only" not in {f["path"] for g in sc_config.audit_schema() for f in g["fields"]},
-            "前端把只发原内容开关嵌进审核群通知默认模式块（左栏卡片 + 审核页顶部）")
+            "前端把只发原内容并入默认模式下拉（第四项），不再单独做复选框")
 
         cfg = sc_config.normalize(sc_config.defaults())
         cfg.update({"db_path": os.path.join(tmp, "t.db"), "image_dir": os.path.join(tmp, "img"),
@@ -88,7 +89,7 @@ def main():
         cfg["review_group"] = 888
         cfg["targets"] = [{"kind": "group", "id": 100001}, {"kind": "group", "id": 100002}]
         cfg["sensitive"].update({"self_qq": 999, "staging_channel": "both"})
-        cfg["review"].update({"default_mode": "full", "modes": {}, "group_content_only": True})
+        cfg["review"].update({"default_mode": "content", "modes": {}, "group_content_only": False})
         cfg["target_policy"] = ("100001:\n  deny_categories: [\"搞笑\"]\n"
                                 "100002:\n  min_score: 1\n")
         S._TP_DOC_CACHE.clear()
@@ -271,8 +272,8 @@ def main():
         chk(len(g3) == 1 and "【待审】" in str(g3[0].get("message")),
             "例外：已拦截条目（原图按设定会删）→ 自动退回发审核消息")
 
-        # ---------- 7. 开关关掉 → 恢复旧行为（审核群先发审核消息再发合并卡） ----------
-        cfg["review"]["group_content_only"] = False
+        # ---------- 7. 模式切回 full → 恢复旧行为（审核群先发审核消息再发合并卡） ----------
+        cfg["review"]["default_mode"] = "full"
         S.OB.calls.clear()
         S.notify_review(rv, [img], orig_text="这是一条搞笑原内容正文", cid=101)
         g4 = _msgs_to(S.OB, "send_group_msg", "group_id", 888)
@@ -288,7 +289,7 @@ def main():
             "旧模式下：摘要消息 role=review，原内容卡 role=content")
 
         # ---------- 8. 整包推送（集中搬运）同样只发原内容 ----------
-        cfg["review"]["group_content_only"] = True
+        cfg["review"]["default_mode"] = "content"
         with S.db() as conn:
             conn.execute(
                 "INSERT INTO candidate_pool (id, raw_message_id, category, score, reason,"
