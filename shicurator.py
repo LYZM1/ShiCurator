@@ -8203,6 +8203,12 @@ def _evidence(agg: dict | None, ss: dict | None, tflag: dict | None,
                       "fail": local.get("fail") or "",
                       # 模型回退说明：单独字段，不进 engine（engine 会显示在分数仪表盘标题上）
                       "engine_note": local.get("engine_note") or ""}
+        # 2026-12-26：本地裁判的「值不值得发 / 分享理由」也落库，面板能看出
+        # 「本地判 worth=false 被压 4 分」「本地有什么理由而云端不认」是哪一步的事
+        if local.get("worth") is not None:
+            d["local"]["worth"] = local.get("worth")
+        if local.get("why_share") is not None:
+            d["local"]["why_share"] = list(local.get("why_share") or [])
     if route_why:
         d["route_why"] = str(route_why)[:160]
     if vt_no_review:
@@ -8220,6 +8226,10 @@ def _evidence(agg: dict | None, ss: dict | None, tflag: dict | None,
         # 2026-12-22 需求 7：同一次连发拆出的独立内容（A/B/C），各自 cid 各自评分。
         if agg.get("batch"):
             d["agg"]["batch"] = agg.get("batch")
+        # 2026-12-26：由连发整包拆出来的子事件，记下原来整包几条/几张，面板能解释
+        # 「为什么同一次连发会冒出几条候选、每条还各自不同命」
+        if agg.get("split_from"):
+            d["agg"]["split_from"] = dict(agg.get("split_from") or {})
     if ss and ss.get("hit"):
         d["screenshot"] = {"hit": True, "score": ss.get("score"), "action": ss.get("action"),
                            "hits": ss.get("hits") or [], "why": ss.get("why") or "",
@@ -8829,6 +8839,143 @@ def keyword_hits(text: str, opts: dict | None = None) -> list:
     return out
 
 
+# ======================================================================
+# 连发多图「不同史拆分」闸（2026-12-26）
+# ======================================================================
+# 用户实测（#2017）：同一个人连发 3 张互不相干的图（1 张丝袜女性性暗示 + 1 张二次元美图
+# + 1 张 DeepSeek 公告截图），聚合器按「连发」整梭子合成 1 个 cid；7.5 本地安全预筛又把
+# 三张图的 hits/suspect 累加成一个 sf，一张性暗示就把整包 3 张全拖进隔离，
+# 美图和见闻公告也被一起「一刀切」——用户明确要「相关性判定 + 不同史拆分」。
+#
+# 修复：纯图连发（多条消息、每张图没有配文）进正式判定前先逐张做一次本地联合复核
+# （0 token；结果带缓存，后面的 7.5 预筛直接复用，不重复调模型）：
+#   · 按「分类 + 有没有实质文字」给每张图定一个史类型；相邻同型归同一组，异型拆开；
+#   · 拆出来的每一组各建一个独立子事件，各自建 cid、各自走路由/安全判定/查真假/攒批/审核；
+#   · 同型（如多张二次元美图、连拍）仍留在一组，不拆散成套/同批内容；
+#   · 任意一张判不出来（本地模型不可用/失败）就整包不拆，退回原行为（保守）。
+_BURST_KIND_TEXT_MIN = 12
+
+
+def _burst_img_kind(cat: str, ocr_text: str = "") -> str:
+    """一张图属于哪种「史」：分类 + 有没有实质图内文字。纯逻辑，方便单测。"""
+    c = str(cat or "").strip()
+    try:
+        c = sc_config.canonical_cat(c) or c
+    except Exception:  # noqa: BLE001
+        pass
+    _txt = re.sub(r"\s+", "", str(ocr_text or ""))
+    return f"{c or '未分类'}|{'text' if len(_txt) >= _BURST_KIND_TEXT_MIN else 'img'}"
+
+
+def _burst_split_groups(judges: list, ocr_texts: list) -> list:
+    """按逐张判定结果把连发图分成若干「史」组。返回 [[idx...], ...]；不需要拆就返回 []。
+
+    judges[i] 是第 i 张图的本地联合 judge（含 category / score）；任何一张缺失/不是模型判的
+    → 返回 []（不拆，保守退回整包）。相邻且史类型相同的归一组，类型一变就另起一组。
+    """
+    n = len(judges or [])
+    if n < 2:
+        return []
+    kinds = []
+    for i in range(n):
+        j = judges[i] if i < len(judges) else None
+        if not isinstance(j, dict) or not j:
+            return []
+        if str(j.get("score_kind") or "model") != "model":
+            return []
+        ocr_t = ocr_texts[i] if i < (len(ocr_texts or [])) else ""
+        kinds.append(_burst_img_kind(j.get("category"), ocr_t))
+    groups: list = []
+    for i, k in enumerate(kinds):
+        if groups and kinds[groups[-1][0]] == k:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return groups if len(groups) > 1 else []
+
+
+def _maybe_split_burst(evt: dict, images: list, segments: list, group: int,
+                       group_name: str, body: str, fwd_seg) -> bool:
+    """连发纯图多张、且逐张判出来是不同史 → 拆成多个独立子事件各自处理。返回 True=已拆。"""
+    agg = evt.get("_agg") or {}
+    try:
+        _parts = int(agg.get("parts") or 0)
+    except (TypeError, ValueError):
+        _parts = 0
+    if _parts <= 1 or fwd_seg or agg.get("forward") or agg.get("flood"):
+        return False
+    if agg.get("batch") or evt.get("_pre_images"):
+        return False
+    if len(images or []) < 2 or str(body or "").strip():
+        return False
+    if not bool((_cfg.get("local_model") or {}).get("enabled", True)):
+        return False
+    img_segs = [s for s in (all_image_segs(segments) or []) if isinstance(s, dict)]
+    if len(img_segs) != len(images):
+        # 有图片没下载下来：下标对不上就别拆，免得把图配错
+        return False
+    try:
+        _pc = prompt_categories(has_images=True)
+        _rules = cat_rules_map(_pc)
+        _jmode = ("full" if str((_cfg.get("local_model") or {}).get("decide") or "local")
+                  .strip().lower() == "local" else "lite")
+    except Exception:  # noqa: BLE001
+        return False
+    judges, ocr_texts = [], []
+    _ocr_on = bool((_cfg.get("ocr") or {}).get("enabled", True))
+    for p in images:
+        ocr_t = ""
+        if _ocr_on:
+            try:
+                _r = sc_ocr.recon(p, _cfg) or {}
+                ocr_t = str(_r.get("text") or "")
+            except Exception:  # noqa: BLE001
+                ocr_t = ""
+        ocr_texts.append(ocr_t)
+        try:
+            jm = sc_local.joint_review(p, "", ocr_t, [], category_hint="", cfg=_cfg,
+                                       rules=_rules, cats=_pc, prompt_mode=_jmode)
+        except Exception as exc:  # noqa: BLE001
+            jm = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:60]}"}
+        if not jm.get("ok") or not isinstance(jm.get("judge"), dict) or not jm.get("judge"):
+            log(f"[split] {group_name} 连发 {len(images)} 张图逐张判定不可用"
+                f"（{str(jm.get('error') or jm.get('skipped') or '无结论')[:40]}）→ 不拆，按整包判")
+            return False
+        # 记下逐张复核结果：下面 7.5 本地安全预筛/第 8 节直接用，不再对同一张图重复调模型。
+        _sj = evt.get("_split_joint")
+        if not isinstance(_sj, dict):
+            _sj = {}
+            evt["_split_joint"] = _sj
+        _sj[p] = jm
+        judges.append(dict(jm["judge"]))
+    groups = _burst_split_groups(judges, ocr_texts)
+    if not groups:
+        return False
+    total = len(groups)
+    _desc = "；".join(
+        f"第{gi}组 {len(g)} 张（{judges[g[0]].get('category') or '?'}"
+        f"{'·有字' if '|text' in _burst_img_kind(judges[g[0]].get('category'), ocr_texts[g[0]]) else ''}）"
+        for gi, g in enumerate(groups, 1))
+    log(f"[split] {group_name} 连发 {_parts} 条 / {len(images)} 张图 → 不同史 {total} 组，"
+        f"各自独立判定（不再整包连坐）：{_desc}")
+    _ctx = agg.get("context") or []
+    for gi, idxs in enumerate(groups, 1):
+        sub = dict(evt)
+        sub.pop("_agg", None)
+        sub["message"] = [img_segs[i] for i in idxs]
+        sub["_pre_images"] = [images[i] for i in idxs]
+        sub["_agg"] = {"parts": 1, "images": len(idxs), "texts": 0, "has_text": False,
+                       "span": agg.get("span") or 0, "why": agg.get("why") or "",
+                       "forward": False, "context": list(_ctx),
+                       "batch": {"of": gi, "total": total},
+                       "split_from": {"parts": _parts, "images": len(images)}}
+        try:
+            process_source_event(sub)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[split] {group_name} 第{gi}/{total} 组处理失败：{type(exc).__name__}: {str(exc)[:80]}")
+    return True
+
+
 def process_source_event(evt: dict) -> None:
     if evt.get("post_type") != "message":
         return
@@ -9028,7 +9175,12 @@ def process_source_event(evt: dict) -> None:
     _top_img_n = len(all_image_segs(segments))
     # 单条消息图片数超阈值：只下载前 N 张用于打包转审，不跑模型
     _single_over_imgs = ((not _has_fwd_seg) and _fwd_thr > 0 and _top_img_n > _fwd_thr)
-    images = download_images(segments, _top_img_n if _single_over_imgs else budget)
+    _pre = evt.get("_pre_images")
+    if isinstance(_pre, list) and _pre:
+        # 连发拆分出来的子事件：图已经下载过了，直接用，别重复下载/重复落盘
+        images = [p for p in _pre if p]
+    else:
+        images = download_images(segments, _top_img_n if _single_over_imgs else budget)
     # 顶层图下载了几张（不含后面追加的合并记录图），用来校验图文顺序映射是否可靠
     top_imgs = len(images)
     videos = video_urls_of(segments)
@@ -9191,6 +9343,12 @@ def process_source_event(evt: dict) -> None:
     if _agg_fl.get("flood"):
         _handle_flood_bundle(evt, _agg_fl, group, group_name, sender, nickname,
                              body, images, segments, top_imgs)
+        return
+
+    # 2026-12-26：连发纯图但逐张不是同一类史（如一张擦边 + 一张二次元美图 + 一张公告截图）
+    # → 拆成多个独立子事件，各自入库/路由/安全判定/查真假/攒批/审核，不再一张出事整包连坐。
+    # 同型（多张美图、连拍、同一话题）仍留一组；不满足条件/判不出来时原样继续。
+    if _maybe_split_burst(evt, images, segments, group, group_name, body, fwd_seg):
         return
 
     # 表情包兜底：协议端没标成表情包的普通图也要过「小方图 + 正文短」的尺寸判据
@@ -9957,15 +10115,18 @@ def process_source_event(evt: dict) -> None:
             rev: dict = {}
             _joint_used = False
             if _joint_try:
-                try:
-                    _pc = prompt_categories(has_images=True)
-                    _jm = sc_local.joint_review(
-                        p, body or "", ocr_all or ocr_text, keywords,
-                        category_hint="", cfg=_cfg,
-                        rules=cat_rules_map(_pc), cats=_pc,
-                        prompt_mode=_joint_mode)
-                except Exception as exc:  # noqa: BLE001
-                    _jm = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:80]}"}
+                _sj_pre = evt.get("_split_joint")
+                _jm = _sj_pre.get(p) if isinstance(_sj_pre, dict) else None
+                if not isinstance(_jm, dict) or not _jm:
+                    try:
+                        _pc = prompt_categories(has_images=True)
+                        _jm = sc_local.joint_review(
+                            p, body or "", ocr_all or ocr_text, keywords,
+                            category_hint="", cfg=_cfg,
+                            rules=cat_rules_map(_pc), cats=_pc,
+                            prompt_mode=_joint_mode)
+                    except Exception as exc:  # noqa: BLE001
+                        _jm = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:80]}"}
                 if _jm.get("ok"):
                     rev = dict(_jm.get("safety") or {})
                     rev["ok"] = True
@@ -10680,14 +10841,18 @@ def process_source_event(evt: dict) -> None:
 
     # 第 1 条（2026-12-19）：低质判定——模型 worth=false 且没有实质分享理由（新鲜不算理由）
     # → 判低质：分数压到线以下并标 rejected_low，不转发（仍落库可查；关键词直通不受影响）。
+    # 2026-12-26：本地 VLM 也输出 worth / why_share——本地定稿同样吃这一刀，
+    # 不再出现「本地 6 分看着能发、其实没笑点没信息量」还落成待投的情况。
     low_quality = False
-    if route["route"] == "api" and not kw_hit and is_low_quality(result):
+    _lq_src = result if route["route"] == "api" else local
+    if not kw_hit and is_low_quality(_lq_src):
         low_quality = True
         _lq_old = score
         score = min(int(score), 4)
         reason = f"低质（worth=false，无实质分享理由）{_lq_old}→{score} 分｜{reason}"
         fact = {}          # 低质不查真假：不是值得核实的见闻/知识，不留「无法判断」噪音
-        log(f"[low] {group_name} worth=false 且无实质分享理由 → 低质，{_lq_old}→{score} 分")
+        log(f"[low] {group_name} worth=false 且无实质分享理由 → 低质，{_lq_old}→{score} 分"
+            + ("（本地裁判判出，未花云端）" if route["route"] != "api" else ""))
 
     # 9.24 画面糊成一片的：先量一下清晰度（0 token）。只记着，等最终分定了再压——
     #   本地分压了没用，云端一给高分照样过线。
@@ -13724,15 +13889,17 @@ def _hot_cfg() -> dict:
             "window": max(10, _i("window_seconds", 120)),
             "min_msgs": max(1, _i("min_messages", 8)),
             "max_delay": max(30, _i("max_delay_seconds", 600)),
-            "exclude_self": bool(hc.get("exclude_self_messages", True)),
+            # 统计排除机器人自己已删除配置项：恒开（否则刚发一条就自我触发避让，形成抖动）
+            "exclude_self": True,
             # 2026-12-23 第 12 条：到窗口上限仍在热聊 → 刷屏判断
             "screen_guard": bool(hc.get("screen_guard", True)),
             "chars_per_line": max(8, _i("text_chars_per_line", 24)),
             "image_lines": max(0.0, _f("image_lines", 6.0)),
             "card_lines": max(0.0, _f("card_lines", 4.0)),
             "lines_per_page": max(5, _i("lines_per_page", 18)),
-            "normal_max": max(0.5, _f("normal_max_screens", 2.0)),
-            "flood": max(1.0, _f("flood_threshold_screens", 3.0)),
+            # 2026-12-26：「正常发上限」「会刷屏阈值」二合一，只留 flood_threshold_screens
+            #（< 阈值正常发，≥ 阈值按 overflow_action 处理）
+            "flood": max(0.5, _f("flood_threshold_screens", 3.0)),
             "overflow_action": str(hc.get("overflow_action") or "card").lower()}
 
 
@@ -13742,7 +13909,7 @@ def _screen_occupancy(text: str, n_images: int = 0, has_card: bool = False,
 
     预计屏幕占用长度 = 文本行数 + 图片/卡片占位行数；
     屏数 = 占用行数 ÷ 每屏基准行数（默认 18 行/屏）。
-    ≤ normal_max（默认 2 屏）正常发；≥ flood（默认 3 屏）视为会刷屏 → 按配置合并转发卡/延后/送审。
+    < 刷屏阈值（默认 3 屏）正常发；≥ 阈值视为会刷屏 → 按配置合并转发卡/延后/送审。
     """
     c = cfg or _hot_cfg()
     cpl = max(8, int(c.get("chars_per_line") or 24))
@@ -13837,8 +14004,8 @@ def _hot_gate(target_id, label: str = "", msg: dict | None = None) -> tuple:
 
     max_delay 兜底（2026-12-23 第 12 条）：同一群连续被压超过上限后不直接硬发——
     进入刷屏判断：按「文本行数 + 图片/卡片占位行数 ÷ 每屏基准行数」估算屏幕占用。
-      · ≤ normal_max（默认 2 屏）→ 正常发；
-      · ≥ flood（默认 3 屏）→ 视为会刷屏：
+      · < 刷屏阈值（flood，默认 3 屏）→ 不算刷屏，正常发；
+      · ≥ 刷屏阈值 → 视为会刷屏：
           overflow_action=card（默认）→ 返回 allow 并记下「合并转发卡」提示，由发送端合并成一张卡；
           overflow_action=defer → 继续延后避让（不丢，等热聊过去）；
           overflow_action=review → 返回 False 且 why 以 "screen_review:" 开头，由调用方送审核群。"""
@@ -13889,7 +14056,7 @@ def _hot_gate(target_id, label: str = "", msg: dict | None = None) -> tuple:
                 f"预计占 {_scr:g} 屏 ≥ {hc['flood']:g} 屏 → 合并成合并转发卡再发")
             return True, ""
         log(f"[hot-chat] {label or gid} 已压满 {hc['max_delay']}s，预计占 {_scr:g} 屏"
-            f"（≤ {hc['normal_max']:g} 屏）→ 正常发")
+            f"（< {hc['flood']:g} 屏，不算刷屏）→ 正常发")
         return True, ""
     log(f"[hot-chat] {label or gid} 已压 {int(waited)}s ≥ 上限 {hc['max_delay']}s → 强制放行")
     return True, ""

@@ -138,6 +138,10 @@
               <div class="dim-legend" id="d-legend">同一条内容只有一个分，门槛取「及格线」和「分类门槛」里更严的那个。</div>
             </div>
           </div>
+          <div class="kwbar" id="kwbar">
+            <span class="kwcap">今日高频关键词</span>
+            <div class="kwcloud" id="kwcloud"></div>
+          </div>
         </div>
 
         <div class="card">
@@ -161,11 +165,6 @@
         </div>
       </div>
 
-      <div class="kwbar" id="kwbar">
-        <div class="kwcloud-cap">今日高频关键词 <span>各候选从图内文字/画面提取的词按出现次数统计（最多 16 个）</span></div>
-        <div class="kwcloud" id="kwcloud"></div>
-      </div>
-
       <div class="tabs">
         <button class="tab active" data-tab="log">实时日志 <span class="ct" id="log-count">0</span></button>
         <button class="tab" data-tab="cands">候选队列 <span class="ct" id="cand-count">0</span></button>
@@ -173,6 +172,7 @@
         <button class="tab" data-tab="models">本地模型</button>
         <button class="tab" data-tab="lex" title="词库决定哪些内容被免费挡住；提示词决定剩下的怎么分类、打几分（本地模型与云端共用一套分类口径)">词库与提示词</button>
         <button class="tab" data-tab="token" title="Token消耗配置项汇总：所有会让 token 花多/花少的参数，按 8 组集中在一页（门槛/时段/带图/本地过滤/本地增强/输出提示词/链接复核/每日上限）">Token消耗配置项汇总</button>
+        <button class="tab" data-tab="audit" title="审核相关配置项汇总：审核推给谁、哪些情况进审核/隔离、连发与嵌套记录转审、链接审查、隐私，全部集中一页">审核配置项汇总</button>
         <button class="tab" data-tab="strategy" title="个性化配置策略：主策略单选 + 副策略多选，一键预配置参数；冲突自动拦截，套用前先看沙盘">个性化配置策略</button>
         <div class="spacer"></div>
         <span class="badge-sm" id="save-state">配置已同步</span>
@@ -281,6 +281,13 @@
       <!-- Token 消耗 -->
       <div class="pane" id="pane-token">
         <div class="models" id="token-page">
+          <div class="callout">正在读参数…</div>
+        </div>
+      </div>
+
+      <!-- 审核配置项汇总 -->
+      <div class="pane" id="pane-audit">
+        <div class="models" id="audit-page">
           <div class="callout">正在读参数…</div>
         </div>
       </div>

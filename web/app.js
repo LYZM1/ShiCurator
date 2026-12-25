@@ -7,6 +7,7 @@
 const S = {
   schema: null,
   tokenGroups: [],
+  auditGroups: [],
   targetPolicies: {},   // 服务端解析好的 target_policy（目标群策略卡片用）
   tpErrors: [],         // target_policy 解析错误（卡片上直接显示，别默默当「没配」）
   tpDoc: null,
@@ -249,6 +250,7 @@ async function boot() {
     S.schema = b.schema;
     S.conflicts = b.conflicts || [];
     S.tokenGroups = b.token_groups || [];
+    S.auditGroups = b.audit_groups || [];
     S.targetPolicies = b.target_policies || {};
     S.tpErrors = b.target_policy_errors || [];
     S.strat = b.strategies || null;
@@ -748,8 +750,6 @@ function renderSections() {
           return;
         }
         if (String(f.path || "").indexOf("review.modes.") === 0) return;
-        // 2026-12-26：该开关归「审核通知模式」卡片管（reviewModesCard 内渲染），左栏连发聚合段不再重复显示
-        if (f.path === "review_under_threshold") return;
         if (f.group && f.group !== curGroup && visGroup.has(f.group)) {
           fields.appendChild(el("div", "group-title", esc(f.group)));
         }
@@ -903,7 +903,7 @@ function syncBatchDim(scope) {
 
 /* 第 6 条：互斥/依赖参数联动。
    源字段取到 if_in 里的值时，disables 里的目标字段全部置灰不可改，鼠标悬停显示原因；
-   每个被置灰的行带一个「唤醒」按钮，点了把源字段改回可用值并恢复目标字段。
+   每个被置灰的行带一个「恢复可用」按钮，点了把上游开关切回可用状态并恢复目标字段。
    规则由后端 sc_config.FIELD_CONFLICTS 定义，随 /api/bootstrap 的 conflicts 下发。 */
 function _conflictHits(path) {
   const out = [];
@@ -914,8 +914,18 @@ function _conflictHits(path) {
   });
   return out;
 }
+function _fieldLabel(path) {
+  const secs = (S.schema && S.schema.sections) || [];
+  for (const s of secs) {
+    for (const f of (s.fields || [])) {
+      if (f.path === path) return f.label || "";
+    }
+  }
+  return "";
+}
 function wakeConflict(c) {
   const wake = c.wake || {};
+  const srcName = _fieldLabel(c.if_path) || "相关开关";
   Object.keys(wake).forEach((p) => {
     S.cfg[p] = wake[p];
     S.dirty[p] = wake[p];
@@ -934,6 +944,9 @@ function wakeConflict(c) {
   });
   renderSectionsKeepScroll();
   if (typeof applyConflicts === "function") applyConflicts();
+  if (typeof toast === "function") {
+    toast(`已恢复这一项：顺手把「${srcName}」切回可用状态`, "", "改完记得点保存", 4200);
+  }
 }
 function applyConflicts(scope) {
   const rows = [];
@@ -954,15 +967,16 @@ function applyConflicts(scope) {
     }
     const c = hits[0];
     row.classList.add("conflict-off");
-    row.title = "已置灰：" + (c.reason || "上游参数把它关了")
-      + `（因为 ${c.if_path} = ${JSON.stringify((S.cfg || {})[c.if_path])}）`;
+    const _srcName = _fieldLabel(c.if_path) || "前面那一项";
+    row.title = "这一项暂时用不了：" + (c.reason || "上游开关关着")
+      + `（要先用「${_srcName}」）`;
     row.querySelectorAll("input,select,textarea,button").forEach((x) => {
       if (!x.classList.contains("conflict-wake")) x.disabled = true;
     });
     if (!row.querySelector(".conflict-wake")) {
-      const btn = el("button", "conflict-wake", "唤醒");
+      const btn = el("button", "conflict-wake", "恢复可用");
       btn.type = "button";
-      btn.title = "点一下把「" + c.if_path + "」改回可用值，并恢复这一项（记得保存）";
+      btn.title = `点一下恢复这一项：会把「${_srcName}」切回可用状态（改完记得保存）`;
       btn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); wakeConflict(c); };
       const top = row.querySelector(".field-top") || row;
       top.appendChild(btn);
@@ -2050,7 +2064,7 @@ async function _saveNow() {
     S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
     // 保存后按服务端归一化后的值重画一遍：越界值被夹回、多行列表被清洗等都会立刻显示真实生效值。
     try { renderSectionsKeepScroll(); } catch (e) {}
-    if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
+    if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} try { if (typeof renderAuditPage === "function") renderAuditPage(); } catch (e) {} }
     if (body.categories) {
       // 分类的含义 / 判定口径改了，右边「内置提示词」里那两段是按分类拼出来的，
       // 不重画就还是旧文案，用户会以为「左边改了右边没跟着变」。
@@ -2201,6 +2215,7 @@ async function refreshStats() {
         S.schema = b.schema || S.schema;
         S.conflicts = b.conflicts || S.conflicts;
         S.tokenGroups = b.token_groups || S.tokenGroups;
+        S.auditGroups = b.audit_groups || S.auditGroups;
         S.targetPolicies = b.target_policies || {};
         S.tpErrors = b.target_policy_errors || [];
         S.tpDoc = JSON.parse(JSON.stringify(S.targetPolicies));
@@ -2214,6 +2229,7 @@ async function refreshStats() {
         renderSectionsKeepScroll();
         if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
         if (typeof renderTokenPage === "function" && $("token-page")) renderTokenPage();
+        if (typeof renderAuditPage === "function" && $("audit-page")) renderAuditPage();
         if (typeof renderLex === "function") { try { renderLex(); } catch (e) {} }
       } catch (e) { /* 静默 */ }
       updateTokenKpis();
@@ -2335,6 +2351,7 @@ function renderHist() {
 function renderKw() {
   const kws = S.stats?.keywords || [];
   const host = $("kwcloud");
+  if (!host) return;
   host.innerHTML = "";
   if (S.stats && S.stats.kw_panel === false) {
     host.innerHTML = `<span class="kw">关键词显示已关闭（配置 → 关键词 · 面板显示关键词）</span>`;
@@ -2344,7 +2361,19 @@ function renderKw() {
     host.appendChild(el("span", "kw" + (i < 4 ? " hot" : ""), esc(k.word || k) + (k.n ? ` ${k.n}` : "")));
   });
   if (!kws.length) host.innerHTML = `<span class="kw">关键词会在识别到图内文字后出现</span>`;
+  // 单行不换行：排到卡片右边界之外（放不下的整词）就不再显示，空出的行高留给候选队列
+  const hr = host.getBoundingClientRect();
+  if (hr.width > 0) {
+    let cut = false;
+    Array.from(host.children).forEach((c) => {
+      if (cut) { c.style.display = "none"; return; }
+      const cr = c.getBoundingClientRect();
+      if (cr.right > hr.right + 0.5) { cut = true; c.style.display = "none"; }
+    });
+  }
 }
+let _kwRz = null;
+window.addEventListener("resize", () => { clearTimeout(_kwRz); _kwRz = setTimeout(renderKw, 120); });
 
 /* ------------------------------------------------------------------ 日志 */
 /* 面板保活：「页面无操作后仍保活（分钟）」的落点。
@@ -2550,7 +2579,7 @@ function syncConfigFromServer(d) {
   S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
   try { renderSectionsKeepScroll(); } catch (e) { /* 面板还没画先跳过 */ }
   if (typeof refreshStrategyConflicts === "function") refreshStrategyConflicts();
-  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
+  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} try { if (typeof renderAuditPage === "function") renderAuditPage(); } catch (e) {} }
   if (typeof renderLex === "function") { try { renderLex(); } catch (e) {} }
   if (n) toast(`配置已同步（${n} 项）`, "ok", "来自 QQ 控制台 / 配置文件，页面已自动刷新", 3500);
 }
@@ -5186,26 +5215,6 @@ function reviewModesCard() {
     defRow.appendChild(defSel);
     wrap.appendChild(defRow);
 
-    // 2026-12-26：连发聚合里「未达门槛的单条」是否也推审核群（默认关：只落库不刷屏）
-    const utRow = el("div", "rm-row rm-under");
-    utRow.innerHTML = `<div class="rm-info"><div class="rm-name">连发里未达门槛的单条也推审核群`
-      + ` <span class="rm-tag">连发聚合里没过门槛的普通单条</span></div>`
-      + `<div class="rm-desc">默认关：搬运型连发里没过门槛的那一条只落库，不推审核群，避免低分条刷屏。`
-      + `打开 = 每条未达门槛的连发单条（普通消息，不含合并聊天记录卡）也推审核群人工看一眼`
-      + `（担心低于门槛其实是误判时用）；真正拦截/隔离、链接审查、多图转审照常推。</div></div>`;
-    const utSw = el("label", "switch");
-    const utInp = el("input");
-    utInp.type = "checkbox";
-    utInp.checked = !!S.cfg["review_under_threshold"];
-    utInp.onchange = () => {
-      setValue({ path: "review_under_threshold" }, utInp.checked);
-      utSw.querySelector(".state").textContent = utInp.checked ? "开" : "关";
-    };
-    utSw.appendChild(utInp);
-    utSw.appendChild(el("span", "track"));
-    utSw.appendChild(el("span", "state", utInp.checked ? "开" : "关"));
-    utRow.appendChild(utSw);
-    wrap.appendChild(utRow);
 
     // 敏感细分（可进审核群）
     const sensRow = el("div", "rm-kinds");
@@ -5562,7 +5571,45 @@ function switchTabTo(name) {
   if (name === "quarantine") loadQuarantine();
   if (name === "lex") loadLex();
   if (name === "token") renderTokenPage();
+  if (name === "audit") renderAuditPage();
   if (name === "strategy") renderStrategyPage();
+}
+
+/* ------------------------------------------------------------------ 审核配置项汇总页
+   与 token 页同一套玩法：元数据由服务端 audit_groups 给、值走 S.cfg/S.dirty（保存共用底部那条）。 */
+function renderAuditPage() {
+  const host = $("audit-page");
+  if (!host) return;
+  if (S.tab !== "audit") return;   // 别页签开着不重建 DOM，切过来时 switchTabTo 会调
+  host.innerHTML = "";
+  const nItems = (S.auditGroups || []).reduce((n, g) => n + (g.fields || []).length, 0);
+  const intro = el("div", "lexcard tk-intro");
+  intro.innerHTML = `
+    <div class="lexhead"><h3>审核相关配置项汇总</h3>
+      <span class="badge-sm">${nItems} 项 · ${(S.auditGroups || []).length} 组</span></div>
+    <p class="lexhint">
+      与<b>审核 / 转人工 / 进审核群 / 链接审查</b>有关的参数都集中在这一页，按审核链路分成 5 组：
+      ① 审核推给谁 → ② 哪些情况会进审核/隔离 → ③ 连发与嵌套记录转审 →
+      ④ 链接审查 → ⑤ 隐私与原始素材。
+      这里改的和左栏「配置」是同一份配置，保存共用底部那条；审核群通知按类型单独设模式
+      仍在左栏「敏感内容与隐私」页的审核通知模式卡片里。
+    </p>`;
+  host.appendChild(intro);
+  (S.auditGroups || []).forEach((g) => {
+    const wrap = el("div", "section tk-sec");
+    const head = el("div", "section-head");
+    head.innerHTML = `<h3>${esc(g.title)}</h3><span class="badge">${(g.fields || []).length}</span>`;
+    wrap.appendChild(head);
+    if (g.desc) wrap.appendChild(el("div", "section-desc", esc(g.desc).replace(/\n/g, "<br>")));
+    const fields = el("div", "fields");
+    (g.fields || []).forEach((f) => fields.appendChild(renderField(f)));
+    wrap.appendChild(fields);
+    host.appendChild(wrap);
+  });
+  const foot = el("div", "callout");
+  foot.innerHTML = "⚠️ 默认口径最保守：命中的内容不出本机/只进审核群，人点了才发。"
+    + "要放宽任何一档，先在左栏「敏感内容与隐私」看清「执法档位」和「审核通知模式」。";
+  host.appendChild(foot);
 }
 
 /* ------------------------------------------------------------------ 隔离区 */
@@ -6539,7 +6586,7 @@ function _stratSetCat(cat, field, val) {
 
 function stratAfterDraftChange() {
   renderSectionsKeepScroll();
-  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
+  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} try { if (typeof renderAuditPage === "function") renderAuditPage(); } catch (e) {} }
   refreshStrategyConflicts();
 }
 
@@ -7158,7 +7205,7 @@ function stratApplyResolved(resolved, pick, nChanged) {
   S.stratPick = { main: pick.main, subs: [...(pick.subs || [])] };
   stratSaveState();
   renderSectionsKeepScroll();
-  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} }
+  if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} try { if (typeof renderAuditPage === "function") renderAuditPage(); } catch (e) {} }
   refreshStrategyConflicts();
   if (S.tab === "strategy") renderStrategyPage();
   const subTxt = (pick.subs || []).length ? " + " + (pick.subs || []).length + " 个副策略" : "";

@@ -66,14 +66,18 @@ chk(all(f["path"] != "review_under_threshold"
 _d = sc_config.defaults()
 chk(_d.get("review_under_threshold") is False, "配置文件键仍是顶层 review_under_threshold")
 
-for _p in ("hot_chat_deferral.normal_max_screens", "hot_chat_deferral.flood_threshold_screens"):
-    _f = _fields[_p]
-    chk(_f["type"] == "float" and float(_f.get("min") or 0) <= 0.1
-        and float(_f.get("step") or 0) == 0.1 and "小数倍" in _f["hint"],
-        _p + " 支持小数倍（min 0.1 / step 0.1）")
-chk(sc_config.coerce(_fields["hot_chat_deferral.normal_max_screens"], "1.5") == 1.5
-    and sc_config.coerce(_fields["hot_chat_deferral.flood_threshold_screens"], 1.8) == 1.8,
-    "1.5 / 1.8 小数倍能正常读入")
+# 2026-12-26 #7：normal_max_screens 与 flood_threshold_screens 二合一 → 只留刷屏阈值
+_f = _fields["hot_chat_deferral.flood_threshold_screens"]
+chk(_f["type"] == "float" and float(_f.get("min") or 0) <= 0.5
+    and float(_f.get("step") or 0) == 0.1 and "小数倍" in _f["hint"],
+    "hot_chat_deferral.flood_threshold_screens 支持小数倍（min 0.5 / step 0.1）")
+chk("hot_chat_deferral.normal_max_screens" not in _fields
+    and "hot_chat_deferral.exclude_self_messages" not in _fields,
+    "normal_max_screens / exclude_self_messages 已删除")
+chk(sc_config.coerce(_fields["hot_chat_deferral.flood_threshold_screens"], 1.8) == 1.8,
+    "刷屏阈值 1.8 小数倍能正常读入")
+chk(_fields["hot_chat_deferral.overflow_action"]["type"] == "select",
+    "overflow_action 是下拉选择（select）不是文本输入框")
 
 _plan = [x for x in sc_config._PLAN if x[0] == "model"][0]
 chk(list(_plan[3]) == ["vlmapi", "model"], "云端模型区块：API 池（vlmapi）排在语言模型前面")

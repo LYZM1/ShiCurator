@@ -986,8 +986,7 @@ SECTIONS = [
               "默认关：搬运型连发里没过门槛的那一条只落库，不再推到审核群，避免低分条把审核群刷屏。"
               "打开 = 保留旧行为，每条未达门槛的连发单条也推审核群人工看一眼（担心低于门槛其实是误判时用）。",
               "只管「连发聚合里没达门槛的普通消息」这一种；真正拦截/隔离、链接审查、多图转审照常推。"
-              "默认关更清爽，确实要复核低分条再打开。",
-              hidden=True),
+              "默认关更清爽，确实要复核低分条再打开。"),
             F("aggregate.gap_done", "图文齐全后静默多久算连发闭合（秒）", "float", 8,
               "已经攒到的这条有图也有配文，能独立成立了，静默这么久就认定这一梭子连发闭合，"
               "开始整体内容判定（不是发送，不会提前发出去）。\n"
@@ -1130,14 +1129,10 @@ SECTIONS = [
             F("hot_chat_deferral.max_delay_seconds", "最长压多少秒（兜底）", "int", 600,
               "单条内容最多因热聊被压多少秒，超时强制投放，避免永远发不出去。",
               "600 秒。热聊一般几分钟就过去。", min=60, max=7200),
-            F("hot_chat_deferral.exclude_self_messages", "统计排除机器人自己", "bool", True,
-              "统计目标群消息速率时，不算机器人自己投出去的消息——否则刚发一条就自我触发避让，"
-              "形成抖动。",
-              "保持开启。"),
             F("hot_chat_deferral.screen_guard", "压满后做刷屏判断（按屏幕占用）", "bool", True,
               "2026-12-23 第 12 条：到 max_delay 仍在热聊时不直接硬发，先估算这条内容会占多少屏："
               "预计占用行数 = 文本行数 + 图片/卡片占位行数；屏数 = 行数 ÷ 每屏基准行数。\n"
-              "≤「正常发上限」正常发；≥「会刷屏阈值」按「超阈值怎么处理」执行。",
+              "少于「刷屏阈值」正常发；达到或超过「刷屏阈值」按「会刷屏时怎么处理」执行。",
               "开启。关掉就退回「压满即强制放行」。"),
             F("hot_chat_deferral.text_chars_per_line", "每行约多少字（占用估算）", "int", 24,
               "把文本换算成显示行数时的每行字数。", "24（手机群聊一行大致字数）。",
@@ -1150,16 +1145,19 @@ SECTIONS = [
               "4 行。", min=1.0, max=20.0, step=1.0),
             F("hot_chat_deferral.lines_per_page", "每屏基准行数", "int", 18,
               "一屏按多少行算，用来把占用行数换算成屏数。", "18 行/屏。", min=5, max=60),
-            F("hot_chat_deferral.normal_max_screens", "正常发上限（屏）", "float", 2.0,
-              "预计占用 ≤ 这个屏数 → 即使热聊也正常发（1–2 屏是正常的，不会刷屏）。\n"
-              "支持小数倍，例如 1.5、1.8 屏。",
-              "2.0 屏；想更稳可以设 1.5 / 1.8。", min=0.1, max=10.0, step=0.1),
-            F("hot_chat_deferral.flood_threshold_screens", "会刷屏阈值（屏）", "float", 3.0,
-              "预计占用 ≥ 这个屏数 → 视为会刷屏，按「超阈值怎么处理」执行（默认合并成一张合并转发卡）。\n"
-              "支持小数倍，例如 1.5、1.8 屏。",
-              "3.0 屏（可按群习惯调到 3–4）。", min=0.1, max=10.0, step=0.1),
-            F("hot_chat_deferral.overflow_action", "会刷屏时怎么处理", "str", "card",
-              "到窗口上限仍在热聊且预计占用 ≥ 会刷屏阈值时：\n"
+            # 2026-12-26：原「正常发上限（屏）」与「会刷屏阈值（屏）」二合一——两个数之间那段
+            # 既不「正常」也不「刷屏」的夹层没有实际意义，只留一个「刷屏阈值」：
+            # 少于它正常发，达到它按「会刷屏时怎么处理」执行。
+            F("hot_chat_deferral.flood_threshold_screens", "刷屏阈值（屏）", "float", 3.0,
+              "到热聊兜底时长仍在热聊时，先估算这条内容会占目标群多少屏"
+              "（文本行数 + 图片/卡片占位行数，÷ 每屏基准行数）：\n"
+              "· 预计屏数 少于 这个阈值 → 不算刷屏，正常发；\n"
+              "· 预计屏数 达到或超过 这个阈值 → 视为会刷屏，按「会刷屏时怎么处理」执行。\n"
+              "支持小数倍，例如 1.5、2.5 屏。",
+              "3.0 屏。想更保守设 2.0–2.5；群友不介意长图可放宽到 4.0–5.0。",
+              min=0.5, max=10.0, step=0.1),
+            F("hot_chat_deferral.overflow_action", "会刷屏时怎么处理", "select", "card",
+              "到窗口上限仍在热聊且预计占用 ≥ 刷屏阈值时：\n"
               "· 合并成合并转发卡（默认）：把这条/这一批合成一张卡再发，一屏能展开，不刷屏；\n"
               "· 继续延后避让：仍不发，留在队列等热聊过去（最长再等一轮）；\n"
               "· 送审核群：不自动发，推审核群人工决定（成功则本条转隔离待 /发）。",
@@ -1766,7 +1764,7 @@ SECTIONS = [
               "「资源包」那条不受这个数影响：正文出现磁力 / 网盘 / 番号时，两张也照拦。",
               "3 张。两张的私人照片太常见（群友互发两张截图也会踩到），设 3 能少掉一大半误拦；"
               "想更保守就设 2，想再松一点设 4–5。", min=2, max=9),
-            F("review.default_mode", "审核群通知默认模式", "str", "full",
+            F("review.default_mode", "审核群通知默认模式", "select", "full",
               "每个「可进审核群」的类型可单独选三种模式之一，没单独选就跟随这里（2026-12-23 第 15 条）：\n"
               "🚫 静默拦截（不发）：只在日志/面板留记录，不往审核群/私聊发任何消息；\n"
               "🔔 消息提醒（无指令无原内容）：只发一行提醒，不带原图/原文、不带 /发 /丢 指令；\n"
@@ -2026,22 +2024,8 @@ _GROUPS = {
         ("shop.", "界面截图（商品页 / 票务 / 行情 / 阅读页）"),
     ],
     "rhythm": [
-        # 时段对所有投放生效，所以它和「投放方式」在一起；只有攒批那几个数才归「定时攒批」。
-        ("publish.scheduled.enabled", "投放方式"),
-        ("publish.scheduled.windows_text", "投放方式"),
-        ("publish.scheduled.quiet_text", "投放方式"),
-        ("publish.scheduled.", "定时攒批"),
-        ("publish.", "投放方式"),
-        ("staged.", "投放方式"),
-        ("resweep.", "投放方式"),
-        ("forward.", "转发格式"),
-        ("forward_mode", "转发格式"),
-        ("staging_only", "转人工与放行"),
-        ("stage_first", "转人工与放行"),
-        ("staging_recall", "转人工与放行"),
-        ("video_mode", "转发格式"),
-        ("delete_images_after_send", "转发格式"),
-        ("beauty_skip", "转人工与放行"),
+        # 2026-12-26 #9：投放节奏页按「用户理解的顺序」重排，规则先后即为面板顺序：
+        # ① 基础节奏 → ② 投放方式 → ③ 定时攒批 → ④ 转人工与放行 → ⑤ 热聊避让 → ⑥ 转发格式
         ("min_interval", "基础节奏"),
         ("scheduler_tick", "基础节奏"),
         ("score_workers", "基础节奏"),
@@ -2050,6 +2034,24 @@ _GROUPS = {
         ("daily_report", "基础节奏"),
         ("admin_qq", "基础节奏"),
         ("dry_run", "基础节奏"),
+        # 时段对所有投放生效，所以它和「投放方式」在一起；只有攒批那几个数归「定时攒批」。
+        ("publish.scheduled.enabled", "投放方式"),
+        ("publish.scheduled.windows_text", "投放方式"),
+        ("publish.scheduled.quiet_text", "投放方式"),
+        ("publish.scheduled.", "定时攒批"),
+        ("publish.", "投放方式"),
+        ("staged.", "投放方式"),
+        ("resweep.", "投放方式"),
+        ("stage_first", "转人工与放行"),
+        ("staging_recall", "转人工与放行"),
+        ("staging_only", "转人工与放行"),
+        ("beauty_skip", "转人工与放行"),
+        ("hot_chat_deferral.", "热聊避让"),
+        ("forward_batch_nodes", "转发格式"),
+        ("forward.", "转发格式"),
+        ("forward_mode", "转发格式"),
+        ("video_mode", "转发格式"),
+        ("delete_images_after_send", "转发格式"),
     ],
     "safety": [
         ("sensitive.enforcement", "执法档位"),
@@ -2141,24 +2143,39 @@ _PLAN = [
 ]
 
 
-def _regroup(fields: list, rules: list) -> list:
-    """按小组聚拢字段，保证同一小组连续（否则小标题会重复出现）。"""
+# 组顺序、组内字段顺序都按 _GROUPS 规则顺序排的段（2026-12-26 #9）
+_STRICT_GROUP_ORDER = {"rhythm"}
+
+
+def _regroup(fields: list, rules: list, ordered: bool = False) -> list:
+    """按小组聚拢字段，保证同一小组连续（否则小标题会重复出现）。
+
+    ordered=True 时：组的先后、组内字段的先后都按 rules 里声明的顺序来，
+    不再被字段在源码里的先后顺序打乱（否则「投放方式」里会混进别的组、
+    没写规则的字段会顶着空标题插在中间）。
+    """
     if not rules:
         return fields
     buckets, order = {}, []
-    for f in fields:
-        g = ""
-        for pre, name in rules:
+    if ordered:
+        order = list(dict.fromkeys(name for _, name in rules))
+        buckets = {name: [] for name in order}
+    for i, f in enumerate(fields):
+        g, ri = "", len(rules)
+        for k, (pre, name) in enumerate(rules):
             if str(f["path"]).startswith(pre):
-                g = name
+                g, ri = name, k
                 break
         if g not in buckets:
             buckets[g] = []
             order.append(g)
-        buckets[g].append(f)
+        buckets[g].append((ri, i, f))
     out = []
     for g in order:
-        for f in buckets[g]:
+        items = buckets[g]
+        if ordered:
+            items = sorted(items, key=lambda t: (t[0], t[1]))
+        for _ri, _i, f in items:
             f = dict(f)
             if g:
                 f["group"] = g
@@ -2192,7 +2209,7 @@ def _reflow_sections() -> list:
             "id": sid,
             "title": title or base.get("title") or sid,
             "desc": desc if desc is not None else base.get("desc", ""),
-            "fields": _regroup(merged, _GROUPS.get(sid, [])),
+            "fields": _regroup(merged, _GROUPS.get(sid, []), ordered=(sid in _STRICT_GROUP_ORDER)),
         }
         if not visible:
             sec["hidden"] = True
@@ -2530,6 +2547,88 @@ def token_schema() -> list:
         for p in g["paths"]:
             f = by.get(p)
             if not f:
+                continue
+            fields.append({**{k: v for k, v in f.items() if k != "path"}, "path": p})
+        out.append({**g, "fields": fields})
+    return out
+
+
+# --------------------------------------------------------------------------
+# 审核相关配置项汇总页（2026-12-26 #5）
+# --------------------------------------------------------------------------
+# 与「审核 / 转人工 / 拦截 / 进审核群」有关的参数散在 连接与群号、敏感内容、连发聚合、
+# 节奏、图片预处理好几个分节里；这一页不是新参数，只是把它们按审核链路集中：
+# 推到哪、谁复核 → 哪些情况会进审核/隔离 → 连发与嵌套记录转审 → 链接审查 → 隐私。
+AUDIT_GROUPS = [
+    {
+        "id": "where",
+        "title": "① 审核推给谁、在哪复核",
+        "desc": ("拦截/隔离/转人工的内容推到哪、谁有权限复核。\n"
+                 "「审核群」是完整的复核台（带指令、原图原文、查真假旁证）；"
+                 "「管理员 QQ」接收日报、告警和 /help /状态 /急停 等指令。"),
+        "paths": ["staging_group", "review_group", "review_admin",
+                  "sensitive.staging_channel", "sensitive.self_qq",
+                  "sensitive.staging_group_max_members"],
+    },
+    {
+        "id": "what",
+        "title": "② 哪些情况会进审核 / 隔离",
+        "desc": ("「执法档位」决定命中的内容是拦死、隔离还是放行；"
+                 "「审核群通知默认模式」决定推审核群时是静默拦截 / 一行提醒 / 完整审核消息，"
+                 "下面按类型还能单独设模式（在「敏感内容与隐私」页的审核通知模式卡片里）。\n"
+                 "敏感细分决定哪几类敏感内容值得推审核群；本地安全预筛参数决定本地先筛多严。"),
+        "paths": ["sensitive.enforcement", "review.default_mode",
+                  "sensitive.video_notify_thumb", "sensitive.safety_min_conf",
+                  "sensitive.safety_vl_max_images",
+                  "sensitive.cult_news_ok", "sensitive.minor_news_quarantine",
+                  "sensitive.minor_soft_review", "sensitive.porn_main_quarantine",
+                  "review.real_batch", "review.real_batch_min"],
+    },
+    {
+        "id": "burst",
+        "title": "③ 连发 / 多图 / 嵌套记录：什么情况整包转审",
+        "desc": ("连发刷屏整包转审、连发里未达门槛的单条是否也推审核群、"
+                 "合并记录/单条多图超过几张直接转审、嵌套聊天记录展开不了时怎么办。\n"
+                 "「先发中转再等放行」「中转发送后撤回」也在这里：人工点一下才真正投到目标群。"),
+        "paths": ["aggregate.flood_enabled", "aggregate.flood_min_parts",
+                  "aggregate.flood_distinct_max", "aggregate.flood_cooldown_min",
+                  "review_under_threshold", "forward.review_image_threshold",
+                  "forward.nested_xml_action", "stage_first", "staging_recall",
+                  "beauty_skip"],
+    },
+    {
+        "id": "link",
+        "title": "④ 链接审查（图里/正文里的陌生人链接）",
+        "desc": ("出现陌生链接时：黑名单直接拦、白名单放行，其余走本地 VLM 预筛 / 云端复核，"
+                 "拿不准的按「漏斗兜底」处理（默认转审核群）。\n"
+                 "「图中链接处理范围」选 不管链接 时，下面链接相关参数全部置灰。"),
+        "paths": ["image_link_gate.mode", "image_link_gate.unknown_risky",
+                  "link_policy.blacklist", "link_policy.whitelist",
+                  "link_policy.expand_short_links", "link_policy.local_review_enabled",
+                  "link_policy.cloud_review_enabled", "link_policy.fetch_timeout_seconds",
+                  "link_policy.html_max_chars", "link_policy.on_unreachable",
+                  "link_policy.unknown_action"],
+    },
+    {
+        "id": "privacy",
+        "title": "⑤ 隐私与原始素材",
+        "desc": ("转发时匿名发送者、抹掉号码与图内个人信息、是否保留原始聊天文本、"
+                 "是否保留原图字节（关掉会重新压缩，动图变静态）。"),
+        "paths": ["privacy.anonymize_sender", "privacy.strip_qq_number",
+                  "privacy.keep_raw_source_text", "preserve_original_images"],
+    },
+]
+
+
+def audit_schema() -> list:
+    """给面板「审核配置」页用：只发元数据，值走 config 那份；隐藏字段不重复露脸。"""
+    by = {f["path"]: f for _, f in all_fields()}
+    out = []
+    for g in AUDIT_GROUPS:
+        fields = []
+        for p in g["paths"]:
+            f = by.get(p)
+            if not f or f.get("hidden"):
                 continue
             fields.append({**{k: v for k, v in f.items() if k != "path"}, "path": p})
         out.append({**g, "fields": fields})

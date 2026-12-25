@@ -31,6 +31,13 @@ import sc_lex
 
 _LOCK = threading.Lock()
 _CACHE: dict = {}
+# 2026-12-26：联合双段复核（joint_review）结果缓存。连发拆分闸会先逐张判一次
+# 分类+安全（决定要不要拆成不同史），拆完后每张单图还会再走一次 7.5 预筛——
+# 同一张图、同样文本/口径的结果直接复用，不重复调本地模型（0 token 但费时间）。
+_JOINT_CACHE: dict = {}
+_JOINT_CACHE_TTL = 600.0
+_SHARE_KEYS = ("笑点", "信息量", "荒诞", "争议", "共鸣", "猎奇", "其他")
+_SHARE_NOT = ("新鲜", "刚发生", "时效", "新", "新鲜度", "时间")
 _STATUS = {"checked_at": 0.0, "backend": "", "model": "", "ok": False, "error": "", "base": "",
            "tried": [], "latency_ms": 0}
 # 「从搬屎卸载」：不是关掉 LM Studio / Ollama，也不是删模型文件，只是搬屎这边不再用它。
@@ -67,11 +74,48 @@ ANCHOR = (
     "5 分等于「我不想转」。说不出具体看点就停在 5 以内，不要为了「还行」往门槛上贴。"
 )
 
+
+def _parse_worth(v):
+    """模型给的 worth 归一成 True / False / None（没给或认不出 = None）。"""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        if v == 0:
+            return False
+        if v == 1:
+            return True
+        return None
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "1", "是", "值得", "yes", "y"):
+            return True
+        if s in ("false", "0", "否", "不值得", "不", "no", "n"):
+            return False
+    return None
+
+
+def _clean_why_share(v) -> list:
+    """把 why_share 洗成标准枚举：只留合法值、去重；「新鲜」类不算理由直接丢。"""
+    if isinstance(v, str):
+        v = re.split(r"[,，、/\s]+", v)
+    out = []
+    for x in (v or []):
+        s = str(x or "").strip()
+        if not s or s in _SHARE_NOT:
+            continue
+        if s in _SHARE_KEYS and s not in out:
+            out.append(s)
+    return out
+
+
 SYSTEM_PROMPT = (
     "你是中文互联网内容编辑，给一条群聊内容分类并打分，供人工决定是否转发。"
     "只输出 JSON，不要解释。字段："
     "category=主要看点的分类名；tags=另外确实也像的分类名数组（最多 2 个，没有就 []）；"
     "score=0-10 整数（整条内容作为整体的质量，不是对某个分类的适配度）；"
+    "worth=true/false（这条内容到底值不值得单独发出去：有笑点/信息量/荒诞反转/争议/共鸣/猎奇等实质看点才 true；"
+    "随手拍的日常、天气、饭菜、无笑点无信息量的图就 false）；"
+    "why_share=实质分享理由数组，从 笑点/信息量/荒诞/争议/共鸣/猎奇/其他 里选，最多 2 个，没有就 []（新鲜不算理由）；"
     "why=15 字内说清为什么是这个分；"
     "conf=0-1 的小数，你对「分类 + 分数」的把握；拿不准（要素没看全、"
     "梗看不懂、图里信息不够）就给 0.4 以下，别硬猜；"
@@ -117,6 +161,8 @@ SYSTEM_PROMPT_LITE = (
     "只输出 JSON，不要解释。字段："
     "category=主要看点的分类名；tags=另外确实也像的分类名数组（最多 2 个，没有就 []）；"
     "score=0-10 整数（整条内容作为整体的质量，不是对某个分类的适配度）；"
+    "worth=true/false（值不值得单独发：有笑点/信息量/荒诞/共鸣等实质看点才 true；随手日常、无笑点无信息量就 false）；"
+    "why_share=实质分享理由数组，从 笑点/信息量/荒诞/争议/共鸣/猎奇/其他 里选，最多 2 个，没有就 []（新鲜不算理由）；"
     "why=15 字内说清为什么是这个分；"
     "conf=0-1 的小数，你对「分类 + 分数」的把握；拿不准就给 0.4 以下，别硬猜；"
     "keywords=3 个最具体的中文名词短语；comment=12 字内的旁白。\n"
@@ -920,7 +966,7 @@ RULE_REVIEW_PROMPT = (
     "- conf：0-1 把握；why：20 字内依据。"
 )
 
-_JOINT_FMT = ('{"judge":{"category":"","tags":[],"score":0,"why":"","conf":0.0,'
+_JOINT_FMT = ('{"judge":{"category":"","tags":[],"score":0,"worth":true,"why_share":[""],"why":"","conf":0.0,'
               '"keywords":[],"comment":""},'
               '"safety":{"closeup":false,"suggestive":false,"minor_suspect":false,"gore":false,'
               '"conf":0.0,"verdict":"确认|疑似存疑|误判可能|无法判断","why":"",'
@@ -987,7 +1033,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
         "【同时做安全复核】" + _safety_prompt_for(scope) + "\n"
         "另外对文案/图内文字顺带判断词库语境（rule_context）：文字有没有真的在做"
         "留渠道/交易/教程/涉未成年性化/煽动号召这类行为，还是玩梗/新闻科普/正常讨论。\n"
-        "把两部分合并输出到一个 JSON：judge=分类打分（category/tags/score/why/conf/keywords/comment），"
+        "把两部分合并输出到一个 JSON：judge=分类打分（category/tags/score/worth/why_share/why/conf/keywords/comment），"
         "safety=安全复核（closeup/suggestive/minor_suspect/gore/conf/verdict/why + rule_context）；"
         "只回这个 JSON，不要解释：\n" + _JOINT_FMT + "\n"
         f"【正文】{(text or '（无正文）')[:max_chars]}\n"
@@ -996,6 +1042,25 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
         f"【疑似分类】{category_hint or '未知'}\n"
         + (f"【梗图检索参考】{(meme_ref or '')[:600]}\n" if meme_ref else "")
     )
+    # 2026-12-26：同图同文同口径的联合复核缓存（连发拆分闸 + 7.5 预筛共用一次结果）
+    _ck = ""
+    try:
+        _st0 = os.stat(path)
+        _ck = _sha(path, _st0.st_size, int(_st0.st_mtime), (text or "")[:200],
+                   (ocr_text or "")[:200], _pmode, "|".join(cat_names),
+                   json.dumps(rules or {}, sort_keys=True, ensure_ascii=False)[:400],
+                   "|".join(scope), vm)
+        with _LOCK:
+            _hit = _JOINT_CACHE.get(_ck)
+            if _hit and time.time() - float(_hit.get("_at") or 0) < _JOINT_CACHE_TTL:
+                _res = {k: v for k, v in _hit.items() if k != "_at"}
+                # 深拷一份，调用方会往 judge 里塞 joint 等字段，别污染缓存
+                _res = json.loads(json.dumps(_res, ensure_ascii=False))
+                _res["ms"] = int((time.time() - t0) * 1000)
+                _res["cached"] = True
+                return _res
+    except Exception:  # noqa: BLE001
+        _ck = ""
     try:
         raw = _vl_post(_img_b64(path, 896), prompt, vm, st, cfg, max_tokens=560, temperature=0.1)
         data = _parse_json(raw) or {}
@@ -1033,6 +1098,8 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
             judge = {
                 "share": round(score, 1), "score": round(score, 1),
                 "score_kind": "model", "conf": _conf,
+                "worth": _parse_worth(jd.get("worth")),
+                "why_share": _clean_why_share(jd.get("why_share")),
                 "why": str(jd.get("why") or jd.get("comment") or "")[:40],
                 "keywords": kws or list(keywords or [])[:5],
                 "comment": str(jd.get("comment") or "")[:20],
@@ -1043,6 +1110,14 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
             }
             out.update({"ok": True, "judge": judge, "safety": safety, "model": vm,
                         "prompt_type": "joint_review"})
+            if _ck:
+                try:
+                    with _LOCK:
+                        if len(_JOINT_CACHE) > 300:
+                            _JOINT_CACHE.clear()
+                        _JOINT_CACHE[_ck] = dict(out, _at=time.time())
+                except Exception:  # noqa: BLE001
+                    pass
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
     out["ms"] = int((time.time() - t0) * 1000)
@@ -1824,6 +1899,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "score": round(score, 1),
                 "score_kind": "model",
                 "conf": _conf,
+                "worth": _parse_worth(data.get("worth")),
+                "why_share": _clean_why_share(data.get("why_share")),
                 "why": str(data.get("why") or data.get("comment") or "")[:40],
                 "keywords": kws or keywords[:5],
                 "comment": str(data.get("comment") or "")[:20],

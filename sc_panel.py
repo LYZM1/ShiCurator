@@ -553,6 +553,8 @@ def bootstrap() -> dict:
         "cfg_hash": _cfg_hash(),
         # 「Token 消耗配置项汇总」页：只发字段元数据，值复用上面 config 那份。
         "token_groups": sc_config.token_schema(),
+        # 2026-12-26 #5：「审核相关配置项汇总」页，同 token 页的玩法（元数据+值复用 config）。
+        "audit_groups": sc_config.audit_schema(),
         # 目标群策略（可视化卡片用）：解析好的 dict + 校验错误（高级源码模式保存前提示）
         "target_policies": _tp_doc,
         "target_policy_errors": _tp_errs,

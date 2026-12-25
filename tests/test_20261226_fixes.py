@@ -492,9 +492,9 @@ chk(len(sc_aggregate._group_events(_evs, _o)) == 1
 _src_agg = _read("sc_aggregate.py")
 chk("_series_same" not in _src_agg and "闸 B" not in _src_agg,
     "已删旧二分同串 _series_same 与闸 B")
-chk("review_under_threshold" in appjs and 'f.path === "review_under_threshold"' in appjs
-    and "rm-under" in appjs and _fields["review_under_threshold"]["hidden"] is True,
-    "审核通知模式卡片渲染 review_under_threshold，通用表单跳过该隐藏字段")
+chk('f.path === "review_under_threshold"' not in appjs and "rm-under" not in appjs
+    and _fields["review_under_threshold"].get("hidden") is not True,
+    "review_under_threshold 已移回连发聚合段左栏原位（审核通知模式卡片不再代管、不再隐藏）")
 
 _html = _read("web/index.html")
 _css = _read("web/style.css")
@@ -502,15 +502,19 @@ _i_dash = _html.find('class="dash"')
 _i_tabs = _html.find('class="tabs"')
 _kwbar = _html.find('id="kwbar"')
 _kw = _html.find('id="kwcloud"')
+_i_card1 = _html.find('分数仪表盘')
+_i_dash_end = _html.find('今日分数分布')
 chk('class="kwbar"' in _html and "今日高频关键词" in _html
-    and _i_dash < _kwbar < _kw < _i_tabs
+    and _i_card1 < _kwbar < _kw < _i_dash_end < _i_tabs
     and _html.count('id="kwcloud"') == 1
     and "kwcloud-wrap" not in _html,
-    "今日高频关键词词云是全宽紧凑条（dash 之下、tabs 之上），不再塞进三卡片里拉高卡片")
+    "今日高频关键词词云放进分数仪表盘卡片底部（红框处），不再单独占全宽一行")
 _kw_css = _css.split(".kwcloud {")[1].split("}")[0] if ".kwcloud {" in _css else ""
-chk("flex-wrap: wrap" in _kw_css and "max-height" not in _kw_css and "overflow" not in _kw_css
-    and ".kwbar" in _css and "flex: 0 0 auto" in _css.split(".kwbar {")[1].split("}")[0],
-    ".kwcloud 自动换行、不截断；.kwbar 不伸缩不压缩")
+_kwbar_css = _css.split(".kwbar .kwcloud {")[1].split("}")[0] if ".kwbar .kwcloud {" in _css else ""
+chk("flex-wrap: nowrap" in _kwbar_css and "overflow: hidden" in _kwbar_css
+    and "nowrap" in _css.split(".kw {")[1].split("}")[0]
+    and "getBoundingClientRect" in appjs and "c.style.display = \"none\"" in appjs,
+    "词云单行不换行，排到卡片右边界外的词不再显示（按容器宽度裁）")
 chk("kws.slice(0, 16)" in appjs, "关键词云最多渲染 16 个（与说明一致）")
 _i_lm = appjs.find('$("s-lm").textContent')
 _i_lmb = appjs.find('$("s-lm-b").className')

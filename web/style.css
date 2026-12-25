@@ -476,17 +476,19 @@ input::placeholder { color: #4e5b6d; }
 /* 本地粗估：本地模型离线时，分类和分数是规则猜的，不是模型判断。用警示色提醒别当真 */
 .badge-sm.guess { color: var(--red); border-color: rgba(255,107,107,.3); background: var(--red-soft); }
 .kwcloud { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
-/* 今日高频关键词：放在三张卡片下方的全宽紧凑条（不再挤在仪表盘卡里把三卡拉高、空出红框）
-   一段放得下就一行显示全部 16 个词；窄屏自动换行，不截断。 */
+/* 今日高频关键词：放进「分数仪表盘」卡片底部（红框处）的一行；不换行，
+   排不下的词直接不显示（renderKw 按容器宽度裁），把纵向空间让给候选队列。 */
 .kwbar {
-  display: flex; align-items: center; gap: 10px; flex: 0 0 auto; flex-wrap: wrap;
-  padding: 5px 10px; border: 1px solid var(--line); border-radius: 9px;
-  background: linear-gradient(160deg, #121926, #0d121a); min-width: 0;
+  display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden;
+  margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line);
 }
-.kwbar .kwcloud { flex: 1 1 auto; min-width: 0; margin-top: 0; }
-.kwcloud-cap { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: 10.5px; color: var(--text-2); margin-bottom: 0; flex: 0 0 auto; }
-.kwcloud-cap span { color: var(--muted); font-size: 10px; }
-.kw { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; background: #16202e; color: #93a3b8; border: 1px solid #1e2a3a; }
+.kwcap { flex: 0 0 auto; font-size: 10.5px; color: var(--text-2); white-space: nowrap; }
+.kwbar .kwcloud {
+  flex: 1 1 auto; min-width: 0; margin-top: 0; display: flex; flex-wrap: nowrap;
+  align-items: center; gap: 4px; height: 18px; overflow: hidden;
+}
+.kwcloud-cap { display: none; }
+.kw { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; background: #16202e; color: #93a3b8; border: 1px solid #1e2a3a; white-space: nowrap; flex: 0 0 auto; }
 .kw.hot { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
 
 /* ------------------------------------------------------------------ 日志/候选 */

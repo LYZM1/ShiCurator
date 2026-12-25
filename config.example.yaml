@@ -569,22 +569,22 @@ delete_images_after_send: true
 # ---------- 目标群热聊避让（按目标群独立计时） ----------
 # 目标群正聊得热火朝天时机器人插内容容易被当成刷屏：先看该群最近消息速率，热聊中就留在待投队列（计时照常累积），
 # 到窗口上限仍热聊 → 做刷屏判断（预计屏幕占用 = 文本行数 + 图片/卡片占位行数 ÷ 每屏基准行数）：
-#   ≤ normal_max_screens 正常发；≥ flood_threshold_screens 按 overflow_action 处理（card=合并转发卡 / defer=继续避让 / review=送审核群）。
+# 到窗口上限仍热聊 → 做刷屏判断（预计屏幕占用 = 文本行数 + 图片/卡片占位行数 ÷ 每屏基准行数）：
+#   < flood_threshold_screens 正常发；≥ flood_threshold_screens 按 overflow_action 处理（下拉选择：card=合并转发卡 / defer=继续避让 / review=送审核群）。
+# 统计热聊条数时自动排除机器人自己投出去的消息（恒开，不再单独配置）。
 hot_chat_deferral:
   enabled: true
   window_seconds: 120
   min_messages: 15
   max_delay_seconds: 300
-  exclude_self_messages: true
   screen_guard: true
   text_chars_per_line: 24
   image_lines: 6.0
   card_lines: 4.0
   lines_per_page: 18
-  # 支持小数倍，例如 1.5、1.8 屏
-  normal_max_screens: 2.0
+  # 刷屏阈值（屏）：少于它正常发，达到/超过它按 overflow_action 处理；支持小数倍，例如 1.5、2.5 屏
   flood_threshold_screens: 3.0
-  # card = 合并成合并转发卡 / defer = 继续延后避让 / review = 送审核群
+  # 下拉选择：card = 合并成合并转发卡 / defer = 继续延后避让 / review = 送审核群
   overflow_action: card
 
 # ---------- 投放节奏：达标就发 / 定时攒批 ----------
