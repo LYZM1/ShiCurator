@@ -5226,8 +5226,6 @@ function reviewModesCard(opts) {
       });
     defSel.onchange = () => _rmSet("review.default_mode", defSel.value, draw);
     defRow.appendChild(defSel);
-    wrap.appendChild(defRow);
-
 
     // 敏感细分（可进审核群）
     const sensRow = el("div", "rm-kinds");
@@ -5244,7 +5242,6 @@ function reviewModesCard(opts) {
       kbox.appendChild(b);
     });
     sensRow.appendChild(kbox);
-    wrap.appendChild(sensRow);
 
     // 分组批量 + 类型行
     const groups = [];
@@ -5253,7 +5250,9 @@ function reviewModesCard(opts) {
       if (!g) { g = { name: t.group, items: [] }; groups.push(g); }
       g.items.push(t);
     });
+    const groupEls = [];
     groups.forEach((g) => {
+      const gEl = el("div", "rm-group");
       const gh = el("div", "rm-group-head");
       gh.innerHTML = `<span class="rm-group-name">${esc(g.name)}</span>`;
       const batch = el("span", "rm-batch");
@@ -5269,7 +5268,7 @@ function reviewModesCard(opts) {
           batch.appendChild(b);
         });
       gh.appendChild(batch);
-      wrap.appendChild(gh);
+      gEl.appendChild(gh);
 
       g.items.forEach((t) => {
         const raw = _rmRaw(t.key);
@@ -5300,9 +5299,26 @@ function reviewModesCard(opts) {
           });
         sel.onchange = () => _rmSet("review.modes." + t.key, sel.value, draw);
         row.appendChild(sel);
-        wrap.appendChild(row);
+        gEl.appendChild(row);
       });
+      groupEls.push(gEl);
     });
+    // 2026-12-26：审核汇总页那份卡片切三段横向并排（通用+敏感 / 内容类型 / 其他）；
+    // 左栏那份 opts.cols 不传，维持原来的单列竖排。
+    const cols3 = !!(opts && opts.cols === 3);
+    if (cols3) {
+      const grid = el("div", "rm-cols");
+      const c = [el("div", "rm-col"), el("div", "rm-col"), el("div", "rm-col")];
+      c[0].appendChild(defRow);
+      c[0].appendChild(sensRow);
+      groupEls.forEach((gEl, i) => c[i === 0 ? 0 : Math.min(2, i)].appendChild(gEl));
+      c.forEach((x) => grid.appendChild(x));
+      wrap.appendChild(grid);
+    } else {
+      wrap.appendChild(defRow);
+      wrap.appendChild(sensRow);
+      groupEls.forEach((gEl) => wrap.appendChild(gEl));
+    }
     const tip = el("div", "hint rm-tip");
     tip.innerHTML = `💡 改完点页面底部「保存并热更新」生效；每次修改都会在日志留痕：`
       + `「<code>[review] … 修改 审核通知模式·&lt;类型&gt;：旧 → 新</code>」。`
@@ -5680,7 +5696,7 @@ function renderAuditPage() {
       与<b>审核 / 转人工 / 进审核群 / 链接审查</b>有关的参数都集中在这一页，按审核链路分成 5 组：
       ① 审核推给谁 → ② 哪些情况会进审核/隔离 → ③ 连发与嵌套记录转审 →
       ④ 链接审查 → ⑤ 隐私与原始素材。
-      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；5 组横向分三栏并排，一眼能看得更全。
+      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；上方「审核通知模式」卡片切三段横向并排，下面 5 组配置保持竖排。
       这里改的和左栏「配置」是同一份配置，保存共用底部那条；
       下方「审核通知模式」卡片（按类型单独设模式）也在左栏「敏感内容与隐私」页同步显示。
     </p>`;
@@ -5691,15 +5707,14 @@ function renderAuditPage() {
   // 2026-12-26 第 2 条：审核通知模式卡片（按类型选静默/提醒/审核消息、敏感细分）收进本页，
   // 独立实例 id，和左栏那份共用同一份配置并互相联动重绘。
   const rmWrap = el("div", "audit-rm");
-  rmWrap.appendChild(reviewModesCard({ id: "review-mode-card-audit" }));
+  rmWrap.appendChild(reviewModesCard({ id: "review-mode-card-audit", cols: 3 }));
   host.appendChild(rmWrap);
 
-  const cols = el("div", "audit-cols");
+  // 2026-12-26 修正：下面 5 组回归原来的竖排（三栏切分是「审核通知模式」卡片，不是这 5 组）
   (S.auditGroups || []).forEach((g) => {
-    cols.appendChild(_sumSection("audit", g.id || g.title, g.title, (g.fields || []).length, g.desc || "",
+    host.appendChild(_sumSection("audit", g.id || g.title, g.title, (g.fields || []).length, g.desc || "",
       (fields) => { (g.fields || []).forEach((f) => fields.appendChild(renderField(f))); }));
   });
-  host.appendChild(cols);
   _sumSyncFoldBtn("audit");
 
   const foot = el("div", "callout");

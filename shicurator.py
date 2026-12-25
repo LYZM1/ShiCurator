@@ -648,7 +648,7 @@ CREATE TABLE IF NOT EXISTS target_index (
   md5 TEXT DEFAULT '', ocr_text TEXT, category TEXT DEFAULT '', body_text TEXT,
   PRIMARY KEY (hash, target));
 CREATE TABLE IF NOT EXISTS review_msg_map (
-  msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT);
+  msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT, role TEXT DEFAULT 'review');
 CREATE TABLE IF NOT EXISTS maintenance_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, kind TEXT, reason TEXT,
   detail TEXT, threshold TEXT, removed INTEGER DEFAULT 0,
@@ -747,7 +747,8 @@ def init_db() -> None:
             -- 审核群推送消息 id → 候选条目号：群里直接引用那条推送回 /发 /撤 /丢，
             -- 不用再手打编号（2026-12-19）。
             CREATE TABLE IF NOT EXISTS review_msg_map (
-              msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT);
+              msg_id INTEGER PRIMARY KEY, cid INTEGER, created_at TEXT,
+              role TEXT DEFAULT 'review');
             CREATE INDEX IF NOT EXISTS idx_rmm_cid ON review_msg_map(cid);
             -- 类间轮转要按分类查待发和上次发出；没有这个索引，分类一多就是全表扫。
             CREATE INDEX IF NOT EXISTS idx_cand_cat ON candidate_pool(status, category);
@@ -885,6 +886,11 @@ def init_db() -> None:
             for _c, _def in _cols:
                 if _c not in _have:
                     conn.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_c} {_def}")
+        # 2026-12-26：审核群推送记 role，区分「审核消息」(review) 和「原内容」(content)：
+        # 引用原内容 → 回该条的审核消息；引用审核消息 → 执行 /发 /丢 等指令。
+        _rmm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(review_msg_map)")}
+        if _rmm_cols and "role" not in _rmm_cols:
+            conn.execute("ALTER TABLE review_msg_map ADD COLUMN role TEXT DEFAULT 'review'")
         # 2026-12-17 第 6 条：每日拦截计数落盘（史报「今日拦截」四项），
         # 重启后还在；内存 metrics 一重启就归零，算不了整天的数。
         conn.execute("CREATE TABLE IF NOT EXISTS day_counters ("
@@ -5355,36 +5361,42 @@ def _review_cmd_lines(cid: int = 0) -> str:
     群里引用任意一条回 /发、/发 1,3、/撤、/丢 就行。
     2026-12-20：卡片顶部和底部都保留「编号 #cid」与老写法，引用失败 / 旧消息 /
     没记到映射时，照样能直接看到条目号手打 /发 1357。
+    2026-12-26：文案改成「到策略目标群」——/发 不带群序号时只发目标群策略实际命中的群
+    （未投的不硬发）；/发 1,2… 才是显式指定目标群（可越过策略硬发）。
     """
-    return ("引用本条消息回复：/发 [到全部目标群；/发 1,3 只发指定群] · "
+    return ("引用本条消息回复：/发 [到策略目标群]；/发 1,2… [只发指定群] · "
             "/撤 [撤回已发，2 分钟内] · /丢 [后台删掉该条] · /依据 [看完整判定依据]")
 
 
-def _review_map_add(msg_id, cid: int) -> None:
+def _review_map_add(msg_id, cid: int, role: str = "review") -> None:
     """记下「审核群推送出去的消息 id → 候选条目号」。
 
     群里引用那条推送消息回指令时靠它反查 cid。失败只记日志，绝不影响推送本身；
     顺手清掉 30 天前的旧映射（条目早就处理完了）。
+    role：'review' = 审核消息（引用后可执行 /发 /丢…）；'content' = 原内容
+    （2026-12-26 只发原内容模式：引用它 → 机器人回该条的审核消息）。
     """
     try:
         mid, ci = int(msg_id or 0), int(cid or 0)
         if mid <= 0 or ci <= 0:
             return
+        _r = "content" if str(role or "").strip().lower() == "content" else "review"
         with db() as conn:
-            conn.execute("INSERT OR REPLACE INTO review_msg_map (msg_id, cid, created_at) "
-                         "VALUES (?,?,?)", (mid, ci, now_str()))
+            conn.execute("INSERT OR REPLACE INTO review_msg_map (msg_id, cid, created_at, role) "
+                         "VALUES (?,?,?,?)", (mid, ci, now_str(), _r))
             conn.execute("DELETE FROM review_msg_map WHERE created_at < ?",
                          ((datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S"),))
     except Exception as exc:  # noqa: BLE001
         log(f"[review] 记录 #ci={cid} 的引用映射失败（不影响推送）：{exc}")
 
 
-def _review_map_note(sent, cid: int) -> None:
+def _review_map_note(sent, cid: int, role: str = "review") -> None:
     """把 OB.call 的返回（data dict，带 message_id）记进引用映射表。
 
     有的协议端返回的不是 dict（直接给 int / 字符串 / 列表），或者 data 是 null；
     这里尽量把 message_id 捞出来，捞不到就写日志——以前静默 return，映射没记上
     也没人知道，只能等用户引用回复时才发现「没认出引用的那条」。
+    role：'review' 审核消息 / 'content' 原内容（见 _review_map_add）。
     """
     if not cid:
         return
@@ -5403,7 +5415,7 @@ def _review_map_note(sent, cid: int) -> None:
         log(f"[review] #{cid} 推送已发出，但协议端没返回 message_id"
             f"（{type(sent).__name__}: {str(sent)[:60]}）→ 引用映射没记上，请用卡片上的编号老写法")
         return
-    _review_map_add(mid, cid)
+    _review_map_add(mid, cid, role)
 
 
 def _review_cid_from_quote(mid: int) -> int:
@@ -5440,11 +5452,16 @@ def _review_cid_from_quote(mid: int) -> int:
     return cid
 
 
-def _review_reply_cid(evt: dict) -> int:
-    """这条审核群消息引用的原消息 → 候选条目号；不是引用 / 查不到返回 0。"""
+def _review_quote_lookup(evt: dict):
+    """这条审核群消息引用的那条消息 → (cid, role, mid)；不是引用/查不到返回 (0, "", 0)。
+
+    role：'review' = 审核消息（引用后回 /发 /丢…执行指令）；
+          'content' = 原内容（2026-12-26 只发原内容模式：引用它 → 机器人回该条的审核消息）。
+    老映射没有 role 列的按 'review' 处理（与旧行为一致）。
+    """
     segs = evt.get("message") or []
     if not isinstance(segs, list):
-        return 0
+        return 0, "", 0
     mids = []
     for seg in segs:
         if isinstance(seg, dict) and seg.get("type") == "reply":
@@ -5453,21 +5470,27 @@ def _review_reply_cid(evt: dict) -> int:
             except (TypeError, ValueError):
                 pass
     if not mids:
-        return 0
+        return 0, "", 0
     try:
         with db() as conn:
             for mid in mids:
-                row = conn.execute("SELECT cid FROM review_msg_map WHERE msg_id=?",
+                row = conn.execute("SELECT cid, role FROM review_msg_map WHERE msg_id=?",
                                    (int(mid),)).fetchone()
                 if row and int(row["cid"] or 0) > 0:
-                    return int(row["cid"])
+                    _role = str(row["role"] or "review").strip().lower()
+                    return int(row["cid"]), ("content" if _role == "content" else "review"), int(mid)
     except Exception as exc:  # noqa: BLE001
         log(f"[review] 查引用映射失败：{exc}")
     for mid in mids:
         cid = _review_cid_from_quote(mid)
         if cid:
-            return cid
-    return 0
+            return cid, "review", int(mid)
+    return 0, "", 0
+
+
+def _review_reply_cid(evt: dict) -> int:
+    """这条审核群消息引用的原消息 → 候选条目号；不是引用 / 查不到返回 0。"""
+    return int(_review_quote_lookup(evt)[0] or 0)
 
 
 def _review_norm_layer(layer: str, rule: str = "") -> str:
@@ -7217,6 +7240,46 @@ def _review_mode(kind: str, category: str = "") -> str:
     return m
 
 
+def _review_content_only_on() -> bool:
+    """审核群是否「只发原内容（不发审核通知消息）」。默认关 = 正常发审核通知消息。"""
+    rv = _cfg.get("review") or {}
+    v = rv.get("group_content_only", False)
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on", "是")
+    return bool(v)
+
+
+def _review_orig_block_reason(cid: int) -> str:
+    """原内容为什么不能直接发到审核群（空串 = 可以）。
+
+    2026-12-26：涉未成年性化（按设定不保存/不外发原图）、已拦截（原图按设定会删）、
+    涉未成年分类都在这里挡住，退回发审核消息；其余取不到原内容的由调用方判空退回。
+    """
+    if not cid:
+        return ""
+    try:
+        with db() as conn:
+            r = conn.execute(
+                "SELECT category, sensitive_kind, block_reason, status "
+                "FROM candidate_pool WHERE id=?", (int(cid),)).fetchone()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not r:
+        return ""
+    _blob = " ".join(str(r[k] or "") for k in ("category", "sensitive_kind"))
+    if str(r["block_reason"] or "").strip().lower() == "minor" or "未成年" in _blob:
+        return "涉未成年性化（按设定不保存/不外发原图）"
+    if str(r["status"] or "").strip().lower() == "blocked":
+        return "已拦截条目（原图按设定会删除）"
+    return ""
+
+
+# 2026-12-26：审核消息原文缓存 —— 审核群只发原内容时，引用原内容就回这份审核消息；
+# 重启后缓存没了会回退读库重建（_review_rebuild_text）。节流表防同一内容被连点刷屏。
+_REVIEW_LAST_TEXT: dict = {}
+_REVIEW_SHOW_AT: dict = {}
+
+
 def _cand_category(cid: int) -> str:
     try:
         with db() as conn:
@@ -7344,49 +7407,111 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     if _rmode == "full" and _norm_orig and not card_nodes and "原文：" not in text:
         _ot = re.sub(r"\s+", " ", _norm_orig).strip()
         text = text + ("\n原文：" + (_ot[:600] + ("…" if len(_ot) > 600 else "")))
+    if _rmode == "full" and cid:
+        try:
+            _REVIEW_LAST_TEXT[int(cid)] = text
+            if len(_REVIEW_LAST_TEXT) > 400:
+                for _k in list(_REVIEW_LAST_TEXT.keys())[:100]:
+                    _REVIEW_LAST_TEXT.pop(_k, None)
+        except Exception:  # noqa: BLE001
+            pass
     sent_any = False
 
-    def _send_card(act: str, base: dict, target_desc: str) -> bool:
+    def _send_card(act: str, base: dict, target_desc: str, role: str = "content") -> bool:
         try:
             _sent = OB.call("send_forward_msg", {**base, "messages": card_nodes}, timeout=180)
-            _review_map_note(_sent, cid)
+            _review_map_note(_sent, cid, role)
             return True
         except Exception as exc:  # noqa: BLE001
             log(f"[review] {target_desc} 整包合并卡发送失败（退回逐张）：{str(exc)[:80]}")
             return False
 
-    def _send_images(act: str, base: dict, target_desc: str) -> None:
+    def _send_images(act: str, base: dict, target_desc: str, role: str = "content") -> int:
+        _n = 0
         for p in pics:
             try:
                 with open(p, "rb") as f:
                     b64 = base64.b64encode(f.read()).decode()
                 _sent = OB.call(act, {**base, "message": [
                     {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
-                _review_map_note(_sent, cid)
+                _review_map_note(_sent, cid, role)
+                _n += 1
                 time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
             except Exception as exc:  # noqa: BLE001
                 log(f"[review] {target_desc} 补发图片失败: {exc}")
+        return _n
+
+    def _send_text(act: str, base: dict, txt: str, target_desc: str,
+                   role: str = "review") -> bool:
+        try:
+            _sent = OB.call(act, {**base, "message": [
+                {"type": "text", "data": {"text": str(txt)}}]}, timeout=30)
+            _review_map_note(_sent, cid, role)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log(f"[review] {target_desc} 发送失败: {exc}")
+            return False
 
     def _one(act: str, base: dict, target_desc: str) -> None:
         nonlocal sent_any
-        try:
-            _sent = OB.call(act, {**base, "message": [{"type": "text", "data": {"text": text}}]},
-                            timeout=30)
-            _review_map_note(_sent, cid)
-            sent_any = True
-        except Exception as exc:  # noqa: BLE001
-            log(f"[review] {target_desc} 发送失败: {exc}")
+        # 2026-12-26：审核通知消息记 role=review（引用后可执行 /发 /丢…），
+        # 附的原内容合并卡/图片记 role=content（引用后调出该条的审核消息）。
+        if not _send_text(act, base, text, target_desc, "review"):
             return
+        sent_any = True
         if card_nodes:
-            if _send_card(act, base, target_desc):
+            if _send_card(act, base, target_desc, "content"):
                 sent_any = True
             elif pics:
-                _send_images(act, base, target_desc)
+                sent_any = (_send_images(act, base, target_desc, "content") > 0) or sent_any
         elif pics:
-            _send_images(act, base, target_desc)
+            sent_any = (_send_images(act, base, target_desc, "content") > 0) or sent_any
+
+    def _send_group_content_only() -> bool:
+        """审核群只发原内容（不发审核通知消息）：正文/合并卡原样发，只记 role=content。"""
+        base = {"group_id": gid}
+        _ok = False
+        _desc = f"审核群 {gid}（原内容）"
+        if card_nodes:
+            if _send_card("send_group_msg", base, _desc, "content"):
+                _ok = True
+            else:
+                if pics:
+                    _ok = (_send_images("send_group_msg", base, _desc, "content") > 0) or _ok
+                if _norm_orig:
+                    _ok = _send_text("send_group_msg", base, _norm_orig, _desc, "content") or _ok
+        elif pics:
+            _ok = _send_images("send_group_msg", base, _desc, "content") > 0
+            if _norm_orig:
+                _ok = _send_text("send_group_msg", base, _norm_orig, _desc, "content") or _ok
+        elif _norm_orig:
+            _ok = _send_text("send_group_msg", base, _norm_orig, _desc, "content")
+        return _ok
+
+    # 2026-12-26 第 1 条：审核群默认发审核通知消息；开了 review.group_content_only
+    # （本机已开）才只发原内容。原内容在配置/设定上没法直接发的（涉未成年性化、已拦截、
+    # 取不到原文原图）自动退回发审核消息。私聊自己那份始终是完整审核消息。
+    _grp_content_only = False
+    if want_group and _rmode == "full" and cid and _review_content_only_on():
+        _why_no = _review_orig_block_reason(cid)
+        if _why_no:
+            log(f"[review] #{cid or '-'} 原内容不能直接发审核群（{_why_no}）→ 改发审核消息")
+        elif card_nodes or pics or _norm_orig.strip():
+            _grp_content_only = True
+        else:
+            log(f"[review] #{cid or '-'} 取不到原内容（只有摘要/无原文无图）→ 审核群改发审核消息")
 
     if want_group:
-        _one("send_group_msg", {"group_id": gid}, f"审核群 {gid}")
+        if _grp_content_only:
+            if _send_group_content_only():
+                sent_any = True
+                log(f"[review] 审核群只发原内容（不发审核消息）#{cid}"
+                    f"；引用这条原内容回复一句话可调出该条的审核消息")
+            else:
+                log(f"[review] #{cid} 审核群原内容发送失败 → 退回发审核消息")
+                _one("send_group_msg", {"group_id": gid}, f"审核群 {gid}")
+        else:
+            _one("send_group_msg", {"group_id": gid}, f"审核群 {gid}")
     if want_private:
         _one("send_private_msg", {"user_id": uid}, f"私聊 {uid}")
     return sent_any
@@ -7422,22 +7547,63 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
                        f"【审核提醒】#{cid}" if cid else "【审核提醒】")
         text = (f"【审核提醒】{_bfirst[:120]}\n类型：{_bk}｜🔔 消息提醒模式：不附原内容、不附操作指令")
         nodes, images = None, []
+    # 2026-12-26：开了「审核群只发原内容」→ 审核群只发整包原内容（不先发摘要）；
+    # 私聊自己照旧发摘要 + 整包。涉未成年/已拦截/无原内容 → 退回发审核消息。
+    _bundle_content = False
+    if _bm == "full" and cid and _review_content_only_on():
+        _bwhy = _review_orig_block_reason(cid)
+        if _bwhy:
+            log(f"[flood] #{cid or '-'} 原内容不能直接发审核群（{_bwhy}）→ 改发审核消息")
+        elif nodes or images:
+            _bundle_content = True
     sent_any = False
+
+    def _bundle_send_content(act: str, base: dict) -> bool:
+        _ok = False
+        if nodes:
+            try:
+                _sent = OB.call("send_forward_msg", {**base, "messages": nodes}, timeout=180)
+                _review_map_note(_sent, cid, "content")
+                _ok = True
+            except Exception as exc:  # noqa: BLE001
+                log(f"[flood] 整包合并卡发送失败（退回图片）: {str(exc)[:80]}")
+        if not _ok:
+            for p in list(images or []):
+                try:
+                    if not p or not os.path.exists(p):
+                        continue
+                    with open(p, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode()
+                    _sent = OB.call(act, {**base, "message": [
+                        {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
+                    _review_map_note(_sent, cid, "content")
+                    _ok = True
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[flood] 退回图片发送失败: {exc}")
+        return _ok
+
     for t in targets:
         group = t["kind"] == "group"
         act = "send_group_msg" if group else "send_private_msg"
         base = {"group_id": t["id"]} if group else {"user_id": t["id"]}
+        if group and _bundle_content:
+            if _bundle_send_content(act, base):
+                sent_any = True
+                log(f"[flood] 审核群只发原内容（不发审核消息）#{cid}；引用这条原内容回复一句话可调出审核消息")
+                time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
+                continue
+            log(f"[flood] #{cid} 审核群原内容发送失败 → 退回发审核消息")
         try:
             _sent = OB.call(act, {**base, "message": [{"type": "text", "data": {"text": str(text)}}]},
                             timeout=30)
-            _review_map_note(_sent, cid)
+            _review_map_note(_sent, cid, "review")
             sent_any = True
         except Exception as exc:  # noqa: BLE001
             log(f"[flood] 审核摘要发送失败: {exc}")
         if nodes:
             try:
                 _sent = OB.call("send_forward_msg", {**base, "messages": nodes}, timeout=180)
-                _review_map_note(_sent, cid)
+                _review_map_note(_sent, cid, "content")
                 sent_any = True
             except Exception as exc:  # noqa: BLE001
                 log(f"[flood] 整包合并卡发送失败（退回图片）: {str(exc)[:80]}")
@@ -7449,7 +7615,7 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
                             b64 = base64.b64encode(f.read()).decode()
                         _sent = OB.call(act, {**base, "message": [
                             {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
-                        _review_map_note(_sent, cid)
+                        _review_map_note(_sent, cid, "content")
                         sent_any = True
                     except Exception as exc2:  # noqa: BLE001
                         log(f"[flood] 退回图片发送失败: {exc2}")
@@ -7462,7 +7628,7 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
                         b64 = base64.b64encode(f.read()).decode()
                     _sent = OB.call(act, {**base, "message": [
                         {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
-                    _review_map_note(_sent, cid)
+                    _review_map_note(_sent, cid, "content")
                     sent_any = True
                 except Exception as exc:  # noqa: BLE001
                     log(f"[flood] 补发图片失败: {exc}")
@@ -15556,11 +15722,12 @@ def _review_direct_help() -> str:
             lines.append(f"{t['idx']}. 私聊 {t['name']}")
     lines += [
         "用法（在审核群引用机器人的那条推送回复指令即可）：",
-        "· /发 → 发到全部目标群",
-        "· /发 1,3 → 只发指定群（多个用英文逗号、顿号或空格隔开；写「群1」也认）",
+        "· /发 → 到策略目标群（目标群策略实际命中的群；被策略判未投的不发）",
+        "· /发 1,2… → 只发指定群（多个用英文逗号/顿号/空格隔开；写「群1」也认；可越过策略硬发）",
         "· /撤 → 撤回已直发出去的消息（QQ 限发出后 2 分钟内）",
         "· /丢 → 后台删掉该条",
         "· /依据 → 查看这条的完整判定依据（各层明细 / 模型原始理由）",
+        "· 审核群只发原内容时：引用原内容回一句 → 调出这条的审核消息；再引用审核消息回上面的指令",
     ]
     return "\n".join(lines)
 
@@ -15735,6 +15902,117 @@ def _review_detail_resend(gid: int, cid: int) -> None:
     log(f"[review] 审核群指令「依据 #{cid}」→ 已发完整依据（{len(txt)} 字符）")
 
 
+def _review_policy_only_targets(cid: int):
+    """「/发」不带群序号时的目标：目标群策略实际命中的群（'kind:ID' 列表）。
+
+    返回 None = 没配目标群策略（照旧全部目标）；[] = 配了策略但一个都没命中。
+    2026-12-26：文案从「到全部目标群」改成「到策略目标群」，代码同步按策略过滤，
+    未投的目标不硬发；要越过策略发指定群，用「/发 1,2…」显式指定。
+    """
+    try:
+        if not _target_policy_raw():
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT p.category AS category, p.score AS score, p.reason AS reason, "
+                "p.roast AS roast, p.keywords AS keywords, p.tags AS tags, "
+                "p.defer_reason AS defer_reason, p.ocr_text AS ocr_text, "
+                "r.content_text AS content_text "
+                "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                "WHERE p.id=?", (int(cid),)).fetchone()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[review] 查目标群策略失败（按全部目标处理）：{exc}")
+        return None
+    if not row:
+        return None
+    obj = {k: row[k] for k in row.keys()}
+    out = []
+    for t in _review_targets():
+        try:
+            ev = target_policy_eval(t["label"], obj)
+        except Exception:  # noqa: BLE001
+            continue
+        if ev.get("decision") == "allow":
+            out.append(t["label"])
+    return out
+
+
+def _review_send_group_text(gid: int, text: str, reply_to: int = 0, role: str = "review",
+                            cid: int = 0, limit: int = 1800) -> bool:
+    """往审核群发一段文字（可选引用回复某条消息）；成功时记「消息 id → cid, role」映射。"""
+    if OB is None:
+        return False
+    _txt = str(text or "")[:int(limit)]
+    _segs = []
+    if reply_to:
+        _segs.append({"type": "reply", "data": {"id": str(int(reply_to))}})
+    _segs.append({"type": "text", "data": {"text": _txt}})
+    try:
+        _sent = OB.call("send_group_msg", {"group_id": int(gid), "message": _segs}, timeout=20)
+        if cid:
+            _review_map_note(_sent, cid, role)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        if reply_to:
+            # 有的协议端不认引用段：退回普通消息再试一次
+            try:
+                _sent = OB.call("send_group_msg", {"group_id": int(gid), "message": [
+                    {"type": "text", "data": {"text": _txt}}]}, timeout=20)
+                if cid:
+                    _review_map_note(_sent, cid, role)
+                return True
+            except Exception as exc2:  # noqa: BLE001
+                log(f"[review] 回执发送失败（引用/普通都失败）: {exc2}")
+                return False
+        log(f"[review] 回执发送失败: {exc}")
+        return False
+
+
+def _review_rebuild_text(cid: int) -> str:
+    """重启后缓存丢失时，从候选库重建一条审核消息（不含原图，只给文字版）。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT p.*, r.image_path AS ip, r.image_paths AS ips "
+            "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+            "WHERE p.id=?", (int(cid),)).fetchone()
+    if not row:
+        return ""
+    status = row["status"] or ""
+    tip = {"quarantined": "隔离中", "blocked": "已拦截（原图已删）",
+           "destroyed": "已销毁", "staged": "在中转群", "published": "已投放",
+           "pending": "待放行"}.get(status, status or "未知")
+    return _review_text(None, category=row["category"] or "", score=row["score"] or 0,
+                        reason=row["defer_reason"] or row["reason"] or "",
+                        group_name=str(row["source_group"] or ""),
+                        group=row["source_group"] or "", nickname="（详情）",
+                        title=f"#{cid} · {tip}", cid=int(cid),
+                        layer="人工查看/重发（隔离条目详情）", rule=tip,
+                        evidence=row["defer_reason"] or row["reason"] or "", cache=False)
+
+
+def _review_show_cid(gid: int, cid: int, reply_to: int = 0) -> bool:
+    """引用原内容时：把该条的审核消息回出来（新消息按 role=review 记映射，再引用即可下指令）。"""
+    ci = int(cid)
+    txt = str(_REVIEW_LAST_TEXT.get(ci) or "").strip()
+    if not txt:
+        try:
+            txt = _review_rebuild_text(ci)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[review] 重建 #{ci} 审核消息失败：{exc}")
+            txt = ""
+    if not txt:
+        _review_send_group_text(gid, f"#{ci} 找不到这条的审核消息（可能已被清理）", reply_to)
+        return False
+    ok = _review_send_group_text(gid, txt, reply_to=reply_to, role="review",
+                                 cid=ci, limit=1800)
+    if ok:
+        log(f"[review] 引用原内容 → 已回 #{ci} 的审核消息（{len(txt)} 字符）")
+    return ok
+
+
 def _review_cmd_do(gid: int, cmd: str, cid: int, only=None) -> None:
     """真正执行。放后台线程跑：发群、发目标群都是网络操作，不能卡住 WS 心跳。
     only：/直发 指定的目标标签列表（None = 全部目标，老行为）。"""
@@ -15757,12 +16035,25 @@ def _review_cmd_do(gid: int, cmd: str, cid: int, only=None) -> None:
                   "直发": "quarantine_send",
                   "丢": "quarantine_destroy",
                   "删": "quarantine_destroy"}.get(cmd, "quarantine_destroy")
+        # 2026-12-26：「/发」不带群序号 = 到策略目标群（策略命中的群）；显式 /发 1,2 才按指定群硬发
+        _only_use = only
+        _pol_note = ""
+        if cmd in ("直发", "发") and _only_use is None:
+            _pol_only = _review_policy_only_targets(cid)
+            if _pol_only is not None:
+                if not _pol_only:
+                    _review_reply(gid, f"#{cid} 没有策略命中的目标群（全部被目标群策略挡住，未投）；"
+                                       f"要硬发某个群请写 /发 群序号（发 /发 看目标群列表）")
+                    log(f"[review] 审核群指令「{cmd} #{cid}」→ 目标群策略全部未命中，未发送")
+                    return
+                _only_use = _pol_only
+                _pol_note = "（只发策略命中的目标群）"
         payload = {"ids": [int(cid)]}
-        if cmd in ("直发", "发") and only:
-            payload["only"] = list(only)
+        if cmd in ("直发", "发") and _only_use:
+            payload["only"] = list(_only_use)
         r = panel_action(action, payload)
         if r.get("ok"):
-            msg = f"#{cid} {r.get('title') or '已处理'}"
+            msg = f"#{cid} {r.get('title') or '已处理'}{_pol_note}"
             if r.get("message"):
                 msg += f"：{r.get('message')}"
             _review_reply(gid, msg)
@@ -15776,28 +16067,35 @@ def _review_cmd_do(gid: int, cmd: str, cid: int, only=None) -> None:
 
 
 def _review_resend(gid: int, cid: int) -> None:
-    """把某条候选的详情 + 原图重发一遍（群里翻不到、图刷掉了时用）。"""
+    """把某条候选的详情 + 原图重发一遍（群里翻不到、图刷掉了时用）。
+
+    2026-12-26：不再走 notify_review——开了「审核群只发原内容」时那条路只会发原内容。
+    这里直接以审核消息形式发文字（记 role=review），再补发原图（记 role=content）。
+    """
+    ci = int(cid)
     with db() as conn:
         row = conn.execute(
             "SELECT p.*, r.image_path AS ip, r.image_paths AS ips "
             "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
-            "WHERE p.id=?", (int(cid),)).fetchone()
+            "WHERE p.id=?", (ci,)).fetchone()
     if not row:
-        _review_reply(gid, f"#{cid} 找不到这条（可能已被清理）")
+        _review_reply(gid, f"#{ci} 找不到这条（可能已被清理）")
         return
-    status = row["status"] or ""
-    tip = {"quarantined": "隔离中", "blocked": "已拦截（原图已删）",
-           "destroyed": "已销毁", "staged": "在中转群", "published": "已投放",
-           "pending": "待放行"}.get(status, status or "未知")
-    txt = _review_text(None, category=row["category"] or "", score=row["score"] or 0,
-                       reason=row["defer_reason"] or row["reason"] or "",
-                       group_name=str(row["source_group"] or ""),
-                       group=row["source_group"] or "", nickname="（详情）",
-                       title=f"#{cid} · {tip}", cid=int(cid),
-                       layer="人工查看/重发（隔离条目详情）", rule=tip,
-                       evidence=row["defer_reason"] or row["reason"] or "", cache=False)
+    txt = str(_REVIEW_LAST_TEXT.get(ci) or "").strip()
+    if not txt:
+        txt = _review_rebuild_text(ci)
+    _review_send_group_text(gid, txt, role="review", cid=ci, limit=1800)
     imgs = [p for p in ([row["ip"]] + _split_json_list(row["ips"])) if p and os.path.exists(p)]
-    notify_review(txt, imgs, cid=int(cid))
+    for p in imgs:
+        try:
+            with open(p, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+            _sent = OB.call("send_group_msg", {"group_id": int(gid), "message": [
+                {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
+            _review_map_note(_sent, ci, "content")
+            time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[review] 重发 #{ci} 原图失败: {exc}")
 
 
 def _recall_forget_dedupe(conn, row) -> None:
@@ -15920,8 +16218,21 @@ def handle_review_cmd(evt: dict) -> None:
     _has_reply = isinstance(segs, list) and any(
         isinstance(s, dict) and s.get("type") == "reply" for s in segs)
 
-    # [1] 引用回复：从被引用的那条推送消息反查条目号，指令里不用再写编号
-    qcid = _review_reply_cid(evt)
+    # [1] 引用回复：从被引用的那条推送消息反查条目号与类型，指令里不用再写编号
+    #     2026-12-26 角色分流：
+    #       · 引用「原内容」(role=content，审核群只发原内容模式) → 回该条的审核消息（不执行指令）；
+    #       · 引用「审核消息」(role=review) → 按下面指令执行 /发 /丢 /撤 /看 /依据。
+    qcid, qrole, qmid = _review_quote_lookup(evt)
+    if qcid and qrole == "content":
+        _now = time.time()
+        if _now - float(_REVIEW_SHOW_AT.get(int(qmid)) or 0) < 3.0:
+            return
+        _REVIEW_SHOW_AT[int(qmid)] = _now
+        if len(_REVIEW_SHOW_AT) > 200:
+            _REVIEW_SHOW_AT.clear()
+        threading.Thread(target=_review_show_cid, args=(gid, qcid, int(qmid)),
+                         daemon=True).start()
+        return
     if qcid:
         qm = _REVIEW_QUOTE_RX.match((text or "").strip())
         if not qm:
@@ -15997,7 +16308,8 @@ def handle_review_cmd(evt: dict) -> None:
     # [4] 只回了 /撤、/丢、/看 却既没引用也没写编号 → 教一下怎么用
     if _REVIEW_BARE_RX.match(text or ""):
         _review_reply(gid, "引用机器人推的那条审核消息再回指令就行："
-                           "/发 发全部群 · /发 1,3 只发指定群 · /撤 撤回 · /丢 删掉 · /依据 看完整依据")
+                           "/发 到策略目标群 · /发 1,2 只发指定群 · /撤 撤回 · /丢 删掉 · /依据 看完整依据"
+                           "（若你引用的是原内容：会先回这条的审核消息，再引用那条回指令）")
 
 
 def _index_target_msg(evt: dict, gid: int) -> None:

@@ -1103,23 +1103,26 @@ input::placeholder { color: #4e5b6d; }
 .tk-sec > .section-head h3 { font-size: 12px; }
 .tk-sec.closed > .section-head { border-bottom-color: transparent; }
 .tk-sec .section-desc { padding-left: 30px; }
-/* 审核汇总页：审核通知模式卡片 + 5 组横向切三段并排（横向空间够，省竖向空间） */
+/* 审核汇总页：审核通知模式卡片切三段横向并排（下面 5 组配置回归竖排） */
 .audit-rm { margin-top: 10px; }
 .audit-rm .rm-card { margin: 0; }
-.audit-cols {
+/* 2026-12-26：审核通知模式卡片三栏切分（敏感+通用 / 内容类型 / 其他） */
+.rm-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.rm-cols {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px 12px; align-items: start; margin-top: 10px;
+  gap: 10px 12px; align-items: start;
 }
-.audit-cols > .tk-sec {
-  margin-top: 0; border: 1px solid var(--line-soft); border-radius: 10px;
-  background: rgba(255, 255, 255, .012); box-shadow: none; overflow: hidden;
+.rm-col {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  padding: 8px; border: 1px solid rgba(255, 255, 255, .07); border-radius: 10px;
+  background: rgba(255, 255, 255, .012);
 }
-.audit-cols .section-head { position: static; }
-.audit-cols .section-desc { padding: 0 11px 8px 28px; font-size: 11px; }
-.audit-cols .fields { padding: 0 11px 10px; gap: 10px; }
-.audit-cols .field { margin-left: 0; padding-left: 7px; }
-@media (max-width: 1180px) { .audit-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 820px) { .audit-cols { grid-template-columns: 1fr; } }
+.rm-cols .rm-row { padding: 7px 8px; gap: 6px; }
+.rm-cols .rm-info { flex: 1 1 110px; }
+.rm-cols .rm-sel { height: 26px; padding: 0 6px; font-size: 11.5px; }
+.rm-cols .rm-group-head { margin-top: 0; }
+.rm-cols .rm-def { margin-top: 0; }
+@media (max-width: 1100px) { .rm-cols { grid-template-columns: 1fr; } }
 .tkpis {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 8px; margin-top: 10px;

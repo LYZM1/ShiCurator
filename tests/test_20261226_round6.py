@@ -56,13 +56,15 @@ chk("_sumPersist" in appjs and 'localStorage.setItem("shicurator."' in appjs,
 chk('const RM_INSTANCES = []' in appjs and "function _rmRedrawAll()" in appjs
     and 'RM_INSTANCES.push({ host: wrap, draw })' in appjs,
     "审核通知模式卡片支持多实例（左栏 + 审核汇总页同时联动重绘）")
-chk('reviewModesCard({ id: "review-mode-card-audit" })' in appjs
+chk('reviewModesCard({ id: "review-mode-card-audit", cols: 3 })' in appjs
     and 'wrap.id = (opts && opts.id) || "review-mode-card"' in appjs,
-    "审核汇总页里渲染了「审核通知模式」卡片（独立 id，不撞左栏那份）")
-chk('const cols = el("div", "audit-cols")' in appjs and ".audit-cols {" in css
-    and "grid-template-columns: repeat(3, minmax(0, 1fr))" in css
-    and "max-width: 1180px" in css,
-    "审核汇总页 5 组横向切三段并排（窄屏自动降 2 栏 / 1 栏）")
+    "审核汇总页里渲染了「审核通知模式」卡片（独立 id，三栏切分，不撞左栏那份）")
+# 2026-12-26 修正：三栏切分的是「审核通知模式」卡片，下面 5 组回归竖排
+chk(".rm-cols {" in css and ".rm-col {" in css and "audit-cols" not in appjs
+    and "audit-cols" not in css
+    and 'host.appendChild(_sumSection("audit"' in appjs
+    and 'reviewModesCard({ id: "review-mode-card-audit", cols: 3 })' in appjs,
+    "审核通知模式卡片切三段横向并排（敏感+通用 / 内容类型 / 其他），下面 5 组配置回归竖排")
 chk("review.default_mode" in [f["path"] for g in sc_config.audit_schema() for f in g["fields"]],
     "审核汇总页 schema 里含 review.default_mode（供卡片渲染口径）")
 aud_paths = [f["path"] for g in sc_config.audit_schema() for f in g["fields"]]
