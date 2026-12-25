@@ -16674,8 +16674,6 @@ def daily_report(day: str = "", force: bool = False) -> dict:
                                "WHERE status='published' AND date(published_at)=? "
                                "AND category<>'' GROUP BY category ORDER BY c DESC, category ASC LIMIT 3",
                                (day,)).fetchall()
-        ugly = conn.execute("SELECT COUNT(*) c FROM raw_messages WHERE status='skipped_ugly' "
-                            "AND date(created_at)=?", (day,)).fetchone()["c"]
         dedup = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE date(created_at)=? "
                              "AND status IN ('dup_target','dup_store','dup_text')", (day,)).fetchone()["c"]
         # 云端拦截 = 云端判拦截/隔离（送隔离区）的条数
@@ -16692,7 +16690,7 @@ def daily_report(day: str = "", force: bool = False) -> dict:
         lines.append(f"最佳源群：{gname}（{top['c']}条）")
     if topcats:
         lines.append("投放 Top3：" + " / ".join(f"{r['category']} {r['c']}" for r in topcats))
-    lines.append(f"今日拦截：不符合审美 {int(ugly or 0)} ｜ 云端拦截 {int(cloud_block or 0)} ｜ "
+    lines.append(f"今日拦截：云端拦截 {int(cloud_block or 0)} ｜ "
                  f"去重拦截 {int(dedup or 0)} ｜ 表情包 {_day_get('meme', day)} ｜ "
                  f"器官检测拦截 {_day_get('organ', day)} ｜ 敏感信息拦截 {_day_get('sens', day)}")
     text = "\n".join(lines)
