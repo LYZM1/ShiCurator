@@ -19692,6 +19692,13 @@ def _request_stop(reason: str = "") -> None:
         return
     _STOP_REASON = reason or "手动停止"
     log(f"[stop] 收到停止指令（{_STOP_REASON}）：当前任务收尾后退出，不再接新内容")
+    # 守护联动：故意停止要写「暂停」标记，否则崩溃守护 1 分钟内会把它拉起来
+    try:
+        os.makedirs("logs", exist_ok=True)
+        with open(os.path.join("logs", "watchdog.pause"), "w", encoding="utf-8") as _f:
+            _f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {_STOP_REASON}\n")
+    except Exception:  # noqa: BLE001
+        pass
     _STOP.set()
 
 
@@ -20991,6 +20998,12 @@ def main() -> None:
 
     _cfg = load_config()
     _open_log(_cfg["log_file"])
+    # 守护联动：服务起来了就删「故意停止」标记，崩溃守护恢复正常工作
+    try:
+        if os.path.exists(os.path.join("logs", "watchdog.pause")):
+            os.remove(os.path.join("logs", "watchdog.pause"))
+    except Exception:  # noqa: BLE001
+        pass
     init_db()
     _pf = _read_pause_flag()
     if _pf:

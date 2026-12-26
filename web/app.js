@@ -2435,6 +2435,12 @@ function connect() {
 function appendLog(item) {
   S.logs.push(item);
   if (S.logs.length > 900) S.logs.shift();
+  // 历史搜索/时间窗模式下不往页面追加：搜索结果是某一页的快照，
+  // 实时流继续刷会顶乱页码。缓存照常暖着，回「实时跟随」能接上。
+  if (_logHist.on) {
+    $("log-cnt").textContent = `${S.logs.length} 行（后台）`;
+    return;
+  }
   const host = $("log");
   if (host.querySelector(".empty")) host.innerHTML = "";
   const line = buildLine(item);
@@ -2496,6 +2502,104 @@ function applyLogFilter() {
     if (show && S.q) smMark(m, S.q).forEach((x) => marks.push(x));
   });
   if (_logNav) _logNav.set(marks, !!S.q);
+}
+
+/* ---- 日志历史搜索 + 时间窗（2026-12-26）----
+   以前搜索框只能筛内存里最近几百行，「好像搜索是假的」。
+   现在关键词或时间窗一动就走 /api/log_search 全量搜日志文件：
+   · 时间窗：最近 N 分钟 / 今天 / 自定义起止，过大自动被后端夹到 7 天
+   · 只筛显示结果，不改日志保留策略
+   · 关键词 + 分级 tab + 时间窗 + 分页一起生效；第 1 页是最新的
+   · 只有关键词没选窗口时，默认按「最近 24 小时」搜（避免全文件大海捞针） */
+const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false };
+
+function logWinMode() {
+  const w = ($("log-window") && $("log-window").value) || "live";
+  if (w !== "live") return { mode: "sel", w };
+  if (S.q) return { mode: "sel", w: "1440" };
+  return { mode: "live" };
+}
+
+function _fmtLocal(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function renderLiveLogs() {
+  const host = $("log");
+  host.innerHTML = "";
+  const items = S.logs.slice(-700);
+  if (!items.length) {
+    host.innerHTML = `<div class="empty">还没有日志。引擎跑起来后，这里会像黑窗口一样刷屏 —— 但好看得多。</div>`;
+  } else {
+    items.forEach((it) => host.appendChild(buildLine(it)));
+  }
+  $("log-cnt").textContent = `${S.logs.length} 行`;
+  $("log-count").textContent = String(S.logs.length);
+  if (S.q) { applyLogFilter(); }
+  host.scrollTop = host.scrollHeight;
+}
+
+function enterLogLive() {
+  if (!_logHist.on) return;
+  _logHist.on = false;
+  $("log-page-nav").hidden = true;
+  if (_logNav) _logNav.clear();
+  renderLiveLogs();
+}
+
+function renderLogSearch(r) {
+  const host = $("log");
+  host.innerHTML = "";
+  (r.items || []).forEach((it) => host.appendChild(buildLine(it)));
+  if (!(r.items || []).length) {
+    host.innerHTML = `<div class="empty">这个范围里没搜到匹配的日志。试着放宽时间窗或换关键词。</div>`;
+  }
+  $("log-page-nav").hidden = false;
+  $("log-page-info").textContent = `第 ${r.page}/${r.pages} 页 · ${r.total} 条匹配`;
+  $("log-page-prev").disabled = r.page >= r.pages;
+  $("log-page-next").disabled = r.page <= 1;
+  const notes = [];
+  if (r.clamped) notes.push("时间窗过大，已自动夹到最近 7 天");
+  if (r.truncated) notes.push("命中过多，只保留最新 5000 条");
+  if (r.truncated_scan) notes.push("日志很长，只扫了最近 20 万行");
+  $("log-cnt").textContent = `${r.total} 条匹配${notes.length ? "（" + notes.join("；") + "）" : ""}`;
+  if (_logNav) _logNav.clear();
+  host.scrollTop = 0;
+}
+
+async function runLogSearch(page = 1) {
+  const { mode, w } = logWinMode();
+  if (mode === "live") { enterLogLive(); return; }
+  if (_logHist.busy) return;
+  _logHist.busy = true;
+  try {
+    const p = new URLSearchParams();
+    if (S.q) p.set("q", S.q);
+    if (S.level !== "all") p.set("level", S.level);
+    p.set("page", String(page));
+    if (w === "today") {
+      p.set("window", "range");
+      const d = new Date(); d.setHours(0, 0, 0, 0);
+      p.set("start", _fmtLocal(d));
+      p.set("end", _fmtLocal(new Date()));
+    } else if (w === "range") {
+      p.set("window", "range");
+      p.set("start", $("log-ts-start").value || "");
+      p.set("end", $("log-ts-end").value || "");
+    } else {
+      p.set("window", "recent");
+      p.set("minutes", w);
+    }
+    const r = await api("/api/log_search?" + p.toString());
+    _logHist.on = true;
+    _logHist.page = r.page; _logHist.pages = r.pages; _logHist.total = r.total;
+    renderLogSearch(r);
+  } catch (e) {
+    toast("日志搜索失败", "err", String((e && e.message) || e), 6000);
+  } finally {
+    _logHist.busy = false;
+  }
 }
 
 async function stopCurator() {
@@ -7651,6 +7755,9 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   $("btn-clear").onclick = () => {
     S.logs = [];
+    enterLogLive();
+    $("log-window").value = "live";
+    $("log-range-wrap").hidden = true;
     $("log").innerHTML = `<div class="empty">清屏了。新日志会继续刷。</div>`;
     $("log-cnt").textContent = "0 行";
     $("log-count").textContent = "0";
@@ -7661,7 +7768,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!b) return;
     S.level = b.dataset.level;
     document.querySelectorAll("#level-seg button").forEach((x) => x.classList.toggle("on", x === b));
-    applyLogFilter();
+    // 历史搜索模式下分级要走后端；实时跟随仍在前端筛
+    if (_logHist.on) runLogSearch(1);
+    else applyLogFilter();
   };
   _logNav = makeSmNav({
     root: $("log-nav"), cnt: $("log-hcnt"), prev: $("log-prev"), next: $("log-next"),
@@ -7670,7 +7779,25 @@ document.addEventListener("DOMContentLoaded", () => {
   $("log-search").oninput = (e) => {
     S.q = e.target.value.trim().toLowerCase();
     clearTimeout(_logTimer);
-    _logTimer = setTimeout(applyLogFilter, 70);
+    _logTimer = setTimeout(() => {
+      if (logWinMode().mode === "sel") runLogSearch(1);
+      else applyLogFilter();
+    }, 150);
+  };
+  // 时间窗（2026-12-26）：只筛显示/搜索结果，不改日志保留策略
+  $("log-window").onchange = () => {
+    $("log-range-wrap").hidden = $("log-window").value !== "range";
+    if (logWinMode().mode === "sel") runLogSearch(1);
+    else enterLogLive();
+  };
+  const _rangeChanged = () => { if ($("log-window").value === "range") runLogSearch(1); };
+  $("log-ts-start").onchange = _rangeChanged;
+  $("log-ts-end").onchange = _rangeChanged;
+  $("log-page-prev").onclick = () => runLogSearch(_logHist.page + 1);  // 上一页 = 更早
+  $("log-page-next").onclick = () => runLogSearch(_logHist.page - 1);  // 下一页 = 更新
+  $("log-back-live").onclick = () => {
+    $("log-window").value = "live";
+    enterLogLive();
   };
   smBindKeys($("log-search"), _logNav);
   // 定时攒批开关一动，下面的攒批参数立刻淡掉 / 恢复

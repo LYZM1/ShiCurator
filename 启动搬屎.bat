@@ -62,4 +62,9 @@ if defined SNOWLUMA_DIR (
 
 rem pythonw = 无控制台窗口；面板和浏览器由脚本自己拉起
 start "" "%PYW%" "%~dp0shicurator.py"
+
+rem ==== 崩溃守护（2026-12-26）：搬屎进程挂了自动拉起；面板「停止搬屎」时它自己会让路 ====
+if exist "%~dp0tools\watchdog.py" (
+  start "" "%PYW%" "%~dp0tools\watchdog.py"
+)
 exit /b 0

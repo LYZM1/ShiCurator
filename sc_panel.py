@@ -315,6 +315,127 @@ def _cfg() -> dict:
         return {}
 
 
+# ---- 日志文件全量搜索（2026-12-26） --------------------------------------
+# 实时日志页以前只有内存里最近几百行，搜索框搜不到更早的——「好像搜索是假的」。
+# 这里直接读日志文件：关键词 + 时间窗 + 分级 + 分页，一次给齐。
+# 时间窗只筛「能被搜到/显示」的结果，不改日志文件的保留策略。
+_LOG_WIN_MAX_H = 24 * 7          # 时间窗上限：7 天，过大自动夹住
+_LOG_SCAN_MAX = 200_000          # 文件太长时只扫最近 20 万行
+_LOG_HITS_MAX = 5000             # 命中太多只保留最新的 5000 条（防止响应炸掉）
+
+
+def _parse_log_dt(head: str, now: datetime):
+    """解析日志行头的「MM-DD HH:MM:SS」（无年份，默认 1900）；
+    日志月份比当前月份还靠后（如 1 月初翻到 12 月的日志）→ 回退上一年。"""
+    try:
+        ts = datetime.strptime(head, "%m-%d %H:%M:%S").replace(year=now.year)
+    except ValueError:
+        return None
+    if ts > now:
+        try:
+            ts = ts.replace(year=now.year - 1)
+        except ValueError:  # noqa: BLE001
+            pass
+    return ts
+
+
+def _log_search(qs: dict) -> dict:
+    from collections import deque
+    from datetime import timedelta
+
+    now = datetime.now()
+    q = str((qs.get("q") or [""])[0] or "").strip().lower()
+    level = str((qs.get("level") or ["all"])[0] or "all")
+    if level not in ("all", "good", "warn", "error"):
+        level = "all"
+    try:
+        page = max(1, int((qs.get("page") or ["1"])[0]))
+    except Exception:  # noqa: BLE001
+        page = 1
+    try:
+        size = max(1, min(500, int((qs.get("page_size") or ["200"])[0])))
+    except Exception:  # noqa: BLE001
+        size = 200
+
+    clamped = False
+    t1 = now
+    mode = str((qs.get("window") or ["recent"])[0])
+    if mode == "range":
+        def _pd(s, default):
+            s = str(s or "").strip().replace("T", " ")
+            if not s:
+                return default
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    return datetime.strptime(s, fmt)
+                except ValueError:
+                    pass
+            return default
+        t0 = _pd((qs.get("start") or [""])[0], now.replace(hour=0, minute=0, second=0, microsecond=0))
+        t1 = _pd((qs.get("end") or [""])[0], now)
+        if t1 < t0:
+            t0, t1 = t1, t0
+    else:
+        try:
+            mins = float((qs.get("minutes") or ["60"])[0])
+        except Exception:  # noqa: BLE001
+            mins = 60.0
+        if mins > _LOG_WIN_MAX_H * 60:
+            mins = _LOG_WIN_MAX_H * 60
+            clamped = True
+        t0 = now - timedelta(minutes=mins)
+    if (t1 - t0).total_seconds() > _LOG_WIN_MAX_H * 3600:
+        t0 = t1 - timedelta(hours=_LOG_WIN_MAX_H)
+        clamped = True
+
+    log_file = str((_cfg().get("log_file") or "logs/shicurator.log"))
+    if not os.path.isabs(log_file):
+        log_file = os.path.join(ROOT, log_file)
+    hits: list = []
+    scanned = 0
+    truncated_scan = False
+    if os.path.exists(log_file):
+        buf = deque(maxlen=_LOG_SCAN_MAX)
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    buf.append(line.rstrip("\n"))
+        except OSError:
+            buf.clear()
+        scanned = len(buf)
+        truncated_scan = scanned >= _LOG_SCAN_MAX  # 扫满了 = 更早的行没进搜索
+        for line in buf:
+            if len(line) < 15:
+                continue
+            ts = _parse_log_dt(line[:14], now)  # 「MM-DD HH:MM:SS」共 14 字符
+            if ts is None or ts < t0 or ts > t1:
+                continue
+            if q and q not in line.lower():
+                continue
+            lv = sc_bus.classify_log(line[15:])
+            if level != "all" and lv != level:
+                continue
+            hits.append({"ts": line[6:14], "level": lv, "text": line[15:]})
+    total_all = len(hits)
+    truncated = total_all > _LOG_HITS_MAX
+    if truncated:
+        hits = hits[-_LOG_HITS_MAX:]
+    total = len(hits)
+    pages = max(1, (total + size - 1) // size)
+    page = min(page, pages)
+    # 第 1 页 = 最新的一页（日志习惯：越翻越早）
+    end_i = total - (page - 1) * size
+    start_i = max(0, end_i - size)
+    return {"total": total, "total_all": total_all, "page": page, "pages": pages,
+            "page_size": size, "q": q, "level": level,
+            "window": {"mode": mode,
+                       "start": t0.strftime("%Y-%m-%d %H:%M:%S"),
+                       "end": t1.strftime("%Y-%m-%d %H:%M:%S")},
+            "clamped": clamped, "truncated": truncated,
+            "truncated_scan": truncated_scan, "scanned": scanned,
+            "items": hits[start_i:end_i]}
+
+
 def model_roots(configured: str) -> tuple:
     """模型库该扫哪些目录。配了就用配的，配的不存在才去找常见位置。
 
@@ -766,6 +887,10 @@ class Handler(BaseHTTPRequestHandler):
                 cap = int(((_cfg().get("panel") or {}).get("max_log_lines", 800) or 800))
                 n = max(1, min(n, cap))
                 return _json(self, {"logs": sc_bus.recent_logs(n), "metrics": sc_bus.metrics()})
+            if path == "/api/log_search":
+                # 2026-12-26：日志文件全量搜索（关键词+时间窗+分级+分页），
+                # 只筛显示结果，不动日志保留策略。
+                return _json(self, _log_search(parse_qs(parsed.query)))
             if path == "/api/models":
                 q = parse_qs(parsed.query)
                 force = (q.get("env") or [""])[0] in ("1", "force", "true")

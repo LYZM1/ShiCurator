@@ -86,17 +86,21 @@ def _next_seq() -> int:
     return _SEQ
 
 
-def emit_log(line: str) -> None:
-    """一行文本日志，带轻量分级，前端据此着色。"""
+def classify_log(line: str) -> str:
+    """日志轻量分级（实时推送和文件搜索共用同一口径，前端据此着色）。"""
     low = line.lower()
     if "[skip]" in line or "[人工介入]" in line:
-        level = "warn"
-    elif "失败" in line or "报错" in line or "error" in low or "异常" in line:
-        level = "error"
-    elif "[score]" in line or "[pub]" in line or "[digest]" in line:
-        level = "good"
-    else:
-        level = "info"
+        return "warn"
+    if "失败" in line or "报错" in line or "error" in low or "异常" in line:
+        return "error"
+    if "[score]" in line or "[pub]" in line or "[digest]" in line:
+        return "good"
+    return "info"
+
+
+def emit_log(line: str) -> None:
+    """一行文本日志，带轻量分级，前端据此着色。"""
+    level = classify_log(line)
     item = {"seq": _next_seq(), "ts": datetime.now().strftime("%H:%M:%S"), "level": level, "text": line}
     with _LOCK:
         _LOG_RING.append(item)

@@ -188,12 +188,32 @@
             <button data-level="error">错误</button>
           </div>
           <span class="sbox">
-            <input id="log-search" type="text" placeholder="搜索日志…" title="在日志里搜索：群名 / 关键词 / 分类 / 分数 / 拦截原因。回车下一条，Shift+回车上一条">
+            <input id="log-search" type="text" placeholder="搜索日志…" title="全量搜索日志文件：群名 / 关键词 / 分类 / 分数 / 拦截原因。配合右侧时间窗一起生效；回车下一条，Shift+回车上一条">
             <span class="snav" id="log-nav">
               <span class="scnt" id="log-hcnt"></span>
               <button type="button" class="sbtn" id="log-prev" title="上一条（Shift+回车）">‹</button>
               <button type="button" class="sbtn" id="log-next" title="下一条（回车）">›</button>
             </span>
+          </span>
+          <select id="log-window" class="sel sm" title="时间窗：只筛这里能搜到/显示的结果，不改日志保留策略。过大范围自动夹到 7 天">
+            <option value="live">实时跟随</option>
+            <option value="10">最近 10 分钟</option>
+            <option value="60">最近 1 小时</option>
+            <option value="360">最近 6 小时</option>
+            <option value="1440">最近 24 小时</option>
+            <option value="today">今天</option>
+            <option value="range">自定义起止</option>
+          </select>
+          <span class="lrange" id="log-range-wrap" hidden>
+            <input type="datetime-local" id="log-ts-start" title="开始时间">
+            <span class="lr-sep">～</span>
+            <input type="datetime-local" id="log-ts-end" title="结束时间">
+          </span>
+          <span class="pgnav" id="log-page-nav" hidden>
+            <button type="button" class="sbtn" id="log-page-prev" title="上一页（更早的匹配）">‹</button>
+            <span class="pginfo" id="log-page-info"></span>
+            <button type="button" class="sbtn" id="log-page-next" title="下一页（更新的匹配）">›</button>
+            <button type="button" class="btn sm ghost" id="log-back-live" title="退出搜索，回到实时滚动">回到实时</button>
           </span>
           <button class="btn sm ghost" id="btn-pause" title="暂停自动滚动">暂停</button>
           <button class="btn sm ghost" id="btn-clear">清屏</button>
