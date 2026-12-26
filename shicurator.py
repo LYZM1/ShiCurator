@@ -8017,6 +8017,9 @@ def _notify_quarantined(cid: int, note: str = "") -> bool:
     pics = [p for p in _split_json_list(r["ips"]) if p and os.path.exists(p)]
     if not pics and r["ip"] and os.path.exists(r["ip"]):
         pics = [r["ip"]]
+    # 2026-12-26：隔离条目写入「已处理内容」去重仓（target=__handled__，跨群）。
+    #   同一段文字/图换个来源群再来，OCR 后就能 0 token 识别、不再重复进审核群。
+    _remember_handled(int(cid))
     ok = notify_review(text, pics, bundle=len(pics) > 3, cid=int(cid))
     if ok:
         log(f"[review] #{cid} 进隔离区，已推审核群")
@@ -10289,6 +10292,16 @@ def process_source_event(evt: dict) -> None:
             sc_bus.bump("skipped")
             sc_bus.drop(group_name, "未命中关键词")
             return
+
+    # 7.0b 已处理内容查重（0 token）：这条文字/图内文字之前已经「隔离/拦截」处理过，
+    #   换个来源群再来 → 直接跳过，不再重复进审核群、不再花模型 token（2026-12-26）。
+    if handled_hit(body, ocr_text or ocr_all):
+        log(f"[skip] {group_name} 已处理过的内容重复进入（图内文字「{(ocr_text or ocr_all)[:24]}…」），0 token 跳过")
+        with db() as conn:
+            conn.execute("UPDATE raw_messages SET status='skipped_handled' WHERE id=?", (raw_id,))
+        sc_bus.bump("skipped")
+        sc_bus.drop(group_name, "已处理重复")
+        return
 
     # 7.1 图里写广告 → 0 token 丢弃（这类图以前会白送一次视觉识别）
     if ocr_cfg.get("ad_filter", True) and sc_ocr.looks_like_ad(ocr_text, _cfg):
@@ -12874,6 +12887,71 @@ def dedupe_store_remember_cid(conn, cid, target: str = "") -> None:
                          category=(r["cat"] or ""))
     except Exception as exc:  # noqa: BLE001
         log(f"[dedupe] dedupe_store record failed #{cid}: {exc}")
+
+
+_HANDLED_TARGET = "__handled__"   # 「已处理内容」仓的特殊 target，与目标群去重语义隔离
+
+
+def _remember_handled(cid: int) -> None:
+    """把一条「已隔离/拦截/销毁」的内容写进 dedupe_store（target=__handled__，跨群）。
+
+    目的：同一条段子/图从不同来源群先后进来时，第一次已隔离处理，第二次 OCR 后
+    就能 0 token 识别「这条处理过了」，不再重复进审核群、不再花一次模型 token。
+    只记文字（正文 + 图内文字）指纹，不记图片 dHash——文字截图换配图也算同一条段子。
+    完整规范化文字存 body_text（供 handled_hit 宽松比对），hash 存 t:<norm_hash>。
+    失败只记日志，绝不影响主流程。
+    """
+    try:
+        with db() as conn:
+            r = conn.execute(
+                "SELECT p.ocr_text AS ocr, r.content_text AS ct FROM candidate_pool p "
+                "LEFT JOIN raw_messages r ON r.id = p.raw_message_id WHERE p.id=?",
+                (int(cid),)).fetchone()
+            if not r:
+                return
+            now = now_str()
+            for src in (r["ct"] or "", r["ocr"] or ""):
+                norm = _ocr_norm_text(src)
+                if len(norm) < 8:
+                    continue
+                h = norm_hash(norm)
+                conn.execute(
+                    "INSERT OR REPLACE INTO dedupe_store "
+                    "(hash,kind,dh,b0,b1,b2,b3,md5,dh16,dh16s,ocr_text,target,preview,created_at,"
+                    "category,body_text) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("t:" + h, "txt", "", "", "", "", "", "", "", "", None,
+                     _HANDLED_TARGET, norm[:60], now, "", norm))
+    except Exception as exc:  # noqa: BLE001
+        log(f"[dedupe] 写已处理内容仓失败 #{cid}（忽略）：{exc}")
+
+
+def handled_hit(text: str = "", ocr_text: str = "") -> bool:
+    """OCR 后 0 token 查「这条内容是不是已经隔离/拦截处理过」。命中返回 True。
+
+    与 dedupe_store_hit 不同：它面向「发布去重」（依赖图片/正文），这里是「已处理
+    内容」记忆，直接对 __handled__ 仓里的图内文字/正文做宽松文字相似比对，
+    文字截图换配图、OCR 带无关前缀（VPN/时间戳等）也能命中。纯本地 DB，0 token。
+    """
+    try:
+        cand = [t for t in (text or "", ocr_text or "") if _ocr_norm_text(t)]
+        if not cand:
+            return False
+        any_min = _dedupe_any_settings()[1]
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT ocr_text, body_text FROM dedupe_store WHERE target=? "
+                "ORDER BY created_at DESC LIMIT 2000", (_HANDLED_TARGET,)).fetchall()
+        for r in rows:
+            for st in (r["ocr_text"], r["body_text"]):
+                if not st:
+                    continue
+                for ct in cand:
+                    if _text_similar_loose(ct, st, min_chars=max(8, any_min)):
+                        return True
+        return False
+    except Exception as exc:  # noqa: BLE001
+        log(f"[dedupe] 查已处理内容仓失败（忽略）：{exc}")
+        return False
 
 
 def dedupe_store_cleanup(conn) -> int:
