@@ -139,6 +139,25 @@ def _parse_worth(v):
     return None
 
 
+def _parse_need_image(v):
+    """need_image 归一成 True / False / None（没给或认不出 = None，上层走保守逻辑）。"""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        if v == 0:
+            return False
+        if v == 1:
+            return True
+        return None
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "1", "是", "需要", "要", "yes", "y"):
+            return True
+        if s in ("false", "0", "否", "不需要", "不用", "不用看图", "no", "n"):
+            return False
+    return None
+
+
 def _clean_why_share(v) -> list:
     """把 why_share 洗成标准枚举：只留合法值、去重；「新鲜」类不算理由直接丢。"""
     if isinstance(v, str):
@@ -234,7 +253,12 @@ SYSTEM_PROMPT = (
     "why=15 字内说清为什么是这个分；"
     "conf=0-1 的小数，你对「分类 + 分数」的把握；拿不准（要素没看全、"
     "梗看不懂、图里信息不够）就给 0.4 以下，别硬猜；"
-    "keywords=3 个最具体的中文名词短语；comment=12 字内的旁白。"
+    "keywords=3 个最具体的中文名词短语；comment=12 字内的旁白；"
+    "need_image=true/false（这条内容光靠正文+图内文字能不能正确打分："
+    "看点就藏在画面本身里——梗图的画面笑点、美图的脸/画工、前后对比的画面差异、"
+    "现场照片的细节——文字说不清、必须看画面才算数 → true；"
+    "看点已经写在文字里——新闻/见闻截图、聊天记录、文字梗、抽卡/数值界面、"
+    "纯文字截图——画面只是陪衬 → false。拿不准就当 true，别漏判）。"
     # 本地裁判本身看不见图，只能读 OCR 和 VL 的描述。以前没写这一句，
     # 模型就照着配文猜分类：一张二次元插画配一句「好看」，它就往 见闻 塞。
     "如果输入里有【图片里识别到的文字】或【本地视觉】描述，先按画面主体判，再看正文："
@@ -280,7 +304,9 @@ SYSTEM_PROMPT_LITE = (
     "why_share=实质分享理由数组，从 笑点/信息量/荒诞/争议/共鸣/猎奇/其他 里选，最多 2 个，没有就 []（新鲜不算理由）；"
     "why=15 字内说清为什么是这个分；"
     "conf=0-1 的小数，你对「分类 + 分数」的把握；拿不准就给 0.4 以下，别硬猜；"
-    "keywords=3 个最具体的中文名词短语；comment=12 字内的旁白。\n"
+    "keywords=3 个最具体的中文名词短语；comment=12 字内的旁白；"
+    "need_image=true/false（光靠正文+图内文字能不能正确打分：看点藏在画面里→true，"
+    "看点已写在文字里→false；拿不准当 true）。\n"
     "只按内容本身的看点和信息量判分类与分数；安全判定由专门的安全预筛环节负责，"
     "这里不展开安全口径，也不要因为猜测敏感而压分。\n"
     "有【图片里识别到的文字】或【本地视觉】描述时先按画面主体判，再看正文；"
@@ -1090,7 +1116,7 @@ RULE_REVIEW_PROMPT = (
 )
 
 _JOINT_FMT = ('{"judge":{"category":"","tags":[],"why":"","why_share":[""],"worth":true,"score":0,"conf":0.0,'
-              '"keywords":[],"comment":""},'
+              '"keywords":[],"comment":"","need_image":true},'
               '"safety":{"closeup":false,"suggestive":false,"minor_suspect":false,"gore":false,'
               '"conf":0.0,"verdict":"确认|疑似存疑|误判可能|无法判断","why":"",'
               '"rule_context":{"verdict":"确认|误判可能|无法判断","context":"","why":""}}}')
@@ -1226,6 +1252,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
                 "score_kind": "model", "conf": _conf,
                 "worth": _parse_worth(jd.get("worth")),
                 "why_share": _clean_why_share(jd.get("why_share")),
+                "need_image": _parse_need_image(jd.get("need_image")),
                 "why": str(jd.get("why") or jd.get("comment") or "")[:40],
                 "keywords": kws or list(keywords or [])[:5],
                 "comment": str(jd.get("comment") or "")[:20],
@@ -2029,6 +2056,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "conf": _conf,
                 "worth": _parse_worth(data.get("worth")),
                 "why_share": _clean_why_share(data.get("why_share")),
+                "need_image": _parse_need_image(data.get("need_image")),
                 "why": str(data.get("why") or data.get("comment") or "")[:40],
                 "keywords": kws or keywords[:5],
                 "comment": str(data.get("comment") or "")[:20],

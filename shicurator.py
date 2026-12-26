@@ -8763,8 +8763,14 @@ def _sharpness_of(paths: list) -> float | None:
 
 def _cloud_images(images: list, recon: dict, local_vl_ok: bool, has_body: bool,
                   agg: dict | None = None, force: bool = False,
-                  known: bool = False) -> list:
+                  known: bool = False, need_image=None) -> list:
     """视觉策略：默认不传图，只有本地两层都看不懂时才让云端看一眼。
+
+    2026-12-26 新增 need_image 优先级（本地 VLM 裁判顺带输出的信号）：
+    本地裁判靠「正文 + 图内文字」已经能正确打分（need_image=False）→ 不传图，省 token；
+    看点藏在画面里、文字说不清（need_image=True）→ 必须传图给云端兜底，不误判。
+    这个信号免费（本地 VLM 同一次调用产出），是「省 token 又不漏判」的关键闸门：
+    只有它明确判 False 才敢不传图，缺省/None 一律回落旧逻辑（宁可传）。
 
     聚合后放宽一档：一梭子里有 4 张图的，只给云端看 1 张会漏掉另一半信息，
     但也没必要全给——2 张代表图是「够判断」和「不多花钱」的折中。
@@ -8794,6 +8800,12 @@ def _cloud_images(images: list, recon: dict, local_vl_ok: bool, has_body: bool,
         # force 是「本地瞎猜救回来」的那一档：只传 max_images 张，够定分类就行。
         if policy == "always":
             cap = max(cap, int(_cfg.get("llm_max_images", 3) or 3))
+        return images[:cap]
+    # need_image 第一优先（auto 模式下）：本地裁判明确说「文字够，不用看图」→ 不传；
+    # 明确说「必须看图」→ 传。只有缺省（None）才落到下面旧的三条启发式。
+    if need_image is False:
+        return []
+    if need_image is True:
         return images[:cap]
     # auto：本地 OCR 成功 → 不传；本地视觉成功 → 不传；正文够长 → 不传
     # 「OCR 成功」要按字数算：只读到「THE END」「+86」这种水印/控件文字，
@@ -11540,7 +11552,13 @@ def process_source_event(evt: dict) -> None:
         extra_brief += (f"\n同一张图以前云端判过：{mem}。除非这次配文明显改变了看点，"
                         f"否则按这个分类判。")
     images_for_cloud = _cloud_images(images, recon, vl.get("ok", False), bool(body), agg,
-                                     force=force_vision, known=bool(mem))
+                                     force=force_vision, known=bool(mem),
+                                     need_image=local.get("need_image"))
+    if images and not images_for_cloud and local.get("need_image") is False:
+        log(f"[vision] {group_name} 本地裁判判「文字已够、不用看图」→ 不传图，省视觉 token")
+        sc_bus.bump("vision_skipped")
+    elif images_for_cloud and local.get("need_image") is True:
+        log(f"[vision] {group_name} 本地裁判判「看点藏在画面里」→ 传图给云端兜底")
     punch: dict = {}
     # 查真假只在云端判（本地模型没有联网能力，让它编依据比不判更坏），
     # 所以这里和 panic 一样先给一个空值，非 api 分支自然就是「没查」。
