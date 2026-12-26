@@ -1406,10 +1406,15 @@ function buildControl(f) {
     // 多选块：选项来自当前分类表，新增类别会自动出现（不用手填、也不会拼错名字）
     const wrap = el("div", "chips-pick");
     const cur = new Set((val || []).map(String));
-    const pool = (f.options && f.options.length) ? f.options : Object.keys(S.cats || {});
+    // 过滤掉下划线开头的内部分组键（如 _default），它们不是可选分类，不该显示成胶囊。
+    const pool = (f.options && f.options.length)
+      ? f.options.filter((o) => !String(o).startsWith("_"))
+      : Object.keys(S.cats || {}).filter((c) => !c.startsWith("_"));
     // 策略包可能写入当前分类表里没有的类别（例如敏感类别「毒品」「赌博」）：
     // 已选中的值要照样显示成可点掉的标签，否则面板上看不见它，用户没法取消。
-    const _pool = Array.from(new Set([...pool, ...(val || []).map(String)]));
+    // 同样跳过下划线开头的内部键。
+    const _pool = Array.from(new Set([...pool, ...(val || []).map(String)]))
+      .filter((o) => !String(o).startsWith("_"));
     if (!_pool.length) wrap.appendChild(el("span", "hint", "还没有可选类别"));
     _pool.forEach((o) => {
       const b = el("button", "pick" + (cur.has(o) ? " on" : ""), esc(o));
