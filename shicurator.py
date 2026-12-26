@@ -5523,10 +5523,48 @@ def _review_map_note(sent, cid: int, role: str = "review") -> None:
         elif isinstance(first, (int, str)):
             mid = first
     if not mid:
+        # 2026-12-26：连发高频时协议端常不返回 message_id（消息其实已发出）。
+        # 用 get_msg 读审核群最新一条消息兜底，把它当成刚发的那条补进映射，
+        # 否则连发多条时引用回复会「认不出引用的那条」→ 表现为 cid 映射混乱。
+        _back = _review_map_from_latest(cid, role)
         log(f"[review] #{cid} 推送已发出，但协议端没返回 message_id"
-            f"（{type(sent).__name__}: {str(sent)[:60]}）→ 引用映射没记上，请用卡片上的编号老写法")
+            f"（{type(sent).__name__}: {str(sent)[:60]}）→ "
+            + ("已用 get_msg 兜底补记映射" if _back else "引用映射没记上，请用卡片上的编号老写法"))
         return
     _review_map_add(mid, cid, role)
+
+
+def _review_map_from_latest(cid: int, role: str = "review") -> bool:
+    """协议端没返回 message_id 时，用 get_msg 读审核群最新一条消息，把它当成刚发的那条
+    补进映射（2026-12-26 连发丢回执兜底）。读不到 / 读到的不是这条就返回 False。"""
+    if OB is None:
+        return False
+    gid = int(_cfg.get("review_group") or 0)
+    if not gid:
+        return False
+    try:
+        data = OB.call("get_group_msg_history", {"group_id": gid, "count": 1}, timeout=8)
+    except Exception:  # noqa: BLE001
+        return False
+    # OneBot 规范返回 {"messages":[{message_id,...}]}；兼容直接返回 list 或单条 dict
+    msgs = []
+    if isinstance(data, dict):
+        _m = data.get("messages") or data.get("data") or []
+        if isinstance(_m, list):
+            msgs = _m
+        elif isinstance(_m, dict):
+            msgs = [_m]
+    elif isinstance(data, list):
+        msgs = data
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("message_id") or m.get("msg_id") or m.get("id")
+        if not mid:
+            continue
+        _review_map_add(int(mid), int(cid), role)
+        return True
+    return False
 
 
 def _review_cid_from_quote(mid: int) -> int:
@@ -7850,13 +7888,20 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     sent_any = False
 
     def _send_card(act: str, base: dict, target_desc: str, role: str = "content") -> bool:
-        try:
-            _sent = OB.call("send_forward_msg", {**base, "messages": card_nodes}, timeout=180)
-            _review_map_note(_sent, cid, role)
-            return True
-        except Exception as exc:  # noqa: BLE001
-            log(f"[review] {target_desc} 整包合并卡发送失败（退回逐张）：{str(exc)[:80]}")
-            return False
+        # 2026-12-26：连发高频时协议端常「QQ returned no message receipt」——消息可能
+        # 已发出只是没回执。失败先等一拍重试一次（给协议端喘息，也避免多 cid 交织），
+        # 重试仍失败才退回逐张；每次调用都尽量记映射（无回执时 _review_map_note 会兜底提示）。
+        for _attempt in range(2):
+            try:
+                _sent = OB.call("send_forward_msg", {**base, "messages": card_nodes}, timeout=180)
+                _review_map_note(_sent, cid, role)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                if _attempt == 0:
+                    time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
+                    continue
+                log(f"[review] {target_desc} 整包合并卡发送失败（退回逐张）：{str(exc)[:80]}")
+        return False
 
     def _send_images(act: str, base: dict, target_desc: str, role: str = "content") -> int:
         _n = 0
