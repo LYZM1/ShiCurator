@@ -7183,6 +7183,10 @@ def _fact_gate_run(row) -> dict:
     fc = fc if isinstance(fc, dict) else {}
     if _fact_mode() != "local":
         return {"verdict": "disabled"}
+    # 兼容 sqlite3.Row：publish_one 等入口直接传的是 fetchone() 的 Row，Row 没有 .get，
+    # 统一转成 dict 再访问，避免 'sqlite3.Row' object has no attribute 'get'。
+    if hasattr(row, "keys") and not isinstance(row, dict):
+        row = {k: row[k] for k in row.keys()}
     try:
         cat = str(row["category"] or "")
     except Exception:  # noqa: BLE001
