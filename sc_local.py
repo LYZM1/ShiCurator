@@ -89,6 +89,37 @@ CALIB = (
 )
 
 
+# 2026-12-26：美图（二次元/三次元）先分「截图壳」和「构图性界面」——不搞「见 UI 就排除」。
+# 聊天/AI对话/网页/输入框/状态栏/分享按钮/改图前后对比/上下拼屏 = 截图壳，不算纯美图（压分）；
+# 界面元素本身是作品构图/风格组成（游戏 UI/全息屏/弹幕/车窗反射/光影屏幕）→ 仍按美图评；
+# 拿不准 → 不按美图高分（≤5）。同步写进云端提示词 DEFAULT_BEAUTY_BLOCK 与分类口径。
+BEAUTY_SHELL = (
+    "\n【美图 · 截图壳 vs 构图性界面】\n"
+    "  · 截图壳/界面污染（不算纯美图，压分 ≤4、worth=false，why 写「聊天/UI截图壳」）："
+    "聊天记录/AI 对话界面（输入框、发送/语音按钮、气泡、状态栏、电量/时间、导航栏、分享/下载图标）；"
+    "插画只是界面里一块内容；上下多屏拼接、改图前后对比；OCR 是操作类文字（询问XX/发送/已改为/关闭等）。\n"
+    "  · 构图性界面（照常按美图评，why 写「界面为构图组成」）：界面本身是作品设计/构图的一部分，"
+    "如游戏 UI、全息屏、聊天框、弹幕、窗口、虚拟主播界面；街拍里的广告屏、车窗反射、光影屏幕。\n"
+    "  · 拿不准是作品内界面还是截图壳 → 不按美图高分（≤5），单独按内容判。\n"
+)
+
+# 强截图壳信号：AI/聊天对话界面、消息/状态栏/分享按钮、AI 改图前后对比。
+# 只收「一看就是外部界面套壳」的短语，避免误伤游戏 UI/全息屏/弹幕这类构图性界面。
+_BEAUTY_SHELL_RX = re.compile(
+    r"询问\s*(?:chatgpt|gpt|claude|deepseek|kimi|gemini|grok|copilot|豆包|文心|通义|元宝|ai\s*助手?|助手)"
+    r"|输入消息|发送消息|发送给\s|按住.{0,2}说话|正在输入|语音通话|视频通话|聊天记录|搜索聊天"
+    r"|点任意处关闭|轻触关闭|点按关闭|退出全屏|全屏查看|重新生成|复制回复|已复制|复制内容"
+    r"|已改为|已为你去掉|去掉了原来的|保留原图|扩展背景"
+    r"|把它改(?:成|为)|帮我(?:把.{0,4}(?:改|修|p|换)|改图|修图|重绘)"
+    r"|(?:改图|修图|重绘)(?:前后|对比)",
+    re.I,
+)
+
+
+def beauty_shell_hit(text: str) -> bool:
+    return bool(text) and bool(_BEAUTY_SHELL_RX.search(str(text)))
+
+
 def _parse_worth(v):
     """模型给的 worth 归一成 True / False / None（没给或认不出 = None）。"""
     if isinstance(v, bool):
@@ -136,22 +167,38 @@ _HOOK_RX = re.compile(
     r"梗|笑|反转|离谱|荒诞|震惊|翻车|社死|尴尬|整活|恶搞|吐槽|争议|曝光|爆料|宣布|发布|"
     r"报道|通报|政策|规定|数据|统计|研究|发现|原理|知识|历史|冷知识|剧情|台词|名场面|"
     r"破防|对比|差距|涨价|降价|免费|教程|技巧|处罚|判刑|获刑|罚款|被捕|死亡|事故|违法|"
-    r"犯罪|套路|骗|维权|回应|教程|召回|\d+(?:\.\d+)?\s*(?:%|％|万|亿|年|月|日|次|个|人|元|块|倍)|"
-    r"[「“][^」”]{2,}")
+    r"犯罪|套路|骗|维权|回应|教程|召回|\d+(?:\.\d+)?\s*(?:%|％|万|亿|年|月|日|次|个|人|元|块|倍)")
+# 2026-12-26：去掉原来「任意引号短语就算看点」那条（[「“]…）：why 里写一句配文
+# 「配文“你站在哪一边？”」就能绕过校准（#2064 二次元图 8.0 就是这么漏的）。
+# 引号里真有梗的话通常还会撞上 梗/笑/反转 等词，不再单凭引号放行。
 
 
-def calibrate_score(out: dict, cfg: dict | None = None) -> dict:
-    """本地 VLM 分数后置校准（见上方注释）。返回新 dict（不原地改调用方缓存）。"""
+def calibrate_score(out: dict, cfg: dict | None = None, blob: str = "") -> dict:
+    """本地 VLM 分数后置校准（见上方注释）。返回新 dict（不原地改调用方缓存）。
+
+    blob=正文+图内文字：仅用于美图类的「截图壳」检测（聊天/AI 对话界面截图里的插画不是纯美图）。
+    """
     if not isinstance(out, dict):
         return out
     cat = str(out.get("category") or "")
-    if cat in ("二次元美图", "三次元美图"):
-        return out
     try:
         sc = float(out.get("score", out.get("share")))
     except (TypeError, ValueError):
         return out
     lm = (cfg or {}).get("local_model") or {}
+    if cat in ("二次元美图", "三次元美图"):
+        # 2026-12-26：美图截图壳（AI 对话/聊天/网页截图里的画）压分 ≤4；构图性界面（游戏 UI/
+        # 全息屏/弹幕/车窗反射）不在信号里，不受影响。不强行改 worth（理由同上，避免叠低质）。
+        if sc > 4.0 and blob and beauty_shell_hit(blob):
+            out = dict(out)
+            out["raw_score"] = sc
+            out["score"] = out["share"] = 4.0
+            out["calibrated"] = True
+            out["beauty_shell"] = True
+            _w = str(out.get("why") or "").strip()
+            out["why"] = (f"聊天/UI截图壳，非纯美图（{_w[:20]}）" if _w
+                          else "聊天/UI截图壳，非纯美图")[:60]
+        return out
     try:
         cap = float(lm.get("flat_cap", 5.0))
     except (TypeError, ValueError):
@@ -163,9 +210,15 @@ def calibrate_score(out: dict, cfg: dict | None = None) -> dict:
         out = dict(out)
         out["raw_score"] = sc
         out["score"] = out["share"] = round(cap, 1)
-        out["worth"] = False
         out["calibrated"] = True
-        out["why"] = (why[:36] + f"（无具体看点，校准封顶 {cap:g} 分）")[:56]
+        # 2026-12-26：不再强制 worth=False。以前 cap 时顺手把 worth 改成 false，上层
+        # is_low_quality 会再判一次「worth=false 且无实质分享理由 → 低质 5→4」，
+        # 而模型原本 why 还写着「值得分享」，卡片上就成了「低质/无实质理由」与
+        # 「值得分享」自相矛盾（#2061）。压到 cap 已低于常规门槛（≥6），够拦；
+        # worth 保持模型原判，且 why 只引用原判前半句并为「理由笼统、未给出具体看点、
+        # 校准压到 X 分」，不再保留互相打架的判断。
+        _brief = re.split(r"[，。；,;！!]", why.strip())[0][:16]
+        out["why"] = (f"理由笼统（{_brief}），未给出具体看点 → 校准压到 {cap:g} 分")[:60]
         return out
     return out
 
@@ -251,6 +304,7 @@ def _build_system(cats: list, rules: dict | None = None, mode: str = "full") -> 
         lines.append("各分类的判定口径与分数上限：" + own)
     lines.append(ANCHOR)
     lines.append(CALIB)
+    lines.append(BEAUTY_SHELL)
     return "\n".join(lines)
 
 
@@ -1180,7 +1234,8 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
                 "prompt_type": "judge_joint_full" if _pmode == "full" else "judge_joint_lite",
                 "prompt_mode": _pmode, "joint": True,
             }
-            judge = calibrate_score(judge, cfg)
+            judge = calibrate_score(
+                judge, cfg, blob=f"{text or ''}\n{ocr_text or ''}")
             out.update({"ok": True, "judge": judge, "safety": safety, "model": vm,
                         "prompt_type": "joint_review"})
             if _ck:
@@ -1984,7 +2039,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "prompt_type": _ptype,
                 "prompt_mode": _pmode,
             }
-            out = calibrate_score(out, cfg)
+            out = calibrate_score(out, cfg, blob=f"{text or ''}\n{ocr_text or ''}")
             if mi and failed_models:
                 # 失败的是谁就写谁（以前写配置指派的裁判，回退成功时它恰好是成功的
                 # 那个，出现「Qwen2.5-VL-7B 太慢或报错，已改用 Qwen2.5-VL-7B」的鬼话）。

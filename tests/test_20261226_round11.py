@@ -228,8 +228,10 @@ def main():
         print("=== 4. 本地 VLM 高分校准与二次元美图口径 ===")
         o = sc_local.calibrate_score({"score": 8.0, "share": 8.0, "category": "见闻",
                                       "why": "画面构图不错，氛围感很好，挺可爱", "worth": True}, {})
-        chk(o.get("score") == 5.0 and o.get("worth") is False and o.get("calibrated") is True,
-            "非美图分类：只有泛泛夸奖的 8.0 → 压到 5.0 且 worth=false")
+        chk(o.get("score") == 5.0 and o.get("calibrated") is True and o.get("worth") is True,
+            "非美图分类：只有泛泛夸奖的 8.0 → 压到 5.0（不再强改 worth，避免叠低质自相矛盾）")
+        chk("校准压到 5 分" in str(o.get("why") or ""),
+            "压分理由改成「理由笼统…未给出具体看点→校准压到 5 分」")
         o2 = sc_local.calibrate_score({"score": 8.0, "share": 8.0, "category": "搞笑",
                                        "why": "图里的人把收款码贴反了，反转很好笑", "worth": True}, {})
         chk(o2.get("score") == 8.0 and not o2.get("calibrated"),

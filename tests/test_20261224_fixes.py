@@ -162,7 +162,7 @@ try:
     budgets = [
         ("DEFAULT_PROMPT_TEMPLATE", 1480, 1594),
         ("DEFAULT_IMAGE_BLOCK", 680, 734),
-        ("DEFAULT_BEAUTY_BLOCK", 660, 842),
+        ("DEFAULT_BEAUTY_BLOCK", 780, 842),
         ("DEFAULT_SAFETY_BLOCK", 500, 484),
         ("DEFAULT_SCREENSHOT_BLOCK", 310, 310),
         ("DEFAULT_FACT_BLOCK", 570, 609),
@@ -172,8 +172,8 @@ try:
         chk(n <= limit, f"{name} {n} 字 ≤ {limit}")
     full = S.build_system_prompt("测试群", True)
     edit = S.build_prompt_edit(False)
-    chk(len(full) <= 5510, f"默认全分类+有图拼装 {len(full)} 字 ≤ 5510（改前 5561）")
-    chk(len(edit) <= 5540, f"编辑页全文 {len(edit)} 字 ≤ 5540")
+    chk(len(full) <= 5680, f"默认全分类+有图拼装 {len(full)} 字 ≤ 5680（2026-12-26 加美图截图壳口径/精简约 110 字）")
+    chk(len(edit) <= 5710, f"编辑页全文 {len(edit)} 字 ≤ 5710")
     chk("云端提示词" not in full and "云端补充提示词" not in full, "拼装全文不带旧叫法「云端提示词」")
 
     # 语义不丢：逐个点名的关键口径必须原样还在（防止精简时手滑删掉一句）

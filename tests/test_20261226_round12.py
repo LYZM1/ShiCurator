@@ -3,7 +3,7 @@
   1. 敏感词拦截/隔离记录（原文未保存）显示「命中词已打码」的原文片段：
      - _mask_hits_text 保留首字、其余打码（微信→微*，违禁品→违**，单字→*）；
      - _record_blocked 在原文不落库时把打码片段存进 candidate.extra.mask_text，
-       审核消息里也带「原文（命中词已打码）：…」一行；
+       审核消息里也带「脱敏原文：…」一行（短标签）；
      - quarantine_list 在该位置返回打码片段并标 masked_text=True；原文已存时仍用原文；
   2. 回归确认上一轮（0bf6e7a）没有动敏感词「本地VLM复核」：
      - sc_local.RULE_REVIEW_PROMPT / rule_review 仍含语境复核口径；
@@ -73,9 +73,9 @@ def main():
             "candidate.extra.mask_text 存了命中词打码片段（微*、违**）")
         chk("微信" not in str(ex.get("mask_text") or "") and "违禁品" not in str(ex.get("mask_text") or ""),
             "mask_text 里不出现未打码的命中词")
-        chk("原文（命中词已打码）：" in str(cap.get("text") or "")
+        chk("脱敏原文：" in str(cap.get("text") or "")
             and "微*" in str(cap.get("text") or ""),
-            "审核消息带「原文（命中词已打码）：…」一行（管理员不回源群也能判断）")
+            "审核消息带「脱敏原文：…」一行（管理员不回源群也能判断）")
 
         st = S.panel_action("quarantine_list", {})
         item = next((x for x in (st.get("items") or []) if x.get("id") == cid), {})
@@ -84,8 +84,8 @@ def main():
         chk("原文未保存" not in str(item.get("text") or ""),
             "隔离区卡片不再只显示「（原文未保存 · 命中敏感词）」")
         js = open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8").read()
-        chk("it.masked_text" in js and "原文·命中词已打码" in js and "原文按处置要求未保存，仅留打码片段" in js,
-            "前端渲染：标「原文·命中词已打码」并说明原文仅存打码片段")
+        chk("it.masked_text" in js and "脱敏原文：" in js and "仅留脱敏片段" in js,
+            "前端渲染：短标签「脱敏原文：」并说明只留脱敏片段")
 
         print("=== 3. 原文允许保存时仍显示原文 ===")
         cfg["privacy"]["keep_raw_source_text"] = True
