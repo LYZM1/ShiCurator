@@ -15826,9 +15826,10 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
     # 由 _quote_fact_to_target 在目标群引用回复里附出。
     # 分过了就发；判定（真/假/存疑/未核验）连同辅证链接由 _quote_fact_to_target
     # 在目标群引用回复里附出，提醒群友别盲信。联网查证结果只用来补/改旁证。
-    _fgv = _fact_gate_run(row)
-    if _fgv.get("verdict") not in ("disabled", "skip"):
-        row = _fact_apply_gate(row, _fgv, tag="发布前")
+    # 2026-12-26 修复：图片新闻（正文空、文字在 ocr_text/reason 里）直接调
+    # _fact_gate_run 会因 text 为空被 skip，漏查真假。改走统一入口 _fact_prepare_row
+    # （与人工放行路径 _fact_gate_for_release 一致），先拼出 _fact_text 再查。
+    row = _fact_prepare_row(row, tag="发布前")
 
     # 重建合并聊天记录卡片
     fwd_nodes = []
