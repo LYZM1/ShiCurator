@@ -2514,9 +2514,10 @@ function applyLogFilter() {
 const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false };
 
 function logWinMode() {
+  // 只有「用户主动选了非实时跟随的时间窗」才走后端全量搜索；
+  // 默认「实时跟随」+ 关键词 = 前端即时过滤（原来的搜索能力，快、不丢实时）。
   const w = ($("log-window") && $("log-window").value) || "live";
   if (w !== "live") return { mode: "sel", w };
-  if (S.q) return { mode: "sel", w: "1440" };
   return { mode: "live" };
 }
 
@@ -3320,7 +3321,8 @@ function renderLex() {
   host.appendChild(hardCard());
   host.appendChild(promptCard());
   host.appendChild(lexTestCard());
-  LEX.kinds.forEach((k) => host.appendChild(lexCard(k.id)));
+  // pitch（性别对立强信号）已挪进「必拦规则」卡的词表规则区，这里跳过不再单独渲染。
+  LEX.kinds.filter((k) => k.id !== "pitch").forEach((k) => host.appendChild(lexCard(k.id)));
 }
 
 /* 词库页最上面那段「这些词是干嘛的」。
@@ -3412,6 +3414,11 @@ function hardCard() {
   list2.appendChild(senRow());
   const polRule = rules.find((r) => r.code === "political_negative");
   if (polRule) list2.appendChild(hardRow(polRule));
+  // 性别对立强信号（pitch）：命中封顶 3 分，不是「丢弃」——挪进必拦规则，
+  // 和词表规则并排，让「看到就处理」的规则都集中在这一张卡里。
+  if (LEX.kinds.some((k) => k.id === "pitch")) {
+    list2.appendChild(lexCard("pitch"));
+  }
   card.appendChild(list2);
 
   // 统一「命中后动作」总开关（2026-12-26）：直拦 / 本地 VLM 复核，整张卡只有这一个。

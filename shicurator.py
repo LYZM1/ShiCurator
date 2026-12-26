@@ -1991,6 +1991,7 @@ def _fact_prepare_row(row, tag: str = "", force: bool = False):
             with db() as conn:
                 r2 = conn.execute(
                     "SELECT p.id, p.category AS category, p.tags AS tags, p.extra AS extra, "
+                    "p.ocr_text AS ocr_text, p.reason AS reason, "
                     "r.content_text AS content_text FROM candidate_pool p "
                     "LEFT JOIN raw_messages r ON r.id=p.raw_message_id WHERE p.id=?",
                     (int(d.get("id") or 0),)).fetchone()
@@ -1999,6 +2000,17 @@ def _fact_prepare_row(row, tag: str = "", force: bool = False):
                 d["tags"] = r2["tags"] or d.get("tags") or ""
                 d["extra"] = r2["extra"] if r2["extra"] is not None else d.get("extra") or ""
                 d["content_text"] = r2["content_text"] or ""
+                d["ocr_text"] = r2["ocr_text"] or d.get("ocr_text") or ""
+                d["reason"] = r2["reason"] or d.get("reason") or ""
+        # 2026-12-26：图片新闻（新闻截图/图内文字）正文常是空的，文字在 ocr_text 或
+        # reason（合并转发的新闻图甚至没有 raw_messages 记录）。这里把可用文字拼起来
+        # 交给查真假，否则「见闻」类的图片内容永远查不了真假。
+        _txt_parts = []
+        for _k in ("content_text", "ocr_text", "reason"):
+            _v = str(d.get(_k) or "").strip()
+            if _v:
+                _txt_parts.append(_v)
+        d["_fact_text"] = " ".join(_txt_parts)
         if not force:
             try:
                 ex0 = json.loads(d.get("extra") or "{}")
@@ -2008,7 +2020,7 @@ def _fact_prepare_row(row, tag: str = "", force: bool = False):
                     return d
             except Exception:  # noqa: BLE001
                 pass
-        if not str(d.get("content_text") or "").strip():
+        if not str(d.get("_fact_text") or "").strip():
             return d
         fgv = _fact_gate_run(d)
         if fgv.get("verdict") in ("disabled", "skip"):
@@ -7179,7 +7191,9 @@ def _fact_gate_run(row) -> dict:
         tags = [t for t in str(row["tags"] or "").split(",") if t]
     except Exception:  # noqa: BLE001
         tags = []
-    text = str(row["content_text"] or "").strip()
+    # 2026-12-26：图片类新闻正文在 ocr_text/reason 里，_fact_prepare_row 已拼成 _fact_text；
+    # 直接调本函数（如其它入口）时退回 content_text。
+    text = str(row.get("_fact_text") or row.get("content_text") or "").strip()
     ok_scope, _scope_why = _fact_scope_ok(cat, tags, text, fc)
     if not ok_scope:
         return {"verdict": "disabled"}

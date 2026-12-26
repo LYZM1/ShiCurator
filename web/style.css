@@ -514,9 +514,11 @@ input::placeholder { color: #4e5b6d; }
 .pane.active { display: flex; }
 
 .logbar {
-  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  display: flex; flex-direction: column; gap: 5px; padding: 6px 10px;
   border-bottom: 1px solid var(--line-soft); background: #0c111a; flex: 0 0 auto;
 }
+.logbar-row { display: flex; align-items: center; gap: 8px; }
+.logbar-row2 { gap: 6px; }
 .logbar .seg { display: flex; gap: 2px; background: #0a0f16; border: 1px solid var(--line-soft); border-radius: 6px; padding: 2px; }
 .logbar .seg button {
   height: 22px; padding: 0 8px; border: 0; border-radius: 4px; background: transparent;
@@ -524,20 +526,21 @@ input::placeholder { color: #4e5b6d; }
 }
 .logbar .seg button.on { background: #1a2331; color: var(--text); }
 .logbar input {
-  flex: 1; height: 26px; background: #0a0f16; border: 1px solid var(--line-soft);
+  flex: 1; min-width: 0; height: 26px; background: #0a0f16; border: 1px solid var(--line-soft);
   border-radius: 6px; color: var(--text); font-size: 11.5px; padding: 0 8px; outline: none;
 }
 .logbar input:focus { border-color: #2a3648; }
 .logbar .cnt { font-size: 10.5px; color: var(--muted); font-family: var(--mono); }
 
-/* 日志时间窗 + 翻页（2026-12-26） */
+/* 日志时间窗 + 翻页（2026-12-26）：第二行，不跟搜索框抢宽度 */
+.logbar .lbl { font-size: 11px; color: var(--muted); flex: 0 0 auto; }
 .logbar select, .logbar input[type="datetime-local"] {
-  height: 26px; background: #0a0f16; border: 1px solid var(--line-soft);
+  height: 24px; background: #0a0f16; border: 1px solid var(--line-soft);
   border-radius: 6px; color: var(--text); font-size: 11.5px; padding: 0 6px;
   outline: none; font-family: inherit; color-scheme: dark; flex: 0 0 auto;
 }
 .logbar select:focus, .logbar input[type="datetime-local"]:focus { border-color: #2a3648; }
-.logbar input[type="datetime-local"] { width: 150px; font-family: var(--mono); }
+.logbar input[type="datetime-local"] { width: 150px; font-family: var(--mono); flex: 0 0 auto; }
 .logbar .lrange { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 .logbar .lrange .lr-sep { color: var(--muted); font-size: 11px; }
 .logbar .pgnav { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
