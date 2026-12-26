@@ -38,6 +38,51 @@ _CAPTCHA_MARKS = (
 )
 
 
+_PAGE_LIST_LEAVES = (
+    "list", "lists", "channel", "nav", "sitemap", "program", "programs",
+    "tv", "news", "video", "videos", "tag", "tags", "category", "categories",
+    "directory", "guide", "board", "topic", "topics", "channel",
+)
+_PAGE_INDEX_LEAVES = ("index", "home", "default", "main")
+
+
+def page_kind(url: str) -> str:
+    """判断网页类型（2026-12-26 底层通用）：article=可作证据的正文页；
+    index/live/search/list=不能当直接证据的页面（首页/直播页/搜索页/导航列表页）。
+
+    与 shicurator._fact_page_kind 语义一致，但下沉到 sc_linkfetch 供查真假、
+    梗图检索、链接审查等所有联网查询共用，避免各处重复实现。
+    """
+    u = str(url or "").strip()
+    if not u:
+        return "other"
+    try:
+        from urllib.parse import urlsplit
+        sp = urlsplit(u if "://" in u else "http://" + u)
+    except Exception:  # noqa: BLE001
+        return "other"
+    path = (sp.path or "/").strip().lower()
+    q = (sp.query or "").lower()
+    if re.search(r"(?:^|&)(?:q|wd|word|keyword|keywords|query|search|s|kw|qt|text)=", q) \
+            or re.search(r"(?:^|/)(?:search|s|so)(?:/|\.(?:s?html?|php|aspx?)$|$)", path):
+        return "search"
+    stem = re.sub(r"\.(?:s?html?|php|aspx?)$", "", path).rstrip("/")
+    leaf = stem.split("/")[-1] if stem else ""
+    if leaf in ("live", "zhibo") or "/live/" in path or path.endswith("/live"):
+        return "live"
+    if not stem or leaf in _PAGE_INDEX_LEAVES:
+        return "index"
+    if leaf in _PAGE_LIST_LEAVES:
+        return "list"
+    if re.search(r"/(?:list|lists|channel|nav|sitemap|programs?|videos?|tags?|category|categories)(?:/|$)", path) \
+            or re.search(r"/(?:tv|news)/$", path):
+        return "list"
+    # 百科词条首页/分类聚合页（baike 根、/item/ 之外的目录）也不能当正文证据
+    if re.search(r"(?:baike|wiki|zhihu\.com/question|/tag/|/topic/)", u.lower()):
+        return "list"
+    return "article"
+
+
 def norm_host(url: str) -> str:
     """规范化 host：小写、去端口、去 www.、IDN 转 punycode。失败返回空串。"""
     try:
@@ -381,6 +426,26 @@ def _ws_call(api: dict, q: str, timeout: float, n: int) -> list:
     return out
 
 
+def _filter_garbage(res: list, max_results: int) -> list:
+    """搜索结果预过滤（2026-12-26 底层通用）：丢弃首页/导航页/搜索页/列表页/百科聚合页，
+    只留正文页（article）和无法判别的 other，避免把 gov.cn 首页、baike 词条首页、
+    装修站百科这类「说明不了任何事实」的链接当证据，也不浪费下游抓取与判定。
+
+    只过滤、不重排：保留搜索引擎原有的相关度顺序。
+    """
+    out = []
+    for it in (res or []):
+        u = str(it.get("url") or "").strip()
+        if not u.startswith(("http://", "https://")):
+            continue
+        if page_kind(u) in ("index", "search", "live", "list"):
+            continue
+        out.append(it)
+        if len(out) >= max_results:
+            break
+    return out
+
+
 def search_web(query: str, timeout: float = 5.0,
                chain=("cn_bing", "so360", "baidu"), max_results: int = 5,
                bocha_key: str = "", apis=None) -> list:
@@ -415,7 +480,7 @@ def search_web(query: str, timeout: float = 5.0,
                     _it["via"] = "api"
                     _it["via_name"] = _vname
                     _it["mode"] = "API 搜索"
-                return res[:max_results]
+                return _filter_garbage(res, max_results)
         except Exception:  # noqa: BLE001
             continue
     _FREE_NAMES = {"cn_bing": "Bing 免费搜索", "so360": "360 搜索", "baidu": "百度搜索"}
@@ -434,7 +499,7 @@ def search_web(query: str, timeout: float = 5.0,
                     _it["via"] = "free"
                     _it["via_name"] = _FREE_NAMES.get(name, name)
                     _it["mode"] = "免费搜索"
-                return res
+                return _filter_garbage(res, max_results)
         except Exception:  # noqa: BLE001
             continue
     return []

@@ -6899,6 +6899,80 @@ def _fact_claim(text: str) -> str:
     return ""
 
 
+_FACT_GEN_SUBJECTS = (
+    "大多数", "很多", "不少", "国人", "大家", "人们", "所有人", "现在的年轻人",
+    "当代", "年轻人", "中国人", "我们", "咱们", "全社会", "每个人", "大家伙",
+    "网上", "网友们", "网友", "群众", "老百姓", "普通人",
+)
+_FACT_TENDENCY_PRED = (
+    "充满", "视为", "当成", "普遍", "天生", "本来就", "都认为", "都觉得", "都这样",
+    "都是", "就是", "当成", "看作", "看成", "觉得", "认为", "潜意识", "骨子里",
+    "本质", "说到底", "说白了", "其实", "归根结底",
+)
+_FACT_ANALOGY_MARKS = (
+    "像", "如同", "宛如", "好比", "相当于", "就是……的", "同类", "一模一样",
+    "一个样", "一样", "充当", "扮演", "化身为", "如同……般",
+)
+# 强事件动词（2026-12-26）：只有这类「有据可查的硬事件」能豁免观点判定。
+# 注意：故意排除「导致/发现/研究/表示/称/显示/认为/发生/造成」这类观点句也常出现的弱动词，
+# 否则「大多数中国人…导致…充满善意」会被误当成事实放行。
+_FACT_STRONG_EVENT_MARKS = (
+    "宣布", "发布", "通报", "曝光", "回应", "被捕", "逮捕", "判处", "起诉", "立案",
+    "禁止", "规定", "取消", "推出", "上线", "上市", "召回", "涨价", "降价",
+    "获奖", "夺冠", "开幕", "签署", "批准", "通过", "成立", "死亡", "受伤",
+    "警方", "法院", "判决", "抓获", "立案侦查", "查处",
+)
+
+
+def _fact_claim_hard_filter(text: str) -> bool:
+    """观点/类比硬过滤（2026-12-26）：返回 True 表示「这是观点，不该查真假」。
+
+    用句式结构而非关键词清单判断，具备通用性——命中即 checkable=false 且 silent，
+    不进本地模型、不联网搜索、0 token。判定条件（须同时满足才拦，宁可漏不误伤）：
+
+    1. 主语是泛化群体指代（大多数/很多/国人/大家/中国人/我们/当代年轻人…）；
+    2. 谓语是倾向性判断（充满/视为/当成/普遍/天生/骨子里/归根结底…）或
+       出现比喻/类比结构（像/如同/充当/同类/一模一样…）；
+    3. 整句无任何具体实体：无数字、无日期、无具体地名/机构名/人名；
+    4. 无事实触发动词（宣布/判决/发布/调查/涨跌…），说明不是可核实的事件陈述。
+
+    只要带具体实体或事实动词（「2026年某调查显示68%…」「警方通报…」），
+    即使句式像观点也不拦，交给模型正常抽取核实。
+    """
+    s = str(text or "")
+    if not s.strip():
+        return False
+    # 去干扰：URL、@、表情占位、话题标签
+    s = _FACT_URL_RX.sub(" ", s)
+    s = re.sub(r"\[(?:图片|表情|动画表情|语音|视频|回复|闪照)[^\]]*\]", " ", s)
+    s = re.sub(r"@\S+", " ", s)
+    s = re.sub(r"#([^#\s]{1,20})#", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return False
+    # 条件 4：有强事件动词（宣布/通报/判决/逮捕/召回…）→ 是可核实的事件，放行给模型。
+    # 注意：不用 _FACT_CLAIM_MARKS 全量（那里含「导致/发现/表示/称」等观点句也常见的弱词）。
+    if any(k in s for k in _FACT_STRONG_EVENT_MARKS):
+        return False
+    # 条件 3：有具体实体（数字/日期/具体地名机构名/人名）→ 可能可验证，放行
+    if re.search(r"\d", s):
+        return False
+    if re.search(r"\d{4}年|\d+月\d+日|[一二三四五六七八九十]+月", s):
+        return False
+    # 具体地名/机构名（省市县、局委办、公司、医院学校等专名后缀）→ 放行
+    if re.search(r"(?:省|市|县|区|镇|乡|局|部|委|办|院|所|公司|集团|大学|学院|医院|中学|小学|公安|法院|检察院|政府|官方|警方)", s):
+        return False
+    # 条件 1 + 2：泛化群体主语 + 倾向谓语，或出现类比结构
+    has_gen_subj = any(k in s for k in _FACT_GEN_SUBJECTS)
+    has_tendency = any(k in s for k in _FACT_TENDENCY_PRED)
+    has_analogy = any(k in s for k in _FACT_ANALOGY_MARKS)
+    if has_analogy and has_gen_subj:
+        return True
+    if has_gen_subj and has_tendency:
+        return True
+    return False
+
+
 def _fact_scope_ok(category: str, tags=(), text: str = "", fc: dict | None = None) -> tuple:
     """这条内容适不适合查真假（2026-12-24 第 3 条：事实性主张 + 见闻/知识联合标签）。
 
@@ -7027,6 +7101,14 @@ def _fact_extract(text: str, fc: dict) -> dict:
         if g not in have_goals:
             queries.append({"goal": g, "query": (claim[:50] + " " + g)[:80]})
     queries = queries[:6]
+    # 2026-12-26：查询词强制实体锚点。没有 key_entities（无具体人/地/时间/机构），
+    # 就无法定位核实对象，搜索必然返回泛泛的首页/百科/论坛 → 判 checkable=false，
+    # 不进搜索，省 token 且避免搜到垃圾。
+    if checkable and not ents:
+        return {"checkable": False, "claim": claim[:120],
+                "claim_type": str(d.get("claim_type") or "").strip()[:20],
+                "key_entities": [], "query_goals": goals[:4], "queries": queries,
+                "extract_via": via}
     return {"checkable": True, "claim": claim[:120],
             "claim_type": str(d.get("claim_type") or "").strip()[:20],
             "key_entities": ents, "query_goals": goals[:4], "queries": queries,
@@ -7207,6 +7289,15 @@ def _fact_gate_run(row) -> dict:
         return {"verdict": "disabled"}
     if len(text) < 12:
         return {"verdict": "skip", "why": "正文太短没有可核查的说法"}
+    # 2026-12-26：观点/类比硬过滤。用句式结构识别「泛化群体主语+倾向谓语 / 类比结构
+    # + 无实体 + 无事实动词」的观点段子，命中直接不查（0 token、0 搜索、只记日志），
+    # 在调本地模型之前就拦掉，避免小模型把「大多数中国人…」这类观点当可验证事实。
+    if _fact_claim_hard_filter(text):
+        return {"verdict": "not_applicable", "checkable": False, "claim": "",
+                "why": "观点/类比/主观论断（无具体可验证事实主张），不适用查真假",
+                "mode": "", "via_name": "", "links": [], "results": 0,
+                "query_goals": [], "queries": [], "supported_parts": [],
+                "unsupported_parts": [], "silent": True}
     ex = _fact_extract(text, fc)
     if not ex.get("checkable"):
         why = "无明确可验证事实主张（玩梗/吐槽/游戏机制数值/聊天拼接/圈内黑话/抽象/纯情绪），不适用查真假"
