@@ -979,7 +979,7 @@ sensitive:
 privacy:
   anonymize_sender: true        # 昵称 → 用户1/用户2，卡片里也不带原昵称和头像
   strip_qq_number: true         # 正文里的 QQ 号、群号 → 某群友
-  keep_raw_source_text: false   # 不留完整原文，只留打分摘要
+  keep_raw_source_text: false   # 不留完整原文，只留打分摘要（命中敏感词的拦截/隔离记录另留一份命中词已打码片段）
 
 # ---------- 本地鉴图漏斗（0 token） ----------
 # 顺序：风格（约 60ms）→ 人形检测（可选）→ 双轨器官检测（15–60ms）。

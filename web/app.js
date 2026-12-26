@@ -5800,17 +5800,23 @@ function qCard(it) {
   if (it.msg_id) src.push(`<span class="qid" title="消息 ID，可在协议端按 id 取原文">#${esc(String(it.msg_id))}</span>`);
   const time = it.created_at || "";
   const full = String(it.text || "");
+  const masked = !!it.masked_text;
   const isBlocked = !!it.blocked || it.status === "blocked";
   // 已拦截的条目：原文和图在拦截那一刻就没落地（下载图片之前就返回），
   // 涉未成年的只留脱敏记录（原图按处置要求删除）；至少让人看得见「确实拦了、为什么拦」
-  const shownText = full || (isBlocked
-    ? (it.block_reason === "minor" ? "（原文未保存 · 涉未成年拦截，原图已删）" : "（原文未保存 · 敏感拦截）")
-    : "（无文字）");
+  // 2026-12-26：原文没落库时后端给「命中词已打码」片段（masked_text），直接展示方便判断误判。
+  const shownText = masked
+    ? `（原文·命中词已打码）${full}`
+    : (full || (isBlocked
+      ? (it.block_reason === "minor" ? "（原文未保存 · 涉未成年拦截，原图已删）" : "（原文未保存 · 敏感拦截）")
+      : "（无文字）"));
   const rs = String(it.reason || "");
   const tail = rs.includes("｜") ? rs.split("｜").slice(1).join("｜").trim() : "";
   const why = it.block_label ? `因【${it.block_label}】被拦` : (rs || "命中敏感规则");
   const note = isBlocked
-    ? `<div class="qnote">已拦截：${esc(why)}${tail ? "　" + esc(tail) : ""}　原文/图片按处置要求未保存（或原图已删），只能看记录、不能放行；要清理用「销毁」。</div>`
+    ? `<div class="qnote">已拦截：${esc(why)}${tail ? "　" + esc(tail) : ""}　${masked
+      ? "原文按处置要求未保存，仅留打码片段（命中词已打码，方便判断是否误判）；图片不保存；只能看记录、不能放行；要清理用「销毁」。"
+      : "原文/图片按处置要求未保存（或原图已删），只能看记录、不能放行；要清理用「销毁」。"}</div>`
     : "";
 
   row.innerHTML = `
@@ -5831,7 +5837,7 @@ function qCard(it) {
     <button class="btn xs ghost qcopy" title="复制定位信息：群 / 发送者 / 消息 ID / 时间">复制源</button>`;
 
   const textEl = row.querySelector(".qtext");
-  if (full.length > 26) textEl.classList.add("clamp");
+  if (shownText.length > 26) textEl.classList.add("clamp");
   textEl.onclick = () => textEl.classList.toggle("clamp");
 
   row.querySelectorAll(".qthumb").forEach((im) => {

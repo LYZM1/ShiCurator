@@ -921,6 +921,12 @@ def _safety_from_data(data: dict, scope) -> dict:
     scope = list(scope or [])
     sel_keys = {SAFETY_SCOPE_KEYS[x] for x in scope}
     data = data or {}
+    # 2026-12-26：模型没给安全段（JSON 截断/只回了分类段）时不能当「四项无命中=误判可能」
+    # 放行——返回 ok=False 让调用方退回落单复核/按未复核处理。
+    if not any(k in data for k in ("closeup", "suggestive", "minor_suspect", "gore", "verdict")):
+        return {"ok": False, "closeup": False, "suggestive": False, "minor_suspect": False,
+                "gore": False, "conf": 0.0, "verdict": "", "why": "", "scope": scope,
+                "error": "模型没给安全段（缺四项与 verdict）"}
 
     def _b(k):
         if k not in sel_keys:
@@ -1135,10 +1141,12 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
             sd = data.get("safety") if isinstance(data.get("safety"), dict) else {}
             if not jd and not sd:
                 jd, sd = data, data
-            # —— 安全段
+            # —— 安全段（2026-12-26：模型只回了分类段/安全段缺失时 ok 保持 False，
+            #    7.5 调用方据此退回落单安全复核，不能把空段当「误判可能」放行）
             safety = _safety_from_data(sd, scope)
+            _sd_ok = bool(safety.get("ok"))
             rc = sd.get("rule_context") if isinstance(sd.get("rule_context"), dict) else {}
-            safety.update({"ok": True, "model": vm, "prompt_type": "joint_review",
+            safety.update({"ok": _sd_ok, "model": vm, "prompt_type": "joint_review",
                            "rule_context": {"verdict": str(rc.get("verdict") or ""),
                                             "context": str(rc.get("context") or "")[:20],
                                             "why": str(rc.get("why") or "")[:80]}})

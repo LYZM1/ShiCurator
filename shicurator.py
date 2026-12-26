@@ -5802,7 +5802,8 @@ def _review_text(vd: dict | None = None, category: str = "", score=None,
                  title: str = "", cid: int = 0, sent_at: str = "",
                  obj: dict | None = None, targets_note: str = "",
                  layer: str = "", rule: str = "", evidence: str = "",
-                 disp: str = "", detail: str = "", cache: bool = True) -> str:
+                 disp: str = "", detail: str = "", orig_masked: str = "",
+                 cache: bool = True) -> str:
     """审核群那条消息的统一格式（2026-12-24 第 5 条 + 同日追加精简）。
 
     结构：编号/类型 → 来源信息 → 判定来源 → 依据 → 目标群 → 操作指令（2026-12-26 第十一轮：触发规则行、处置行不再单列，完整内容留给 /依据 看）。
@@ -5846,6 +5847,10 @@ def _review_text(vd: dict | None = None, category: str = "", score=None,
     if not _basis and str(reason or "").strip():
         _basis = re.sub(r"\s+", " ", str(reason)).strip()[:140]
     body += f"依据：{_basis or '—'}\n"
+    if str(orig_masked or "").strip():
+        # 2026-12-26：命中敏感词的拦截/隔离——原文按处置要求不保存，卡片上给打码片段
+        # （命中词打码），管理员不用回源群就能判断是不是误判。
+        body += f"原文（命中词已打码）：{str(orig_masked).strip()[:400]}\n"
     if cid:
         # 2026-12-21 第 11 条：审核群只回显「策略实际命中的目标群 / 未投原因」，
         # 不把全部目标群名乱列（既误导审核员以为要群发，也泄露群名）。
@@ -5870,6 +5875,9 @@ def _review_text(vd: dict | None = None, category: str = "", score=None,
                     _dl.append(str(detail).strip()[:2400])
                 if _ev_detail or _ev_full:
                     _dl.append(_ev_detail or _ev_full)
+                if str(orig_masked or "").strip():
+                    _dl.append("原文（命中词已打码）：" + re.sub(
+                        r"\s+", " ", str(orig_masked)).strip()[:500])
                 _rs = re.sub(r"\s+", " ", str(reason or "")).strip()
                 if _rs and _rs[:24] not in "\n".join(_dl):
                     _dl.append("判定理由：" + _rs)
@@ -8920,9 +8928,45 @@ def _score_evt_meta(sender, nickname, msg_id, text) -> dict:
     }
 
 
+def _mask_hits_text(text: str, words) -> str:
+    """把文本里命中的敏感词打码（保留首字，其余 *）；没词/没命中原样返回。
+
+    2026-12-26 用户要求：原文按隐私设置不落库，只显示「（原文未保存）」时判断是不是
+    误判还得回源群翻；这里给一份先 anonymize、再把命中词打码的片段，上下文可读。
+    """
+    s = str(text or "")
+    ws = sorted({str(w).strip() for w in (words or []) if str(w).strip()}, key=len, reverse=True)
+    if not s or not ws:
+        return s
+
+    def _mk(m):
+        t = m.group(0)
+        return "*" if len(t) <= 1 else (t[0] + "*" * (len(t) - 1))
+
+    try:
+        return re.sub("|".join(re.escape(w) for w in ws), _mk, s, flags=re.IGNORECASE)
+    except re.error:
+        return s
+
+
+def _mask_snippet(text: str, words, limit: int = 420) -> str:
+    """命中词打码后的原文片段；长文围绕第一处命中截一段（前后加 …）。"""
+    s = _mask_hits_text(text, words)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) <= limit:
+        return s
+    i = s.find("*")
+    if i < 0:
+        return s[:limit] + "…"
+    start = max(0, i - 100)
+    end = min(len(s), start + limit)
+    return ("…" if start > 0 else "") + s[start:end] + ("…" if end < len(s) else "")
+
+
 def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
                     text: str, hits: list, codes=None, code_words=None,
-                    status: str = "blocked", note: str = "", story_key: str = "") -> int:
+                    status: str = "blocked", note: str = "", story_key: str = "",
+                    raw_words=None) -> int:
     """敏感词/窄硬规则命中：留一条脱敏记录，标 blocked，原文按 privacy 配置决定存不存。
 
     为什么会走到这里就返回：这一步在下载图片之前，所以命中的内容一张图都不会落地，
@@ -8937,6 +8981,14 @@ def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
     codes = [str(c) for c in (codes or [])]
     keep_raw = bool((_cfg.get("privacy") or {}).get("keep_raw_source_text", False))
     body = anonymize((text or "")[:2000], sender, nickname) if keep_raw else ""
+    # 2026-12-26：原文不落库时，留一份「命中词打码」的上下文片段（先脱敏再打码），
+    # 隔离区/拦截列表直接显示，用户不用回源群就能判断是不是误判。
+    _masked = ""
+    _anon_all = anonymize((text or "")[:2000], sender, nickname) if text else ""
+    _mask_words = [str(w) for w in (list(code_words or []) + list(hits or [])
+                                    + list(raw_words or [])) if str(w or "").strip()]
+    if _anon_all and _mask_words and _mask_hits_text(_anon_all, _mask_words) != _anon_all:
+        _masked = _mask_snippet(_anon_all, _mask_words)
     msg_hash = hashlib.sha1(("blocked|" + (text or "") + f"|{sender}").encode("utf-8")).hexdigest()
     with db() as conn:
         conn.execute("INSERT OR IGNORE INTO seen_messages (msg_hash,created_at) VALUES (?,?)",
@@ -8968,6 +9020,7 @@ def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
                          engine="keyword", status=status, defer_reason=reason,
                          block_reason=(codes[0] if codes else ""),
                          sensitive_kind=kind_guess, safety_role=("main" if codes else ""),
+                         extra=({"mask_text": _masked} if _masked else None),
                          story_key=story_key)
     log(f"[{'blocked' if status == 'blocked' else 'quarantine'}] {group_name} #{cid} {reason} → "
         + ("已拦截，不发任何群；隔离区能看到这条记录（原文与图按隐私设置未落地）"
@@ -8986,7 +9039,8 @@ def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
                            title=_title, cid=cid,
                            layer=("本地规则引擎（窄硬规则）" if codes else "本地规则引擎（敏感词）"),
                            rule=(sc_safety.code_label(codes[0]) if codes else "敏感词"),
-                           evidence=("命中词：" + "、".join((list(code_words or []) or [str(h) for h in hits[:5]])[:5])))
+                           evidence=("命中词：" + "、".join((list(code_words or []) or [str(h) for h in hits[:5]])[:5])),
+                           orig_masked=_masked)
         # 2026-12-24 第 8 条：早拦截也把原文带进审核消息（只在内存里带上，
         # 是否落库仍由 privacy.keep_raw_source_text 决定）。
         _otxt = anonymize((text or "")[:2000], sender, nickname) if (
@@ -9695,7 +9749,8 @@ def process_source_event(evt: dict) -> None:
                         status=_rec_status, note=_note,
                         # 这一步在解析消息之前，还不知道是不是合并记录；而且拦下来的是
                         # 纯文字记录，没有兄弟条目，用不着 story_key（2026-12-14）。
-                        story_key="")
+                        story_key="",
+                        raw_words=(sens.get("raw_words") or []))
         sc_bus.bump(_rec_status)
         return
 
@@ -10757,8 +10812,9 @@ def process_source_event(evt: dict) -> None:
                             prompt_mode=_joint_mode)
                     except Exception as exc:  # noqa: BLE001
                         _jm = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:80]}"}
-                if _jm.get("ok"):
-                    rev = dict(_jm.get("safety") or {})
+                _s_jm = _jm.get("safety") if isinstance(_jm.get("safety"), dict) else {}
+                if _jm.get("ok") and _s_jm.get("ok"):
+                    rev = dict(_s_jm)
                     rev["ok"] = True
                     rev["model"] = _jm.get("model") or rev.get("model") or ""
                     rev["prompt_type"] = "joint_review"
@@ -10772,6 +10828,11 @@ def process_source_event(evt: dict) -> None:
                             joint_judge["joint"] = True
                     log(f"[safety] {group_name} 第{_sfi}张 本地VLM 联合双段复核"
                         f"（分类打分+安全四项一次调用，{_jm.get('ms') or 0}ms）")
+                elif _jm.get("ok"):
+                    # 2026-12-26：联合双段只回了分类、缺安全段（输出被截断/模型漏写）→
+                    # 不能当「四项无命中=误判可能」，退回单张安全复核。
+                    log(f"[safety] {group_name} 第{_sfi}张 联合双段缺安全段"
+                        f"（{str(_s_jm.get('error') or '未返回 verdict/四项')[:40]}）→ 退回单张安全复核")
                 elif _jm.get("error"):
                     log(f"[safety] {group_name} 第{_sfi}张 联合复核不可用"
                         f"（{str(_jm.get('error'))[:60]}）→ 退回落单安全复核")
@@ -19525,6 +19586,18 @@ def panel_action(name: str, payload: dict) -> dict:
         items = []
         for r in rows:
             full = r["content_text"] or ""
+            # 2026-12-26：原文按隐私设置没落库时，显示「命中词已打码」的上下文片段
+            # （extra.mask_text），用户不用回源群就能判断是不是误判。
+            _ex = {}
+            try:
+                _ex = json.loads(r["extra"] or "{}") or {}
+            except Exception:  # noqa: BLE001
+                _ex = {}
+            _masked_txt = str(_ex.get("mask_text") or "").strip() if isinstance(_ex, dict) else ""
+            _is_ph = (not full.strip()) or full.lstrip().startswith("（原文未保存")
+            _use_mask = bool(_masked_txt and _is_ph)
+            if _use_mask:
+                full = _masked_txt
             kind = r["sensitive_kind"] or ""
             role = r["safety_role"] or "unknown"
             paths = _split_json_list(r["image_paths"])
@@ -19537,6 +19610,7 @@ def panel_action(name: str, payload: dict) -> dict:
                 # 折叠态给前 12 字，展开态给全文：只给 12 字等于逼人回源群翻记录
                 "excerpt": full[:12] + ("…" if len(full) > 12 else ""),
                 "text": full[:2000],
+                "masked_text": _use_mask,
                 "ocr": (r["ocr_text"] or "")[:400],
                 "has_image": bool(paths),
                 "images": [{"rid": r["raw_id"], "i": i} for i in range(min(len(paths), 9))],
