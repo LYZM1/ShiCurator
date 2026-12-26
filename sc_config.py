@@ -393,7 +393,7 @@ SECTIONS = [
               "⚠ 这个值要结合本地 VLM 能力：模型强、初分准可以适当调高；模型弱、常把好东西压低就调低，"
               "别照搬默认值。",
               min=0.0, max=9.0, step=0.1),
-            F("local_model.trust_cats", "以本地 VLM 判定为准的分类", "strlist", [],
+            F("local_model.trust_cats", "以本地 VLM 判定为准的分类", "multiselect", [],
               "列在这里的分类：本地 VLM 已判出分（有图、score_kind=model）就直接本地定稿、不送云端，"
               "分数和理由都听本地 VLM 的。适合「某几类本机 VLM 比云端判得准」时用。",
               "留空 = 全部照旧按「谁来定稿」上云。只放你信任本地 VLM 的分类（如 二次元美图），别整表都填。"),

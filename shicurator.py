@@ -16094,12 +16094,11 @@ def _fact_gate_for_release(row) -> dict:
     失败不影响放行，返回更新后的 row。
     """
     try:
-        if not str(row["content_text"] or "").strip():
-            return row
-        fgv = _fact_gate_run(row)
-        if fgv.get("verdict") in ("disabled", "skip"):
-            return row
-        return _fact_apply_gate(row, fgv, tag="放行前")
+        # 2026-12-26：走统一入口 _fact_prepare_row，图片新闻（正文空、文字在
+        # ocr_text/reason 里）也能被拼进 _fact_text 查真假，不再用 content_text 判空漏查。
+        d = _fact_prepare_row(row, tag="放行前", force=True)
+        fgv = None
+        return d
     except Exception as exc:  # noqa: BLE001
         log(f"[fact] 放行前补查真假失败（不影响放行）：{exc}")
         return row

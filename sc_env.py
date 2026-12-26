@@ -21,7 +21,6 @@ import subprocess
 
 
 def _run(cmd: list, timeout: float = 6.0) -> str:
-    """跑一个命令拿 stdout。始终带 CREATE_NO_WINDOW，绝不弹黑窗。"""
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=timeout,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -36,36 +35,21 @@ def _run(cmd: list, timeout: float = 6.0) -> str:
 
 
 def gpu() -> dict:
-    """nvidia-smi 拿型号和显存。多卡只取第一张（够用且不误导）。
-
-    2026-12-26：长驻服务进程里 nvidia-smi 子进程偶尔会静默失败（句柄紧张/路径解析
-    异常），导致明明有独显却显示「未检测到」。这里做了三层兜底：
-      ① 用 PATH 里的 nvidia-smi；② 用 System32 绝对路径；③ 用 nvidia-smi.exe 全名。
-    任一成功即返回；全失败才空。
-    """
-    query = ["--query-gpu=name,memory.total,memory.used,memory.free",
-             "--format=csv,noheader,nounits"]
-    cands = [
-        ["nvidia-smi"] + query,
-        [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
-                      "nvidia-smi.exe")] + query,
-        ["nvidia-smi.exe"] + query,
-    ]
-    for cmd in cands:
-        out = _run(cmd)
-        if not out.strip():
-            continue
-        line = out.strip().splitlines()[0]
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 4:
-            continue
-        try:
-            return {"name": parts[0], "total_mb": int(float(parts[1])),
-                    "used_mb": int(float(parts[2])), "free_mb": int(float(parts[3])),
-                    "free_gb": round(int(float(parts[3])) / 1024, 1)}
-        except (ValueError, IndexError):
-            continue
-    return {}
+    """nvidia-smi 拿型号和显存。多卡只取第一张（够用且不误导）。"""
+    out = _run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits"])
+    if not out.strip():
+        return {}
+    line = out.strip().splitlines()[0]
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 4:
+        return {}
+    try:
+        return {"name": parts[0], "total_mb": int(float(parts[1])),
+                "used_mb": int(float(parts[2])), "free_mb": int(float(parts[3])),
+                "free_gb": round(int(float(parts[3])) / 1024, 1)}
+    except (ValueError, IndexError):
+        return {}
 
 
 def memory_gb() -> float:

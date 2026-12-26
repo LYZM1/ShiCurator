@@ -543,6 +543,7 @@ input::placeholder { color: #4e5b6d; }
 .logbar input[type="datetime-local"] { width: 150px; font-family: var(--mono); flex: 0 0 auto; }
 .logbar .lrange { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 .logbar .lrange .lr-sep { color: var(--muted); font-size: 11px; }
+.logbar .lrange .lr-day-warn { font-size: 10.5px; color: var(--amber, #e6a23c); white-space: nowrap; }
 .logbar .pgnav { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
 .logbar .pgnav .sbtn {
   height: 22px; min-width: 22px; padding: 0 6px; border: 1px solid var(--line-soft);

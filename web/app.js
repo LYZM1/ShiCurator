@@ -1175,18 +1175,16 @@ function _twParseOffpeakLine(line) {
     min: m[5] || "5.0",
   };
 }
+/* 2026-12-26：时段手填改成原生时间选择器（和「每日史报时间」同款 input[type=time]，
+   带时钟图标、点开是时/分两列滚动面板），用户纯点选、不手敲。
+   跨午夜（23:00-01:00）直接选 start=23:00、end=01:00 即可，无需 24:00。 */
 function _twTimeInput(r, key, ph, emit) {
   const i = el("input", "tw-in tw-time");
-  i.type = "text"; i.value = r[key] || ""; i.placeholder = ph; i.maxLength = 5;
-  i.oninput = () => {
-    r[key] = i.value;
-    i.classList.toggle("bad-in", !!i.value.trim() && !_twTime(i.value));
-    emit();
-  };
+  i.type = "time";
+  i.value = r[key] || "";
   i.onchange = () => {
     const t = _twTime(i.value);
     if (t) { r[key] = t; i.value = t; }
-    i.classList.remove("bad-in");
     emit();
   };
   return i;
@@ -2254,6 +2252,8 @@ async function refreshStats() {
     // 云端模型段的探活结果跟着 stats 刷新（只读后端缓存，不额外打接口）
     const _cp = $("cloud-probe");
     if (_cp) paintCloudProbe(_cp);
+    // 日志时间窗边界跟着保留期刷新（改了 retention_days 后不用重启也能更新可选范围）
+    try { if (typeof applyLogWinBounds === "function" && $("log-window")?.value === "range") applyLogWinBounds(); } catch (_) {}
   } catch (e) { /* 静默，别用错误弹窗淹没日志 */ }
 }
 
@@ -7791,13 +7791,53 @@ document.addEventListener("DOMContentLoaded", () => {
       else applyLogFilter();
     }, 150);
   };
-  // 时间窗（2026-12-26）：只筛显示/搜索结果，不改日志保留策略
+  // 时间窗（2026-12-26）：只筛显示/搜索结果，不改日志保留策略。
+  // 起止选择式（datetime-local），并夹在「日志最长保留期」内：更早的日志早被清掉，选了也搜不到。
+  const _logRetainDays = () => {
+    const rt = (S.stats && S.stats.retention) || {};
+    return Math.max(1, parseInt(rt.raw_days, 10) || 90);
+  };
+  const _fmtDL = (d) => {
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  // 设置起止框可选范围：最早 = 现在 - 保留天数；最晚 = 现在（未来日志不存在）。
+  const applyLogWinBounds = () => {
+    const st = $("log-ts-start"), en = $("log-ts-end");
+    if (!st || !en) return;
+    const now = new Date();
+    const lo = new Date(now.getTime() - _logRetainDays() * 86400e3);
+    const loS = _fmtDL(lo), hiS = _fmtDL(now);
+    st.min = loS; st.max = hiS;
+    en.min = loS; en.max = hiS;
+    _logWinDayWarn();
+  };
+  // 起止跨天（不在同一天）时亮提醒；差距超过 7 天也提示（后端会自动夹到 7 天）。
+  const _logWinDayWarn = () => {
+    const st = $("log-ts-start"), en = $("log-ts-end"), w = $("log-day-warn");
+    if (!st || !en || !w) return;
+    const a = st.value, b = en.value;
+    if (!a || !b) { w.hidden = true; return; }
+    const da = new Date(a), db = new Date(b);
+    const dayA = da.toDateString(), dayB = db.toDateString();
+    const spanDays = Math.round((Math.max(da, db) - Math.min(da, db)) / 86400e3);
+    const msgs = [];
+    if (dayA !== dayB) msgs.push("跨天");
+    if (spanDays > 7) msgs.push("超过 7 天，后端会自动夹到最近 7 天");
+    if (msgs.length) {
+      w.textContent = msgs.join(" · ");
+      w.hidden = false;
+    } else {
+      w.hidden = true;
+    }
+  };
   $("log-window").onchange = () => {
     $("log-range-wrap").hidden = $("log-window").value !== "range";
+    if ($("log-window").value === "range") applyLogWinBounds();
     if (logWinMode().mode === "sel") runLogSearch(1);
     else enterLogLive();
   };
-  const _rangeChanged = () => { if ($("log-window").value === "range") runLogSearch(1); };
+  const _rangeChanged = () => { _logWinDayWarn(); if ($("log-window").value === "range") runLogSearch(1); };
   $("log-ts-start").onchange = _rangeChanged;
   $("log-ts-end").onchange = _rangeChanged;
   $("log-page-prev").onclick = () => runLogSearch(_logHist.page + 1);  // 上一页 = 更早

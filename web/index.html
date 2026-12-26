@@ -212,9 +212,10 @@
               <option value="range">自定义起止</option>
             </select>
             <span class="lrange" id="log-range-wrap" hidden>
-              <input type="datetime-local" id="log-ts-start" title="开始时间">
+              <input type="datetime-local" id="log-ts-start" step="60" title="开始时间（日期+时间）">
               <span class="lr-sep">～</span>
-              <input type="datetime-local" id="log-ts-end" title="结束时间">
+              <input type="datetime-local" id="log-ts-end" step="60" title="结束时间（日期+时间）">
+              <span class="lr-day-warn" id="log-day-warn" hidden title="起止不在同一天（跨天）"></span>
             </span>
             <span class="pgnav" id="log-page-nav" hidden>
               <button type="button" class="sbtn" id="log-page-prev" title="上一页（更早的匹配）">‹</button>
