@@ -424,7 +424,7 @@ publish_one(force, dry, quiet)
 
 > 说明：三档都跑**同一套**阶段 0–9 的骨架；差异在于「哪些步骤启用、在哪一步退出、花不花云端钱」。下面是每档的**推荐执行顺序**与**改动点**（标 ★ 的为本方案建议新增/调整，未实施）。
 
-### 4.1 主云端（云端享受者 · 云端模型全时待命）——`cloud_lover`
+### 4.1 主云端（主云端 · 云端全时待命）——`cloud_lover`
 
 **原则**：本地只做 0-token 硬筛 + CV 安全（不烧 token），判定全交云端；实时、不攒谷时。
 
@@ -437,14 +437,14 @@ publish_one(force, dry, quiet)
 | 3 | 本地不打分（无 VLM，heuristic 仅作兜底） | — |
 | 4 | 路由：`offpeak.cloud_policy: "anytime"`、`api_floor: 2.0`、`peak/offpeak_api_min_share: 2.0`、`defer_to_offpeak: false` → 几乎全部 `api` | `local_model.decide` 无效（不启本地模型） |
 | 5 | 云端定稿（带图、开 AI 吐槽 `llm.roast_enabled: true`） | `score_threshold: 5`、`funny.min_delight: 2.0` |
-| 6 | 终审/链接（本地规则 + 可选云端复核）/落库/通知 | `link_policy` 按风险绝缘体默认 |
+| 6 | 终审/链接（本地规则 + 可选云端复核）/落库/通知 | `link_policy` 按严格审核（原风险绝缘体）默认安全档 |
 | 7 | 不攒批（`publish.scheduled.enabled: false`）→ `digest_tick` 即时投 | — |
 | 8 | 发布全闸门（时段→中转→去重→策略→热聊→发送） | 热聊避让默认开（`flood_threshold_screens: 3.0`, `overflow_action: card`） |
 | ★R3 | 链接：**建议**在 9.2 前抽链接做 hint，避免云端二次复核（Cloud 档开 `link_policy.cloud_review_enabled: true` 时最明显） | 待拍板 |
 
 **顺序要点**：1.4 拆分在云档改为「不拆/粗拆」；2 之后直接跳到 4 路由，**没有本地定稿**；9.2 是唯一花钱处；P9 查真假在云档开（`fact_check.enabled: true`）多一次检索成本。
 
-### 4.2 主本地（神威太湖之光 · 本地模型拉满）——`taihu`
+### 4.2 主本地（主本地 · 本地模型拉满）——`taihu`
 
 **原则**：本地 VLM 全开、本地定稿优先；能本地判的一律不上云；峰时几乎不花钱、谷时才少量出血。
 
@@ -465,7 +465,7 @@ publish_one(force, dry, quiet)
 
 **顺序要点**：唯一与云档不同的是 **3→4 之间加了本地低质拦截**、路由在本地完结；2 的本地 VLM 调用量最大，1.4 必须在 2 之前（拆完才不会整包连坐）。
 
-### 4.3 均衡白嫖（赛博端水大师 · 均衡白嫖）——`balanced`
+### 4.3 均衡派（均衡派 · 端水大师）——`balanced`
 
 **原则**：本地定稿 + 云端只在谷时出手；峰时门槛抬高省 token，谷时放宽。
 

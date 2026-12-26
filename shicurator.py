@@ -11553,7 +11553,7 @@ def process_source_event(evt: dict) -> None:
             _dlinks = _urls_in_text(_gate_txt + "\n" + (_ocr_all_raw or ocr_text)) if _dok else []
             if _dlinks:
                 _dres = _link_gate_apply(_dlinks, body=body, ocr_text=ocr_text,
-                                         ocr_all_raw=ocr_all_raw, raw_id=raw_id, group=group,
+                                         ocr_all_raw=_ocr_all_raw, raw_id=raw_id, group=group,
                                          group_name=group_name, nickname=nickname,
                                          category=_pick_category(local.get("category") or hint),
                                          score=_score_of(local), local=local, keywords=keywords,
@@ -11778,10 +11778,22 @@ def process_source_event(evt: dict) -> None:
     # 性别对立硬闸：模型常因为「好笑」给 8 分，这类内容恰恰是好笑才危险——
     # 搬到群里不是整活，是引战。所以不看模型给多少，只看话术。
     # 判据在 sc_lex.pitch（强贬称/议题+攻击词/议题密集），纯本地 0 token。
+    # 2026-12-26 收尾：命中后先交本地 VLM 复核语境（复用 sensitive.rule_vlm_review 总开关），
+    # 判「误判可能」（转述社会新闻 / 两边观点都摆出 / 玩梗反讽 / 正常讨论）→ 不封顶；
+    # 确认 / 无法判断 / 开关没开或本地 VLM 不在 → 维持词表封顶（0 token 兜底）。
     _pt = sc_lex.pitch((body or "") + "\n" + (ocr_text or ""), _cfg)
     if _pt["level"]:
         _cap = 3.0 if _pt["level"] >= 2 else 4.5
+        _pitch_passthrough = False
         if score > _cap:
+            _rr_pitch = _rule_vlm_review((body or "") + "\n" + (ocr_text or ""),
+                                         [{"code": "性别对立"}], group_name, "性别对立")
+            if _rr_pitch.get("applied") and _rr_pitch.get("downgrade"):
+                # VLM 判误判可能：这是转述/讨论/玩梗，不是真在挑起对立 → 不封顶
+                _pitch_passthrough = True
+                log(f"[pitch] {group_name} 词表命中「性别对立」，本地 VLM 判误判可能"
+                    f"（{_rr_pitch.get('context') or _rr_pitch.get('why')}）→ 不封顶")
+        if not _pitch_passthrough and score > _cap:
             reason = f"{_pt['why']} → 封顶 {_cap:g} 分｜{reason}"
             score = _cap
             log(f"[pitch] {group_name} 性别对立封顶 {_cap:g} 分（{_pt['why']}）")
@@ -11878,7 +11890,7 @@ def process_source_event(evt: dict) -> None:
                 log(f"[link] {group_name} 分享卡片链接按卡片处理，不走外链审查")
             if _lg_links:
                 _lg_res = _link_gate_apply(
-                    _lg_links, body=body, ocr_text=ocr_text, ocr_all_raw=ocr_all_raw,
+                    _lg_links, body=body, ocr_text=ocr_text, ocr_all_raw=_ocr_all_raw,
                     raw_id=raw_id, group=group, group_name=group_name, nickname=nickname,
                     category=category, score=score, local=local, keywords=keywords,
                     saved=saved, story_key=story_key, images=images, sent_at=_sent_at,
@@ -13541,6 +13553,104 @@ def backfill_sources(force: bool = False, reason: str = "启动") -> dict:
         log(f"[补采] 完成：{res['taken']} 条已进打分队列（先在中转群等你放行）")
     else:
         log("[补采] 完成：离线期间没有漏下的内容")
+    return res
+
+
+def _recover_stuck_new() -> dict:
+    """启动时把「下载+入库后、打分前」被进程重启打断的僵尸记录重新投回打分。
+
+    背景：process_source_event 在「图片下载 → raw_messages 入库（status='new'）」
+    之后才跑 OCR/打分/入 candidate_pool。服务若在这一小段窗口里重启，这条消息就
+    永远停在 status='new'——不自动重试，补采也会因 source_msg_id 已入库而去重跳过，
+    变成库里一条没人再碰的僵尸记录（用户看到的就是「日志里连一行都没有」）。
+
+    这里只捞**图片文件还在**的：图片已删/URL 过期的捞不回来（信息真没了），
+    捞得回的重构最小事件、复用 _pre_images 跳过下载，重新走一遍完整判定。
+    纯文本记录 content_text 还在，一并重投。0 token（重投本身不花 token，
+    只有重判内容才会按正常流程走本地/云端）。
+
+    只重投最近 `hours` 内的记录：更早的僵尸内容早过时了，重发出去没有意义，
+    直接标记 rejected_dead 清掉，避免越积越多。
+    """
+    hours = max(1, int((_cfg.get("recover") or {}).get("max_age_hours", 72) or 72))
+    cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    res = {"found": 0, "recovered": 0, "lost": 0, "expired": 0}
+    try:
+        rows = []
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT id, source_group, message_type, content_text, image_path, "
+                "image_paths, source_msg_id, sender_uin, sender_name, msg_hash, "
+                "forward_summary, created_at FROM raw_messages WHERE status='new' "
+                "ORDER BY id").fetchall()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[恢复] 扫描 status=new 记录失败：{exc}")
+        return res
+    if not rows:
+        return res
+    res["found"] = len(rows)
+    for r in rows:
+        try:
+            gid = int(r["source_group"] or 0)
+            if gid not in (_cfg.get("source_groups") or []):
+                continue
+            # 太久以前的僵尸内容：不重投，直接标记过期清理。
+            if str(r["created_at"] or "") < cutoff:
+                with db() as conn:
+                    conn.execute("UPDATE raw_messages SET status='rejected_dead' WHERE id=?",
+                                 (r["id"],))
+                res["expired"] += 1
+                continue
+            img_paths = []
+            try:
+                img_paths = [p for p in (json.loads(r["image_paths"] or "[]") or [])
+                             if p and os.path.exists(p)]
+            except Exception:  # noqa: BLE001
+                img_paths = []
+            has_text = bool((r["content_text"] or "").strip())
+            # 图片文件已经没了的：信息真丢了，标出来但捞不回来。
+            if not img_paths and not has_text:
+                with db() as conn:
+                    conn.execute("UPDATE raw_messages SET status='rejected_dead' WHERE id=?",
+                                 (r["id"],))
+                res["lost"] += 1
+                continue
+            # 构造最小事件：图片用 _pre_images 传本地路径（跳过重新下载），
+            # 正文用 content_text 还原成 text 段；segments 里放一个 image 占位段
+            # 让 downstream 的图文顺序/分类口径与正常图片消息一致。
+            segs = []
+            if img_paths:
+                segs.append({"type": "image", "data": {"file": os.path.basename(img_paths[0])}})
+            if has_text:
+                segs.append({"type": "text", "data": {"text": r["content_text"]}})
+            evt = {
+                "post_type": "message",
+                "message_type": "group",
+                "sub_type": "normal",
+                "group_id": gid,
+                "user_id": int(r["sender_uin"] or 0),
+                "self_id": 0,
+                "message_id": int(r["source_msg_id"] or 0) or None,
+                "message": segs,
+                "raw_message": r["content_text"] or "",
+                "sender": {"nickname": r["sender_name"] or "未知"},
+                "time": int(time.time()),
+                "_pre_images": img_paths,
+                "_recover": True,
+            }
+            # 旧指纹要先摘掉，否则重投会被 seen_messages 的 msg_hash 去重当场拦下；
+            # 旧记录一并删掉，避免重投成功后库里躺着两条同源记录。
+            with db() as conn:
+                if r["msg_hash"]:
+                    conn.execute("DELETE FROM seen_messages WHERE msg_hash=?", (r["msg_hash"],))
+                conn.execute("DELETE FROM raw_messages WHERE id=?", (r["id"],))
+            _enqueue(evt)
+            res["recovered"] += 1
+        except Exception as exc:  # noqa: BLE001
+            log(f"[恢复] 重投记录 id={r['id']} 失败：{type(exc).__name__}: {str(exc)[:80]}")
+    if res["found"]:
+        log(f"[恢复] status=new 僵尸记录 {res['found']} 条：重投 {res['recovered']} 条，"
+            f"过期清理 {res['expired']} 条，图片已丢失无法捞回 {res['lost']} 条（均标记 rejected_dead）")
     return res
 
 
@@ -20987,6 +21097,10 @@ def main() -> None:
             threading.Thread(target=backfill_sources,
                              kwargs={"reason": "启动", "force": args.backfill},
                              name="backfill", daemon=True).start()
+        # 启动兜底重试：把「下载+入库后、打分前」被上次重启打断的僵尸记录（status='new'）
+        # 重新投回打分。放在补采之后、打分线程已就绪时运行，0 token（重投不花 token）。
+        threading.Thread(target=_recover_stuck_new,
+                         name="recover-stuck-new", daemon=True).start()
 
     if args.once or args.dry_run:
         time.sleep(1)

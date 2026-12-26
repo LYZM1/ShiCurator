@@ -3890,18 +3890,69 @@ function hardRow(r) {
 }
 
 /* ------------------------------------------------ AI 提示词 */
+/* 仅显示层：把编辑稿里「分类含义 / 判定口径」两段（legend / rules_block）的
+   「；分类名=…」「；分类名：…」分隔符换成换行，让每条口径各占一行、一眼能扫。
+   后端存储/拼装的格式不变（还是「；」分隔），保存时后端按「分类名 =/：」正则定位，
+   换行只是空白、不影响解析。分类名从 S.cats 取，只在「；」紧跟已知分类名时才断行，
+   不会把口径描述里本来就有的「；」误断。 */
+function _prettyRulesText(t) {
+  if (!t) return t;
+  const cats = Object.keys(S.cats || {});
+  if (!cats.length) return t;
+  const names = cats.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const rx = new RegExp("；(?=" + names.join("|") + "[=：])", "g");
+  return t.replace(rx, "；\n");
+}
+
+/* 反向：保存前把显示层加的分类断行「；\n分类名」还原成「；分类名」，
+   这样存回 config / 传给后端的仍是原始「；」分隔格式，本地实际格式不变。 */
+function _unprettyRulesText(t) {
+  if (!t) return t;
+  const cats = Object.keys(S.cats || {});
+  if (!cats.length) return t;
+  const names = cats.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const rx = new RegExp("；\\n(?=" + names.join("|") + "[=：])", "g");
+  return t.replace(rx, "；");
+}
+
+/* 着色预览（只读）：把编辑稿按「可改段落 / 别动格式 / 变量」三色分区。
+   只做展示，不参与保存；颜色沿用 lex-zone 的柔和色，不刺眼。 */
+function _colorizePrompt(t) {
+  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  let out = esc(t);
+  // 可改的成对标记段落（判定口径/分类含义/美图/影视截图/画面安全）→ 绿色块
+  out = out.replace(/(\[\[(?:rules_block|legend|beauty_block|screenshot_block|safety_block)\]\][\s\S]*?\[\[\/\2\]\])/g,
+    '<span class="clz-edit">$1</span>');
+  // 未启用的花括号变量 → 灰色
+  out = out.replace(/(\{[a-z_]+\})/g, '<span class="clz-var">$1</span>');
+  // 固定 JSON 格式 → 锁定灰蓝
+  out = out.replace(/(\{"category"[^}]*\})/g, '<span class="clz-fixed">$1</span>');
+  return out;
+}
+
 function promptCard() {
   const card = el("div", "lexcard prompt-card");
   const cur = LEX.draft === null ? (LEX.prompt || "") : LEX.draft;
-  const bCur = LEX.builtinDraft !== null
+  // 内置编辑稿：显示时把分类口径按「；」断行（仅显示，不落盘改变格式）
+  const bCurRaw = LEX.builtinDraft !== null
     ? LEX.builtinDraft
     : (LEX.builtinEdit || LEX.builtin || LEX.builtinDefault || "");
+  const bCur = _prettyRulesText(bCurRaw);
   const bChanged = !!LEX.builtin && !!LEX.builtinDefault && LEX.builtin !== LEX.builtinDefault;
   card.innerHTML = `
     <div class="lexhead">
       <b>AI 提示词</b>
       <span class="chip manual">分类与分数的判据</span>
       <span class="chip">本地 VLM · 云端共用口径</span>
+      <span class="spacer"></span>
+      <label class="verbosity-inline" title="控制发给云端模型的输出字段多寡，省输出 Token；不改任何一句判定文案，判定结果不变">
+        输出精简档
+        <select id="verbosity-sel" class="verbosity-sel">
+          <option value="conservative">保守（全字段）</option>
+          <option value="balanced">平衡（省笑点字段）</option>
+          <option value="aggressive">精简（再省挑图）</option>
+        </select>
+      </label>
     </div>
     <div class="lexhint prompt-why">
       本地 VLM 裁判与云端定稿用的是同一套判定口径：内容先过本地几道免费筛子（广告词 → OCR → 关键词 → 本地模型），
@@ -3968,6 +4019,15 @@ function promptCard() {
           </div>
           <textarea class="lex-ta" id="adv-ta" rows="20" spellcheck="false"
             placeholder="这里就是当前生效的整份内置提示词；改完点「保存内置」">${esc(bCur)}</textarea>
+          <details class="prompt-fixed-wrap">
+            <summary>着色预览（只读，看「哪段能改、哪段别动」一目了然）</summary>
+            <pre class="prompt-color" id="adv-color">${_colorizePrompt(bCur)}</pre>
+            <div class="lexhint lex-dim">
+              <span class="clz-edit">绿底</span> = 可改的判定段落（口径/含义/美图/影视截图/画面安全）；
+              <span class="clz-fixed">蓝底</span> = 别动的固定返回格式；
+              <span class="clz-var">灰字</span> = 还没启用的花括号变量（对应开关打开后才有正文）。
+            </div>
+          </details>
           <div class="prompt-bar">
             <span class="cnt" id="adv-cnt">${bCur.length} 字</span>
             <span class="buildstamp" title="后端 .py 文件的构建时间。重启后这里应该是最新时间；如果还是旧的，说明引擎进程没换，面板上看到的一切都是旧代码发的。">${LEX.build ? "引擎 " + esc(LEX.build) : ""}</span>
@@ -3997,6 +4057,25 @@ function promptCard() {
   };
   requestAnimationFrame(() => autoGrow(ta));
   cnt.className = cur.length > 4000 ? "cnt bad" : "cnt";
+
+  // 输出精简档：醒目但不突兀地放在头部，改了就记「待保存」，点底部「保存」生效。
+  const vsSel = card.querySelector("#verbosity-sel");
+  if (vsSel) {
+    vsSel.value = String(S.cfg["llm.prompt_verbosity"] || "conservative");
+    vsSel.onchange = () => {
+      const v = vsSel.value;
+      S.cfg["llm.prompt_verbosity"] = v;
+      if (v === String(S.savedCfg && S.savedCfg["llm.prompt_verbosity"])) {
+        delete S.dirty["llm.prompt_verbosity"];
+      } else {
+        S.dirty["llm.prompt_verbosity"] = v;
+      }
+      document.querySelectorAll('.field[data-path="llm.prompt_verbosity"]')
+        .forEach((row) => row.classList.add("dirty"));
+      toast("输出精简档", "ok",
+        "已记为待保存，点底部「保存」生效；只省输出 Token，判定不变。", 3000);
+    };
+  }
 
   card.querySelector("#prompt-save").onclick = async () => {
     // 2026-12-26：保存「补充规则」前弹一次温和提醒。这里写的规则会插进发给模型的
@@ -4128,6 +4207,8 @@ function promptCard() {
     LEX.builtinDraft = advTa.value;
     advCnt.textContent = `${advTa.value.length} 字`;
     sizeHint();
+    const cv = card.querySelector("#adv-color");
+    if (cv) cv.innerHTML = _colorizePrompt(advTa.value);
     if (advFull) fitAdv();
   };
   if (LEX.advOpen) {
@@ -4144,7 +4225,7 @@ function promptCard() {
     try {
       const r = await api("/api/action", {
         method: "POST",
-        body: JSON.stringify({ action: "prompt_check", payload: { text: advTa.value } }),
+        body: JSON.stringify({ action: "prompt_check", payload: { text: _unprettyRulesText(advTa.value) } }),
       });
       const errs = (r.detail && r.detail.errors) || [];
       const warns = (r.detail && r.detail.warnings) || [];
@@ -4160,7 +4241,7 @@ function promptCard() {
   card.querySelector("#adv-check").onclick = () => check(false);
   card.querySelector("#adv-default").onclick = async () => {
     if (!window.confirm("把内置提示词还原成程序自带的默认模板？\n\n· 你在「内置」里改的那份会被清掉\n· 补充规则不受影响")) return;
-    advTa.value = LEX.builtinEditDefault || LEX.builtinDefault || "";
+    advTa.value = _prettyRulesText(LEX.builtinEditDefault || LEX.builtinDefault || "");
     LEX.builtinDraft = advTa.value;
     advCnt.textContent = `${advTa.value.length} 字`;
     sizeHint();
@@ -4169,10 +4250,13 @@ function promptCard() {
   };
   card.querySelector("#adv-save").onclick = async () => {
     try {
+      // 显示层把分类口径按「；」断行了，保存前先还原成原始「；」分隔格式再比较/回传，
+      // 这样「本地实际格式不变」，也不至于把默认内容当成「用户改过」多存一份。
+      const rawVal = _unprettyRulesText(advTa.value);
       // 与默认编辑稿一字不差 = 还是默认，存空串。这样 config.yaml 里不会多出一份
       // 跟代码同步不上的巨型文本，将来升级默认模板也不会被旧文本顶住。
-      const same = advTa.value.trim() === String(LEX.builtinEditDefault || "").trim();
-      const payloadText = same ? "" : advTa.value;
+      const same = rawVal.trim() === String(LEX.builtinEditDefault || "").trim();
+      const payloadText = same ? "" : rawVal;
       const r = await api("/api/action", {
         method: "POST",
         body: JSON.stringify({ action: "prompt_save_builtin", payload: { text: payloadText } }),
@@ -4193,7 +4277,7 @@ function promptCard() {
         if (typeof renderCats === "function") renderCats();
       }
       if (r.detail && r.detail.editor) {
-        advTa.value = r.detail.editor;
+        advTa.value = _prettyRulesText(r.detail.editor);
         LEX.builtinEdit = advTa.value;
         if (typeof sizeHint === "function") sizeHint();
         if (advFull) fitAdv();
@@ -7098,7 +7182,7 @@ function renderStrategyPage() {
     <p class="strat-hint">套用前会弹「沙盘」列出每一项的旧值 → 新值，并粗估本地资源、Token、审核群负载与合规风险；
     敏感放宽项标红二次确认。套用只是写进草稿，<b>不会自动保存</b>，之后每一项仍可在左栏单独改；
     已套用后若手改出冲突，会在左栏字段旁和本页顶部一起标出来。
-    策略不会动连接 / 群号 / 投放目标 / 密钥 / 路径 / 管理员 / 端口。最下面的「出厂默认推荐」是审核加强版。</p>`;
+    策略不会动连接 / 群号 / 投放目标 / 密钥 / 路径 / 管理员 / 端口。最下面的「出厂默认推荐」是默认安全档（主策略叠上严格审核副策略的加固组合）。</p>`;
   host.appendChild(intro);
 
   const statusBox = el("div", "strat-status-host");
@@ -7147,7 +7231,7 @@ function renderStrategyPage() {
     const defBtn = el("button", "btn",
       `出厂默认推荐：${stratName(def.main)} + ${(def.subs || []).map(stratName).join(" + ")}`);
     defBtn.id = "strat-default-apply";
-    defBtn.title = "把待选恢复成默认推荐组合，并打开沙盘预览（审核加强版，适合分发默认）";
+    defBtn.title = "把待选恢复成默认推荐组合，并打开沙盘预览（出厂安全档，适合分发默认）";
     defBtn.onclick = () => {
       S.stratPick = { main: def.main, subs: [...(def.subs || [])] };
       stratSaveState();
