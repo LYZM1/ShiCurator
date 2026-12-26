@@ -3935,20 +3935,36 @@ function promptCard() {
           <!-- 点开就是一整块：模板原文，三段自动段落的正文已经摊开在里面，直接改。
                以前这里是「说明 + 两个段落框 + 模板框」三层，用户的原话是「不要拆开」。 -->
           <div class="lexhint">
-            <b>这里就是「内置模板」那一段的全文，已经展开，直接改。</b>
-            分类清单、分类含义、JSON 固定格式都按你当前的分类和开关填好了，
-            不再是几个光秃秃的花括号，也不会出现「没显示全」的错觉。
-            上面「正在真正发出的全文」比这里只多两样：
-            「补充提示词」里你写的那段，和末尾一句收尾指令。
-            其中 <b>[[beauty_block]]…[[/beauty_block]]</b> 这种成对标记里是那三段自动正文，
-            改标记里面就行，保存时写回各自那一栏；还留着的花括号（如 <code>{fact_block}</code>）
-            表示那段现在没启用，去对应开关打开后它才会带正文出现。
-            <b>[[legend]]…[[/legend]]</b>（分类含义）和 <b>[[rules_block]]…[[/rules_block]]</b>
-            （判定口径）也能直接改：按 <code>分类名=…</code> / <code>分类名：…</code> 的格式写，
-            保存时按分类名拆开、写回左栏「分类规则」每行那个 ✎ 里，两边永远是同一份；
-            想给某个分类恢复内置说法，把这一段删掉重存即可。
-            这两样<b>别动</b>：分类清单（增删分类去左栏）、
-            固定格式（程序认结果的唯一依据）、敏感属性取值（内置枚举）。
+            <b>这份就是发给模型的整份「内置口径」，已经展开成全文，直接改。</b>
+          </div>
+          <div class="lex-zones">
+            <div class="lex-zone ok">
+              <div class="lex-zone-h"><span class="dot"></span>可以改 · 这几段就是判定规则本身</div>
+              <div class="lex-zone-b">
+                <code>[[rules_block]]…[[/rules_block]]</code> 各分类的判定口径（按「分类名：…」写，保存后落到左栏 ✎）；
+                <code>[[legend]]…[[/legend]]</code> 分类含义；
+                <code>[[beauty_block]]</code> / <code>[[screenshot_block]]</code> 美图、影视截图两段自动正文。
+                改标记里面的字就行，别动 <code>[[…]]</code> 这对括号本身。
+              </div>
+            </div>
+            <div class="lex-zone lock">
+              <div class="lex-zone-h"><span class="dot"></span>别动 · 程序靠它们认结果</div>
+              <div class="lex-zone-b">
+                分类清单（增删分类去左栏「分类规则」）、
+                <code>{"category":…}</code> 那段固定格式、<code>sensitive_kind</code> 敏感属性取值。
+                改乱会让模型吐不出程序认得的 JSON，整条作废。
+              </div>
+            </div>
+            <div class="lex-zone warn">
+              <div class="lex-zone-h"><span class="dot"></span>敏感分类只锁「放宽」</div>
+              <div class="lex-zone-b">
+                色情 / 暴力 / 血腥 / 政治的分数封顶只能<b>往下调</b>，不能删、不能往上抬。
+                想放宽这类内容，请回上面「你的补充规则」里追加——那里的优先级更高，责任也在你。
+              </div>
+            </div>
+          </div>
+          <div class="lexhint lex-dim">
+            还留着的花括号（如 <code>{fact_block}</code>）表示那段现在没启用，去对应开关打开后才会带正文出现。
           </div>
           <textarea class="lex-ta" id="adv-ta" rows="20" spellcheck="false"
             placeholder="这里就是当前生效的整份内置提示词；改完点「保存内置」">${esc(bCur)}</textarea>
@@ -3983,6 +3999,23 @@ function promptCard() {
   cnt.className = cur.length > 4000 ? "cnt bad" : "cnt";
 
   card.querySelector("#prompt-save").onclick = async () => {
+    // 2026-12-26：保存「补充规则」前弹一次温和提醒。这里写的规则会插进发给模型的
+    // 判定口径、且优先级高于内置口径，改的是模型「怎么判」，不是词库那种「看到就拦」——
+    // 若写的内容导致内容被不当转发，责任在写这条规则的人。提醒措辞不点破、不甩锅，
+    // 只把「这条规则的效力与边界」说清楚，让用户自己掂量。
+    if (ta.value && ta.value.trim()) {
+      const acked = _riskAckSet().has("prompt:save:extra");
+      if (!acked) {
+        const res = await _askRiskOne(
+          "prompt:save:extra",
+          "补充规则",
+          "写入自定义判定口径（优先级高于内置）",
+          "这段文字会作为「判定口径」交到模型手里，且冲突时以它为准。它决定内容怎么归类、给几分、能不能发。若据此放行了不当内容，影响由撰写这条规则的人承担。",
+          "以后保存补充规则不再提示"
+        );
+        if (!res.ok) return;
+      }
+    }
     try {
       const r = await api("/api/action", {
         method: "POST",

@@ -211,6 +211,17 @@ SECTIONS = [
               "flash/新模型默认带思考，会把 max_tokens 吃光导致返回空 content。"
               "（面板已隐藏，恒开；极端兼容问题去 config.yaml 改 false）",
               "保持开启。真出现空返回，面板日志会提示。", hidden=True),
+            F("llm.prompt_verbosity", "提示词输出精简档", "select", "conservative",
+              "控制发给云端模型的「输出字段」多寡，省输出 Token（不改任何一句判定文案，语义不变）：\n"
+              "· 保守（默认）：punch 笑点三字段 + roast 吐槽 + keep 挑图全开，输出最完整；\n"
+              "· 平衡：去掉 punch 笑点三字段（只记录不改分），每条省约 40 Token；\n"
+              "· 精简：再去掉 keep 挑图编号说明（多图时省输出），配合关掉「云端写吐槽文案」进一步省。\n"
+              "三档都不动「分类/分数/理由/敏感属性」这些核心字段，判定结果不变，只是省下记录性输出。",
+              "默认「保守」最稳。想省 Token 又不想影响判定，选「平衡」；大量多图内容、"
+              "不介意失去挑图能力时再上「精简」。随时可切回，判定不受影响。",
+              options=["conservative", "balanced", "aggressive"],
+              labels={"conservative": "保守（默认）", "balanced": "平衡（省 punch）",
+                      "aggressive": "精简（省 punch + keep）"}),
             F("llm.roast_enabled", "云端写吐槽文案", "bool", True,
               "开启时每条云端结果会带一句吐槽；关闭只留分类、分数、理由。",
               "关掉后输出 token 大约减半（max_tokens 300→160）。内容照常投，只是少一句俏皮话。"),

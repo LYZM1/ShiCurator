@@ -4265,6 +4265,59 @@ def validate_prompt_template(text: str) -> dict:
     return {"errors": errs, "warnings": warns}
 
 
+# 敏感分类：这些分类的内置判定口径是安全底线，用户只能朝「加严」方向改，
+# 不能放宽（提高分数封顶、删掉封顶、加豁免）。放宽的一律拦下，让他走「追加提示词」绕。
+# 名单 = 敏感属性 KINDS 里实际作为分类存在的那几个（色情/暴力/血腥/政治），
+# 赌博/毒品/邪教当前没有同名分类，但若将来用户自建同名分类也会被这条规则覆盖。
+_SENSITIVE_RULE_CATS = set(sc_safety.KINDS) | {"广告", "色情", "暴力", "血腥", "政治"}
+
+
+def _rule_score_cap(text: str):
+    """从一段判定口径里提取「封顶分数」：取所有 ≤N / 最高 N / ≤N分 里的最小值。
+
+    返回 (cap, 封顶片段列表)。没有封顶 → None（表示「不封顶」，对敏感分类就是放宽信号）。
+    """
+    t = str(text or "")
+    caps = []
+    for m in re.finditer(r"(?:≤|<=|最高|不超过|封顶|最多|至多)\s*(\d+(?:\.\d+)?)", t):
+        try:
+            caps.append(float(m.group(1)))
+        except ValueError:  # noqa: BLE001
+            continue
+    return (min(caps) if caps else None), caps
+
+
+def check_sensitive_rule_relaxation(cat_patch_rule: dict) -> list:
+    """校验敏感分类的口径有没有被「放宽」。返回错误列表（空 = 没放宽）。
+
+    口径规则：内置封顶是安全底线。用户改敏感分类口径时——
+      · 封顶分数只能降不能升（色情 ≤1 改成 ≤3 = 放宽，拒绝）；
+      · 删掉封顶（内置有 ≤N、新口径没有）= 放宽，拒绝；
+      · 加严（≤1 改成 ≤0.5，或加更多限制）= 放行。
+    不做词义级判断（那既不准又误伤），只卡「分数上限」这一条硬底线。
+    """
+    errs = []
+    for name, new_rule in (cat_patch_rule or {}).items():
+        if name not in _SENSITIVE_RULE_CATS:
+            continue
+        builtin = CATEGORY_RULES.get(name)
+        if not builtin:
+            # 敏感分类但内置没口径（比如用户自建的「赌博」分类）：
+            # 没有内置底线可参照，若用户给了它一个封顶，那不算放宽；不卡。
+            continue
+        bcap, _ = _rule_score_cap(builtin)
+        ncap, _ = _rule_score_cap(new_rule)
+        if bcap is None:
+            continue  # 内置本身没封顶，无从比较
+        if ncap is None:
+            errs.append(f"「{name}」删掉了分数封顶（内置是 ≤{bcap:g} 分）："
+                        f"这是安全底线，只能加严不能删。想放宽请改用「补充规则」另行追加。")
+        elif ncap > bcap:
+            errs.append(f"「{name}」封顶从 ≤{bcap:g} 分放宽到 ≤{ncap:g} 分："
+                        f"敏感分类的分数上限只能下调不能上调。想放宽请改用「补充规则」。")
+    return errs
+
+
 # 自动段落的内置文案。以前它们只存在于 _prompt_ctx 的字符串拼接里，面板上的
 # 模板编辑器只能看到 {beauty_block} / {screenshot_block} 两个花括号——想看内容
 # 得点「看拼装结果」，想改措辞则完全无从下手。现在抽成常量 + 两个配置项：
@@ -4324,6 +4377,16 @@ def _block_text(custom, builtin: str, plain: str) -> str:
     return (own or builtin).replace("{plain}", plain)
 
 
+def _prompt_verbosity() -> str:
+    """提示词输出精简档：conservative / balanced / aggressive（默认 conservative）。
+
+    只控制「输出字段」多寡（punch / keep / roast 这些记录性字段），
+    不改任何一句判定文案，判定结果不受影响——省的是输出 Token，不是判定质量。
+    """
+    v = str((_cfg.get("llm") or {}).get("prompt_verbosity") or "conservative").strip().lower()
+    return v if v in ("conservative", "balanced", "aggressive") else "conservative"
+
+
 def _prompt_ctx(cats: list, group_name: str, has_images: bool) -> dict:
     cat_cfg = _cfg.get("categories") or {}
     llm = _cfg.get("llm") or {}
@@ -4341,19 +4404,25 @@ def _prompt_ctx(cats: list, group_name: str, has_images: bool) -> dict:
     if len(rules) > 2200:
         rules = rules[:2200] + "……（其余分类口径略，按上面的锚点打分）"
     want_roast = bool(llm.get("roast_enabled", True))
+    # 提示词输出精简档：只控制 punch / keep 这些「记录性字段」，不动判定文案。
+    verbosity = _prompt_verbosity()
     # 笑点三字段：punch 逐字抄原文、punch_type 枚举梗型、punch_why 说落差。
     # 只增加输出 token（约 40），不参与判定——第一版只负责「如实说话」，
     # 让面板和日志先攒数据，够不够格当判据另说。
-    punch_fmt = (',"punch":"逐字抄最想转的那句，无则写 无",'
-                 '"punch_type":"反差|荒诞|自嘲|双关|群体梗|无",'
-                 '"punch_why":"10字说落差，可空"')
+    # balanced / aggressive 档关掉它：省约 40 输出 token，判定不变。
+    punch_fmt = ""
+    if verbosity == "conservative":
+        punch_fmt = (',"punch":"逐字抄最想转的那句，无则写 无",'
+                     '"punch_type":"反差|荒诞|自嘲|双关|群体梗|无",'
+                     '"punch_why":"10字说落差，可空"')
     # 「留哪几张图」：一条内容带好几张图时，只有真看过全部图的人（云端）知道
     # 哪张才是这个史的看点。没有这个字段时，投放只能按张数一刀切，
     # 「一张主图 + 两张凑数截图」会整包搬过去。
     # 纯文字消息不写进契约：多一个字段就多几十个输出 token，
     # 还会诱导模型对没有画面的内容编一个图号。
+    # aggressive 档关掉它：多图时省输出 token，代价是失去云端挑图能力（整包发）。
     keep_fmt = ""
-    if has_images and bool(llm.get("keep_images", True)):
+    if has_images and bool(llm.get("keep_images", True)) and verbosity != "aggressive":
         keep_fmt = (',"keep":"要保留的图号，逗号分隔（如 1,3）；全都该留就写 全部（成套/同组/同类美图一律全部保留）",'
                     '"keep_why":"套图写类型与各张作用；不摘写全留·各张作用"')
     json_format = ('{"category":"分类","tags":[],"reason":"30字内理由","score":0到10的整数,'
@@ -20238,6 +20307,12 @@ def panel_action(name: str, payload: dict) -> dict:
         except ValueError as exc:
             return {"ok": False, "title": "格式不对", "error": str(exc), "refresh": False}
         v = validate_prompt_template(tpl)
+        # 敏感分类口径放宽也在这里先查出来：点「校验」就该看到，不用等到保存被拦。
+        relax_errs = check_sensitive_rule_relaxation(_c.get("rule"))
+        if relax_errs and not v["errors"]:
+            v["errors"] = list(relax_errs)
+        elif relax_errs:
+            v["errors"] = list(v["errors"]) + list(relax_errs)
         if v["errors"]:
             return {"ok": False, "title": "模板不能保存",
                     "error": "；".join(v["errors"]), "detail": v, "refresh": False}
@@ -20287,6 +20362,13 @@ def panel_action(name: str, payload: dict) -> dict:
         # 所以这里改成先合并 schema 键、再直接改 categories 字典，最后一起归一化。
         new = sc_config.normalize(sc_config.merge_patch(_cfg, patches))
         need_cat = bool(cat_patch.get("desc") or cat_patch.get("rule"))
+        # 敏感分类口径只能加严不能放宽：改了色情/暴力/血腥/政治的封顶分数（上调或删除）
+        # 直接拦下，不让保存。想放宽只能走「补充规则」追加，那里优先级更高、责任也在用户。
+        relax_errs = check_sensitive_rule_relaxation(cat_patch.get("rule"))
+        if relax_errs:
+            return {"ok": False, "title": "没保存：敏感分类口径不能放宽",
+                    "error": "；".join(relax_errs), "detail": {"errors": relax_errs},
+                    "refresh": False}
         for name, val in (cat_patch.get("desc") or {}).items():
             new.setdefault("categories", {}).setdefault(name, {})["desc"] = val
             touched.append(name + "·含义")
