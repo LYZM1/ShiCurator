@@ -1887,6 +1887,8 @@ def _fact_row_info(row) -> dict:
             "unsupported_parts": list(f.get("unsupported_parts") or []) if isinstance(f.get("unsupported_parts"), list) else [],
             "supported_links": [str(u) for u in (f.get("supported_links") or []) if str(u).startswith(("http://", "https://"))],
             "unsupported_links": [str(u) for u in (f.get("unsupported_links") or []) if str(u).startswith(("http://", "https://"))],
+            "link_matches": list(f.get("link_matches") or []) if isinstance(f.get("link_matches"), list) else [],
+            "unused_links": [str(u) for u in (f.get("unused_links") or []) if str(u).startswith(("http://", "https://"))],
             "links": links,
             # 不适用只记日志、不引用回复；未核验/无法判断要标出来（用户 2026-12-25 固定口径）。
             "silent": bool(f.get("silent")) or verdict == "不适用"}
@@ -2104,8 +2106,22 @@ def _fact_quote_text(fact: dict) -> str:
     if mode:
         lines.append(f"来源类型：{mode}")
     if links:
+        # 2026-12-26：每条辅证链接标出「对应哪部分主张 + 匹配度」
+        _lm = {}
+        for x in ((fact or {}).get("link_matches") or []):
+            if isinstance(x, dict) and str(x.get("url") or "").strip():
+                _lm[str(x["url"])] = x
         lines.append("辅证链接：")
-        lines += [f"{i}. {u}" for i, u in enumerate(links[:6], 1)]
+        for i, u in enumerate(links[:6], 1):
+            x = _lm.get(u) or {}
+            _tag = ""
+            if x:
+                _tag = f"（{x.get('match') or '已核'}·{x.get('level') or '—'}"
+                _tag += f"，对应：{str(x.get('part') or '').strip()[:24]}）" if x.get("part") else "）"
+            lines.append(f"{i}. {u}{_tag}")
+        _unused = [u for u in ((fact or {}).get("unused_links") or []) if u not in links]
+        if _unused:
+            lines.append(f"（另有 {len(_unused)} 条首页/列表/无关链接未采用）")
     else:
         lines.append("辅证链接：未找到可验证链接")
     lines.append("（AI 判断，仅供参考）")
@@ -3964,7 +3980,7 @@ CATEGORY_HELP = {'搞笑': '真好笑/神反转',
  '三次元图': '真人非美图：截图/梗图/整活/翻车，看梗不看颜值',
  '三次元美图': '真人纯美图：写真/自拍/街拍/高颜值，只看颜值画质',
  '二次元图': '画出来的非美图：漫画/梗图/游戏截图/立绘，看梗不看画工',
- '二次元美图': '画出来的纯美图：插画/立绘/CG/壁纸，只看画风画质',
+ '二次元美图': '画出来的纯美图：插画/立绘/CG/壁纸，只看画风画质与完成度',
  '表情包': '常见表情包、梗图（低画质/动物拟人/纯情绪）',
  '影视截图': '影视/动漫/游戏CG画面本身，常带字幕或黑边；评论区/聊天/帖子截图不算',
  '故事': '有起承转合的完整段子/事故/连续剧'}
@@ -3988,7 +4004,7 @@ CATEGORY_RULES = {'搞笑': '真笑出来 7+（画面感/反转/节奏）；「�
  '三次元图': '纯美图归 三次元美图；事故/翻车/离谱按 搞笑/离谱；普通随手拍/路人照/没摆过的日常照 ≤4；专门摆拍整活/抽象构图/刻意造梗不受 5 分封顶，按看点打分；融合梗图（画面自带世界冲突、梗闭合）不受 5 分封顶，按冲突成不成立打分；只带二次元元素/无冲突不算，照常判',
  '三次元美图': '拼颜值/画质/氛围：真好看、想存图 7-9；普通自拍、路人感、滤镜过重 ≤5。有梗/冲突/故事归 三次元图/搞笑/见闻',
  '二次元图': '实拍（含手办）不归，按 日常/见闻；纯美图归 二次元美图；漫画格/梗图按好笑（笑出来 7-9，普通 ≤5）；粗糙崩坏低质 ≤4；游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）再精致最高 3 分；画面主体不是游戏UI本身的（聊天记录/帖子/广告/文字等，哪怕提到游戏）按实际内容正常归类，不封顶',
- '二次元美图': '拼画质/画风/构图/完成度：精致耐看想当壁纸 7-9；普通套图、模板脸 4-5；AI 崩坏/粗糙/低质 ≤3。有梗/剧情/文字笑点归 二次元图。游戏过场/角色同框截图（带状态栏、无台词字幕/配文吐槽/离谱剧情）最高 5 分，别因画风精细给 7+',
+ '二次元美图': '拼画风/画质/构图/完成度：画风统一、线条干净、上色光影有层次、五官手部不崩、构图透视舒服、耐看想当壁纸 7-9（8-9 一眼惊艳）；模板脸/廉价AI感/细节糊 4-5；崩手歪脸/水印裁切/低清 ≤3。有梗/剧情/文字笑点归 二次元图。游戏过场/同框截图（带状态栏、无字幕吐槽）最高 5 分',
  '争议': '双方有道理、能吵起来 7+；单方发泄、没对立 ≤4。性别对立一律低分：彩礼/婚育/冠姓权/AA制开地图炮，或用「打拳/小仙女/龟男/普信男/捞女」等贬称、嘲讽某性别「都一个样」→ ≤3；只是转述社会新闻、两边观点都摆出 → 按 见闻 正常打分；再好笑也不搬（搬过去让两个群对骂）',
  '表情包': '纯表情包、没有文字上下文的梗图，≤2',
  '影视截图': '台词带神级吐槽、极强情绪（破防/发疯）或反转笑点 7-9；毫无上下文的过场对白、风景空镜 ≤4'}
@@ -4262,6 +4278,7 @@ DEFAULT_IMAGE_BLOCK = """有图时以画面为准：配文是口号/玩梗/标�
 
 
 DEFAULT_BEAUTY_BLOCK = """先读图上文字（卷轴/按钮/报价框/弹幕/水印/聊天列表），常是梗的落点，没读字别下结论。
+二次元美图另看：多手指/歪脸≤3，线条脏/廉价AI感/水印裁切≤5。
 图类先问：拍的还是画的、主体是不是人、是否纯美图。纯美图→二次元美图/三次元美图；有梗/剧情/聊天截图/漫画格→二次元图/三次元图。真人出镜（自拍/写真/cos/街拍/整活照）→三次元图或美图；画的（角色/立绘/插画/梗图/壁纸）→二次元图或美图，没人也算。实拍非人主体（饭菜/街景/宠物/物品/聊天记录）→按 {plain} 判。配文写「二次元/老婆/番剧」不能把实拍照变成二次元图，反之也不能把插画降级成见闻。游戏界面（抽卡/图鉴/重复角色列/战斗结算/数值面板）不算美图：归二次元图、最高 3 分；画面主体不是游戏UI本身的（聊天/帖子/文字等，哪怕提到游戏）按截图内容正常归类，不封顶。
 融合梗图单独看：画出来的角色摆进现实界面，或真人照片摆进虚构世界、别人界面（行情K线/外卖单/监控/货架/报价牌/游戏画面），指出哪层不搭（世界冲突）再看梗成不成立；违和一眼看出、梗闭合 7-9，各说各话、靠脑补才连上 ≤5，不看画工颜值。只认画面真有跨世界违和；只出现角色/作品名或二次元元素但无冲突不算融梗、不享受放宽，按内容本身判。认人先说全名：有名有姓、搜得到的（动漫/漫画角色/明星/网红）写全名，融合梗图常考「这是谁」；画的看发色/服装/台词，真人看长相/场合/账号名，对不上写「某角色/某明星」，不许编造；名字只进 reason，不改分数。"""
 
@@ -5388,7 +5405,9 @@ def _review_map_add(msg_id, cid: int, role: str = "review") -> None:
     """
     try:
         mid, ci = int(msg_id or 0), int(cid or 0)
-        if mid <= 0 or ci <= 0:
+        # 2026-12-26：message_id 只判 0（QQ/协议端负 id 合法，合并转发卡经常是负数；
+        # 以前这里写了 mid <= 0 直接把负数当无效丢掉 → 只发原内容时卡片映射没记上，引用没反应）。
+        if not mid or ci <= 0:
             return
         _r = "content" if str(role or "").strip().lower() == "content" else "review"
         with db() as conn:
@@ -6671,19 +6690,70 @@ _FACT_EXTRACT_SYS = (
     "中文搜索词（带关键实体，别只搜一个普通词/百科词条）。"
 )
 _FACT_JUDGE_SYS = (
-    "你是事实核查员。下面给出【核心主张】和按子问题检索到的网页证据（含来源编号、标题、摘要，"
-    "部分附正文节选）。逐条核对每个子问题，判断核心主张的真假。只回 JSON，不要解释：\n"
+    "你是严谨的事实核查员。下面给出【核心主张】和按子问题检索到的网页证据（编号、标题、摘要，"
+    "部分附正文节选与页面类型）。逐条核对每个子问题，判断核心主张的真假。只回 JSON，不要解释：\n"
     '{"verdict":"真|半真半假|存疑|假|无法判断",'
-    '"supported_parts":["被证据支持的部分"],"unsupported_parts":["与证据矛盾/无依据的部分"],'
-    '"reason":"一句话说明依据（写明哪部分被支持/被证伪）",'
-    '"supported_links":["支持部分的来源编号"],"unsupported_links":["证伪部分的来源编号"]}\n'
-    "口径：证据一致支持全部核心事实 → 真；核心部分成立、关键细节/数字/归因不实 → 半真半假；"
-    "证据互相矛盾或关键事实证据不足、无法确认 → 存疑；明确与证据矛盾/张冠李戴/查无此事 → 假；"
-    "完全没有可用证据或无法核对 → 无法判断。\n"
+    '"supported_parts":["被直接证据支持的部分"],'
+    '"unsupported_parts":["与证据矛盾/无依据的部分（无直接来源的写「未核验」）"],'
+    '"reason":"一句话说明依据，写明每条被引用的链接对应哪部分主张",'
+    '"supported_links":["支持部分的来源编号"],"unsupported_links":["证伪部分的来源编号"],'
+    '"link_matches":[{"id":"1","match":"支持|反驳|无关","level":"高|中|低","part":"对应哪条主张/子问题"}]}\n'
+    "【铁律（2026-12-26 用户要求，违反即判无效）】\n"
+    "1. 辅证链接必须与核心主张直接相关：网页本身必须明确写出主张里的关键事实（谁/何时/何地/做了什么），"
+    "才能作为支持或反驳的证据。\n"
+    "2. 官网首页、频道页、节目单/节目列表页、直播页、搜索结果页、导航页、栏目索引页、聚合页，"
+    "即使来自央视/政府/官方站点，也不能当证据——它们只能说明「这个网站/栏目存在」，"
+    "不能证明里面提到过某件事。标为「无关/低」，绝不可以填进 supported_links / unsupported_links。\n"
+    "3. 禁止用「官网存在」「平台上有内容索引」「页面没提但可能有/曾宣传过」「官方账号可能发过」"
+    "这类推测硬推主张成立。没有直接证据就判「无法判断」或「存疑」，并在 reason 写明「未核验」。\n"
+    "4. 判「真」时，supported_parts 的每一部分都必须有至少一条直接相关的明确来源编号；"
+    "做不到就判「无法判断」/「存疑」。半真半假时，成立的部分必须有直接来源；"
+    "没有直接来源的部分只能放进 unsupported_parts 并标注「存疑/未核验」，不能算成立。\n"
+    "5. link_matches 必须为每条证据给出匹配度（高/中/低）和对应主张；低相关/无关的标「无关」或「低」，"
+    "并说明未采用。拿不准就给「无法判断」，不要硬猜。\n"
+    "口径：证据一致直接支持全部核心事实 → 真；核心部分有直接来源支持、关键细节/数字/归因不实 → 半真半假；"
+    "证据互相矛盾、只有间接材料或关键事实证据不足 → 存疑；明确与直接证据矛盾/张冠李戴/查无此事 → 假；"
+    "完全没有可用直接证据、只找到首页/列表页或无法核对 → 无法判断（未核验）。\n"
     "supported_links / unsupported_links 只能填证据里给出的来源编号（如 \"1\"、\"3\"），"
-    "不许编造网址；半真半假时两部分都要填对应编号；找不到对应证据就留空数组。"
-    "只核核心主张里的具体事实，不要扩展去查无关内容。"
+    "不许编造网址；找不到对应直接证据就留空数组。只核核心主张里的具体事实，不扩展无关内容。"
 )
+
+# 2026-12-26：哪些网页不能当「直接证据」（官网首页/列表页/直播页/搜索页/导航页）。
+_FACT_PAGE_KINDS = {
+    "index": "官网/频道首页", "live": "直播页", "search": "搜索结果页",
+    "list": "节目单/列表/导航页",
+}
+
+
+def _fact_page_kind(url: str) -> str:
+    """判断网页类型：article=可作证据的正文页；index/live/search/list=不能当直接证据的页面。"""
+    u = str(url or "").strip()
+    if not u:
+        return "other"
+    from urllib.parse import urlsplit
+    try:
+        sp = urlsplit(u if "://" in u else "http://" + u)
+    except Exception:  # noqa: BLE001
+        return "other"
+    path = (sp.path or "/").strip().lower()
+    q = (sp.query or "").lower()
+    if re.search(r"(?:^|&)(?:q|wd|word|keyword|keywords|query|search|s|kw|qt|text)=", q) \
+            or re.search(r"(?:^|/)(?:search|s|so)(?:/|\.(?:s?html?|php|aspx?)$|$)", path):
+        return "search"
+    stem = re.sub(r"\.(?:s?html?|php|aspx?)$", "", path).rstrip("/")
+    leaf = stem.split("/")[-1] if stem else ""
+    if leaf in ("live", "zhibo") or "/live/" in path or path.endswith("/live"):
+        return "live"
+    if not stem or leaf in ("index", "home", "default", "main"):
+        return "index"
+    if leaf in ("list", "lists", "channel", "nav", "sitemap", "program", "programs",
+                "tv", "news", "video", "videos", "tag", "tags", "category", "categories",
+                "directory", "guide"):
+        return "list"
+    if re.search(r"/(?:list|lists|channel|nav|sitemap|programs?|videos?|tags?|category|categories)(?:/|$)", path) \
+            or re.search(r"/(?:tv|news)/$", path):
+        return "list"
+    return "article"
 _FACT_VERDICTS = ("真", "半真半假", "存疑", "假", "无法判断")
 _FACT_QUOTE_VERDICTS = ("真", "半真半假", "存疑", "假")
 _FACT_MODE_LABELS = ("免费搜索", "API 搜索", "云端搜索")
@@ -6905,18 +6975,26 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> d
     evidence 每项：{id, goal, title, snippet, url, body, mode, via_name}
     """
     lines = []
+    bad_ids: set = set()
     for it in evidence:
+        _kind = _fact_page_kind(it.get("url") or "")
+        if _kind in _FACT_PAGE_KINDS:
+            bad_ids.add(str(it.get("id")))
+        _knote = (f"   页面类型：{_FACT_PAGE_KINDS[_kind]}（不能当直接证据，不得引用为支持/反驳）\n"
+                  if _kind in _FACT_PAGE_KINDS else "")
         lines.append(
             f"[{it.get('id')}] 子问题：{it.get('goal') or '—'}\n"
             f"    标题：{it.get('title') or '—'}\n"
             f"    摘要：{it.get('snippet') or '—'}\n"
-            f"    链接：{it.get('url') or '—'}"
-            + (f"\n    正文节选：{it.get('body')[:700]}" if it.get("body") else ""))
+            f"    链接：{it.get('url') or '—'}\n"
+            + _knote
+            + (f"    正文节选：{it.get('body')[:700]}" if it.get("body") else ""))
     goals_txt = "\n".join(f"- {g}" for g in (goals or [])) or "（无）"
     prompt = (f"【核心主张】{claim}\n\n【需要核实的子问题】\n{goals_txt}\n\n"
               f"【检索证据】\n" + ("\n".join(lines) if lines else "（无可用搜索结果）")
-              + "\n\n请逐条核对后按 JSON 输出判定。")
-    d, via = _fact_model(prompt, _FACT_JUDGE_SYS, max_tokens=520, timeout=25.0)
+              + "\n\n请逐条核对后按 JSON 输出判定；记住：官网首页/列表页/直播页/搜索页不能当证据，"
+                "没有直接相关来源就判无法判断/存疑并写未核验。")
+    d, via = _fact_model(prompt, _FACT_JUDGE_SYS, max_tokens=620, timeout=25.0)
     if not d:
         return {"verdict": "unavailable", "why": "没有可用的判定模型"}
     v = str(d.get("verdict") or "").strip()
@@ -6941,11 +7019,63 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> d
             if m and m.group(0) not in out:
                 out.append(m.group(0))
         return out
+
+    # 2026-12-26：低相关/无关链接（首页/列表/直播/搜索页）一律不采用，不能算「支持/反驳」
+    _by_id = {str(it.get("id")): it for it in evidence}
+    sup_ids = [i for i in _ids(d.get("supported_links")) if i not in bad_ids and i in _by_id]
+    uns_ids = [i for i in _ids(d.get("unsupported_links")) if i not in bad_ids and i in _by_id]
+    # 链接 ↔ 主张匹配度（模型没给就按页面类型兜底标注）
+    lm_out = []
+    _lm_seen: set = set()
+    raw_lm = d.get("link_matches")
+    if isinstance(raw_lm, list):
+        for x in raw_lm:
+            if not isinstance(x, dict):
+                continue
+            _id = re.sub(r"\D", "", str(x.get("id") or ""))[:3]
+            if not _id or _id in _lm_seen:
+                continue
+            _lm_seen.add(_id)
+            _mk = str(x.get("match") or "").strip()[:12]
+            _lv = str(x.get("level") or x.get("relevance") or "").strip()[:6]
+            if _id in bad_ids:
+                _mk, _lv = "无关", "低"
+            lm_out.append({"id": _id, "url": str((_by_id.get(_id) or {}).get("url") or "")[:200],
+                           "match": _mk or "未判", "level": _lv or "低",
+                           "part": str(x.get("part") or x.get("claim") or "")[:80]})
+    for i, it in enumerate(evidence):
+        _id = str(it.get("id"))
+        if _id in _lm_seen:
+            continue
+        _mk = ("无关" if _id in bad_ids
+               else ("支持" if _id in sup_ids else ("反驳" if _id in uns_ids else "未采用")))
+        _lv = ("低" if _id in bad_ids else ("高" if _id in sup_ids or _id in uns_ids else "低"))
+        lm_out.append({"id": _id, "url": str(it.get("url") or "")[:200],
+                       "match": _mk, "level": _lv,
+                       "part": str(it.get("goal") or "")[:80]})
+    # 硬口径：判「真」却没有任何一条直接相关来源 → 不能硬推成立，降为存疑（未核验）
+    _downgraded = ""
+    if v == "真" and not sup_ids:
+        v = "存疑"
+        _downgraded = "未核验：只找到首页/列表/无关链接或没有直接来源，不能认定属实"
+        if sup:
+            uns = (uns + [f"未核验：{x}" for x in sup])[:4]
+            sup = []
+    # 半真半假：成立部分必须有直接来源，否则成立部分降为「存疑/未核验」
+    if v == "半真半假" and sup and not sup_ids:
+        _downgraded = "未核验：成立部分没有直接相关来源链接，按存疑处理"
+        uns = (uns + [f"存疑/未核验：{x}" for x in sup])[:4]
+        sup = []
+    _reason = str(d.get("reason") or d.get("why") or "").strip()[:260]
+    if _downgraded:
+        _reason = (_downgraded + ("｜" + _reason if _reason else ""))[:260]
     return {"verdict": v,
             "supported_parts": sup, "unsupported_parts": uns,
-            "reason": str(d.get("reason") or d.get("why") or "").strip()[:260],
-            "supported_ids": _ids(d.get("supported_links")),
-            "unsupported_ids": _ids(d.get("unsupported_links")),
+            "reason": _reason,
+            "supported_ids": sup_ids,
+            "unsupported_ids": uns_ids,
+            "link_matches": lm_out,
+            "bad_ids": sorted(bad_ids),
             "judge_via": via}
 
 
@@ -7046,17 +7176,11 @@ def _fact_gate_run(row) -> dict:
             by_id = {str(it["id"]): it for it in evidence}
             sup_links = [by_id[i]["url"] for i in (jd.get("supported_ids") or []) if i in by_id]
             uns_links = [by_id[i]["url"] for i in (jd.get("unsupported_ids") or []) if i in by_id]
-            if jd["verdict"] == "真" and not sup_links:
-                sup_links = _all_links[:3]
-            if jd["verdict"] == "假" and not uns_links:
-                uns_links = _all_links[:3]
-            if jd["verdict"] == "半真半假":
-                if not sup_links:
-                    sup_links = _all_links[:2]
-                if not uns_links:
-                    uns_links = _all_links[2:4] or _all_links[:1]
+            # 2026-12-26：删掉「判真但没填支持链接就拿前几条搜索链接凑数」的旧兜底——
+            # 那正是「官网首页/列表页硬推成立」的来源。现在只认模型明确对应上的直接链接，
+            # 没有就是「未找到可验证链接」。
             links = []
-            for u in (sup_links + uns_links + _all_links):
+            for u in (sup_links + uns_links):
                 if u and u not in links:
                     links.append(u)
             links = links[:6]
@@ -7068,7 +7192,7 @@ def _fact_gate_run(row) -> dict:
                 basis_parts.append("不实/无依据：" + "；".join(jd["unsupported_parts"]))
             if reason:
                 basis_parts.append(reason)
-            basis = "｜".join(basis_parts)[:260] or "联网检索交叉比对"
+            basis = "｜".join(basis_parts)[:320] or "联网检索交叉比对"
             return {"verdict": jd["verdict"], "why": reason or basis, "basis": basis,
                     "claim": claim, "claim_type": ex.get("claim_type") or "",
                     "key_entities": ex.get("key_entities") or [],
@@ -7076,6 +7200,9 @@ def _fact_gate_run(row) -> dict:
                     "per_goal": per_goal, "evidence": [
                         {k: it.get(k) for k in ("id", "goal", "title", "url", "snippet", "mode")}
                         for it in evidence],
+                    "link_matches": jd.get("link_matches") or [],
+                    "unused_links": [it["url"] for it in evidence
+                                     if str(it["id"]) in set(jd.get("bad_ids") or [])][:6],
                     "supported_parts": jd.get("supported_parts") or [],
                     "unsupported_parts": jd.get("unsupported_parts") or [],
                     "supported_links": sup_links, "unsupported_links": uns_links,
@@ -11123,6 +11250,25 @@ def process_source_event(evt: dict) -> None:
                      reason="同一张合并记录拆成了几组：整组一起等谷时判，不先发其中几页")
         force_vision = False
         log(f"[story] {group_name} 合并记录拆组（story={story_key}）→ 整组等谷时，不发单页")
+
+    # 9.-8 指定分类以本地 VLM 分数/理由为准（2026-12-26 用户要求：本机「二次元美图」
+    #   主要参考本地 VLM 的判定与理由，因为本机 VLM 判二次元美图比云端准）。
+    #   配置：local_model.trust_cats: ["二次元美图"]（默认空 = 全部照旧上云）。
+    #   只在本地 VLM 真判了分（score_kind=model，有图）时生效，直接本地定稿、不送云端。
+    _trust_cats = [str(x).strip() for x in ((_cfg.get("local_model") or {}).get("trust_cats") or [])
+                   if str(x).strip()]
+    if (_trust_cats and images and route["route"] in ("api", "defer")
+            and str(local.get("score_kind") or "") == "model"):
+        _lcat = str(local.get("category") or "")
+        try:
+            _lcat_c = sc_config.canonical_cat(_lcat)
+        except Exception:  # noqa: BLE001
+            _lcat_c = _lcat
+        if _lcat in _trust_cats or _lcat_c in _trust_cats:
+            route = dict(route, route="local",
+                         reason=f"分类「{_lcat_c}」按配置以本地 VLM 判定为准"
+                                f"（本地 {_score_of(local):.1f} 分，理由：{str(local.get('why') or '')[:30]}）→ 不送云端")
+            log(f"[route] {group_name} #{raw_id} {route['reason']}")
 
     path_label = {"api": "云端精修", "local": "本地定稿", "defer": "存到谷时"}.get(route["route"], route["route"])
     # 2026-12-21 第 4 条：节省量按「这次真的没发生」算，纯估算、不冒充精确账单：
@@ -16422,18 +16568,28 @@ def handle_review_cmd(evt: dict) -> None:
     #       · 引用「原内容」(role=content，审核群只发原内容模式) → 回该条的审核消息（不执行指令）；
     #       · 引用「审核消息」(role=review) → 按下面指令执行 /发 /丢 /撤 /看 /依据。
     qcid, qrole, qmid = _review_quote_lookup(evt)
-    if qcid and qrole == "content":
-        _now = time.time()
-        if _now - float(_REVIEW_SHOW_AT.get(int(qmid)) or 0) < 3.0:
-            return
-        _REVIEW_SHOW_AT[int(qmid)] = _now
-        if len(_REVIEW_SHOW_AT) > 200:
-            _REVIEW_SHOW_AT.clear()
-        threading.Thread(target=_review_show_cid, args=(gid, qcid, int(qmid)),
-                         daemon=True).start()
-        return
     if qcid:
-        qm = _REVIEW_QUOTE_RX.match((text or "").strip())
+        _qtxt = (text or "").strip()
+        qm = _REVIEW_QUOTE_RX.match(_qtxt)
+        # 2026-12-26：引用原内容时，「直接回复指令」必须真是指令——带 /（/发、/丢…）
+        # 或完整指令词（发/丢/撤/看 + 可选编号），不能把「看看」「发个图」这种闲聊
+        # 误当指令执行；不是指令 → 回该条审核消息。
+        _is_direct = bool(qm) and (
+            _qtxt[:1] in ("/", "／")
+            or bool(re.fullmatch(r"(?:直发|发|丢|删|看|详情|依据|证据|明细|详细|撤回|撤)\s*[#＃]?\s*\d{0,9}",
+                                _qtxt)))
+        if qrole == "content" and not _is_direct:
+            # 2026-12-26：引用原内容只回一句话（不是指令）→ 回该条审核消息；
+            # 若直接回的是 /发 /丢 /撤 /看 /依据 这类指令 → 不先回【待审】通知，直接执行。
+            _now = time.time()
+            if _now - float(_REVIEW_SHOW_AT.get(int(qmid)) or 0) < 3.0:
+                return
+            _REVIEW_SHOW_AT[int(qmid)] = _now
+            if len(_REVIEW_SHOW_AT) > 200:
+                _REVIEW_SHOW_AT.clear()
+            threading.Thread(target=_review_show_cid, args=(gid, qcid, int(qmid)),
+                             daemon=True).start()
+            return
         if not qm:
             return                                   # 引用了但没在说指令 → 不插嘴
         cmd = qm.group(1)

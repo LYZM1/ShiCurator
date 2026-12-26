@@ -200,7 +200,7 @@ def main():
             _StubLocal.ok = True  # 上面的兜底测试把本地模型关了，这里重新打开
             row["content_text"] = "据传某市下周起限行所有燃油车，已内部发文"
             _lf.search_web = lambda q, **kw: [{"title": "官方辟谣", "snippet": "该市否认限行传闻",
-                                               "url": "https://gov.example"}]
+                                               "url": "https://gov.example/news/2026/notice.html"}]
             _EXTRACT = ('{"checkable":true,"claim":"某市下周起限行所有燃油车",'
                         '"claim_type":"政策","key_entities":["某市","燃油车"],'
                         '"query_goals":["某市是否发布限行燃油车规定"],'

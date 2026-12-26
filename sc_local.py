@@ -74,6 +74,20 @@ ANCHOR = (
     "5 分等于「我不想转」。说不出具体看点就停在 5 以内，不要为了「还行」往门槛上贴。"
 )
 
+# 2026-12-26：本地 VLM 高分通胀校准。小模型（Gemma-4-E4B 等）默认当「夸奖型评委」，
+# 实测 8.0 占 69%、conf 常年 0.9+，把「顺眼/可爱/精致」都当看点。这里明确分布、
+# 负向锚点与「先 why 后 score」，并把常见泛泛夸奖封顶 5 分。
+CALIB = (
+    "\n【严格打分校准】\n"
+    "  · 先写 why 再定 score：说不出具体看点就 ≤5；只有泛泛夸奖"
+    "（画风精致/可爱/治愈/氛围感/构图舒服/画面不错/形象在线/挺顺眼）最多 5 分。\n"
+    "  · 参考分布：群聊内容大多很普通——0-4 无聊/随手拍/日常约一半；5-6 有点意思但不值得专门转发；"
+    "7 值得转发；8-9 非常出彩极少；10 几乎不给。\n"
+    "  · 8 分以上必须有一句话能说清的具体看点（硬信息/反转/梗/神级画面/明显离谱），"
+    "不要因为「没毛病/完成度正常/看着舒服」给 8 分。\n"
+    "  · worth=true 仅当确实值得单独发一条；普通日常、普通好看一律 false。\n"
+)
+
 
 def _parse_worth(v):
     """模型给的 worth 归一成 True / False / None（没给或认不出 = None）。"""
@@ -105,6 +119,54 @@ def _clean_why_share(v) -> list:
             continue
         if s in _SHARE_KEYS and s not in out:
             out.append(s)
+    return out
+
+
+# 2026-12-26：本地 VLM（Gemma-4-E4B 这类小模型）高分通胀的后置校准。
+# 实测本机 12-25 起 55 条本地判定里 8.0 占 69%（38 条）、conf 常 0.9+，
+# 理由几乎都是「画风精致/可爱/构图舒服/氛围感」这类泛泛夸奖——不是真判出了看点，
+# 而是小模型天生当「夸奖型评委」，提示词里只有正向锚点（8-9=值得发）没有负向校准。
+# 提示词端已加 CALIB；这里再兜一道确定性底线：非美图分类里，理由说不出具体看点
+# （全是泛泛夸奖）却给超过 flat_cap（默认 5 分）的，压回 5 分并 worth=false。
+# 二次元美图 / 三次元美图不压：看画质/画风尚属合理，且用户本机指定以本地 VLM 为准。
+_GENERIC_PRAISE_RX = re.compile(
+    r"好看|精致|精美|可爱|治愈|氛围|构图|画面|细腻|质感|颜值|在线|舒服|顺眼|漂亮|帅气|"
+    r"耐看|极佳|不错|优秀|出色|惊艳|画风|光影|表现力|角色设计|萌|有感觉|观赏|欣赏")
+_HOOK_RX = re.compile(
+    r"梗|笑|反转|离谱|荒诞|震惊|翻车|社死|尴尬|整活|恶搞|吐槽|争议|曝光|爆料|宣布|发布|"
+    r"报道|通报|政策|规定|数据|统计|研究|发现|原理|知识|历史|冷知识|剧情|台词|名场面|"
+    r"破防|对比|差距|涨价|降价|免费|教程|技巧|处罚|判刑|获刑|罚款|被捕|死亡|事故|违法|"
+    r"犯罪|套路|骗|维权|回应|教程|召回|\d+(?:\.\d+)?\s*(?:%|％|万|亿|年|月|日|次|个|人|元|块|倍)|"
+    r"[「“][^」”]{2,}")
+
+
+def calibrate_score(out: dict, cfg: dict | None = None) -> dict:
+    """本地 VLM 分数后置校准（见上方注释）。返回新 dict（不原地改调用方缓存）。"""
+    if not isinstance(out, dict):
+        return out
+    cat = str(out.get("category") or "")
+    if cat in ("二次元美图", "三次元美图"):
+        return out
+    try:
+        sc = float(out.get("score", out.get("share")))
+    except (TypeError, ValueError):
+        return out
+    lm = (cfg or {}).get("local_model") or {}
+    try:
+        cap = float(lm.get("flat_cap", 5.0))
+    except (TypeError, ValueError):
+        cap = 5.0
+    if cap <= 0 or sc <= cap:
+        return out
+    why = str(out.get("why") or "").strip()
+    if why and not _HOOK_RX.search(why):
+        out = dict(out)
+        out["raw_score"] = sc
+        out["score"] = out["share"] = round(cap, 1)
+        out["worth"] = False
+        out["calibrated"] = True
+        out["why"] = (why[:36] + f"（无具体看点，校准封顶 {cap:g} 分）")[:56]
+        return out
     return out
 
 
@@ -188,6 +250,7 @@ def _build_system(cats: list, rules: dict | None = None, mode: str = "full") -> 
     if own:
         lines.append("各分类的判定口径与分数上限：" + own)
     lines.append(ANCHOR)
+    lines.append(CALIB)
     return "\n".join(lines)
 
 
@@ -966,7 +1029,7 @@ RULE_REVIEW_PROMPT = (
     "- conf：0-1 把握；why：20 字内依据。"
 )
 
-_JOINT_FMT = ('{"judge":{"category":"","tags":[],"score":0,"worth":true,"why_share":[""],"why":"","conf":0.0,'
+_JOINT_FMT = ('{"judge":{"category":"","tags":[],"why":"","why_share":[""],"worth":true,"score":0,"conf":0.0,'
               '"keywords":[],"comment":""},'
               '"safety":{"closeup":false,"suggestive":false,"minor_suspect":false,"gore":false,'
               '"conf":0.0,"verdict":"确认|疑似存疑|误判可能|无法判断","why":"",'
@@ -1033,8 +1096,9 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
         "【同时做安全复核】" + _safety_prompt_for(scope) + "\n"
         "另外对文案/图内文字顺带判断词库语境（rule_context）：文字有没有真的在做"
         "留渠道/交易/教程/涉未成年性化/煽动号召这类行为，还是玩梗/新闻科普/正常讨论。\n"
-        "把两部分合并输出到一个 JSON：judge=分类打分（category/tags/score/worth/why_share/why/conf/keywords/comment），"
+        "把两部分合并输出到一个 JSON：judge=分类打分（category/tags/why/why_share/worth/score/conf/keywords/comment），"
         "safety=安全复核（closeup/suggestive/minor_suspect/gore/conf/verdict/why + rule_context）；"
+        "judge 先写 why（具体看点或为什么普通）再定 score，宁低勿高；"
         "只回这个 JSON，不要解释：\n" + _JOINT_FMT + "\n"
         f"【正文】{(text or '（无正文）')[:max_chars]}\n"
         f"【图片里识别到的文字】{(ocr_text or '（无）')[:max_chars]}\n"
@@ -1108,6 +1172,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
                 "prompt_type": "judge_joint_full" if _pmode == "full" else "judge_joint_lite",
                 "prompt_mode": _pmode, "joint": True,
             }
+            judge = calibrate_score(judge, cfg)
             out.update({"ok": True, "judge": judge, "safety": safety, "model": vm,
                         "prompt_type": "joint_review"})
             if _ck:
@@ -1911,6 +1976,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "prompt_type": _ptype,
                 "prompt_mode": _pmode,
             }
+            out = calibrate_score(out, cfg)
             if mi and failed_models:
                 # 失败的是谁就写谁（以前写配置指派的裁判，回退成功时它恰好是成功的
                 # 那个，出现「Qwen2.5-VL-7B 太慢或报错，已改用 Qwen2.5-VL-7B」的鬼话）。
