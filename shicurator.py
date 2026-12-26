@@ -6774,6 +6774,10 @@ _FACT_EXTRACT_SYS = (
     "checkable=false：玩梗、吐槽、抽象发言、纯情绪表达、拼接聊天记录、圈内黑话/暗号、"
     "游戏机制或数值讲解、纯个人感受、无法验证的段子——这些没有可核查的事实主张，"
     "claim/query_goals/queries 留空数组或空串。\n"
+    "特别注意（2026-12-26）：主观观点、类比、隐喻、金句/人生感悟、身份/群体概括（如「大多数XX人"
+    "都怎样」「XX人天生就…」）、对某种现象的个人解读或归因、没有具体人物/时间/地点/数据支撑的"
+    "泛泛论断——这些都只是「观点」不是「可验证事实」，一律 checkable=false。"
+    "只有能被具体来源核实的事实（谁、何时、何地、做了什么、数据多少）才算 checkable=true。\n"
     "claim 必须是这条消息真正要让人相信的事实（谁、何时、何地、做了什么/发生什么），"
     "不是整段正文缩写，也不是里面的普通词。\n"
     "query_goals 围绕 claim 拆 2-4 个可独立核实的小问题；queries 为每个子问题各给 1 条具体"
@@ -7310,14 +7314,17 @@ def _fact_gate_run(row) -> dict:
         if jd.get("verdict") == "无法判断" or not _all_links:
             # 有结果但判不出 / 没搜到：固定标「未核验 + 原因」和「未找到可验证链接」，
             # 不拦发布、不假装核验过（2026-12-25 固定口径）。
+            # 2026-12-26 修复：未核验不该贴一堆笼统的首页/百科链接当证据，links 置空，
+            # 下游 _fact_quote_text 会显示「辅证链接：未找到可验证链接」。
             return {"verdict": "unavailable", "why": f"查真假未得出可靠结论（{_why}）",
                     "claim": claim, "query_goals": goals, "queries": queries,
-                    "per_goal": per_goal, "links": _all_links, "results": len(evidence),
+                    "per_goal": per_goal, "links": [], "results": len(evidence),
                     "mode": _mode_top, "via_name": _vname_top, "silent": False}
     # 搜索全挂/没结果：不再回落云端（cloud_fallback 已删），固定标「未核验 + 原因」。
+    # 2026-12-26 修复：同上，未核验时 links 置空，不贴笼统链接。
     return {"verdict": "unavailable", "why": "搜索全部失败且没有可用的判定模型",
             "claim": claim, "query_goals": goals, "queries": queries, "per_goal": per_goal,
-            "links": _all_links, "results": len(evidence), "mode": _mode_top,
+            "links": [], "results": len(evidence), "mode": _mode_top,
             "via_name": _vname_top, "silent": False}
 
 
