@@ -642,6 +642,8 @@ CREATE TABLE IF NOT EXISTS api_logs (
   phase TEXT, created_at TEXT, provider TEXT DEFAULT '', billing TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS seen_messages (
   msg_hash TEXT PRIMARY KEY, created_at TEXT);
+CREATE TABLE IF NOT EXISTS self_sent_text (
+  hash TEXT PRIMARY KEY, created_at TEXT, kind TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS image_hashes (
   dhash TEXT PRIMARY KEY, created_at TEXT, dh16 TEXT DEFAULT '', dh16s TEXT DEFAULT '',
   md5 TEXT DEFAULT '', ocr_text TEXT);
@@ -995,6 +997,132 @@ def acquire_single_instance():
         return None
 
 
+# ---------------------------------------------------------------- 自己发出去的内容（防回流）
+# 2026-12-27 用户反馈：群友把 Bot 在目标群/来源群的查真假引用回复、审核文案、转发卡再转发回源群，
+# 会被当成新内容采集入队。这里记录 Bot 自己发出去过的一切文本指纹，入口遇到就跳过。
+_SELF_SENT_ACTIONS = ("send_group_msg", "send_private_msg", "send_forward_msg", "send_msg")
+
+
+def _self_text_key(text) -> str:
+    """文本指纹：空白归一后取 sha1；太短的（如“收到”“哈哈”）不记，免得误伤正常短消息。"""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(t) < 16:
+        return ""
+    return hashlib.sha1(t.encode("utf-8")).hexdigest()
+
+
+def _self_text_payload(action: str, params: dict) -> list:
+    """从 OneBot 发送参数里取出所有文本段（普通消息、回复引用、合并转发节点都覆盖）。"""
+    texts: list = []
+
+    def walk(obj):
+        if isinstance(obj, str):
+            texts.append(obj)
+        elif isinstance(obj, list):
+            for x in obj:
+                walk(x)
+        elif isinstance(obj, dict):
+            tp = str(obj.get("type") or "")
+            if tp == "text":
+                d = obj.get("data") or {}
+                if isinstance(d, dict) and d.get("text"):
+                    texts.append(str(d["text"]))
+            elif tp == "node":
+                d = obj.get("data") or {}
+                if isinstance(d, dict):
+                    walk(d.get("content") or d.get("message") or "")
+            elif tp in ("reply", "image", "face", "at"):
+                return
+            else:
+                for k in ("message", "messages", "content"):
+                    if k in obj:
+                        walk(obj.get(k))
+
+    p = params if isinstance(params, dict) else {}
+    if action == "send_forward_msg":
+        walk(p.get("messages") or p.get("message"))
+    else:
+        walk(p.get("message"))
+    return [t for t in texts if str(t or "").strip()]
+
+
+def _record_self_sent_texts(action: str, params: dict) -> None:
+    """OneBot.call 发成功之后调用：把 Bot 自己发出的文本指纹记进 self_sent_text。"""
+    if action not in _SELF_SENT_ACTIONS:
+        return
+    keys = set()
+    for t in _self_text_payload(action, params):
+        k = _self_text_key(t)
+        if k:
+            keys.add(k)
+    if not keys:
+        return
+    try:
+        with db() as conn:
+            for k in keys:
+                conn.execute("INSERT OR IGNORE INTO self_sent_text (hash,created_at,kind) VALUES (?,?,?)",
+                             (k, now_str(), action))
+    except Exception as exc:  # noqa: BLE001
+        try:
+            log(f"[self] 记录自己发出的文本指纹失败（不影响发送）：{exc}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _is_self_output_text(text) -> bool:
+    """这段文字是不是搬史 Bot 自己发出去过的内容（查真假引用回复、审核文案、转折卡片等）。
+
+    两条判据：
+      1. 我方的查真假落款（老消息没记过指纹也认得）：【AI 判断】/【AI 辟谣】/【查真假未完成】+（AI 判断，仅供参考）；
+      2. 命中 OneBot.call 记下的 self_sent_text 文本指纹（空白归一后完全一致）；
+         以及把整段拆成单行、去掉「群友N：」前缀后再比一次（转发卡会把发言人名挂前面）。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if "（AI 判断，仅供参考）" in raw and any(
+            x in raw for x in ("【AI 判断】", "【AI 辟谣】", "【查真假未完成】")):
+        return True
+    cands = [raw, re.sub(r"^群友\d+[：:]\s*", "", raw)]
+    if "\n" in raw:
+        for ln in raw.splitlines():
+            ln = ln.strip()
+            if ln:
+                cands.append(ln)
+                cands.append(re.sub(r"^群友\d+[：:]\s*", "", ln))
+    keys = [k for k in (_self_text_key(x) for x in cands) if k]
+    if not keys:
+        return False
+    try:
+        with db() as conn:
+            qs = ",".join("?" for _ in keys)
+            row = conn.execute(f"SELECT 1 FROM self_sent_text WHERE hash IN ({qs}) LIMIT 1",
+                               tuple(keys)).fetchone()
+            return bool(row)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _fwd_nodes_all_self(fwd_nodes) -> bool:
+    """合并记录节点是不是全部都是 Bot 自己发出去的内容。
+
+    节点里带图片/视频/文件就不算（那是别人的内容，不能因为文字像就整条丢）；
+    所有纯文字节点都命中 _is_self_output_text 才返回 True。
+    """
+    if not fwd_nodes:
+        return False
+    for nd in fwd_nodes:
+        ct = ((nd or {}).get("data") or {}).get("content") or []
+        segs = ct if isinstance(ct, list) else []
+        if any(isinstance(sg, dict) and str(sg.get("type") or "") in ("image", "video", "file")
+               for sg in segs):
+            return False
+        nt = seg_text(segs) if isinstance(ct, list) else str(ct or "")
+        if not str(nt).strip() or not _is_self_output_text(nt):
+            return False
+    return True
+
+
 # ---------------------------------------------------------------- OneBot
 class OneBot:
     def __init__(self, url: str, token: str, on_event) -> None:
@@ -1112,7 +1240,13 @@ class OneBot:
         resp = slot["resp"] or {}
         if resp.get("status") == "failed":
             raise RuntimeError(f"{action} 失败: {resp.get('wording') or resp.get('retcode')}")
-        return resp.get("data")
+        _data = resp.get("data")
+        if action in _SELF_SENT_ACTIONS:
+            try:
+                _record_self_sent_texts(action, params)
+            except Exception:  # noqa: BLE001
+                pass
+        return _data
     # 【新增】获取群名称的方法
     def get_group_name(self, group_id: int) -> str:
         if group_id in _group_name_cache:
@@ -7793,11 +7927,14 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
         if gate.get("incomplete"):
             why += "（解析达到层数/次数上限，统计可能不全）"
     else:
-        nodes = _nodes_from_single(segments, images, name=nickname or "群友")
+        # 2026-12-27：单条多图不是合并记录卡——不要再硬造卡片节点，否则「只发原内容 + 原消息直发」
+        # 模式也会被当成原卡直发一张合并卡（用户截图：设置的是原消息直发却收到聊天记录卡）。
+        # 这里只给原始段 + 图片，交给 notify_review 按当前审核通知模式决定直发还是卡片。
+        nodes = []
         title = "单条多图超图"
         what = "单条图文混排" if any(isinstance(x, dict) and x.get("type") == "text" for x in (segments or [])) else "单条多图"
         why = (f"{what}共 1 条消息、{_n_img} 张图片，超过阈值 {_thr} 张 → "
-               f"不调云端/本地模型，整条不拆散、{_shown} 张图全部打包成合并聊天记录卡，直接转审核群")
+               f"不调云端/本地模型，整条不拆散、{_shown} 张图全部转审核群")
     cat = "多图转审"
     cid = save_candidate(raw_id, group, category=cat, score=0, reason=why, roast="",
                          local={}, keywords=[], ocr_text="", route="quarantined",
@@ -7816,8 +7953,11 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
                        evidence=why)
     if nodes:
         notify_review(_rv, [], nodes=nodes, cid=cid)
-    else:
+    elif _kind == "forward":
         notify_review(_rv, images, bundle=True, texts=[forward_text or body], cid=cid)
+    else:
+        # 单条原消息：带上原始段顺序，content/direct 模式按原消息直发，card 模式才合并成卡
+        notify_review(_rv, images, cid=cid, orig_segments=segments)
     return cid
 
 
@@ -7952,13 +8092,15 @@ def _handle_real_gif_review(raw_id: int, evt: dict, group: int, group_name: str,
                        rule="三次元动图 → 整条转审",
                        evidence=f"GIF {len(hits)} 张；中段 {_nf} 帧里 {_nr} 帧判 real，最低置信 {conf:.2f}")
     if fwd_nodes:
+        # 原本是合并记录卡 → 保持卡片（由 notify_review 按审核通知模式决定：content 也发原卡）
         nodes = _nodes_from_fwd_nodes(fwd_nodes, images)
+        if nodes:
+            notify_review(_rv, [], nodes=nodes, cid=cid)
+        else:
+            notify_review(_rv, images, bundle=len(images) > 3, texts=[forward_text or body], cid=cid)
     else:
-        nodes = _nodes_from_single(segments, images, name=nickname or "群友")
-    if nodes:
-        notify_review(_rv, [], nodes=nodes, cid=cid)
-    else:
-        notify_review(_rv, images, bundle=len(images) > 3, texts=[forward_text or body], cid=cid)
+        # 单条消息（三次元动图）：不要硬造卡片节点，按原始段直发；card 模式时 notify_review 自己会合卡
+        notify_review(_rv, images, cid=cid, orig_segments=segments)
     return cid
 
 
@@ -10836,6 +10978,13 @@ def process_source_event(evt: dict) -> None:
         _fv = video_urls_of(fwd_vid_segs)
         inner_videos = len(_fv)
         videos += _fv
+        # 2026-12-27：整张合并记录都是搬史 Bot 自己发出去的内容（查真假引用回复、审核文案、
+        # 已发过的卡被群友再转回来）→ 直接跳过，不判分、不入队。
+        if _fwd_nodes_all_self(fwd_nodes):
+            log(f"[skip] {group_name} 合并记录全是搬史 Bot 自己发出的内容（查真假/审核回复/已发卡回流）→ 跳过")
+            sc_bus.bump("skipped")
+            sc_bus.drop(group_name, "Bot 自己的消息")
+            return
 
     # ---------------------------------------------------------------- 3. 视频 / 文件拦截
     # 合并聊天里夹着文件：文件搬不过去（协议端不转、体积不可控），但也不能悄悄丢。
@@ -10897,6 +11046,13 @@ def process_source_event(evt: dict) -> None:
     # 2026-12-25：普通单条消息保留原始换行/缩进/空行，不再被 text_norm 压成一行
     # （用户反馈「文字类消息转发后格式排布变样了」）；合并聊天记录仍走去重保行。
     body = _formalize_body(forward_text or raw_text, keep_layout=not bool(fwd_seg))
+
+    # 2026-12-27：普通文字消息也可能是群友复制粘贴回来的 Bot 自己的查真假/审核回复 → 跳过。
+    if not fwd_seg and not images and _is_self_output_text(body):
+        log(f"[skip] {group_name} 文字是搬史 Bot 自己发出去过的内容（回流），跳过")
+        sc_bus.bump("skipped")
+        sc_bus.drop(group_name, "Bot 自己的消息")
+        return
 
     # ---- 2026-12-20 第 8 条：协议端没带任何动图/表情字段的纯图消息，若全部图片实测
     #      都是多帧动图（整条只有动图、无文字无其他媒体）→ 单发动态图表情包，0 token 丢，
@@ -11039,7 +11195,70 @@ def process_source_event(evt: dict) -> None:
              json.dumps(_cards_keep[:2], ensure_ascii=False) if _cards_keep and not fwd_seg else ""))
         raw_id = cur.lastrowid
 
+    # ---------------------------------------------------------------- 6. 图片相似度去重
+    # 同一条消息里可能挂着两张一模一样的图（QQ 允许）。以前是一张一张边查边插：
+    # 第一张插进库，第二张立刻「和自己撞上」，整条内容被丢掉。
+    # 现在先把本条这几张的指纹算完、去重，再统一查库、统一插入。
+    # 2026-12-27：必须放在「多图超阈值转审」之前——之前超阈值直接 return 去审核群，
+    # 跳过了这一步，同一组图 18:38 转审过一次、23:13 被群友重发又整组转审一次。
+    mine: list = []
+    for img in images:
+        fp = image_fingerprints(img)
+        if not (fp.get("dh16s") or fp.get("dh8")):
+            continue
+        _known, _otxt = _ocr_for_image(img)
+        _dupsame = False
+        for _pv in mine:
+            _pf = _pv["fp"]
+            if _img_dup_against(fp, _otxt, _known,
+                                _pf.get("md5") or "", _pf.get("dh16") or "",
+                                json.dumps(_pf.get("dh16s") or [], ensure_ascii=False),
+                                _pf.get("dh8") or "", _pv["ocr"], _pv["known"]):
+                _dupsame = True
+                break
+        if _dupsame:
+            log(f"[img] {group_name} 同一条消息里有重复图，合并成一张")
+            continue
+        mine.append({"fp": fp, "known": _known, "ocr": _otxt})
+    hit = None
+    with db() as conn:
+        rows_img = conn.execute(
+            "SELECT dhash,dh16,dh16s,md5,ocr_text,created_at FROM image_hashes").fetchall()
+        for it in mine:
+            for row in rows_img:
+                if _img_dup_against(it["fp"], it["ocr"], it["known"],
+                                    row["md5"] or "", row["dh16"] or "", row["dh16s"],
+                                    row["dhash"] or "", row["ocr_text"],
+                                    row["ocr_text"] is not None):
+                    hit = (row["dhash"], row["created_at"], 0, row["ocr_text"] is not None)
+                    break
+            if hit:
+                break
+        if hit:
+            _drop_note(group_name, "图片相似重复",
+                       f"图片相似重复（与 {hit[1]} 登记的那张 16x16 dHash 相近"
+                       + ("，图内文字也相似" if hit[3] else "，无文字/文字未知")
+                       + "）→ 整条跳过；确认是新内容的话，删掉 image_hashes 里那条再让它进来")
+            # 这条在 raw_messages 里已经落了一行，标成「重复跳过」而不是留着 new：
+            # 否则面板上看不到、库里却有一条永远不动的新记录，越积越多。
+            with db() as conn:
+                conn.execute("UPDATE raw_messages SET status='skipped_dup' WHERE id=?", (raw_id,))
+            sc_bus.bump("skipped")
+            return
+        for it in mine:
+            fp = it["fp"]
+            dh16 = fp.get("dh16") or fp.get("dh8") or ""
+            _k = dh16 + ":" + hashlib.sha1(
+                (it["ocr"] if it["known"] else "u").encode("utf-8")).hexdigest()[:8]
+            conn.execute(
+                "INSERT OR IGNORE INTO image_hashes "
+                "(dhash,created_at,dh16,dh16s,md5,ocr_text) VALUES (?,?,?,?,?,?)",
+                (_k, now_str(), dh16,
+                 json.dumps(fp.get("dh16s") or [], ensure_ascii=False),
+                 fp.get("md5") or "", it["ocr"] if it["known"] else None))
+
     # ---- 2026-12-18 第 2 条：合并记录（含嵌套）/ 单条多图 图片数超阈值 → 直接转审核群（不调模型）
+    # 放在图片去重之后：重复图片不会因为「超阈值免模型」而绕过查重。
     _over_gate = None
     if (fwd_seg and _fwd_thr > 0 and int(fwd_stats.get("images") or 0) > _fwd_thr):
         _over_gate = {"kind": "forward", "images": int(fwd_stats.get("images") or 0),
@@ -11107,66 +11326,6 @@ def process_source_event(evt: dict) -> None:
                                 {"gifs": _gif_real}, segments, fwd_nodes, images,
                                 forward_text, body, story_key=story_key)
         return
-
-    # ---------------------------------------------------------------- 6. 图片相似度去重
-    # 同一条消息里可能挂着两张一模一样的图（QQ 允许）。以前是一张一张边查边插：
-    # 第一张插进库，第二张立刻「和自己撞上」，整条内容被丢掉。
-    # 现在先把本条这几张的指纹算完、去重，再统一查库、统一插入。
-    mine: list = []
-    for img in images:
-        fp = image_fingerprints(img)
-        if not (fp.get("dh16s") or fp.get("dh8")):
-            continue
-        _known, _otxt = _ocr_for_image(img)
-        _dupsame = False
-        for _pv in mine:
-            _pf = _pv["fp"]
-            if _img_dup_against(fp, _otxt, _known,
-                                _pf.get("md5") or "", _pf.get("dh16") or "",
-                                json.dumps(_pf.get("dh16s") or [], ensure_ascii=False),
-                                _pf.get("dh8") or "", _pv["ocr"], _pv["known"]):
-                _dupsame = True
-                break
-        if _dupsame:
-            log(f"[img] {group_name} 同一条消息里有重复图，合并成一张")
-            continue
-        mine.append({"fp": fp, "known": _known, "ocr": _otxt})
-    hit = None
-    with db() as conn:
-        rows_img = conn.execute(
-            "SELECT dhash,dh16,dh16s,md5,ocr_text,created_at FROM image_hashes").fetchall()
-        for it in mine:
-            for row in rows_img:
-                if _img_dup_against(it["fp"], it["ocr"], it["known"],
-                                    row["md5"] or "", row["dh16"] or "", row["dh16s"],
-                                    row["dhash"] or "", row["ocr_text"],
-                                    row["ocr_text"] is not None):
-                    hit = (row["dhash"], row["created_at"], 0, row["ocr_text"] is not None)
-                    break
-            if hit:
-                break
-        if hit:
-            _drop_note(group_name, "图片相似重复",
-                       f"图片相似重复（与 {hit[1]} 登记的那张 16x16 dHash 相近"
-                       + ("，图内文字也相似" if hit[3] else "，无文字/文字未知")
-                       + "）→ 整条跳过；确认是新内容的话，删掉 image_hashes 里那条再让它进来")
-            # 这条在 raw_messages 里已经落了一行，标成「重复跳过」而不是留着 new：
-            # 否则面板上看不到、库里却有一条永远不动的新记录，越积越多。
-            with db() as conn:
-                conn.execute("UPDATE raw_messages SET status='skipped_dup' WHERE id=?", (raw_id,))
-            sc_bus.bump("skipped")
-            return
-        for it in mine:
-            fp = it["fp"]
-            dh16 = fp.get("dh16") or fp.get("dh8") or ""
-            _k = dh16 + ":" + hashlib.sha1(
-                (it["ocr"] if it["known"] else "u").encode("utf-8")).hexdigest()[:8]
-            conn.execute(
-                "INSERT OR IGNORE INTO image_hashes "
-                "(dhash,created_at,dh16,dh16s,md5,ocr_text) VALUES (?,?,?,?,?,?)",
-                (_k, now_str(), dh16,
-                 json.dumps(fp.get("dh16s") or [], ensure_ascii=False),
-                 fp.get("md5") or "", it["ocr"] if it["known"] else None))
 
     # ================================================================ 7. 侦察兵（0 token）
     ocr_cfg = _cfg.get("ocr") or {}
@@ -20481,6 +20640,25 @@ def _pending_hold_why(row) -> str:
             return f"不在可投时段（{_why}）"[:24] if _why else "不在可投时段"
     except Exception:  # noqa: BLE001
         pass
+    # 投放间隔：算一下离「上次投放 + 间隔」还差多久，别只给一句「排队」。
+    try:
+        _mi = float(_cfg.get("min_interval_minutes") or 0)
+    except Exception:  # noqa: BLE001
+        _mi = 0.0
+    if _mi > 0:
+        try:
+            with db() as conn:
+                _lrow = conn.execute("SELECT MAX(published_at) p FROM candidate_pool "
+                                     "WHERE status='published' AND published_at IS NOT NULL").fetchone()
+            _lps = str(_lrow["p"] or "") if _lrow else ""
+            if _lps:
+                _lt = datetime.strptime(_lps[:19], "%Y-%m-%d %H:%M:%S")
+                _remain = (_lt + timedelta(seconds=_mi * 60) - datetime.now()).total_seconds()
+                if _remain > 0:
+                    return (f"等投放间隔（还剩约 {_remain / 60:.1f} 分钟）" if _remain >= 60
+                            else f"等投放间隔（还剩 {int(_remain) + 1} 秒）")
+        except Exception:  # noqa: BLE001
+            pass
     return "排队等投放轮次"
 
 

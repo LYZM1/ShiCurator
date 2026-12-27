@@ -3682,7 +3682,7 @@ function candCard(c) {
         <span class="cat ${catUnknown ? "" : esc(c.category || "")}" title="${catUnknown ? "本地模型没给出分类；下面那个名字只是占位，别当成结论" : ""}">${esc(catUnknown ? "未判" : (c.category || "—"))}</span>
         ${(c.tags || []).length ? `<span class="badge-sm tagmore" title="这条内容同时也像：${esc((c.tags || []).join("、"))}；主分类够不着门槛时会以它们之一的名义发">+${esc((c.tags || []).join(" +"))}</span>` : ""}
         <span class="share-mini" title="这一条要过的门槛 ${Number(floor).toFixed(1)} 分；${score >= floor ? "已超线" : "还差"} ${Math.abs(score - floor).toFixed(1)} 分">门槛 ${Number(floor).toFixed(1)}｜${score >= floor ? "+" : "−"}${Math.abs(score - floor).toFixed(1)}</span>
-        <span class="badge-sm" title="${esc(c.status || "")}">${esc(disp)}</span>
+        <span class="badge-sm" title="${esc((disp || "") + (c.status ? "（状态：" + c.status + "）" : ""))}">${esc(disp)}</span>
         ${sfBadge}${nrBadge}${aggBadge}${batchBadge}${splitBadge}${ssBadge}${puBadge}${guessBadge}${fcBadge}
       </div>
       <div class="rr" title="${esc(reasonTxt)}">${esc(reasonTxt)}</div>
