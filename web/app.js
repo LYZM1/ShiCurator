@@ -1139,12 +1139,12 @@ const SEARCH_SVCS = [
     desc: "无独立公开 Search/Fetch API；联网为模型内置工具，走模型调用计费，不需要单独填搜索地址。" },
 ];
 const SEARCH_AUTH_OPTS = [
-  ["auto", "自动（按服务/域名识别）"],
-  ["bearer", "Authorization: Bearer"],
-  ["x-api-key", "X-API-Key"],
-  ["x-subscription-token", "X-Subscription-Token"],
-  ["zhihu", "知乎（Bearer + X-Request-Timestamp）"],
-  ["none", "不加鉴权头"],
+  ["auto", "自动识别（按服务/域名）"],
+  ["bearer", "Bearer 令牌（Authorization: Bearer）"],
+  ["x-api-key", "X-API-Key 请求头"],
+  ["x-subscription-token", "X-Subscription-Token 请求头"],
+  ["zhihu", "知乎专用（Bearer + 时间戳请求头）"],
+  ["none", "不加鉴权头（匿名）"],
 ];
 const _SEARCH_HOSTS = [
   ["api.keenable.ai", "keenable"], ["api.tavily.com", "tavily"], ["developer.zhihu.com", "zhihu_open"],
