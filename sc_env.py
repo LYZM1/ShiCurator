@@ -83,9 +83,45 @@ def port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.35) -> bool
         return s.connect_ex((host, port)) == 0
 
 
+def _which_service(port: int) -> str:
+    """1234/8080 上跑的到底是哪个：不能按端口号直接叫「LM Studio」。
+
+    2026-12-27：面板把搬史自己拉起的 llama-server（:1234）显示成 LM Studio，
+    用户一眼就问「我们不是 llama 吗」。用各服务自己的探针认：
+      · llama.cpp 的 /props 有 build_info / model_path；
+      · LM Studio 有 /api/v0/models。
+    """
+    import json as _json
+    import urllib.request
+
+    def _get(path: str):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=0.6) as r:
+                return _json.loads((r.read(262144) or b"{}").decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            return None
+
+    if port == 11434:
+        return "Ollama"
+    d = _get("/props")
+    if isinstance(d, dict) and (d.get("build_info") or d.get("model_path")):
+        return "llama.cpp"
+    d2 = _get("/api/v0/models")
+    if isinstance(d2, dict) and "data" in d2:
+        return "LM Studio"
+    return "本地推理服务"
+
+
 def services() -> dict:
     o, l, c = port_open(11434), port_open(1234), port_open(8080)
-    return {"ollama": o, "lmstudio": l, "llamacpp": c, "any": o or l or c}
+    detail = []
+    if o:
+        detail.append({"port": 11434, "name": "Ollama"})
+    if l:
+        detail.append({"port": 1234, "name": _which_service(1234)})
+    if c:
+        detail.append({"port": 8080, "name": _which_service(8080)})
+    return {"ollama": o, "lmstudio": l, "llamacpp": c, "any": o or l or c, "detail": detail}
 
 
 def scan_all(cfg: dict | None = None, models: list | None = None) -> dict:
@@ -138,11 +174,28 @@ def advice(env: dict, cfg: dict | None = None) -> list:
                    f"内存 {env.get('mem_gb')}G — 本地模型能跑但很慢，建议直接用启发式")
 
     if svc.get("any"):
-        where = "、".join(k for k, v in svc.items() if v and k != "any")
-        out.append(f"本地模型服务在线（{where}）")
+        # 2026-12-27：按真实服务名（llama.cpp / LM Studio / Ollama）写，不再把内部 key
+        # 或 detail 字段拼成「lmstudio、detail」；且必须说清「在线 ≠ 已接管」。
+        names = [str(x.get("name") or "") for x in (svc.get("detail") or []) if isinstance(x, dict)]
+        where = "、".join(dict.fromkeys(n for n in names if n)) or "本地推理服务"
+        try:
+            import sc_models
+            _act = bool(sc_models.manager(cfg).alive())
+        except Exception:  # noqa: BLE001
+            _act = False
+        out.append(f"本地模型服务在线（{where}）" + ("" if _act else " · 尚未接管：去「本地模型」页点「接管当前模型」或「忽略」"))
     elif models:
         out.append("本地模型服务没在跑。面板「本地模型」页可以一键拉起，或在 LM Studio 里 Start Server")
 
-    if not (cfg.get("deepseek_api_key") or "").strip():
+    # 云端凭据现在只存在「视觉语言 API 池」里（一行一个地址+key），
+    # 老的 deepseek_api_key 早已删掉。以前只查老键，结果配了智谱/DeepSeek 的
+    # 用户也永远看到「没配云端 Key」这句假提醒。
+    has_cloud = False
+    try:
+        import sc_vlmapi
+        has_cloud = any(str(it.get("key") or "").strip() for it in sc_vlmapi.parse(cfg))
+    except Exception:  # noqa: BLE001
+        has_cloud = bool(str(cfg.get("deepseek_api_key") or "").strip())
+    if not has_cloud:
         out.append("没配云端 Key，全程 0 token，只有分类和分数没有吐槽文案")
     return out

@@ -49,7 +49,7 @@ _BALANCED_BASE = {
     "llm_max_images": 3,
     "llm.roast_enabled": True,
     "fact_check.enabled": False,
-    "fact_check.mode": "local",
+    "search.mode": "hybrid",
     "score_threshold": 5,
     "funny.min_delight": 2.0,
     "share.border_band": 0.0,
@@ -62,7 +62,6 @@ _BALANCED_BASE = {
     "link_policy.unknown_action": "review",
     "link_policy.on_unreachable": "review",
     "image_link_gate.mode": "risky",
-    "fact_check.local_search": True,
     "review_under_threshold": False,
     # 2026-12-23：最低送云端分移入「本地模型」分节配置；新增连发两道省 token 闸与短配文本地补描述
     "offpeak.api_floor": 4.5,
@@ -72,7 +71,7 @@ _BALANCED_BASE = {
     # 已投放轻量保留 60 天 / 审计 365 天、索引上限与慢查询阈值
     "aggregate.max_parts": 0,
     "aggregate.max_window": 0,
-    "review.default_mode": "full",
+    "review.default_mode": "card",
     "review.sensitive_kinds": ["政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教", "涉未成年"],
     "hot_chat_deferral.screen_guard": True,
     "hot_chat_deferral.flood_threshold_screens": 3.0,
@@ -97,7 +96,7 @@ _STRICT_CORE = {
     "sensitive.safety_min_conf": 0.7,
     # 第 16 条涉未成年新口径：报道/科普打码、正常合影亲子校园、纯可爱 Q 版进隔离区人工确认，绝不自动投放
     "sensitive.minor_soft_review": True,
-    "review.default_mode": "full",
+    "review.default_mode": "card",
     "review.sensitive_kinds": ["政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教", "涉未成年"],
 }
 
@@ -180,7 +179,6 @@ MAIN = [
             "vision_triage.person_enabled": True,
             "vision_triage.organ_enabled": True,
             "vision.meme_search": True,
-            "vision.meme_search_use_api": False,
             "link_policy.cloud_review_enabled": False,
             "vision_triage.fold_min": 10,
             "vision_triage.fold_similar": 10,
@@ -194,7 +192,7 @@ MAIN = [
             "vision_triage.release_after": False,
             "llm.roast_enabled": False,
             "fact_check.enabled": False,
-            "fact_check.mode": "local",
+            "search.mode": "hybrid",
             "score_threshold": 5,
             "funny.min_delight": 2.0,
             "share.border_band": 0.0,
@@ -519,8 +517,8 @@ SUBS = [
         "values": {
             "llm.roast_enabled": True,
             "fact_check.enabled": True,
-            "fact_check.mode": "cloud",
-            "fact_check.local_search": True,
+            "search.mode": "hybrid",
+            "search.caller": "cloud",
         },
         "cats": {},
         "guards": [
@@ -528,8 +526,8 @@ SUBS = [
              "why": "「AI 嘴替」被你闭麦了，吐槽和锐评都没了。"},
             {"path": "fact_check.enabled", "bad": [False],
              "why": "「AI 嘴替」顺带查真假，你把查证关了，吃瓜只吃一半？"},
-            {"path": "fact_check.mode", "bad": ["local"],
-             "why": "「AI 嘴替」要的是云端顺手判真假（云端复核）；改成本地预检就不是顺手锐评那回事了。"},
+            {"path": "search.caller", "bad": ["local"],
+             "why": "「AI 嘴替」要的是云端顺手凭知识判真假；改成「本地调用」就不是顺手锐评那回事了。"},
         ],
     },
     {
@@ -547,7 +545,6 @@ SUBS = [
             "llm.roast_enabled": False,
             "fact_check.enabled": False,
             "llm.keep_images": False,
-            "fact_check.local_search": False,
         },
         "cats": {},
         "guards": [
@@ -576,7 +573,6 @@ SUBS = [
         "values": {
             "vision.meme_search": True,
             "vision.meme_search_max_results": 3,
-            "vision.meme_search_use_api": False,
         },
         "cats": {},
         "guards": [
@@ -638,15 +634,14 @@ SUBS = [
         ),
         "values": {
             "fact_check.enabled": True,
-            "fact_check.mode": "local",
-            "fact_check.local_search": True,
+            "search.mode": "hybrid",
         },
         "cats": {},
         "guards": [
             {"path": "fact_check.enabled", "bad": [False],
              "why": "「查真假旁证」靠的就是这道联网查真假闸门；关掉它，结论和辅证链接都不会出现。"},
-            {"path": "fact_check.mode", "bad": ["cloud"],
-             "why": "「查真假旁证」主打免费搜索链 0 Token 本地预检；改成云端复核就会多花 Token。"},
+            {"path": "search.mode", "bad": ["free"],
+             "why": "「查真假旁证」靠本机搜证据（免费/API/混合）；改成「只用免费搜索」证据会少一截，建议保持「混合（hybrid）」。"},
         ],
     },
     {
@@ -669,7 +664,7 @@ SUBS = [
         },
         "cats": {},
         "guards": [
-            {"path": "review.default_mode", "bad": ["full"],
+            {"path": "review.default_mode", "bad": ["card", "direct", "content"],
              "why": "「审核群降噪」主打只提醒不刷包，你又改回 📋 完整审核消息，降噪当场破功（要完整消息请按类型单独设）。"},
         ],
     },

@@ -169,8 +169,8 @@
         <button class="tab active" data-tab="log">实时日志 <span class="ct" id="log-count">0</span></button>
         <button class="tab" data-tab="cands">候选队列 <span class="ct" id="cand-count">0</span></button>
         <button class="tab" data-tab="quarantine">隔离区 <span class="ct" id="q-count">0</span></button>
-        <button class="tab" data-tab="models">本地模型</button>
-        <button class="tab" data-tab="lex" title="词库决定哪些内容被免费挡住；提示词决定剩下的怎么分类、打几分（本地模型与云端共用一套分类口径)">词库与提示词</button>
+        <button class="tab hot" data-tab="models">本地模型</button>
+        <button class="tab hot" data-tab="lex" title="词库决定哪些内容被免费挡住；提示词决定剩下的怎么分类、打几分（本地模型与云端共用一套分类口径)">词库与提示词</button>
         <button class="tab" data-tab="token" title="Token消耗配置项汇总：所有会让 token 花多/花少的参数，按 8 组集中在一页（门槛/时段/带图/本地过滤/本地增强/输出提示词/链接复核/每日上限）">Token消耗配置项汇总</button>
         <button class="tab" data-tab="audit" title="审核相关配置项汇总：审核推给谁、哪些情况进审核/隔离、审核通知模式（卡片三栏并排）、连发与嵌套记录转审、链接审查、隐私，全部集中一页（配置组可一键折叠）">审核配置项汇总</button>
         <button class="tab" data-tab="strategy" title="个性化配置策略：主策略单选 + 副策略多选，一键预配置参数；冲突自动拦截，套用前先看沙盘">个性化配置策略</button>
@@ -189,7 +189,8 @@
               <button data-level="error">错误</button>
             </div>
             <span class="sbox">
-              <input id="log-search" type="text" placeholder="搜索日志…" title="在日志里搜索：群名 / 关键词 / 分类 / 分数 / 拦截原因。选了下面「时间窗」后，就按时间范围搜全量日志文件；回车下一条，Shift+回车上一条">
+              <input id="log-search" type="text" placeholder="搜索日志…" title="在日志里搜索：群名 / 关键词 / 分类 / 分数 / 拦截原因。选了下面「时间窗」后，就按时间范围搜全量日志文件；回车下一条，Shift+回车上一条。搜到后点任意一条日志可跳到它在实时日志里的位置看上下文">
+              <span class="clr" id="log-search-clr" title="清空搜索（Esc）">✕</span>
               <span class="snav" id="log-nav">
                 <span class="scnt" id="log-hcnt"></span>
                 <button type="button" class="sbtn" id="log-prev" title="上一条（Shift+回车）">‹</button>
@@ -201,26 +202,25 @@
             <span class="cnt" id="log-cnt">0 行</span>
           </div>
           <div class="logbar-row logbar-row2">
-            <span class="lbl">时间窗</span>
-            <select id="log-window" title="时间窗：只筛能搜到/显示的结果，不改日志保留策略。过大范围自动夹到 7 天">
+            <span class="lbl">时段</span>
+            <select id="log-window" hidden>
               <option value="live">实时跟随</option>
-              <option value="10">最近 10 分钟</option>
-              <option value="60">最近 1 小时</option>
-              <option value="360">最近 6 小时</option>
-              <option value="1440">最近 24 小时</option>
-              <option value="today">今天</option>
               <option value="range">自定义起止</option>
             </select>
-            <span class="lrange" id="log-range-wrap" hidden>
-              <input type="datetime-local" id="log-ts-start" step="60" title="开始时间（日期+时间）">
-              <span class="lr-sep">～</span>
+            <span class="lrange" id="log-range-wrap">
+              <span class="lr-lab">开始</span>
+              <input type="datetime-local" id="log-ts-start" step="60" title="开始时间（日期+时间）。可选范围以日志文件实际保存时间为准，更早的早已清掉">
+              <span class="lr-sep">—</span>
+              <span class="lr-lab">结束</span>
               <input type="datetime-local" id="log-ts-end" step="60" title="结束时间（日期+时间）">
-              <span class="lr-day-warn" id="log-day-warn" hidden title="起止不在同一天（跨天）"></span>
+              <button class="btn sm ghost" id="log-live-btn" type="button" title="回到实时跟随：新日志继续往下滚">实时跟随</button>
+              <span class="lr-day-warn" id="log-day-warn" hidden></span>
             </span>
             <span class="pgnav" id="log-page-nav" hidden>
               <button type="button" class="sbtn" id="log-page-prev" title="上一页（更早的匹配）">‹</button>
               <span class="pginfo" id="log-page-info"></span>
               <button type="button" class="sbtn" id="log-page-next" title="下一页（更新的匹配）">›</button>
+              <button type="button" class="btn sm ghost" id="log-ctx-back" hidden title="回到刚才的搜索结果">返回结果</button>
               <button type="button" class="btn sm ghost" id="log-back-live" title="退出搜索，回到实时滚动">回到实时</button>
             </span>
           </div>

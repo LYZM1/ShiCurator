@@ -16,14 +16,24 @@ sc_models —— 本地模型零配置载入
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import re
 import shutil
 import socket
 import struct
 import subprocess
 import threading
 import time
+
+# 项目根目录（sc_models.py 就在根目录下）。
+# 2026-12-27：原来这里写的是 dirname(dirname(abspath(__file__)))——多退了一层，
+# 结果 data/local_server.pid 和 logs/llama-server-<port>.log 全落到项目父目录去了，
+# 项目内的 data/ 里根本没有 pid 文件；「按 pid 文件认领自家残留进程 / 停搬屎时清理」
+# 因此形同虚设（实测：凌晨 03:20 由搬屎拉起的 llama-server 一直占着 1234 显存，
+# 新进程认不出它，被当成外部服务，停止搬屎也不释放）。统一以项目根为基准。
+_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # GGUF 值类型 → 字节数（array 单独处理）
 _GGUF_SCALAR = {
@@ -142,24 +152,33 @@ def estimate_vram_gb(meta: dict, file_gb: float, ctx: int, ngl_ratio: float = 1.
 
 
 def plan(meta: dict, file_gb: float, vram_free_gb: float, ctx_max: int = 32768) -> dict:
-    """按空闲显存倒推 ctx 和 offload 比例。先保上下文，再保全量 offload。"""
+    """按空闲显存倒推 ctx 和 offload 比例。
+
+    2026-12-27：修两个实测出来的坑——
+      1) 只试 8192/4096/2048，永远用不满 ctx_max（用户开 16384 也只给 8192）。
+      2) 想全量上 GPU 时一路砍到 2048 才肯 offload，可联合复核提示词+图实测
+         要 ~2482 tokens，ctx 2048 的 llama-server 直接 400：模型「载入了」却
+         每条都失败。上下文低于 4096 对这pipeline 等于不能用，所以保底 4096
+         （ctx_max 本来就设得比 4096 小则听用户的），优先保上下文。
+    """
     ctx_train = int(meta.get("ctx_train") or 8192)
-    best = None
-    for ctx in (8192, 4096, 2048):
-        c = min(ctx, ctx_max, ctx_train)
-        need = estimate_vram_gb(meta, file_gb, c, 1.0)
-        if need <= vram_free_gb:
-            best = {"ctx": c, "ngl": 99, "est_vram": need, "full_offload": True}
-            break
-    if best is None:
-        c = min(2048, ctx_max, ctx_train)
-        kv = _kv_bytes_per_token(meta) * c / (1024 ** 3)
-        room = max(0.3, vram_free_gb - kv - 0.6)
-        ratio = max(0.05, min(0.95, room / max(0.1, file_gb)))
-        n_layer = int(meta.get("n_layer") or 32)
-        best = {"ctx": c, "ngl": max(1, int(n_layer * ratio)),
-                "est_vram": estimate_vram_gb(meta, file_gb, c, ratio), "full_offload": False}
-    return best
+    cap = max(2048, min(int(ctx_max or 32768), ctx_train))
+    cands = [c for c in (16384, 12288, 8192, 6144, 4096) if c <= cap]
+    if not cands:
+        cands = [cap]
+    for ctx in cands:
+        need = estimate_vram_gb(meta, file_gb, ctx, 1.0)
+        # 留 0.5G 余量：估算是纸面值，WDDM 下桌面/浏览器还会吃一点；卡着边上线
+        # 会 OOM 触发降档重试（反而把 ngl 砍成半速）。8G 卡上 16384 因此不会硬上。
+        if need + 0.5 <= vram_free_gb:
+            return {"ctx": ctx, "ngl": 99, "est_vram": need, "full_offload": True}
+    c = min(4096, cap)
+    kv = _kv_bytes_per_token(meta) * c / (1024 ** 3)
+    room = max(0.3, vram_free_gb - kv - 1.1)   # 0.6 运行时开销 + 0.5 余量
+    ratio = max(0.05, min(0.95, room / max(0.1, file_gb)))
+    n_layer = int(meta.get("n_layer") or 32)
+    return {"ctx": c, "ngl": max(1, int(n_layer * ratio)),
+            "est_vram": estimate_vram_gb(meta, file_gb, c, ratio), "full_offload": False}
 
 
 def scan(models_root: str, max_depth: int = 3) -> list:
@@ -255,29 +274,119 @@ def merge_override(models: list, override: dict) -> list:
 
 
 def find_server() -> str:
-    """找 llama-server。PATH → LM Studio 自带 → 空。
+    """找 llama-server，优先 GPU（CUDA）版，避免误用 CPU 版。
 
-    LM Studio 换了三代目录：老版放在 resources\\ 下，新版把引擎塞在
-    ~/.lmstudio/extensions/backends/ 里（带 avx2 后缀的一大串），还有人装在
-    Program Files。只查两个写死路径的结果就是用户机器上明明有、程序说没有。
+    教训（2026-12-26）：LM Studio 的 backends 目录里同时放着 avx2（纯 CPU）、
+    vulkan、nvidia-cuda 好几种 llama-server，字典序第一个是 avx2。按老逻辑
+    「谁先命中用谁」，模型就永远用 CPU 版跑——`-ngl 99`、`-fit off` 全白搭，
+    因为二进制本身没编译 CUDA。这里改成：收集所有候选，按 GPU 能力打分排序。
+
+    优先级：PATH 里显式指定的 > 用户手动解压的 cuda 目录 > 项目自带 >
+    LM Studio 里的 CUDA（版本越新越靠前）> Vulkan > avx2（CPU，最后兜底）。
     """
+    import re as _re
+
+    def _score(path: str) -> tuple:
+        """返回 (能力分, 版本分)。能力分越大越优先；版本分用于同类内比新旧。"""
+        low = path.lower()
+        # 能力分：cuda=3 > vulkan=2 > 其他(avx2/cpu)=1
+        if "cuda" in low:
+            cap = 3
+        elif "vulkan" in low:
+            cap = 2
+        else:
+            cap = 1
+        # 版本分：从路径里抠 x.y.z 形式的版本号，取最大的一段；没有则 0
+        nums = [tuple(int(x) for x in m.split(".")) for m in _re.findall(r"\d+\.\d+(?:\.\d+)?", low)]
+        ver = max(nums) if nums else (0,)
+        return (cap, ver)
+
+    def _pick(cands: list) -> str:
+        if not cands:
+            return ""
+        cands.sort(key=_score, reverse=True)
+        return cands[0]
+
+    # ① PATH 里显式指定的（用户手动配的，最信）
     hit = shutil.which("llama-server") or shutil.which("llama-server.exe")
     if hit:
         return hit
+
     la = os.environ.get("LOCALAPPDATA") or ""
     pf = os.environ.get("PROGRAMFILES") or ""
     home = os.path.expanduser("~")
-    fixed = [
+    proj_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    # ② 用户手动解压的 llama.cpp（如 D:\Ai\llama-b9297-bin-win-cuda-13.1-x64\）。
+    #    这些目录名基本都带 llama + cuda 字样，llama-server.exe 在解压根目录下。
+    #    扫盘符根目录下最多两级（D:\llama*、D:\Ai\llama*），只匹配 llama 目录名，
+    #    不深挖，避免扫全盘拖慢面板。
+    manual: list = []
+    if os.name == "nt":
+        try:
+            import string as _string
+            for _drive in _string.ascii_uppercase:
+                _root = f"{_drive}:\\"
+                if not os.path.isdir(_root):
+                    continue
+                _direct = os.path.join(_root, "llama-server.exe")
+                if os.path.exists(_direct):
+                    manual.append(_direct)
+                try:
+                    _entries = os.listdir(_root)
+                except OSError:
+                    continue
+                for _name in _entries:
+                    _d = os.path.join(_root, _name)
+                    if not os.path.isdir(_d):
+                        continue
+                    # 第一层本身就叫 llama*
+                    if _name.lower().startswith("llama"):
+                        _hit = os.path.join(_d, "llama-server.exe")
+                        if os.path.exists(_hit):
+                            manual.append(_hit)
+                        continue
+                    # 第二层：常见收纳目录（Ai/AI/tools/llm/models 等）下的 llama*
+                    try:
+                        _subs = os.listdir(_d)
+                    except OSError:
+                        continue
+                    for _sub in _subs:
+                        if not _sub.lower().startswith("llama"):
+                            continue
+                        _dd = os.path.join(_d, _sub)
+                        if not os.path.isdir(_dd):
+                            continue
+                        _hit = os.path.join(_dd, "llama-server.exe")
+                        if os.path.exists(_hit):
+                            manual.append(_hit)
+        except Exception:  # noqa: BLE001
+            pass
+    # 手动目录明确是用户为 GPU 装的，优先于 LM Studio 里的（但 PATH 最高）
+    _m = _pick(manual)
+    if _m:
+        return _m
+
+    # ③ 项目自带（放在项目根 / tools / bin / llama 下）
+    for sub in ("", "tools", "bin", "llama"):
+        _c = os.path.join(proj_root, sub, "llama-server.exe")
+        if os.path.exists(_c):
+            return _c
+
+    # ④ LM Studio 老目录（resources\）写死路径
+    for cand in [
         os.path.join(la, "Programs", "LM Studio", "resources", "llama-server.exe"),
         os.path.join(pf, "LM Studio", "resources", "llama-server.exe"),
-    ]
-    for cand in fixed:
+    ]:
         if os.path.exists(cand):
             return cand
-    # 剩下的交给「有限深度地找一遍」：目录名随版本变，写死一个就是给自己埋雷。
+
+    # ⑤ LM Studio 新目录（backends）：这里 cuda/vulkan/avx2 混放，必须按 GPU 能力挑，
+    #    不能谁字典序靠前用谁（avx2 永远排在 cuda 前，会误选成 CPU 版）。
+    lm_cands: list = []
     roots = [
-        (os.path.join(la, "LM-Studio"), 6),
         (os.path.join(home, ".lmstudio", "extensions", "backends"), 6),
+        (os.path.join(la, "LM-Studio"), 6),
         (os.path.join(home, ".cache", "lm-studio"), 6),
     ]
     for root, depth in roots:
@@ -289,8 +398,8 @@ def find_server() -> str:
                 continue
             for f in filenames:
                 if f.lower() == "llama-server.exe":
-                    return os.path.join(dirpath, f)
-    return ""
+                    lm_cands.append(os.path.join(dirpath, f))
+    return _pick(lm_cands)
 
 
 def _get_json(url: str, timeout: float = 1.2) -> dict:
@@ -323,8 +432,19 @@ def probe_running(cfg: dict | None = None) -> dict:
             bases.append(b)
 
     for b in bases:
+        # 先看端口通不通：没开的端口直接跳过，不去发 HTTP（Windows 上连没 listening
+        # 的本机端口会拖到超时才返回，6 个地址×2 种协议能白等 7 秒多）。
+        try:
+            from urllib.parse import urlparse as _urlparse
+            _u = _urlparse(b)
+            _host = _u.hostname or "127.0.0.1"
+            _port = int(_u.port or (443 if _u.scheme == "https" else 80))
+            if not _port_open(_port, host=_host, timeout=0.25):
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         # OpenAI 兼容（LM Studio / llama.cpp / vLLM）
-        d = _get_json(f"{b}/v1/models")
+        d = _get_json(f"{b}/v1/models", timeout=0.8)
         items = d.get("data") if isinstance(d, dict) else None
         if isinstance(items, list):
             names = [str(m.get("id") or "") for m in items if isinstance(m, dict)]
@@ -336,9 +456,10 @@ def probe_running(cfg: dict | None = None) -> dict:
                 except Exception:  # noqa: BLE001
                     pass
                 return {"ok": True, "backend": "openai", "base": b + "/v1",
-                        "port": port, "models": names, "model": names[0]}
+                        "port": port, "models": names, "model": names[0],
+                        "owned_pid": _owned_pid_for_port(port)}
         # Ollama
-        d = _get_json(f"{b}/api/tags")
+        d = _get_json(f"{b}/api/tags", timeout=0.8)
         items = d.get("models") if isinstance(d, dict) else None
         if isinstance(items, list):
             names = [str(m.get("name") or "") for m in items if isinstance(m, dict)]
@@ -350,7 +471,8 @@ def probe_running(cfg: dict | None = None) -> dict:
                 except Exception:  # noqa: BLE001
                     pass
                 return {"ok": True, "backend": "ollama", "base": b,
-                        "port": port, "models": names, "model": names[0]}
+                        "port": port, "models": names, "model": names[0],
+                        "owned_pid": _owned_pid_for_port(port)}
     return {"ok": False, "base": "", "port": 0, "models": []}
 
 
@@ -367,20 +489,43 @@ def pick_port(lo: int = 1234, hi: int = 1300) -> int:
 
 
 def build_cmd(server: str, model: dict, ctx: int, ngl: int, port: int,
-              host: str = "127.0.0.1", flash_attn: bool = True, jinja: bool = True) -> list:
+              host: str = "127.0.0.1", flash_attn: bool = True, jinja: bool = True,
+              lm: dict | None = None) -> list:
     cmd = [server, "-m", model["path"], "-c", str(ctx), "-ngl", str(ngl),
            "--host", host, "--port", str(port)]
     if model.get("mmproj"):
         cmd += ["--mmproj", model["mmproj"]]
-    ds = model.get("default_settings") or {}
+    # 关键：新版 llama.cpp 默认 `-fit on` 会按显存自动拆分张量，在 MoE 架构
+    # （如 Gemma-4-E4B）上会触发 GGML_ASSERT(n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS)
+    # 崩溃；关掉自动 split、严格按 -ngl 执行后，显存才能全量上 GPU（推理时
+    # GPU 利用率实测 94-95%）。默认 `-fit off`，模型自带 default_settings 或
+    # local_model 配置可显式 `fit: true` 覆盖回 on。
+    fit_on = bool((model.get("default_settings") or {}).get("fit")) \
+        or bool((lm or {}).get("fit"))
+    if not fit_on:
+        cmd += ["-fit", "off"]
+    # 参数优先级：模型自带 default_settings > local_model 配置 > 缺省
+    ds = dict(model.get("default_settings") or {})
+    lm = lm or {}
+    for key in ("temp", "top_p", "top_k", "repeat_penalty", "threads"):
+        if ds.get(key) is None and lm.get(key) is not None:
+            ds[key] = lm[key]
     for flag, key in (("--temp", "temp"), ("--top-p", "top_p"),
                       ("--top-k", "top_k"), ("--repeat-penalty", "repeat_penalty")):
         if ds.get(key) is not None:
             cmd += [flag, str(ds[key])]
     if ds.get("threads"):
         cmd += ["-t", str(int(ds["threads"]))]
+    if lm.get("parallel") is not None:
+        cmd += ["--parallel", str(int(lm["parallel"]))]
+    if lm.get("cache_ram") is not None:
+        cmd += ["--cache-ram", str(int(lm["cache_ram"]))]
     if flash_attn:
-        cmd.append("-fa")
+        # 新版 llama.cpp 的 -fa 必须带值（on/off/auto）；以前只写 "-fa" 会把
+        # 紧随其后的 "--jinja" 当成它的值 → 进程 3 秒内直接退出（解析失败）。
+        cmd += ["-fa", "on"]
+    else:
+        cmd += ["-fa", "off"]
     if jinja:
         cmd.append("--jinja")
     return cmd
@@ -400,20 +545,27 @@ class Server:
         self.model_name = ""
         self.log_path = ""
         self.external = False        # True = 接管的是别人起的服务
+        self.owned_pid = 0           # 本进程外的「自家进程」pid：上次搬屎拉起、经 pid 文件认回来的
         self.base = ""
         self.stop_reason = ""        # 看门狗熔断 / 显存被抢的原因，面板要显示
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._wd: threading.Thread | None = None
         self._wd_stop = threading.Event()
 
     def alive(self) -> bool:
         if self.external:
             return bool(self.port) and _port_open(self.port)
-        return bool(self.proc and self.proc.poll() is None)
+        if self.proc and self.proc.poll() is None:
+            return True
+        if self.owned_pid and self.port:
+            return _pid_alive(self.owned_pid) and _port_open(self.port)
+        return False
 
     def status(self) -> dict:
+        pid = self.proc.pid if (self.proc and self.proc.poll() is None) else int(self.owned_pid or 0)
         return {"running": self.alive(), "port": self.port, "model": self.model_name,
-                "pid": self.proc.pid if (self.proc and self.proc.poll() is None) else 0,
+                "pid": pid,
+                "owned": bool(not self.external and self.alive()),
                 "log": self.log_path, "external": self.external, "base": self.base,
                 "stop_reason": self.stop_reason,
                 "watchdog": bool(self._wd and self._wd.is_alive())}
@@ -423,14 +575,28 @@ class Server:
         port = int(info.get("port") or 0)
         model = str(info.get("model") or "")
         models = [str(x) for x in (info.get("models") or []) if x]
-        self.stop()
-        self.external = True
+        # 2026-12-27：先认「是不是搬屎自己拉起来的」。data/local_server.pid 记着
+        # 拉起的 pid 与端口，还活着且端口对得上 → 是自家遗留进程，接管后依然归搬屎管
+        # （停止搬屎 / 关最后一个面板页时要负责把它停掉、释放显存）；
+        # 只有真正外来的（LM Studio / 手动起的 llama-server）才 external=True，停用时只松手不杀。
+        # 2026-12-27：走 _owned_pid_for_port（含按端口日志 + build_cmd 命令行兜底认领）。
+        _opid = _owned_pid_for_port(port)
+        _mine = bool(_opid)
+        if _mine:
+            self.external = False
+            self.owned_pid = _opid
+            if self.proc is not None and self.proc.poll() is not None:
+                self.proc = None
+        else:
+            self.stop()
+            self.external = True
+            self.owned_pid = 0
         self.port = port
         self.base = str(info.get("base") or "")
         self.model_name = model
         self.stop_reason = ""
         return {"ok": True, "attached": True, "port": port, "model": model,
-                "models": models, "base": self.base,
+                "models": models, "base": self.base, "owned": _mine,
                 "backend": info.get("backend") or "openai",
                 "message": f"接管已在运行的服务（{self.base}）"}
 
@@ -438,10 +604,38 @@ class Server:
         """按显存倒推参数起服务。起不来就降档重试，最多 oom_retry 次。"""
         lm = self.cfg.get("local_model") or {}
         server = find_server()
+        # 换模型/重载时先把旧进程停掉，等显存真的还回来再量空闲显存。
+        # 2026-12-27 实测：旧模型还占着 6G 时量到 free≈5G，plan 倒推出 ctx 2048 +
+        # 部分层上 GPU；起来后联合复核请求（实测 2482 tokens）直接 400，
+        # 面板看着「已载入」其实每条都失败。所以这里重新量一次，不信调用方
+        # 在停旧进程之前拿到的那个旧数。
+        _had_old = bool((self.proc and self.proc.poll() is None) or self.external)
+        if _had_old:
+            self.stop()
+            try:
+                import sc_env
+                _prev = float(vram_free_gb)
+                _stable = 0
+                for _ in range(14):          # 最多等 7 秒，显存连续两次不再涨就算还回来了
+                    time.sleep(0.5)
+                    g = sc_env.gpu() or {}
+                    _f = float(g.get("free_gb") or 0)
+                    if _f > vram_free_gb:
+                        vram_free_gb = _f
+                    if abs(_f - _prev) < 0.05:
+                        _stable += 1
+                        if _stable >= 2:
+                            break
+                    else:
+                        _stable = 0
+                    _prev = _f
+            except Exception:  # noqa: BLE001
+                pass
         p = plan(model, model.get("size_gb", 0), vram_free_gb,
                  int(lm.get("ctx_max", 32768) or 32768))
         ctx = int(model.get("ctx") or p["ctx"])
-        ngl = int(model.get("n_gpu_layers") or p["ngl"])
+        # 优先级：模型自带（models.json/override）> 面板「GPU 层数（-ngl）」配置 > 按显存自动推算
+        ngl = int(model.get("n_gpu_layers") or lm.get("ngl") or p["ngl"])
         # 硬门槛：空闲显存低于用户设定的保留线就直接不启动。
         # 不用百分比，是因为「剩 10%」在 8G 卡上是 0.8G、在 24G 卡上是 2.4G，
         # 同一个数字在两张卡上完全不是一回事；用户心里想的是「留 3G 给我开游戏」。
@@ -470,7 +664,11 @@ class Server:
                 break
             # 降档：先砍层数（显存大头），再砍上下文（KV cache）
             new_ngl = 1 if ngl <= 2 else max(1, int(ngl * 0.6))
-            new_ctx = max(2048, ctx // 2)
+            # 调度器断言（GGML_SCHED_MAX_SPLIT_INPUTS）只跟「多少层上 GPU」有关，
+            # 跟 ctx 无关 → 只降 ngl，别白白把 ctx 砍半（2026-12-27 实测 Gemma-4-E4B）。
+            # 其他失败才连 ctx 一起降；降档只砍层数，别把 ctx 砍到 2048 以下：
+            # 联合复核提示词实测要 ~2482 tokens，ctx 2048 起来也每条 400（2026-12-27 实测）。
+            new_ctx = ctx if r.get("sched_assert") else max(min(ctx, 4096), ctx // 2)
             retries.append({"ngl": ngl, "ctx": ctx, "error": r.get("error", "")})
             ngl, ctx = new_ngl, new_ctx
         last["retries"] = retries
@@ -542,30 +740,57 @@ class Server:
                         self.proc.kill()
                     except Exception:  # noqa: BLE001
                         pass
+            if self.owned_pid:
+                # 自家遗留进程（经 pid 文件认回来的）：一样要杀，不然显存一直被占着
+                _kill_pid(int(self.owned_pid))
+                self.owned_pid = 0
             self.proc = None
+            # 2026-12-27：只有「确实杀过/登记进程已死」才清 pid 文件。
+            # 以前无条件 _clear_pid()：若 manager 手里没握住进程（pid 文件丢了/没认领），
+            # stop() 会把唯一的认领线索删掉，cleanup_stale() 跟着找不到进程 →
+            # 遗留 llama-server 永远杀不掉，重启还会被当成外部服务。
+            _pd = _read_pid()
+            _ppid = int(_pd.get("pid") or 0)
+            if not _ppid or not _pid_alive(_ppid):
+                _clear_pid()
 
     def _launch(self, server: str, model: dict, ctx: int, ngl: int, port: int,
                 lm: dict) -> dict:
         cmd = build_cmd(server or "llama-server", model, ctx, ngl, port,
                         host=str(lm.get("host", "127.0.0.1")),
                         flash_attn=bool(lm.get("flash_attn", True)),
-                        jinja=bool(lm.get("jinja", True)))
+                        jinja=bool(lm.get("jinja", True)), lm=lm)
         if not server:
             return {"ok": False, "error": "没找到 llama-server", "cmd": " ".join(cmd),
                     "hint": "装一个 llama.cpp 并把它加进 PATH，或在 LM Studio 里手动加载这个模型"
                             "（Developer → Start Server），面板会自动发现"}
 
-        os.makedirs(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                 "logs"), exist_ok=True)
-        self.log_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "logs", f"llama-server-{port}.log")
+        os.makedirs(os.path.join(_ROOT, "logs"), exist_ok=True)
+        self.log_path = os.path.join(_ROOT, "logs", f"llama-server-{port}.log")
+        # 先把旧进程停掉再进锁（stop() 自己也要拿这把锁）。
+        # 以前在这里 with self._lock 里再调 self.stop()：Lock 不可重入 → 永久死锁，
+        # 面板点「载入」会一直卡住不返回（后台线程挂死，进程也不起来）。
+        self.stop()
         with self._lock:
-            self.stop()
             try:
+                # 日志轮转：llama-server 空转时每 0.1s 刷一行 idle，一天能写到 300MB
+                # （2026-12-27 实测）。超过 20MB 就滚成 .1，别把硬盘吃满。
+                try:
+                    if os.path.exists(self.log_path) and os.path.getsize(self.log_path) > 20 * 1024 * 1024:
+                        _old = self.log_path + ".1"
+                        try:
+                            os.remove(_old)
+                        except OSError:
+                            pass
+                        os.replace(self.log_path, _old)
+                except OSError:
+                    pass
                 lf = open(self.log_path, "ab")
                 self.proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT,
                                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self.owned_pid = 0
+                _write_pid(self.proc.pid, port, str(lm.get("host", "127.0.0.1")))
+                _atexit_register()
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": f"启动失败: {exc}", "cmd": " ".join(cmd)}
             self.port, self.model_name = port, model.get("name", "")
@@ -581,9 +806,28 @@ class Server:
                         "cmd": " ".join(cmd)}
             time.sleep(1.5)
         err = "进程退出" if not self.alive() else "健康检查超时"
+        hint = "多半是显存放不下。关掉别的模型，或换更小的量化。"
+        _tail = ""
+        try:
+            with open(self.log_path, "rb") as _lf:
+                _lf.seek(0, os.SEEK_END)
+                _lf.seek(max(0, _lf.tell() - 4000))
+                _tail = _lf.read().decode("utf-8", "replace")
+        except OSError:
+            pass
+        _sched = ("GGML_SCHED_MAX_SPLIT_INPUTS" in _tail) or ("GGML_ASSERT" in _tail)
+        if _sched:
+            # 2026-12-27 实测（Gemma-4-E4B 多模态 mmproj + -ngl 全部层 + -fit off）：
+            # llama.cpp 调度器把每个 GPU split 当一路 input，全层上 GPU 时 input 数超过
+            # GGML_SCHED_MAX_SPLIT_INPUTS(32) 直接断言崩。是 llama.cpp 自身限制，不是模型坏：
+            # 只需少上几层（-ngl 降档）就能过；日志里紧接着的第二次启动（降档后）是成功的。
+            err = "llama.cpp 调度器断言失败（GGML_ASSERT: n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS）"
+            hint = ("llama.cpp 的 GPU 调度拆分输入数超过上限：多见于 Gemma4 这类新架构 + 全部层上 GPU"
+                    "（-ngl 满）+ 多模态 mmproj。不是模型损坏。已自动降档重试；若仍失败，把"
+                    "「GPU 层数（-ngl）」调低一些（如 99 → 60），或更新 llama.cpp 到最新 release。")
         self.stop()
-        return {"ok": False, "error": err, "cmd": " ".join(cmd),
-                "hint": "多半是显存放不下。关掉别的模型，或换更小的量化。"}
+        return {"ok": False, "error": err, "cmd": " ".join(cmd), "hint": hint,
+                "sched_assert": _sched}
 
 
 def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool:
@@ -604,6 +848,238 @@ def _http_ok(port: int, timeout: float = 1.5) -> bool:
 
 
 _server = Server()
+
+# 2026-12-27：上一进程拉起的 llama-server 不会随搬屎退出自动卸载（父进程没了，
+# 子进程还在占显存/内存，新进程一启动还显示「链路通、载入开关亮着」）。
+# 做法：启动时写 pid 文件；退出时 atexit 正常停子进程；万一是被强杀/崩掉，
+# 下次启动时 cleanup_stale() 按 pid 文件收尸（只认 llama-server 进程，别的进程不动）。
+_PIDFILE = os.path.join(_ROOT, "data", "local_server.pid")
+_ATEXIT_SET = {"on": False}
+
+
+def _write_pid(pid: int, port: int, host: str = "127.0.0.1") -> None:
+    try:
+        os.makedirs(os.path.dirname(_PIDFILE), exist_ok=True)
+        with open(_PIDFILE, "w", encoding="utf-8") as f:
+            json.dump({"pid": int(pid), "port": int(port), "host": str(host),
+                       "at": time.time()}, f)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _read_pid() -> dict:
+    try:
+        with open(_PIDFILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _clear_pid() -> None:
+    try:
+        if os.path.exists(_PIDFILE):
+            os.remove(_PIDFILE)
+    except OSError:
+        pass
+
+
+def _kill_pid(pid: int) -> bool:
+    """只用来杀「pid 文件里记着的自家 llama-server」；调用前先用 _pid_alive 确认过身份。"""
+    pid = int(pid or 0)
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=8,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.kill(pid, 15)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
+                               capture_output=True, timeout=5,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = (r.stdout or b"").decode("utf-8", "replace") + (r.stdout or b"").decode("gbk", "replace")
+            return "llama" in out.lower() or "llama-server" in out.lower()
+        os.kill(int(pid), 0)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _owned_pid_for_port(port: int) -> int:
+    """pid 文件里记着的进程还活着、端口也对得上 → 返回 pid（说明是搬屎自己拉起的）。
+
+    2026-12-27 兜底：pid 文件丢了（旧版本没写 / 写到项目外被清掉）时，「项目 logs 或
+    旧版父目录 logs 里存在 llama-server-<port>.log」+「本机 llama-server 命令行是搬屎
+    build_cmd 那套（--host 127.0.0.1 / --port <port> / -fa ... / --jinja）」→ 认作自家
+    遗留进程并补写 pid 文件。否则重启后会把搬屎自己拉起的模型误当外部服务。
+    """
+    if not port:
+        return 0
+    d = _read_pid()
+    pid = int(d.get("pid") or 0)
+    if pid and int(d.get("port") or 0) == int(port) and _pid_alive(pid):
+        return pid
+    if any(os.path.exists(p) for p in _llama_log_paths(port)):
+        pid2 = _llama_pid_on_port(port)
+        if pid2 and _pid_alive(pid2):
+            _write_pid(pid2, port)
+            return pid2
+    return 0
+
+
+def _llama_log_paths(port: int) -> list:
+    """搬屎给 llama-server 写的端口日志（新路径在项目 logs/，兼容旧版父目录 logs/）。"""
+    return [os.path.join(_ROOT, "logs", f"llama-server-{int(port)}.log"),
+            os.path.join(os.path.dirname(_ROOT), "logs", f"llama-server-{int(port)}.log")]
+
+
+_LLAMA_PID_CACHE: dict = {}
+
+
+def _llama_pid_on_port(port: int) -> int:
+    """按命令行认领「搬屎 build_cmd 拉起的」llama-server 进程（只 Windows；找不到返回 0）。
+
+    只认同时带 `--host 127.0.0.1` + `--port <port>` + (`--jinja` 或 `-fa on/off`) 的
+    llama-server.exe，并且调用方必须先确认日志文件存在——避免误杀用户在 LM Studio
+    或手动起的同名进程。结果缓存 5 秒（probe_running 每次探测都会调，起 PowerShell 很慢）。
+    """
+    port = int(port or 0)
+    if not port or os.name != "nt":
+        return 0
+    _now = time.time()
+    _hit = _LLAMA_PID_CACHE.get(port)
+    if _hit and _now - _hit[0] < 5.0:
+        return int(_hit[1])
+    _found = 0
+    try:
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\" "
+              "| Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress")
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                           capture_output=True, timeout=8,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = (r.stdout or b"").decode("utf-8", "replace").strip()
+        if out:
+            data = json.loads(out)
+            if isinstance(data, dict):
+                data = [data]
+            pat = re.compile(r"--port[\s=]+%d(?:\s|\"|$)" % port)
+            for it in data or []:
+                cl = str(it.get("CommandLine") or "")
+                if not pat.search(cl):
+                    continue
+                if "--host 127.0.0.1" not in cl and "--host=127.0.0.1" not in cl:
+                    continue
+                if "--jinja" not in cl and " -fa " not in cl:
+                    continue
+                pid = int(it.get("ProcessId") or 0)
+                if pid and pid != os.getpid():
+                    _found = pid
+                    break
+    except Exception:  # noqa: BLE001
+        _found = 0
+    _LLAMA_PID_CACHE[port] = (_now, _found)
+    return _found
+
+
+def cleanup_stale() -> int:
+    """杀掉上一次搬屎遗留的 llama-server（pid 文件 + 按端口日志兜底）。返回杀的 pid。"""
+    d = _read_pid()
+    pid = int(d.get("pid") or 0)
+    if pid and _pid_alive(pid):
+        if _kill_pid(pid):
+            _clear_pid()
+            return pid
+    # 2026-12-27：pid 文件对不上/丢失（旧版本写到了父目录、从未写下）时，
+    # 按 logs/llama-server-<port>.log 找搬屎拉起且还在跑的 llama-server 收尸。
+    # 2026-12-27 实测：03:20 拉起的 llama-server #19816 一直占着显存，20:18 重启的新进程
+    # 没有 pid 文件 → 当成「外部服务」，取消接管/停止搬屎都不杀它。
+    try:
+        ports = set()
+        for logdir in (os.path.join(_ROOT, "logs"), os.path.join(os.path.dirname(_ROOT), "logs")):
+            if not os.path.isdir(logdir):
+                continue
+            for fn in os.listdir(logdir):
+                m = re.match(r"^llama-server-(\d+)\.log$", fn)
+                if m:
+                    ports.add(int(m.group(1)))
+        for p in sorted(ports):
+            pid2 = _llama_pid_on_port(p)
+            if pid2 and _pid_alive(pid2) and _kill_pid(pid2):
+                _LLAMA_PID_CACHE.pop(p, None)
+                _clear_pid()
+                return pid2
+    except Exception:  # noqa: BLE001
+        pass
+    if pid:
+        _clear_pid()
+    return 0
+
+
+def _atexit_register() -> None:
+    if _ATEXIT_SET["on"]:
+        return
+    _ATEXIT_SET["on"] = True
+    try:
+        atexit.register(_atexit_stop)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _atexit_stop() -> None:
+    """进程正常退出（含关窗口/点停止）时把自家 llama-server 一起停掉，释放显存。"""
+    try:
+        s = _server
+        if s.alive() and not s.external:
+            s.stop()
+        elif _read_pid():
+            cleanup_stale()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def is_active(cfg: dict | None = None) -> bool:
+    """当前是否有「搬屎自己在用」的本地服务（面板载入的、或手动接管的）。"""
+    try:
+        return bool(_server.alive())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# 2026-12-27：用户点「忽略」的检测到的本地服务（内存记住；不写配置）
+_IGNORED = {"key": ""}
+
+
+def _run_key(info: dict) -> str:
+    return f"{info.get('base') or ''}|{info.get('model') or ''}"
+
+
+def _is_ignored(info: dict) -> bool:
+    try:
+        return bool(_IGNORED.get("key")) and _IGNORED["key"] == _run_key(info)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ignore_running(cfg: dict | None = None, info: dict | None = None) -> str:
+    info = info or probe_running(cfg)
+    _IGNORED["key"] = _run_key(info) if info else ""
+    return _IGNORED["key"]
+
+
+def clear_ignore() -> None:
+    _IGNORED["key"] = ""
 
 
 def estimate_table(models: list, cfg: dict | None = None) -> dict:
@@ -654,6 +1130,9 @@ def estimate_table(models: list, cfg: dict | None = None) -> dict:
     # 已经在跑的服务会让「空闲显存」天然很低（模型自己占着）。
     # 这时候警告「点载入会被拒绝」是误导：点载入会直接接管，不会再起一个。
     run = probe_running(cfg)
+    if run.get("ok") and _is_ignored(run):
+        # 用户点了「忽略」：不再拿这个服务当提示（自己的模型照常载入）
+        run = {"ok": False}
     if run.get("ok"):
         running = {"base": run.get("base"), "model": run.get("model"),
                    "models": run.get("models") or [], "port": run.get("port")}

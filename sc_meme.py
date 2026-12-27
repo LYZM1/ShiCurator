@@ -6,7 +6,8 @@
   1) 拿本地视觉模型对画面的描述（sc_local.describe_image 的 text）+ 短配文/短 OCR，
      用 jieba 抽 2–4 个实词当搜索词（不整句丢给搜索引擎）；
   2) 走 sc_linkfetch 的免费搜索链（360 → cn.bing → 百度，不需要 API Key、不花 Token）。
-     只有用户显式打开 vision.meme_search_use_api 时，才先用「查真假」里配的付费搜索 API；
+     2026-12-27：统一跟随配置 search.mode（free=只免费 / api=只 API / hybrid=免费→API /
+     cloud=不本地搜）；不再有单独的 meme_search_use_api 开关。
   3) 过滤掉汉语字典类噪声和不含任何搜索词的无关结果，把前几条标题/摘要压成
      「梗图检索参考」，交给本地裁判（sc_local.judge 的 meme_ref 参数）一起判。
 
@@ -224,7 +225,8 @@ def _search_free(q: str, timeout: float, n: int) -> list:
         if left <= 0.8:
             break
         try:
-            raw = lf.search_web(q, timeout=min(4.0, left), max_results=max(n * 2, 6), chain=(eng,))
+            raw = lf.search_web(q, timeout=min(4.0, left), max_results=max(n * 2, 6),
+                                chain=(eng,), mode="free")
         except Exception:  # noqa: BLE001
             continue
         good = filter_hits(q, raw)
@@ -236,19 +238,21 @@ def _search_free(q: str, timeout: float, n: int) -> list:
 
 
 def _search_paid(q: str, timeout: float, n: int, apis) -> list:
-    """用户显式开了 use_api 才走：复用「查真假」配置的搜索 API，不行再回免费链。"""
+    """只走配置的付费搜索 API（mode=api；没配就没有结果，不再偷偷回免费链）。"""
     import sc_linkfetch as lf
+    if not apis:
+        return []
     try:
-        raw = lf.search_web(q, timeout=timeout, max_results=n, apis=apis)
+        raw = lf.search_web(q, timeout=timeout, max_results=n, apis=apis, mode="api")
     except Exception:  # noqa: BLE001
         raw = []
-    good = filter_hits(q, raw)
-    return good[:n] if good else _search_free(q, timeout, n)
+    return filter_hits(q, raw)[:n]
 
 
 def lookup(desc: str = "", caption: str = "", ocr_text: str = "",
            max_results: int = 3, timeout: float = 4.0, search_fn=None,
-           use_api: bool = False, apis=None, role_text: str = "") -> dict:
+           use_api: bool = False, apis=None, role_text: str = "",
+           mode: str = "hybrid") -> dict:
     """本地描述 → 搜索 → 返回 {"ok","query","hits","text","why"}。
 
     search_fn 可注入（测试用）；默认 0 元免费链（不需要任何 API Key）。
@@ -266,19 +270,27 @@ def lookup(desc: str = "", caption: str = "", ocr_text: str = "",
         n = max(1, min(6, int(max_results or 3)))
     except (TypeError, ValueError):
         n = 3
+    _m = str(mode or "hybrid").strip().lower()
+    if _m not in ("free", "api", "hybrid"):
+        _m = "hybrid"
     try:
         if search_fn is not None:
             hits = filter_hits(q, list(search_fn(q) or []))[:n]
-        elif use_api and apis:
+        elif _m == "api":
             hits = _search_paid(q, timeout, n, apis)
+        elif _m == "free":
+            hits = _search_free(q, timeout, n)
         else:
             hits = _search_free(q, timeout, n)
+            if not hits and apis:
+                hits = _search_paid(q, timeout, n, apis)
     except Exception as exc:  # noqa: BLE001
         out["why"] = f"搜索失败：{type(exc).__name__}"
         return out
     out["hits"] = hits
     if not hits:
-        out["why"] = "搜索无有效结果"
+        out["why"] = ("搜索无有效结果（API 未配置）" if _m == "api" and not apis
+                      else "搜索无有效结果")
         return out
     text = format_ref(q, hits)
     if not text:

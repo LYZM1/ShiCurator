@@ -1039,7 +1039,7 @@ function renderField(f) {
 }
 
 // 需求 15（2026-12-22）：需要手填的结构化清单改成卡片行编辑（类似目标群策略卡片），
-// 不用死记「名称 | 地址 | 模型 | key」这种行格式。适配 vlm_api.items / fact_check.search_apis。
+// 不用死记「名称 | 地址 | 模型 | key」这种行格式。适配 vlm_api.items / search.apis。
 function _apiLooksKey(s) {
   const t = String(s || "").trim();
   return /^(sk-|tvly-|Bearer\s)/i.test(t) || /^[a-f0-9]{16,}\./i.test(t)
@@ -1055,21 +1055,33 @@ function _apiParseLine(line, hasModel) {
     if (seg.length >= 2 && /^https?:\/\//i.test(seg[0])) parts = seg;
   }
   if (!parts.length || !parts[0]) return null;
-  let name = "", base = "", model = "", key = "";
+  let name = "", base = "", model = "", key = "", auth = "";
+  if (!hasModel) {
+    // 搜索 API：名称 | 地址 | Key[ | 鉴权方式] 或 地址 | Key[ | 鉴权方式]
+    if (/^https?:\/\//i.test(parts[0])) {
+      base = parts[0];
+      key = parts[1] || "";
+      auth = parts[2] || "";
+    } else {
+      name = parts[0] || "";
+      base = parts[1] || "";
+      key = parts[2] || "";
+      auth = parts[3] || "";
+    }
+    auth = String(auth || "").trim().toLowerCase();
+    if (!["bearer", "x-api-key", "x-subscription-token", "zhihu", "none", "auto"].includes(auth)) auth = "";
+    return { name, base, model: "", key, auth };
+  }
   if (/^https?:\/\//i.test(parts[0])) {
     base = parts[0];
     if (parts.length === 2) {
-      if (hasModel && _apiLooksKey(parts[1])) key = parts[1]; else if (hasModel) model = parts[1]; else key = parts[1];
+      if (_apiLooksKey(parts[1])) key = parts[1]; else model = parts[1];
     } else if (parts.length >= 3) { model = parts[1] || ""; key = parts[2] || ""; }
   } else {
     name = parts[0] || ""; base = parts[1] || "";
-    if (hasModel) { model = parts[2] || ""; key = parts[3] || ""; }
-    else {
-      // 搜索 API：名称 | 地址 | key
-      key = parts[2] || "";
-    }
+    model = parts[2] || ""; key = parts[3] || "";
   }
-  return { name, base, model: hasModel ? model : "", key };
+  return { name, base, model, key, auth: "" };
 }
 function _apiSerializeRow(row, hasModel) {
   const name = String(row.name || "").trim(), base = String(row.base || "").trim();
@@ -1087,9 +1099,299 @@ function _apiSerializeRow(row, hasModel) {
   }
   return key ? [base, key].join(" | ") : base;
 }
+/* ---- 2026-12-27：搜索 API 列表改成「16 家内置服务」卡片编辑 ----
+   需求：每行 = 名称（下拉选内置服务）/ 接口地址 / API Key / 鉴权方式；
+   选内置服务自动回填 defaultUrl 与 authType；手改地址按 host 自动识别；
+   可手动锁定鉴权方式；可上移/下移调优先级；删除/新增行；
+   选内置时显示说明；保存时对非 http(s) 地址、requireKey 留空给警告（不阻止保存）。 */
+const SEARCH_SVCS = [
+  { id: "keenable", name: "Keenable", url: "https://api.keenable.ai/v1/search", auth: "x-api-key", needKey: false,
+    desc: "免费主力，10 万次/月/号；支持 X-API-Key 或 Bearer，无 Key 可切换 /v1/search/public + X-Keenable-Title，IP 限流。" },
+  { id: "tavily", name: "Tavily", url: "https://api.tavily.com/search", auth: "bearer", needKey: true,
+    desc: "AI 友好搜索后端，1000 次/月免费；国内直连较稳，Authorization: Bearer tvly-xxx。" },
+  { id: "zhihu_open", name: "知乎开放平台", url: "https://developer.zhihu.com/api/v1/content/zhihu_search", auth: "zhihu", needKey: true,
+    desc: "全网/知乎搜索各 5000 次/天；适合经验讨论内容，额外需要 X-Request-Timestamp 时间戳头。" },
+  { id: "qianfan_ai_search", name: "百度千帆 AI 搜索", url: "https://qianfan.baidubce.com/v2/ai_search/chat/completions", auth: "bearer", needKey: true,
+    desc: "智能搜索生成每日 100 次免费；官方稳定，中文补源。" },
+  { id: "exa", name: "Exa", url: "https://api.exa.ai/search", auth: "bearer", needKey: true,
+    desc: "每月 $10 额度，偏抓取精检、读全文，适合核验细节；同时支持 x-api-key。" },
+  { id: "linkup", name: "Linkup", url: "https://api.linkup.so/v1/search", auth: "bearer", needKey: true,
+    desc: "每月自动补满 $20≈4000 次，续杯型免费层，Bearer 鉴权。" },
+  { id: "anysearch", name: "AnySearch", url: "https://api.anysearch.com/v1/search", auth: "bearer", needKey: false,
+    desc: "1000 次/天/号，英文强；支持 Bearer Key，也支持匿名无 Key 调用。" },
+  { id: "brave", name: "Brave Search API", url: "https://api.search.brave.com/res/v1/web/search", auth: "x-subscription-token", needKey: true,
+    desc: "每月 $5≈1000 次，独立索引，英文补充；X-Subscription-Token 鉴权，需绑卡。" },
+  { id: "you", name: "You.com", url: "https://ydc-index.io/v1/search", auth: "x-api-key", needKey: true,
+    desc: "无 Key MCP 免费档 100 次/天；X-API-Key 鉴权。" },
+  { id: "volc_doubao_search", name: "火山豆包搜索", url: "https://open.feedcoopapi.com/search_api/web_search", auth: "bearer", needKey: true,
+    desc: "500 次/月，适合图搜/网页检索；Bearer 鉴权。" },
+  { id: "open_websearch", name: "open-websearch", url: "", auth: "none", needKey: false,
+    desc: "自建本地搜索服务，示例参考 http://localhost:3000，地址由用户自行填写，无内置鉴权。" },
+  { id: "serper", name: "Serper", url: "https://google.serper.dev/search", auth: "x-api-key", needKey: true,
+    desc: "注册送 2500 次一次性额度，应急备选；X-API-Key。" },
+  { id: "serpex", name: "Serpex", url: "https://api.serpex.dev/api/search", auth: "bearer", needKey: true,
+    desc: "200 credits 一次性额度，小量备用；Bearer 鉴权。" },
+  { id: "parallel", name: "Parallel", url: "", auth: "auto", needKey: true,
+    desc: "无公开固定搜索端点，地址与鉴权方式以 Parallel 控制台开通信息为准，用户自行填写。" },
+  { id: "tencent_wsa", name: "元宝搜索（腾讯云 WSA）", url: "", auth: "auto", needKey: true,
+    desc: "无公开独立搜索端点，以腾讯云控制台给到的接口与鉴权规则为准，用户自行填写。" },
+  { id: "deepseek", name: "DeepSeek", url: "", auth: "none", needKey: false,
+    desc: "无独立公开 Search/Fetch API；联网为模型内置工具，走模型调用计费，不需要单独填搜索地址。" },
+];
+const SEARCH_AUTH_OPTS = [
+  ["auto", "自动（按服务/域名识别）"],
+  ["bearer", "Authorization: Bearer"],
+  ["x-api-key", "X-API-Key"],
+  ["x-subscription-token", "X-Subscription-Token"],
+  ["zhihu", "知乎（Bearer + X-Request-Timestamp）"],
+  ["none", "不加鉴权头"],
+];
+const _SEARCH_HOSTS = [
+  ["api.keenable.ai", "keenable"], ["api.tavily.com", "tavily"], ["developer.zhihu.com", "zhihu_open"],
+  ["qianfan.baidubce.com", "qianfan_ai_search"], ["api.exa.ai", "exa"], ["api.linkup.so", "linkup"],
+  ["api.anysearch.com", "anysearch"], ["api.search.brave.com", "brave"], ["ydc-index.io", "you"],
+  ["open.feedcoopapi.com", "volc_doubao_search"], ["google.serper.dev", "serper"], ["api.serpex.dev", "serpex"],
+];
+function _searchSvcById(id) { return SEARCH_SVCS.find((s) => s.id === id) || null; }
+function _searchSvcByText(txt) {
+  const t = String(txt || "").trim().toLowerCase();
+  if (!t) return null;
+  return SEARCH_SVCS.find((s) => s.id === t || s.name.toLowerCase() === t) || null;
+}
+function _searchHostOf(url) {
+  try { return new URL(String(url || "").trim()).hostname.toLowerCase().replace(/^www\./, ""); }
+  catch (e) { return ""; }
+}
+function _searchSvcByHost(url) {
+  const h = _searchHostOf(url);
+  if (!h) return null;
+  for (const [host, id] of _SEARCH_HOSTS) {
+    if (h === host || h.endsWith("." + host) || h.includes(host)) return _searchSvcById(id);
+  }
+  return null;
+}
+function _searchAuthLabel(a) {
+  const hit = SEARCH_AUTH_OPTS.find((x) => x[0] === a);
+  return hit ? hit[1] : a;
+}
+function _searchEffAuth(r) {
+  if (r.lock) return r.auth || "auto";
+  const svc = _searchSvcById(r.svc);
+  if (svc && svc.auth) return svc.auth;
+  const g = _searchSvcByHost(r.base) || _searchSvcByText(r.name);
+  return g ? (g.auth || "auto") : "auto";
+}
+function _searchRowsFromLines(val) {
+  const lines = Array.isArray(val) ? val : String(val || "").split(/\n+/);
+  const rows = [];
+  lines.forEach((ln) => {
+    const r = _apiParseLine(ln, false);
+    if (!r || !r.base) return;
+    const svc = _searchSvcByHost(r.base) || _searchSvcByText(r.name);
+    const eff = svc ? (svc.auth || "auto") : "auto";
+    let lock = false, auth = eff;
+    if (r.auth && r.auth !== "auto") {
+      if (r.auth !== eff) { lock = true; auth = r.auth; }
+    } else if (r.auth === "auto" && svc) {
+      // 显式写的 auto 也让后端自己识别
+      lock = false;
+    }
+    rows.push({
+      svc: svc ? svc.id : "", name: r.name || (svc ? svc.name : ""),
+      base: r.base, key: r.key || "", auth, lock,
+    });
+  });
+  return rows;
+}
+function _searchApiSerializeRow(r) {
+  const base = String(r.base || "").trim();
+  const key = String(r.key || "").trim();
+  const svc = _searchSvcById(r.svc);
+  const name = String((svc && svc.name) || r.name || "").trim();
+  const eff = _searchEffAuth(r);
+  const authCol = (r.lock && eff && eff !== "auto") ? eff : "";
+  if (!base && !key && !name) return "";
+  const arr = name ? [name, base, key] : [base, key];
+  if (authCol) arr.push(authCol);
+  while (arr.length > 2 && !arr[arr.length - 1]) arr.pop();
+  return arr.join(" | ");
+}
+function _searchApiWarnings(val) {
+  const rows = _searchRowsFromLines(val);
+  const out = [];
+  rows.forEach((r, i) => {
+    const svc = _searchSvcById(r.svc);
+    const tag = `第 ${i + 1} 行${svc ? "（" + svc.name + "）" : ""}`;
+    const u = String(r.base || "").trim();
+    if (u && !/^https?:\/\//i.test(u)) out.push(`${tag} 接口地址不是 http(s) 开头，会被后端忽略`);
+    if (!u && svc && !svc.url) out.push(`${tag} 没有内置地址，请填控制台给的接口地址`);
+    if (svc && svc.needKey && !String(r.key || "").trim()) out.push(`${tag} 需要 API Key，留空会调用失败`);
+    if (svc && svc.id === "deepseek") out.push(`${tag} DeepSeek 走「模型内置联网」分支，这里填了也不会用于搜索`);
+  });
+  return out;
+}
+function searchApiEditor(f, val) {
+  const box = el("div", "api-editor search-api");
+  const rows = _searchRowsFromLines(val);
+  const commit = () => {
+    const out = [];
+    rows.forEach((r) => { const s = _searchApiSerializeRow(r); if (s) out.push(s); });
+    setValue(f, out);
+  };
+  const draw = () => {
+    box.innerHTML = "";
+    if (!rows.length) {
+      const em = el("div", "api-empty", "还没有搜索 API。点下面「＋ 添加一行」，或直接从下拉里选一家内置服务。");
+      box.appendChild(em);
+    }
+    rows.forEach((r, idx) => {
+      const card = el("div", "api-card");
+      // —— 第一行：服务下拉 + 上移/下移/删除 ——
+      const top = el("div", "api-card-top");
+      const sel = el("select", "api-in api-svc");
+      const o0 = el("option", "", "自定义 / 其它（按域名自动识别）"); o0.value = ""; sel.appendChild(o0);
+      SEARCH_SVCS.forEach((s) => {
+        const o = el("option", "", s.name); o.value = s.id; sel.appendChild(o);
+      });
+      sel.value = r.svc || "";
+      sel.title = "选内置搜索服务：自动回填接口地址与鉴权方式；选「自定义」则按域名自动识别";
+      sel.onchange = () => {
+        r.svc = sel.value;
+        const svc = _searchSvcById(r.svc);
+        if (svc) {
+          r.name = svc.name;
+          r.base = svc.url || "";
+          r.auth = svc.auth || "auto";
+          r.lock = false;
+        } else {
+          r.name = "";
+        }
+        commit(); draw();
+      };
+      top.appendChild(sel);
+      const mkMini = (txt, title, disabled, fn) => {
+        const b = el("button", "btn xs ghost api-mini", txt);
+        b.type = "button"; b.title = title; b.disabled = !!disabled;
+        b.onclick = (e) => { e.preventDefault(); fn(); };
+        return b;
+      };
+      top.appendChild(mkMini("↑", "上移（提高优先级）", idx === 0, () => {
+        if (idx <= 0) return;
+        [rows[idx - 1], rows[idx]] = [rows[idx], rows[idx - 1]];
+        commit(); draw();
+      }));
+      top.appendChild(mkMini("↓", "下移（降低优先级）", idx === rows.length - 1, () => {
+        if (idx >= rows.length - 1) return;
+        [rows[idx + 1], rows[idx]] = [rows[idx], rows[idx + 1]];
+        commit(); draw();
+      }));
+      top.appendChild(mkMini("✕", "删掉这一行", false, () => { rows.splice(idx, 1); commit(); draw(); }));
+      card.appendChild(top);
+
+      // —— 自定义名称（仅自定义时显示） ——
+      const svc = _searchSvcById(r.svc);
+      if (!r.svc) {
+        const nm = el("input", "api-in api-name");
+        nm.type = "text"; nm.placeholder = "名称（可选，如 bocha / 我的搜索服务）";
+        nm.value = r.name || "";
+        nm.oninput = () => { r.name = nm.value; commit(); };
+        nm.onblur = () => { r.name = nm.value.trim(); nm.value = r.name; commit(); };
+        card.appendChild(nm);
+      }
+      // —— 地址 ——
+      const url = el("input", "api-in api-base");
+      url.type = "text";
+      url.placeholder = svc && svc.url ? svc.url : "https://…（接口地址，需 http/https 开头）";
+      url.value = r.base || "";
+      url.oninput = () => { r.base = url.value; commit(); };
+      url.onblur = () => {
+        const v = url.value.trim();
+        url.value = v; r.base = v; commit();
+        // 手改地址 → 按 host 自动识别服务（识别到就回填名称；未锁定鉴权时跟随该服务默认）
+        const hit = _searchSvcByHost(v);
+        if (hit && hit.id !== r.svc) {
+          r.svc = hit.id; r.name = hit.name;
+          if (!r.lock) r.auth = hit.auth || "auto";
+          draw();
+        } else if (hit && !r.svc) {
+          r.svc = hit.id; r.name = hit.name;
+          if (!r.lock) r.auth = hit.auth || "auto";
+          draw();
+        }
+      };
+      card.appendChild(url);
+
+      // —— Key + 鉴权方式 ——
+      const krow = el("div", "api-card-mid");
+      const key = el("input", "api-in api-key");
+      key.type = "text";
+      key.placeholder = svc && svc.needKey ? "必填：该服务的 API Key" : "API Key（可留空）";
+      key.value = r.key || "";
+      key.oninput = () => { r.key = key.value; commit(); };
+      key.onblur = () => { r.key = key.value.trim(); key.value = r.key; commit(); };
+      krow.appendChild(key);
+      const authSel = el("select", "api-in api-auth");
+      const oa = el("option", "", "鉴权：自动识别" + (svc ? "（默认 " + _searchAuthLabel(svc.auth || "auto") + "）" : ""));
+      oa.value = "__auto";
+      authSel.appendChild(oa);
+      SEARCH_AUTH_OPTS.filter((x) => x[0] !== "auto").forEach(([v, lab]) => {
+        const o = el("option", "", "锁定：" + lab); o.value = v; authSel.appendChild(o);
+      });
+      authSel.value = r.lock ? (r.auth || "__auto") : "__auto";
+      authSel.title = "默认自动按服务/域名识别鉴权方式；只有对不上时才需要在这里手动锁定";
+      authSel.onchange = () => {
+        if (authSel.value === "__auto") { r.lock = false; r.auth = (svc && svc.auth) || "auto"; }
+        else { r.lock = true; r.auth = authSel.value; }
+        commit(); draw();
+      };
+      krow.appendChild(authSel);
+      card.appendChild(krow);
+
+      // —— 当前生效鉴权 + 内置说明 + 警告 ——
+      const meta = el("div", "api-meta");
+      const eff = _searchEffAuth(r);
+      const bits = [];
+      if (r.lock) bits.push(`<span class="api-lock">已锁定鉴权：${esc(_searchAuthLabel(eff))}</span>`);
+      else bits.push(`<span class="api-auto">当前鉴权：${esc(_searchAuthLabel(eff))}（自动识别）</span>`);
+      if (svc) {
+        if (svc.url && r.base !== svc.url) bits.push(`<span class="api-wasurl">默认地址：<code>${esc(svc.url)}</code></span>`);
+        bits.push(`<span class="api-desc">${esc(svc.desc || "")}</span>`);
+      }
+      meta.innerHTML = bits.join("<br>");
+      card.appendChild(meta);
+      const warns = [];
+      const u = String(r.base || "").trim();
+      if (u && !/^https?:\/\//i.test(u)) warns.push("接口地址不是 http(s) 开头，后端会忽略这一行");
+      if (!u && svc && !svc.url) warns.push("该服务没有内置地址，请填控制台给的接口地址");
+      if (svc && svc.needKey && !String(r.key || "").trim()) warns.push("该服务需要 API Key，留空会调用失败（仍可保存）");
+      if (svc && svc.id === "deepseek") warns.push("DeepSeek 走「模型内置联网」分支：这一行不会用于搜索");
+      if (warns.length) {
+        const w = el("div", "api-warn");
+        w.innerHTML = warns.map((x) => "⚠ " + esc(x)).join("<br>");
+        card.appendChild(w);
+      }
+      box.appendChild(card);
+    });
+    const foot = el("div", "api-foot");
+    const add = el("button", "btn sm", "＋ 添加一行");
+    add.type = "button";
+    add.onclick = () => {
+      rows.push({ svc: "", name: "", base: "", key: "", auth: "auto", lock: false });
+      commit(); draw();
+    };
+    foot.appendChild(add);
+    const hint = el("span", "hint api-hint");
+    hint.textContent = "顺序 = 优先级；选内置服务自动带出地址与鉴权，手改地址会按域名自动识别。";
+    foot.appendChild(hint);
+    box.appendChild(foot);
+  };
+  draw();
+  return box;
+}
 function apiListEditor(f, val) {
-  const isSearch = f.path === "fact_check.search_apis";
-  const hasModel = !isSearch;
+  const isSearch = f.path === "search.apis";
+  if (isSearch) return searchApiEditor(f, val);
+  const hasModel = true;
   const box = el("div", "api-editor");
   const rows = [];
   const lines = Array.isArray(val) ? val : String(val || "").split(/\n+/);
@@ -1338,7 +1640,7 @@ function buildControl(f) {
     return offpeakWindowsEditor(f, val);
   }
   // 需求 15：API 池 / 搜索 API 用卡片行编辑，不再让用户手写竖线分隔的行
-  if ((f.path === "vlm_api.items" || f.path === "fact_check.search_apis") && f.type === "strlist") {
+  if ((f.path === "vlm_api.items" || f.path === "search.apis") && f.type === "strlist") {
     return apiListEditor(f, val);
   }
   if (f.type === "bool") {
@@ -2035,6 +2337,16 @@ async function save() {
       _riskAckSave(set);
     }
   }
+  // 搜索 API 列表保存前提醒（不阻止保存）：地址非 http(s) / requireKey 留空 / DeepSeek 说明
+  if (Object.prototype.hasOwnProperty.call(S.dirty || {}, "search.apis")) {
+    try {
+      const sw = _searchApiWarnings(S.dirty["search.apis"]);
+      if (sw.length) {
+        toast("搜索 API 列表提醒", "warn",
+          sw.slice(0, 3).join("；") + (sw.length > 3 ? ` 等 ${sw.length} 项` : ""), 7000);
+      }
+    } catch (e) { /* 校验失败不影响保存 */ }
+  }
   await _saveNow();
 }
 
@@ -2257,8 +2569,8 @@ async function refreshStats() {
     // 云端模型段的探活结果跟着 stats 刷新（只读后端缓存，不额外打接口）
     const _cp = $("cloud-probe");
     if (_cp) paintCloudProbe(_cp);
-    // 日志时间窗边界跟着保留期刷新（改了 retention_days 后不用重启也能更新可选范围）
-    try { if (typeof applyLogWinBounds === "function" && $("log-window")?.value === "range") applyLogWinBounds(); } catch (_) {}
+    // 时段范围跟着日志文件刷新（日志变长/清理后可选范围自动更新）
+    try { if (typeof applyLogWinBounds === "function") applyLogWinBounds(); } catch (_) {}
   } catch (e) { /* 静默，别用错误弹窗淹没日志 */ }
 }
 
@@ -2438,6 +2750,7 @@ function connect() {
 }
 
 function appendLog(item) {
+  if (item && item._k == null) item._k = ++_logSeq;
   S.logs.push(item);
   if (S.logs.length > 900) S.logs.shift();
   // 历史搜索/时间窗模式下不往页面追加：搜索结果是某一页的快照，
@@ -2459,15 +2772,16 @@ function appendLog(item) {
   }
 }
 
-function buildLine(item) {
+function buildLine(item, noFilter) {
   const ln = el("div", "ln " + (item.level || "info"));
   ln.dataset.level = item.level || "info";
+  if (item._k != null) ln.dataset.k = String(item._k);
   let text = esc(item.text || "");
   text = text.replace(/(\d{1,2}\s*分)/g, '<span class="hl">$1</span>');
   text = text.replace(/(#[^\s#|]+)/g, '<span class="tagk">$1</span>');
   ln.innerHTML = `<span class="t">${esc(item.ts || "")}</span><span class="m">${text}</span>`;
   ln.dataset.raw = (item.text || "").toLowerCase();
-  if (!lineVisible(ln, item)) ln.classList.add("hide");
+  if (!noFilter && !lineVisible(ln, item)) ln.classList.add("hide");
   // 搜索态下新来的日志也要带上高亮，不然「搜着搜着新条目没标」
   if (S.q && (item.text || "").toLowerCase().includes(S.q)) {
     const m = ln.querySelector(".m");
@@ -2483,6 +2797,8 @@ function lineVisible(node, item) {
 }
 
 let _logNav = null;
+let _logSeq = 0;
+let _logSearchTimer = 0;
 function syncLogNav() {
   if (!_logNav) return;
   if (!S.q) { _logNav.clear(); return; }
@@ -2507,6 +2823,16 @@ function applyLogFilter() {
     if (show && S.q) smMark(m, S.q).forEach((x) => marks.push(x));
   });
   if (_logNav) _logNav.set(marks, !!S.q);
+  _syncLogMode();
+}
+
+/* 日志区当前处于哪种状态：实时筛选 / 历史结果 / 上下文 —— 决定哪些行可点 */
+function _syncLogMode() {
+  const host = $("log");
+  if (!host) return;
+  const searching = !!(S.q && !_logHist.on);
+  host.classList.toggle("search-on", searching);
+  host.classList.toggle("hist-on", !!(_logHist.on && !_logHist.ctx));
 }
 
 /* ---- 日志历史搜索 + 时间窗（2026-12-26）----
@@ -2516,14 +2842,54 @@ function applyLogFilter() {
    · 只筛显示结果，不改日志保留策略
    · 关键词 + 分级 tab + 时间窗 + 分页一起生效；第 1 页是最新的
    · 只有关键词没选窗口时，默认按「最近 24 小时」搜（避免全文件大海捞针） */
-const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false };
+const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false, items: [], r: null, ctx: false };
 
 function logWinMode() {
-  // 只有「用户主动选了非实时跟随的时间窗」才走后端全量搜索；
+  // 只有「用户主动选了起止时段」才走后端全量搜索；
   // 默认「实时跟随」+ 关键词 = 前端即时过滤（原来的搜索能力，快、不丢实时）。
   const w = ($("log-window") && $("log-window").value) || "live";
-  if (w !== "live") return { mode: "sel", w };
+  if (w === "range" && $("log-ts-start")?.value && $("log-ts-end")?.value) return { mode: "sel", w: "range" };
   return { mode: "live" };
+}
+
+/* ---- 日志时段选择器（2026-12-27 改版）----
+   日期+时间选起止，可选范围 = 日志文件里真实保存的起止时间（后端 /api/log_range
+   读文件首末行）：保存时间之外的选不到也设不了，避免「选了半天搜不到」。
+   默认仍是实时跟随；改了起止框就自动切到历史搜索。 */
+function _logDateStr(v) { return String(v || "").replace(" ", "T").slice(0, 16); }
+function syncLogLiveBtn() {
+  const b = $("log-live-btn");
+  if (!b) return;
+  const live = logWinMode().mode === "live";
+  b.classList.toggle("primary", live);
+  b.title = live ? "正在实时跟随（改上面的起止时间可查历史）" : "回到实时跟随：新日志继续往下滚";
+}
+function _logWinDayWarn() {
+  const st = $("log-ts-start"), en = $("log-ts-end"), w = $("log-day-warn");
+  if (!st || !en || !w) return;
+  const a = st.value, b = en.value;
+  if (!a || !b) { w.hidden = true; return; }
+  const rg = S._logRange || {};
+  const lo = _logDateStr(rg.start), hi = _logDateStr(rg.now || rg.end);
+  const msgs = [];
+  if (lo && a < lo) msgs.push(`开始早于日志保存起点（${lo.replace("T", " ")}），已按起点夹取`);
+  if (hi && b > hi) msgs.push("结束晚于当前时间，已按当前夹取");
+  if (a > b) msgs.push("开始晚于结束，已自动对调");
+  if (msgs.length) { w.textContent = msgs.join(" · "); w.hidden = false; } else { w.hidden = true; }
+}
+async function applyLogWinBounds() {
+  const st = $("log-ts-start"), en = $("log-ts-end");
+  if (!st || !en) return;
+  let rg = S._logRange;
+  if (!rg) {
+    try { rg = await api("/api/log_range"); S._logRange = rg; } catch (e) { rg = null; }
+  }
+  if (rg) {
+    const lo = _logDateStr(rg.start), hi = _logDateStr(rg.now || rg.end);
+    if (lo) { st.min = lo; en.min = lo; }
+    if (hi) { st.max = hi; en.max = hi; }
+  }
+  _logWinDayWarn();
 }
 
 function _fmtLocal(d) {
@@ -2544,34 +2910,163 @@ function renderLiveLogs() {
   $("log-count").textContent = String(S.logs.length);
   if (S.q) { applyLogFilter(); }
   host.scrollTop = host.scrollHeight;
+  _syncLogMode();
 }
 
 function enterLogLive() {
   if (!_logHist.on) return;
   _logHist.on = false;
+  _logHist.ctx = false;
+  _logHist.items = [];
   $("log-page-nav").hidden = true;
+  const cb = $("log-ctx-back");
+  if (cb) cb.hidden = true;
   if (_logNav) _logNav.clear();
   renderLiveLogs();
 }
 
 function renderLogSearch(r) {
   const host = $("log");
+  _logHist.r = r;
+  _logHist.items = r.items || [];
+  _logHist.ctx = false;
   host.innerHTML = "";
-  (r.items || []).forEach((it) => host.appendChild(buildLine(it)));
-  if (!(r.items || []).length) {
+  _logHist.items.forEach((it, i) => {
+    const ln = buildLine(it);
+    ln.dataset.hist = String(i);
+    host.appendChild(ln);
+  });
+  if (!_logHist.items.length) {
     host.innerHTML = `<div class="empty">这个范围里没搜到匹配的日志。试着放宽时间窗或换关键词。</div>`;
   }
   $("log-page-nav").hidden = false;
-  $("log-page-info").textContent = `第 ${r.page}/${r.pages} 页 · ${r.total} 条匹配`;
+  const cb = $("log-ctx-back");
+  if (cb) cb.hidden = true;
+  $("log-page-info").textContent = `第 ${r.page}/${r.pages} 页 · ${r.total} 条匹配 · 点任意一条看上下文`;
   $("log-page-prev").disabled = r.page >= r.pages;
   $("log-page-next").disabled = r.page <= 1;
   const notes = [];
-  if (r.clamped) notes.push("时间窗过大，已自动夹到最近 7 天");
+  if (r.clamped) notes.push(r.clamped_msg || "时间窗超出日志保存范围，已自动夹取");
   if (r.truncated) notes.push("命中过多，只保留最新 5000 条");
   if (r.truncated_scan) notes.push("日志很长，只扫了最近 20 万行");
   $("log-cnt").textContent = `${r.total} 条匹配${notes.length ? "（" + notes.join("；") + "）" : ""}`;
   if (_logNav) _logNav.clear();
   host.scrollTop = 0;
+  _syncLogMode();
+}
+
+/* 把某条日志滚到日志区中间（不用拖滚动条慢慢找） */
+function _centerLogLine(ln, smooth) {
+  const host = $("log");
+  if (!host || !ln) return;
+  const hr = host.getBoundingClientRect(), lr = ln.getBoundingClientRect();
+  const top = host.scrollTop + (lr.top - hr.top) - Math.max(24, (host.clientHeight - lr.height) / 2);
+  try { host.scrollTo({ top: Math.max(0, top), behavior: smooth ? "smooth" : "auto" }); }
+  catch (e) { host.scrollTop = Math.max(0, top); }
+  ln.classList.add("jump", "flash");
+  setTimeout(() => ln.classList.remove("flash"), 1900);
+}
+
+/* 实时筛选态：点一条搜索结果 → 清掉筛选、回到完整实时日志，定位到这一条并高亮（前后文一起看） */
+function jumpToLiveLine(k) {
+  if (!k) return;
+  S.q = "";
+  const inp = $("log-search");
+  if (inp) {
+    inp.value = "";
+    const sb = inp.closest(".sbox");
+    if (sb) sb.classList.remove("has");
+  }
+  if (_logNav) _logNav.clear();
+  clearTimeout(_logSearchTimer);
+  renderLiveLogs();
+  const host = $("log");
+  const target = host.querySelector(`.ln[data-k="${String(k).replace(/"/g, '\\"')}"]`);
+  if (!target) { toast("这条日志已经被顶掉了", "warn", "实时日志只保留最近几百行，再搜一次试试", 4500); return; }
+  _centerLogLine(target, true);
+}
+
+/* 历史搜索态：点一条结果 → 读日志文件里这一行前后各 40 行，渲染成上下文视图 */
+async function showLogContext(item) {
+  if (!item) return;
+  const p = new URLSearchParams();
+  p.set("ts", item.ts || "");
+  p.set("text", item.text || "");
+  try {
+    const r = await api("/api/log_context?" + p.toString());
+    if (r.ok === false) {
+      toast("看不了上下文", "warn", r.error || "日志文件里已经找不到这一行", 5000);
+      return;
+    }
+    renderLogContext(r);
+  } catch (e) {
+    toast("读取上下文失败", "err", String((e && e.message) || e), 5000);
+  }
+}
+
+function renderLogContext(r) {
+  const host = $("log");
+  host.innerHTML = "";
+  (r.items || []).forEach((it) => {
+    const ln = buildLine(it, true);           // 上下文里不要按关键词筛掉别的行
+    if (it.hit) { ln.classList.add("jump"); ln.title = "你点的那条日志"; }
+    host.appendChild(ln);
+  });
+  _logHist.ctx = true;
+  $("log-page-nav").hidden = false;
+  const cb = $("log-ctx-back");
+  if (cb) cb.hidden = false;
+  $("log-page-info").textContent = `上下文 · 上 ${r.before || 0} 行 / 下 ${r.after || 0} 行`;
+  $("log-page-prev").disabled = true;
+  $("log-page-next").disabled = true;
+  if (_logNav) _logNav.clear();
+  _syncLogMode();
+  const hit = host.querySelector(".ln.jump");
+  if (hit) _centerLogLine(hit, false);
+  else host.scrollTop = 0;
+}
+
+/* 暂停/继续（实时跟随用）：任何「跳回最新」的操作都要顺手把跟随恢复 */
+function _setLogPaused(p) {
+  S.logPaused = !!p;
+  const b = $("btn-pause");
+  if (b) {
+    b.textContent = S.logPaused ? "继续" : "暂停";
+    b.classList.toggle("primary", S.logPaused);
+  }
+}
+
+/* 一键清空日志搜索框（✕ / Esc / 跳到实时位置后都用它） */
+function clearLogSearch(keepView) {
+  clearTimeout(_logSearchTimer);
+  S.q = "";
+  const inp = $("log-search");
+  if (inp) {
+    inp.value = "";
+    const sb = inp.closest(".sbox");
+    if (sb) sb.classList.remove("has");
+  }
+  if (_logNav) _logNav.clear();
+  if (logWinMode().mode === "sel") {
+    if (!keepView) runLogSearch(1);
+  } else if (!keepView) {
+    applyLogFilter();
+  }
+}
+
+/* 回到最新实时日志：退出历史/上下文/筛选，恢复跟随（不暂停），滚到底 */
+function jumpToLiveLog() {
+  if (_logHist.on) {
+    const w = $("log-window");
+    if (w) w.value = "live";
+    if (typeof syncLogLiveBtn === "function") syncLogLiveBtn();
+    enterLogLive();
+  }
+  if (S.q) clearLogSearch(true);
+  applyLogFilter();
+  _setLogPaused(false);
+  const host = $("log");
+  if (host) host.scrollTop = host.scrollHeight;
 }
 
 async function runLogSearch(page = 1) {
@@ -2712,6 +3207,11 @@ function handleEvent(ev) {
     refreshStats();
   } else if (ev.kind === "config") {
     syncConfigFromServer(d);
+    refreshStats();
+  } else if (ev.kind === "quarantine") {
+    // 审核群指令（/发 /毙 /隔离 …）改完隔离区状态后，面板要跟着刷新，不然还显示旧状态
+    if (typeof loadQuarantine === "function") loadQuarantine();
+    if (typeof loadCands === "function") loadCands(true);
     refreshStats();
   } else if (ev.kind === "local_server") {
     toast(d.message || "本地模型状态更新", d.ok ? "ok" : "warn", "", 6000);
@@ -2991,6 +3491,7 @@ function candCard(c) {
   // 状态兜底表：只在后端没给 disposition 时用（例如老接口缓存）
   const statusMap = {
     pending: "待投", deferred: "挂起", published: "已投", dup_target: "重复跳过",
+    dup_pending: "待投重复", withdrawn: "已撤回",
     no_image: "图丢了", staged: "仅中转", quarantined: "已隔离", blocked: "已拦截",
     rejected_low: "低分", rejected_dead: "丢弃", expired: "过期未发",
     held_story: "整组不发",
@@ -4759,9 +5260,13 @@ async function openModelsTab(switchTab = true, forceEnv = false) {
 }
 
 function svcText(svc) {
+  // 优先用后端识别出的真实服务名：1234 端口既可能是 LM Studio 也可能是搬史拉起的
+  // llama-server，不能按端口号硬叫「LM Studio」。
+  const detail = (svc && svc.detail) || [];
+  if (detail.length) return detail.map((x) => `${x.name} :${x.port}`).join("、");
   const on = ["ollama", "lmstudio", "llamacpp"].filter((k) => svc && svc[k]);
   if (!on.length) return "都没在跑";
-  return on.map((k) => ({ ollama: "Ollama :11434", lmstudio: "LM Studio :1234", llamacpp: "llama.cpp :8080" }[k])).join("、");
+  return on.map((k) => ({ ollama: "Ollama :11434", lmstudio: "本地推理服务 :1234", llamacpp: "llama.cpp :8080" }[k])).join("、");
 }
 
 function fmtCtx(n) {
@@ -4792,6 +5297,19 @@ function renderModels(host) {
     <div class="envkv">本地服务<b>${esc(svcText(svc))}</b></div>`;
   host.appendChild(card);
 
+  // 体检卡下方劈成左右两部分：
+  //   左 1/3 = 原本属于本地模型页的内容（状态、模型库、工具条、限量说明…）
+  //   右 2/3 = 从「参数配置」搬来的本地模型参数，内部再分两栏显示
+  // 左右各自独立滚动、可视高度一致（都撑满剩余高度），右栏参数再多也不会
+  // 让左栏先滚完后面挂着一大段空白。
+  const split = el("div", "lm-split");
+  const leftCol = el("div", "lm-left");
+  const rightCol = el("div", "lm-right");
+  split.appendChild(leftCol);
+  split.appendChild(rightCol);
+  host.appendChild(split);
+  host = leftCol;   // 后面的原有内容全部追加进左栏
+
   const advice = env.advice || [];
   if (advice.length) {
     const ad = el("div", "callout");
@@ -4800,30 +5318,26 @@ function renderModels(host) {
   }
 
   // 本地推理服务的连接状态（芯片上的「本地模型离线」说的就是这件事）
+  const est = MODELS_CACHE.estimate || {};
+  const _run = est.running || {};
+  const _willEst = !!((est.warn || []).length || est.free_gb);
+  const _adoptedNow = !!(st.ok || srv.running);
+  // 接管后：不再单独放一张「✓ 已接管」提示条占地方，而是把这张「本地服务在线」
+  // 状态卡搬到「检测到本地已有服务」原来的位置显示（同处只保留一份）。
+  const _mergeLive = _adoptedNow && !!_run.base && _willEst;
   const live = el("div", "callout");
+  const _notAdopt = !!st.not_adopted;
   live.innerHTML = st.ok
     ? `<b>本地服务在线</b> <code>${esc(st.base || "")}</code>　后端 <code>${esc(st.backend || "")}</code>　
        模型 <code>${esc(shortModel(mainModel) || "无")}</code>（自动兼任 裁判 / 安全预筛 / 图文兜底）　
        首字 <b>${st.latency_ms || 0}ms</b>${
          (st.loaded || []).length ? `<br>显存里已加载：${(st.loaded || []).map((x) => `<code>${esc(shortModel(x))}</code>`).join("、")}` : ""}${
          st.warm && st.warm !== mainModel ? `<br>打分实际会先试 <code>${esc(shortModel(st.warm))}</code>` : ""}`
-    : `<b>本地模型没在运行</b>：${esc(st.error || "还没探测过，点「重新体检」试试")}<br>
+    : `<b>${_notAdopt ? "检测到本地服务，但尚未接管" : "本地模型没在运行"}</b>：${esc(st.error || "还没探测过，点「重新体检」试试")}<br>
        ${esc(st.hint || "不开也能跑 —— 分数会降级为规则初筛，仍然 0 token，只是看不见画面。")}`;
-  host.appendChild(live);
-
-  {
-    const mm = el("div", "callout");
-    mm.innerHTML = `<b>一个本地模型兼任全部角色</b>：你手动点「载入」或程序识别到的那一个本地模型，`
-      + `自动担任裁判（分类/打分）、安全预筛、图文兜底，不用逐个指派；`
-      + `也不建议一次载入好几个模型互相挤显存。`
-      + (mainMode
-        ? `<br><span style="color:var(--muted)">当前是「本地 VLM 定稿（主模型）」：分类、打分、安全预筛、图文兜底`
-          + `由它一次完整流程完成（双段输出：分类初分 + 安全复核）；只有它自己明确报「拿不准」`
-          + `（置信度低于线 / 无法判断）且已配置云端 API 才转交云端复核，否则不花云端 Token。</span>`
-        : `<br><span style="color:var(--muted)">当前是「本地只做联合预筛」：同一个模型一次调用给出分类初分与安全复核，`
-          + `再按分数和峰谷档位决定哪些送云端定稿。</span>`);
-    host.appendChild(mm);
-  }
+  // 2026-12-27 用户要求：未接管时的「检测到本地服务，但尚未接管 / 本地模型没在运行」块、
+  // 以及单模型兼任三角色的说明块，直接不显示（占地方、看着啰嗦）。
+  // 已接管时 live 仍会被嵌进下面「显存预算」卡里当「本地服务在线」状态（_mergeLive）。
 
   // 工具条
   const btns = el("div", "modtools");
@@ -4834,14 +5348,16 @@ function renderModels(host) {
   btns.appendChild(mkBtn("测试协议端", "", () => runAction("test_ws")));
   btns.appendChild(mkBtn("测安全预筛", "", () => runAction("test_safety")));
   btns.appendChild(mkBtn("查 token 来源", "", () => probeWs()));
-  if (!st.ok) btns.appendChild(mkBtn("拉起 LM Studio", "", () => runAction("start_local")));
-  // 释放显存：只让搬史不再占用它，不碰硬盘上的模型文件，也不关 LM Studio 自己的服务。
-  // 单独放一个总按钮，是因为「接管外部服务」时模型列表里可能根本没有对应行，
-  // 用户找不到地方卸。
-  if (srv.running || st.ok) {
-    const rel = mkBtn("释放显存", "", () => doModel("model_unload", {}));
-    rel.title = "让搬史断开与本地模型的连接并释放显存；不会删除硬盘上的模型文件，"
-      + "也不会关掉 LM Studio 自己的服务。下次要用再点「载入」或重新接管即可。";
+  if (!st.ok) btns.appendChild(mkBtn("拉起本地服务", "", () => runAction("start_local")));
+  // 2026-12-27 用户要求：不管现在有没有「接管」，只要本机有本地服务在跑（已接管 /
+  // 检测到服务但未接管 / 搬屎拉起的遗留 llama-server），都必须有一个能直接停掉、
+  // 释放显存的按钮——以前只在已接管时才放，未接管时按钮消失，用户没法「不让它跑了」。
+  // 搬屎自己拉起的进程：停止并释放显存；外部服务（LM Studio / Ollama）：只断开不杀。
+  const _localUp = !!(srv.running || st.ok || st.online || st.base || _run.base);
+  if (_localUp) {
+    const rel = mkBtn("释放模型", "", () => doModel("model_unadopt", {}));
+    rel.dataset.act = "release";
+    rel.title = "停止/断开本地模型：搬屎自己拉起的进程会停止并释放显存；外部服务（LM Studio / Ollama）只断开不杀进程；模型文件不删。";
     btns.appendChild(rel);
   }
   host.appendChild(btns);
@@ -4861,28 +5377,65 @@ function renderModels(host) {
       ? `在 <code>${esc(root)}</code> 里没找到 <code>.gguf</code>。已顺带看过 LM Studio / Ollama 的默认模型库，也是空的。<br>
          把模型文件夹整个丢进去就行，子目录会自动扫（最多 3 层），
          同目录的 <code>mmproj</code> 会自动配成视觉模型 —— 不用填任何参数，刷新即见。`
-      : `还没设模型目录，也没在 LM Studio / Ollama 的默认位置找到 gguf。参数页找到「本地模型 → 模型目录」，
+      : `还没设模型目录，也没在 LM Studio / Ollama 的默认位置找到 gguf。右边参数里找到「模型库目录」，
          填上放 GGUF 的文件夹，剩下的程序自己干：读 GGUF 头拿量化/层数/训练上下文，按空闲显存倒推 ctx 和 offload 层数。`;
     host.appendChild(tip);
   }
 
   // 资源预估沙盘：阈值设得不合理时先在这里说清楚，
   // 别等用户点了载入、看到一句「显存不足」再猜是不是程序坏了。
-  const est = MODELS_CACHE.estimate || {};
   if ((est.warn || []).length || est.free_gb) {
     const box = el("div", "callout estbox");
     const warn = (est.warn || []).map((w) => `<div class="estwarn">⚠ ${esc(w)}</div>`).join("");
-    const run = est.running || {};
-    const runTip = run.base
-      ? `<div class="estrun">✓ 已经在 <code>${esc(run.base)}</code> 上发现服务（${esc(run.model || "未知模型")}）。
-           点下面任意模型会直接<b>接管</b>它，不用再起一个 —— 也就不用管这里的显存够不够。</div>`
-      : "";
+    const run = _run;
+    // 2026-12-27 用户要求：发现已有服务只提示 + 手动接管，不自动接管；
+    // 也不说「不用管显存」——接管后模型仍然占着显存，其它本地模块还要用。
+    const runKey = `${run.base || ""}|${run.model || ""}`;
     box.innerHTML = `<b>显存预算</b>　空闲 <code>${Number(est.free_gb || 0).toFixed(1)}G</code>
       ／ 总 <code>${Number(est.total_gb || 0).toFixed(1)}G</code>　
       保留线 <code>${Number(est.floor_gb || 0).toFixed(1)}G</code>　
       → 可给模型用 <code>${Number(est.budget_gb || 0).toFixed(1)}G</code>
-      <span style="color:var(--muted)">（预估含 KV cache 与运行时开销，不是文件大小）</span>
-      ${runTip}${warn}`;
+      <span style="color:var(--muted)">（预估含 KV cache 与运行时开销，不是文件大小）</span>${warn}`;
+    const _warnEl = box.querySelector(".estwarn");
+    const _putBeforeWarn = (node) => { if (_warnEl) box.insertBefore(node, _warnEl); else box.appendChild(node); };
+    if (_mergeLive) {
+      // 已接管：这里就显示「本地服务在线」那张卡（不再另起一块「✓ 已接管」占地方）
+      const wrap = el("div", "estrun adopted");
+      wrap.dataset.runkey = runKey;
+      wrap.appendChild(live);
+      const ubar = el("div", "estrun-acts");
+      const ub = mkBtn("取消接管", "", () => doModel("model_unadopt", {}));
+      ub.dataset.act = "unadopt";
+      ub.title = "不想让搬屎再用这个本地模型了？点这里取消接管：搬屎自己拉起的进程会被停掉并释放显存；外部服务只断开不杀进程。";
+      ubar.appendChild(ub);
+      const hint = el("small", "", "取消接管 = 搬屎不再使用它；若是搬屎拉起的进程会一并停止并释放显存，模型文件不动。");
+      wrap.appendChild(ubar);
+      wrap.appendChild(hint);
+      _putBeforeWarn(wrap);
+    } else if (run.base) {
+      const tip = el("div", "estrun");
+      tip.dataset.runkey = runKey;
+      tip.innerHTML = `✓ 检测到本地已有服务：<code>${esc(run.base)}</code>
+           当前模型：<code>${esc(run.model || "未知模型")}</code>
+           <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap">
+             <button class="btn sm primary" type="button" data-act="adopt">接管当前模型</button>
+             <button class="btn sm ghost" type="button" data-act="ignore">忽略</button>
+           </div>
+           <small style="display:block;margin-top:6px;color:var(--muted)">接管后该模型已占用显存；显存不足时会提示，不会强行再拉第二个模型。</small>`;
+      _putBeforeWarn(tip);
+      const _adoptBtn = tip.querySelector('[data-act="adopt"]');
+      if (_adoptBtn) _adoptBtn.onclick = () => adoptCurrentModel(_adoptBtn);
+      const _ignBtn = tip.querySelector('[data-act="ignore"]');
+      if (_ignBtn) _ignBtn.onclick = async () => {
+        _ignBtn.disabled = true;
+        _ignBtn.textContent = "忽略中…";
+        try {
+          const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "model_ignore" }) });
+          toast(r.ok ? "已忽略" : "忽略失败", r.ok ? "ok" : "err", r.message || r.error || "", 4000);
+          openModelsTab(false, true);
+        } catch (e) { toast("忽略失败", "err", e.message, 5000); _ignBtn.disabled = false; _ignBtn.textContent = "忽略"; }
+      };
+    }
     host.appendChild(box);
   }
 
@@ -5023,20 +5576,25 @@ function renderModels(host) {
 
     const act = el("div", "ma");
     if (isActive) {
-      act.innerHTML = `<span class="badge-sm ok">:${esc(srv.port || "")}</span>`;
-      const un = mkBtn("释放显存", "", () => doModel("model_unload", {}));
-      un.title = "只让搬史断开它、把显存还给你；不会删除模型文件，也不会关掉 LM Studio 自己的服务";
+      act.innerHTML = `<span class="badge-sm ok" title="当前正在使用的本地模型">当前 · :${esc(srv.port || "")}</span>`;
+      const un = mkBtn("取消接管", "", () => doModel("model_unadopt", {}));
+      un.title = "取消接管：搬屎不再用这个模型；搬屎拉起的进程会停止并释放显存，外部服务只断开不杀。模型文件不动";
       act.appendChild(un);
       act.appendChild(mkBtn("日志", "", () => showModelLog()));
     } else {
-      act.appendChild(mkBtn("载入", "primary", () => doModel("model_load", { path: m.path })));
+      const lb = mkBtn("载入", "primary", () => startLoadModel(m));
+      lb.dataset.lmload = "1";
+      act.appendChild(lb);
     }
     row.appendChild(act);
     host.appendChild(row);
   });
 
   // ③ 底线说明：判断链是 本地/规则 → 云端 → 人眼，本地模型只是省钱的中间层
-  const hasCloud = !!((S.status || {}).engine || {}).api_key;
+  // 云端 key 现在存在「视觉语言 API 池」里（status.cloud.text_key），旧 engine.api_key 已不再填。
+  const _cloudSt = (S.status || {}).cloud || {};
+  const hasCloud = !!(_cloudSt.text_key || (_cloudSt.primary && _cloudSt.primary.key)
+    || ((S.status || {}).engine || {}).api_key);
   const note = el("div", "callout warn-note");
   note.innerHTML = `<b>本地模型不是必需，但云端是另一回事。</b><br>
     判断顺序是：<b>本地/规则估分</b> → <b>够格的送云端定稿</b> → <b>你只看隔离区</b>。<br>
@@ -5047,6 +5605,74 @@ function renderModels(host) {
     ${srv.running ? `<br>当前已载入 <code>${esc(srv.model || "")}</code>（pid ${esc(srv.pid || "")}）` : ""}
     ${MODELS_CACHE.scan_by === "sc_local" ? `<br><span style="color:var(--muted)">（GGUF 头没解析出来，当前用的是文件名级信息）</span>` : ""}`;
   host.appendChild(note);
+
+  // ④ 本地模型参数：把「参数配置 → 本地模型」那一整组分节搬到右栏（2/3 宽）
+  renderLocalParams(rightCol);
+}
+
+/* 本地模型页的参数区块：复用左栏 renderField（含说明/建议/重置/脏标记），
+   只是换个两/三栏网格的容器，不再占左栏那条长竖线。 */
+function renderLocalParams(host) {
+  const localSec = (S.schema?.sections || []).find((s) => s.id === "local");
+  if (!localSec) return;
+  const fields = (localSec.fields || []).filter((f) => !f.hidden);
+  if (!fields.length) return;
+
+  // 折叠状态单独存一份（不跟左栏「local」分节混），键名带 lm 前缀避免串
+  const KEY = "shicurator.lmParamsClosed";
+  let closed = false;
+  try { closed = localStorage.getItem(KEY) === "1"; } catch (e) {}
+
+  const wrap = el("div", "section lm-params" + (closed ? " closed" : ""));
+  const head = el("div", "section-head");
+  head.innerHTML = `<span class="caret">▾</span><h3>本地模型参数</h3><span class="badge">${fields.length}</span>`;
+  const foldBtn = el("button", "btn sm ghost lm-fold-btn", closed ? "展开" : "收起");
+  foldBtn.type = "button";
+  foldBtn.title = "把这一组参数一键收起 / 展开";
+  head.appendChild(foldBtn);
+
+  const desc = el("div", "section-desc",
+    (localSec.desc || "").replace(/\n/g, "<br>"));
+  const grid = el("div", "lm-param-grid");
+
+  const fill = () => {
+    if (grid.dataset.filled === "1") return;
+    grid.dataset.filled = "1";
+    fields.forEach((f) => {
+      // 说明/建议特别长、或本身就是多选/文本块的字段，跨满整行更易读
+      const longText = (f.hint || "").length + (f.advice || "").length > 160
+        || f.type === "multiselect" || f.type === "text" || f.type === "strlist"
+        || f.path === "local_model.safety_scope" || f.path === "local_model.decide";
+      const row = renderField(f);
+      if (longText) row.classList.add("wide");
+      grid.appendChild(row);
+    });
+  };
+
+  const syncTip = () => {
+    head.title = wrap.classList.contains("closed") ? "单击展开参数" : "单击收起参数";
+  };
+  // 2026-12-27：参数解析的折叠状态一律以「当前 DOM 的 closed 类」为准。
+  // 老代码把「当前状态」和「切换后的状态」写反了：从收起态点开时没 fill()，
+  // 于是只看到说明文字没有参数；按钮字也跟着反了（开着显示「展开」）。
+  const toggle = (toClosed) => {
+    const willClose = toClosed == null ? !wrap.classList.contains("closed") : !!toClosed;
+    wrap.classList.toggle("closed", willClose);
+    if (!willClose) fill();
+    foldBtn.textContent = willClose ? "展开" : "收起";
+    foldBtn.title = willClose ? "展开这组参数" : "收起这组参数";
+    try { localStorage.setItem(KEY, willClose ? "1" : "0"); } catch (e) {}
+    syncTip();
+  };
+  head.onclick = (e) => { if (e.target === foldBtn) return; toggle(); };
+  foldBtn.onclick = (e) => { e.stopPropagation(); toggle(); };
+
+  syncTip();
+  wrap.appendChild(head);
+  wrap.appendChild(desc);
+  wrap.appendChild(grid);
+  if (!closed) fill();
+  host.appendChild(wrap);
 }
 
 /* 「查 token 来源」：把它搜过的目录、读到的配置、匹配结果全摊开。
@@ -5082,10 +5708,194 @@ async function probeWs() {
   }
 }
 
+/* 载入本地模型：带实时进度反馈。
+   后端 model_load 要等模型真正加载完才返回（首次几十秒~2 分钟），同步 fetch 会让
+   用户觉得「点了一点反应都没有」。这里改成：点下去立刻在页面右下角弹一张浮动进度卡
+   （转圈 + 已等待秒数 + 实时日志尾部），后台独立请求触发载入；卡片常驻，
+   直到用户手动点 ✕ 关闭，或模型载入完成/失败收尾。
+   关掉浮窗不会中断载入（后台请求照常跑完）。 */
+let _loadSeq = 0;
+function _lmFloating() { return document.getElementById("lm-loading-card"); }
+let _lmLoading = false;
+
+/* 2026-12-27：防连点 / 防拉起多个模型。同一时间只允许一个载入在进行；
+   已有模型在跑且不是这个 → 先确认「停止当前模型并载入新模型」。 */
+function _setLmLoading(on) {
+  _lmLoading = !!on;
+  document.querySelectorAll('[data-lmload="1"]').forEach((b) => {
+    b.disabled = !!on;
+    if (on) { b.dataset.label = b.textContent; b.textContent = "载入中…"; }
+    else if (b.dataset.label) { b.textContent = b.dataset.label; delete b.dataset.label; }
+  });
+}
+
+function startLoadModel(m) {
+  if (_lmLoading) { toast("正在载入模型", "warn", "同一时间只允许一个本地模型服务，请等它载完", 4000); return; }
+  const srv = MODELS_CACHE.server || {};
+  if (srv.running && (srv.model || "") && !(String(m.name || "").includes(srv.model) || String(srv.model).includes(m.name || ""))) {
+    const cur = srv.model || "当前模型";
+    if (!window.confirm(`当前正在运行：${cur}\n载入「${m.name || m.file || ""}」会先停止当前模型并载入新模型，确定继续？`)) return;
+    loadModelWithProgress(m, { replace: true });
+    return;
+  }
+  loadModelWithProgress(m, {});
+}
+
+async function adoptCurrentModel(btn) {
+  if (!window.confirm("接管检测到的本地服务后，它占用的显存就归搬屎项目用了；其余本地模块（OCR/器官检测）只能用剩下的空闲显存。\n确认接管？")) return;
+  const _oldTxt = btn ? btn.textContent : "";
+  const _setBtn = (txt, disabled) => {
+    if (!btn) return;
+    btn.disabled = !!disabled;
+    btn.textContent = txt;
+  };
+  _setBtn("接管中…", true);
+  try {
+    let r = await api("/api/action", {
+      method: "POST", body: JSON.stringify({ action: "model_adopt", payload: {} }),
+    });
+    const det = r.detail || {};
+    if (!r.ok && det.warn_vram) {
+      _setBtn(_oldTxt || "接管当前模型", false);
+      if (!window.confirm((r.error || "接管后剩余显存偏低") + "\n仍要接管吗？")) return;
+      _setBtn("接管中…", true);
+      r = await api("/api/action", {
+        method: "POST", body: JSON.stringify({ action: "model_adopt", payload: { force: true } }),
+      });
+    }
+    if (r.ok === false) {
+      _setBtn(_oldTxt || "接管当前模型", false);
+      toast(r.error || "接管失败", "err", "", 9000);
+      return;
+    }
+    // 接管成功：按钮立刻变成已接管状态（随后整页重画会只保留「✓ 已接管」状态条，不再显示接管按钮）
+    _setBtn("✓ 已接管", true);
+    toast(r.title || "已接管", "ok", r.message || "", 7000);
+    openModelsTab(false, true);
+    refreshStats();
+  } catch (e) {
+    _setBtn(_oldTxt || "接管当前模型", false);
+    toast("接管失败", "err", e.message, 7000);
+  }
+}
+
+async function loadModelWithProgress(m, opts) {
+  const seq = ++_loadSeq;
+  const _replace = !!(opts && opts.replace);
+  _setLmLoading(true);
+  const name = m.name || m.file || "";
+  const path = m.path || "";
+  const old = _lmFloating();
+  if (old) old.remove();
+
+  // ① 右下角弹出浮动进度卡（挂在 body 上，切页签/重绘都不会消失）
+  const card = el("div", "lm-loading");
+  card.id = "lm-loading-card";
+  card.innerHTML = `<span class="spin"></span>
+    <div class="txt">正在载入 <b>${esc(name)}</b><span class="lm-elapsed">0s</span>
+      <small>首次加载要把权重搬进显存，通常 20–90 秒。关掉此浮窗不会中断载入，进度会一直刷新。</small>
+      <pre class="lm-log"></pre>
+    </div>
+    <button class="lm-close" type="button" title="关闭进度提示（后台载入继续）">✕</button>`;
+  document.body.appendChild(card);
+
+  const logBox = card.querySelector(".lm-log");
+  const elapsed = card.querySelector(".lm-elapsed");
+  const t0 = Date.now();
+  let uiAlive = true;
+  let timer = 0, logTimer = 0;
+  const stopTimers = () => { clearInterval(timer); clearInterval(logTimer); timer = logTimer = 0; };
+  // 用户手动关闭：只撤浮窗，后台载入继续跑
+  card.querySelector(".lm-close").onclick = () => {
+    uiAlive = false;
+    stopTimers();
+    card.remove();
+  };
+  timer = setInterval(() => {
+    if (!uiAlive) return;
+    elapsed.textContent = `${Math.round((Date.now() - t0) / 1000)}s`;
+  }, 1000);
+
+  // ② 后台触发载入（不 await，让它自己跑）
+  const loadP = (async () => {
+    const r = await api("/api/action", {
+      method: "POST",
+      body: JSON.stringify({ action: "model_load", payload: { path, replace: _replace } }),
+    });
+    return r;
+  })();
+
+  // ③ 轮询模型日志，把加载过程贴出来
+  const tail = async () => {
+    if (!uiAlive) return;
+    try {
+      const r = await api("/api/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "model_log" }),
+      });
+      if (uiAlive && r.ok && (r.detail || {}).lines) {
+        const lines = r.detail.lines.slice(-6);
+        logBox.textContent = lines.join("\n");
+        logBox.scrollTop = logBox.scrollHeight;
+      }
+    } catch (e) { /* 日志还没就绪就跳过 */ }
+  };
+  await tail();
+  logTimer = setInterval(tail, 1500);
+
+  // ④ 等载入请求结束（无论成败）
+  let result;
+  try {
+    result = await loadP;
+  } catch (e) {
+    result = { ok: false, error: e.message || String(e) };
+  }
+  stopTimers();
+  _setLmLoading(false);
+
+  // ⑤ 收尾。关过浮窗就不再弹出；成功时自动撤掉浮窗并刷新，失败时保留红色错误浮窗等用户关。
+  if (seq !== _loadSeq) { if (uiAlive) card.remove(); return; }
+  // 服务端说要先确认替换（页面上 srv 缓存过期时）：确认后带 replace 再来一次
+  if (result && !result.ok && result.detail && result.detail.need_replace) {
+    const cur = result.detail.current || "当前模型";
+    if (window.confirm(`已有模型在运行：${cur}\n停止当前模型并载入新模型？`)) {
+      return loadModelWithProgress(m, { replace: true });
+    }
+    if (uiAlive) card.remove();
+    return;
+  }
+  const cost = `${((Date.now() - t0) / 1000).toFixed(1)}s`;
+  if (result && result.ok) {
+    if (uiAlive) card.remove();
+    toast(result.title || "已载入", "ok", (result.message || "") + `（耗时 ${cost}）`, 7000);
+    openModelsTab(false, true);
+    refreshStats();
+  } else if (uiAlive) {
+    card.classList.add("err");
+    card.innerHTML = `<span style="color:var(--red);font-weight:700;margin-top:2px">✗</span>
+      <div class="txt">载入失败（耗时 ${esc(cost)}）：<b>${esc(result && result.error ? result.error : "未知错误")}</b>
+        ${(result && result.detail && result.detail.hint) ? `<small>${esc(result.detail.hint)}</small>` : ""}
+        ${(result && result.detail && result.detail.cmd)
+          ? `<pre>${esc(result.detail.cmd)}</pre><button class="btn sm ghost lm-cp" type="button" style="margin-top:6px">复制命令</button>` : ""}
+      </div>
+      <button class="lm-close" type="button" title="关闭">✕</button>`;
+    card.querySelector(".lm-close").onclick = () => card.remove();
+    const cp = card.querySelector(".lm-cp");
+    if (cp) cp.onclick = () => {
+      navigator.clipboard?.writeText(result.detail.cmd);
+      toast("已复制", "ok", "", 1600);
+    };
+  } else {
+    toast("载入失败", "err", (result && result.error) || "", 6000);
+  }
+}
+
 async function doModel(action, payload) {
-  toast(action === "model_load" ? "正在载入模型…" : "正在释放显存…", "",
-    action === "model_load" ? "首次载入要几十秒，别关面板"
-      : "只是让搬史断开它，不会删模型文件", 4000);
+  const _isLoad = action === "model_load";
+  const _isAdopt = action === "model_adopt";
+  toast(_isLoad ? "正在载入模型…" : (_isAdopt ? "正在接管…" : "正在释放模型…"), "",
+    _isLoad ? "首次载入要几十秒，别关面板"
+      : (_isAdopt ? "接管后会用当前模型做判分/复核" : "搬屎拉起的进程会一并停止并释放显存；外部服务只断开，不删模型文件"), 4000);
   try {
     const r = await api("/api/action", {
       method: "POST",
@@ -5113,9 +5923,17 @@ async function showModelLog() {
     if (r.ok === false) return toast("没有日志", "warn", r.error || "", 5000);
     const lines = (r.detail || {}).lines || [];
     const host = $("models");
-    const box = el("div", "callout cmdb");
-    box.innerHTML = `<b>模型日志（末 ${lines.length} 行 · ${esc(r.message || "")}）</b>
+    // 2026-12-27 用户要求：模型日志框要有「隐藏」按钮（不是折叠，是整块隐藏/移除）。
+    // 移除后想再看，点工具条的「日志」按钮会重新贴出来。
+    host.querySelectorAll(".callout.cmdb.mlog").forEach((n) => n.remove());
+    const box = el("div", "callout cmdb mlog");
+    box.innerHTML = `<div class="mlog-hd"><b>模型日志（末 ${lines.length} 行 · ${esc(r.message || "")}）</b>
+      <button class="btn sm ghost mlog-hide" type="button" title="隐藏这块日志（不是折叠，直接移除；再点「日志」按钮可重新打开）">隐藏</button></div>
       <pre>${esc(lines.join("\n") || "（空）")}</pre>`;
+    box.querySelector(".mlog-hide").onclick = () => {
+      box.remove();
+      toast("已隐藏模型日志", "ok", "再点工具条「日志」按钮可重新打开", 2500);
+    };
     host.insertBefore(box, host.firstChild);
     toast("日志已贴到顶部", "ok", "", 2500);
   } catch (e) {
@@ -5128,9 +5946,12 @@ function showCmd(cmd) {
   const host = $("models");
   if (!host) return;
   const box = el("div", "callout cmdb");
-  box.innerHTML = `<b>手动起服务：把这条粘进终端（改成你的 llama-server 路径）</b>
+  box.innerHTML = `<b>没找到 llama-server：可以先下载 llama.cpp，或直接粘下面这条命令手动起服务</b>
     <pre>${esc(cmd)}</pre>`;
   const bar = el("div", "modtools");
+  bar.appendChild(mkBtn("下载 llama.cpp（官方）", "", () => {
+    window.open("https://github.com/ggml-org/llama.cpp/releases/latest", "_blank");
+  }));
   bar.appendChild(mkBtn("复制命令", "", () => {
     navigator.clipboard?.writeText(cmd);
     toast("已复制", "ok", "", 1600);
@@ -5398,22 +6219,28 @@ const RM_TYPES = [
   { key: "policy", name: "目标群策略送审", group: "其他", desc: "目标群投放策略要求人工复核" },
   { key: "other", name: "其他", group: "其他", desc: "不属于以上类型的审核推送（兜底）" },
 ];
-const RM_LABELS = { full: "📋 审核消息", ping: "🔔 消息提醒", silent: "🚫 静默拦截", content: "📄 只发原内容", inherit: "↪ 跟随全局默认" };
-const RM_ICON = { full: "📋", ping: "🔔", silent: "🚫", content: "📄" };
+const RM_LABELS = {
+  direct: "📋 审核消息 + 原消息直发", card: "📑 审核消息 + 合并卡片",
+  content: "📄 只发原内容 + 原消息直发", ping: "🔔 仅消息提醒", silent: "🚫 静默拦截",
+  inherit: "↪ 跟随全局默认",
+};
+const RM_ICON = { direct: "📋", card: "📑", content: "📄", ping: "🔔", silent: "🚫" };
+const RM_KEYS = ["direct", "card", "content", "ping", "silent"];
+function _rmNorm(v) { v = String(v || "").trim(); return v === "full" ? "card" : v; }
 const RM_SENS_KINDS = ["政治", "色情", "暴力", "血腥", "毒品", "赌博", "邪教", "涉未成年"];
 
 function _rmDefMode() {
-  const v = String(S.cfg["review.default_mode"] || "full");
-  return (v === "full" || v === "ping" || v === "silent" || v === "content") ? v : "full";
+  const v = _rmNorm(S.cfg["review.default_mode"] || "card");
+  return RM_KEYS.indexOf(v) >= 0 ? v : "card";
 }
-function _rmBase(m) { return m === "content" ? "full" : m; }
+function _rmBase(m) { return (m === "content" || m === "direct" || m === "card") ? "full" : m; }
 function _rmRaw(key) {
-  const v = String(S.cfg["review.modes." + key] || "inherit");
+  const v = _rmNorm(S.cfg["review.modes." + key] || "inherit");
   return v || "inherit";
 }
 function _rmResolved(key) {
   const v = _rmRaw(key);
-  if (v === "full" || v === "ping" || v === "silent") return v;
+  if (RM_KEYS.indexOf(v) >= 0) return v;
   return _rmDefMode();
 }
 /* 2026-12-26：审核通知模式卡片现在同时出现在左栏「敏感内容与隐私」页与「审核配置项汇总」页，
@@ -5439,27 +6266,32 @@ function reviewModesCard(opts) {
   const draw = () => {
     wrap.innerHTML = "";
     const def = _rmDefMode();
-    // 顶部统计：按「最终生效模式」统计（跟随默认的已折算）
-    const cnt = { full: 0, ping: 0, silent: 0 };
-    RM_TYPES.forEach((t) => { cnt[_rmBase(_rmResolved(t.key))] += 1; });
+    // 顶部统计：按「最终生效模式」统计（跟随默认的已折算）；现在是五种模式
+    const cnt = { direct: 0, card: 0, content: 0, ping: 0, silent: 0 };
+    RM_TYPES.forEach((t) => { cnt[_rmResolved(t.key)] += 1; });
     const head = el("div", "tp-head");
     head.innerHTML = `<h4>审核通知模式 <span class="badge-sm">可进审核群规则</span></h4>
       <span class="rm-stats" title="按最终生效模式统计（跟随全局默认的已折算）">
-        <span class="rm-st full">📋 ${cnt.full}</span> · <span class="rm-st ping">🔔 ${cnt.ping}</span> · <span class="rm-st silent">🚫 ${cnt.silent}</span>
+        <span class="rm-st direct">📋 ${cnt.direct}</span> · <span class="rm-st card">📑 ${cnt.card}</span> · <span class="rm-st content">📄 ${cnt.content}</span> · <span class="rm-st ping">🔔 ${cnt.ping}</span> · <span class="rm-st silent">🚫 ${cnt.silent}</span>
       </span>`;
     wrap.appendChild(head);
     const note = el("div", "rm-note");
-    note.innerHTML = "每个类型可单独选三种模式之一：<b>🚫 静默拦截</b>（不发，只留日志/面板记录）、"
-      + "<b>🔔 消息提醒</b>（一行提醒，不带指令、不带原内容）、<b>📋 审核消息</b>（完整推送：指令 + 原图原文 + 查真假旁证）。"
-      + "没单独选就跟随全局默认；全局默认下拉里还可选 <b>📄 只发原内容</b>（审核群只收原内容，引用原内容即可调出审核消息，再引用审核消息下指令）。";
+    note.innerHTML = "每个类型可单独选五种模式之一（没单独选就跟随全局默认）："
+      + "<b>📋 审核消息 + 原消息直发</b>（审核信息 + 原内容原样直发：原文/原图各发各的，原本是卡片就保持卡片，不额外包裹）；"
+      + "<b>📑 审核消息 + 合并卡片</b>（审核信息 + 原内容合并成一张聊天记录卡，卡片内带 cid/来源/原因/旁证/操作提示，防突脸防刷屏；原内容本身是卡片会嵌套，失败自动退回仅审核消息）；"
+      + "<b>📄 只发原内容 + 原消息直发</b>（审核群只收原内容，引用原内容可调出审核消息，再引用审核消息下指令）；"
+      + "<b>🔔 仅消息提醒</b>（只发提醒，原内容不推送、需去源群看；不提供 /发 /丢，只支持 /依据）；"
+      + "<b>🚫 静默拦截</b>（不发，只留日志/面板记录）。"
+      + " 兜底：原内容不能直接发（已拦截——含三次元性化涉未成年拦截、原图不保存；或取不到/发送失败/嵌套失败）→ 本次自动退回「仅审核消息」，cid 保留并提示去源群；二次元涉未成年只进隔离区不拦截，原内容照常推送。";
     wrap.appendChild(note);
 
     // 全局默认
     const defRow = el("div", "rm-row rm-def");
     defRow.innerHTML = `<div class="rm-info"><div class="rm-name">全局默认模式 <span class="rm-tag">未单独选模式的类型都跟随这里</span></div></div>`;
     const defSel = el("select", "rm-sel");
-    [["full", "📋 审核消息（带指令带原内容）"], ["ping", "🔔 消息提醒（无指令无原内容）"],
-     ["silent", "🚫 静默拦截（不发）"], ["content", "📄 只发原内容（不发审核通知消息）"]]
+    [["direct", "📋 审核消息 + 原消息直发"], ["card", "📑 审核消息 + 合并卡片（推荐）"],
+     ["content", "📄 只发原内容 + 原消息直发"], ["ping", "🔔 仅消息提醒（无原内容/无指令）"],
+     ["silent", "🚫 静默拦截（不发）"]]
       .forEach(([v, l]) => {
         const o = el("option", "", l); o.value = v; if (v === def) o.selected = true; defSel.appendChild(o);
       });
@@ -5495,7 +6327,7 @@ function reviewModesCard(opts) {
       const gh = el("div", "rm-group-head");
       gh.innerHTML = `<span class="rm-group-name">${esc(g.name)}</span>`;
       const batch = el("span", "rm-batch");
-      [["full", "📋 全部审核消息"], ["ping", "🔔 全部提醒"], ["silent", "🚫 全部静默"], ["inherit", "↪ 全部跟随默认"]]
+      [["direct", "📋 全部直发"], ["card", "📑 全部合并卡"], ["content", "📄 全部只发原内容"], ["ping", "🔔 全部仅提醒"], ["silent", "🚫 全部静默"], ["inherit", "↪ 全部跟随默认"]]
         .forEach(([v, l]) => {
           const b = el("button", "rm-pill", l);
           b.type = "button";
@@ -5520,7 +6352,7 @@ function reviewModesCard(opts) {
         chk.checked = res !== "silent";
         chk.title = "勾上 = 可进审核群；取消 = 🚫 静默拦截（不发）";
         chk.onchange = () => {
-          setValue({ path: "review.modes." + t.key }, chk.checked ? "full" : "silent");
+          setValue({ path: "review.modes." + t.key }, chk.checked ? "card" : "silent");
           draw();
         };
         row.appendChild(chk);
@@ -5532,7 +6364,8 @@ function reviewModesCard(opts) {
           <div class="rm-desc">${esc(t.desc)}</div>`;
         row.appendChild(info);
         const sel = el("select", "rm-sel");
-        [["inherit", "↪ 跟随全局默认"], ["full", "📋 审核消息"], ["ping", "🔔 消息提醒"], ["silent", "🚫 静默拦截"]]
+        [["inherit", "↪ 跟随全局默认"], ["direct", "📋 审核消息 + 原消息直发"], ["card", "📑 审核消息 + 合并卡片"],
+         ["content", "📄 只发原内容 + 原消息直发"], ["ping", "🔔 仅消息提醒"], ["silent", "🚫 静默拦截"]]
           .forEach(([v, l]) => {
             const o = el("option", "", l); o.value = v; if (v === raw) o.selected = true; sel.appendChild(o);
           });
@@ -5936,7 +6769,7 @@ function renderAuditPage() {
       与<b>审核 / 转人工 / 进审核群 / 链接审查</b>有关的参数都集中在这一页，按审核链路分成 5 组：
       ① 审核推给谁 → ② 哪些情况会进审核/隔离 → ③ 连发与嵌套记录转审 →
       ④ 链接审查 → ⑤ 隐私与原始素材。
-      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；上方先是「审核群通知默认模式」下拉（第四项即「📄 只发原内容（不发审核通知消息）」），
+      点每组标题可单独收起/展开，右上角「全部收起」一键折叠整页；上方先是「审核群通知默认模式」下拉（📋 直发 / 📑 合并卡片 / 📄 只发原内容 / 🔔 仅提醒 / 🚫 静默），
       再是「审核通知模式」卡片（切三段横向并排），下面 5 组配置保持竖排。
       这里改的和左栏「配置」是同一份配置，保存共用底部那条；
       下方「审核通知模式」卡片（按类型单独设模式）也在左栏「敏感内容与隐私」页同步显示。
@@ -6046,6 +6879,13 @@ function qCard(it) {
   const rs = String(it.reason || "");
   const tail = rs.includes("｜") ? rs.split("｜").slice(1).join("｜").trim() : "";
   const why = it.block_label ? `因【${it.block_label}】被拦` : (rs || "命中敏感规则");
+  // 隔离区条目也要显示敏感原因/判定依据：以前只有已拦截的才有 note，隔离条目只剩一个「敏感 0/10」
+  // 角标和正文，用户根本看不出为什么被关起来（截图反馈：怎么没有具体的敏感原因）。
+  const _whyTxt = rs.trim() || why;
+  const _whyLabel = (String(it.category || "") === "敏感" || it.sensitive_kind) ? "敏感原因" : "判定依据";
+  const whyLine = !isBlocked
+    ? `<div class="qwhy"><b>${_whyLabel}：</b>${esc(_whyTxt)}</div>`
+    : "";
   const note = isBlocked
     ? `<div class="qnote">已拦截：${esc(why)}${tail ? "　" + esc(tail) : ""}　${masked
       ? "原文未保存，仅留脱敏片段（命中词已打码，方便判断误判）；图片不保存；只能看记录、不能放行；要清理用「销毁」。"
@@ -6063,6 +6903,7 @@ function qCard(it) {
         <span class="qmeta">${esc(time)}</span>
       </div>
       <div class="qtext" title="点一下展开 / 收起全文">${esc(shownText)}</div>
+      ${whyLine}
       ${note}
       ${it.ocr ? `<div class="qocr" title="图内文字">OCR：${esc(it.ocr)}</div>` : ""}
       ${thumbs}
@@ -7415,7 +8256,7 @@ function stratSandbox(cfg) {
   t += n(cfg["vision.max_images"], 1) * 6;
   t += Math.max(0, n(cfg["llm_max_images"], 3) - 2) * 3;
   if (on("llm.roast_enabled")) t += 6;
-  if (on("fact_check.enabled")) t += (cfg["fact_check.mode"] === "cloud" ? 7 : 2);
+  if (on("fact_check.enabled")) t += (cfg["search.caller"] === "cloud" ? 7 : 2);
   if (on("text_only.enabled")) t += 5;
   if (on("offpeak.defer_to_offpeak")) t -= 6;
   t += Math.round((7.5 - n(cfg["offpeak.peak_api_min_share"], 7.5)) * 4);
@@ -7426,12 +8267,12 @@ function stratSandbox(cfg) {
   const tok = t >= 65 ? { label: "烧 · 给赛博女友刷火箭", cls: "bad" }
     : t >= 38 ? { label: "中 · 细水长流", cls: "warn" }
     : { label: "省 · 铁公鸡转世", cls: "ok" };
-  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 最低送云 ${n(cfg["offpeak.api_floor"], 4.5)} 分 · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("fact_check.enabled") ? (cfg["fact_check.mode"] === "cloud" ? "云端复核" : "本地预检") : "关"}`;
+  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 最低送云 ${n(cfg["offpeak.api_floor"], 4.5)} 分 · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("fact_check.enabled") ? ({free: "仅免费搜索", api: "仅API搜索", hybrid: "混合搜索"}[cfg["search.mode"]] || "混合搜索") + " · 复核执行" + (cfg["search.caller"] === "cloud" ? "云端（花Token）" : "本地VLM（0元）") : "关"}`;
 
   const enf = cfg["sensitive.enforcement"] || "quarantine";
   const ENF = { quarantine: "隔离（一个群都不发）", staging: "发中转群", allow: "擦边项可直投目标群", review: "全部发审核群（原不判定）" };
   let r = enf === "quarantine" ? 42 : enf === "review" ? 70 : enf === "staging" ? 45 : 18;
-  const rmFull = RM_TYPES.filter((t) => _rmBase(_rmResolved(t.key)) === "full").length;
+  const rmFull = RM_TYPES.filter((t) => _rmBase(_rmResolved(t.key)) === "full" || _rmResolved(t.key) === "ping").length;
   r += Math.min(10, Math.round(rmFull / RM_TYPES.length * 10));
   if (on("review.real_batch")) r += 6;
   if (on("aggregate.flood_enabled")) r += 4;
@@ -7761,15 +8602,17 @@ document.addEventListener("DOMContentLoaded", () => {
     updateCandSel();
   });
   $("btn-pause").onclick = () => {
-    S.logPaused = !S.logPaused;
-    $("btn-pause").textContent = S.logPaused ? "继续" : "暂停";
-    $("btn-pause").classList.toggle("primary", S.logPaused);
+    _setLogPaused(!S.logPaused);
+    if (!S.logPaused && !_logHist.on) {
+      const h = $("log");
+      if (h) h.scrollTop = h.scrollHeight;
+    }
   };
   $("btn-clear").onclick = () => {
     S.logs = [];
     enterLogLive();
     $("log-window").value = "live";
-    $("log-range-wrap").hidden = true;
+    syncLogLiveBtn();
     $("log").innerHTML = `<div class="empty">清屏了。新日志会继续刷。</div>`;
     $("log-cnt").textContent = "0 行";
     $("log-count").textContent = "0";
@@ -7787,70 +8630,75 @@ document.addEventListener("DOMContentLoaded", () => {
   _logNav = makeSmNav({
     root: $("log-nav"), cnt: $("log-hcnt"), prev: $("log-prev"), next: $("log-next"),
   });
-  let _logTimer = 0;
   $("log-search").oninput = (e) => {
     S.q = e.target.value.trim().toLowerCase();
-    clearTimeout(_logTimer);
-    _logTimer = setTimeout(() => {
+    const sb = e.target.closest(".sbox");
+    if (sb) sb.classList.toggle("has", !!e.target.value.trim());
+    clearTimeout(_logSearchTimer);
+    _logSearchTimer = setTimeout(() => {
       if (logWinMode().mode === "sel") runLogSearch(1);
       else applyLogFilter();
     }, 150);
   };
-  // 时间窗（2026-12-26）：只筛显示/搜索结果，不改日志保留策略。
-  // 起止选择式（datetime-local），并夹在「日志最长保留期」内：更早的日志早被清掉，选了也搜不到。
-  const _logRetainDays = () => {
-    const rt = (S.stats && S.stats.retention) || {};
-    return Math.max(1, parseInt(rt.raw_days, 10) || 90);
+  // 一键清空搜索关键词（✕ 按钮 / Esc）；清空后回到全部日志，处于历史搜索则重新查一遍
+  const _clrBtn = $("log-search-clr");
+  if (_clrBtn) _clrBtn.onclick = (e) => {
+    e.preventDefault();
+    clearLogSearch();
+    $("log-search").focus();
   };
-  const _fmtDL = (d) => {
-    const p = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  $("log-search").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      clearLogSearch();
+    }
+  });
+  // 时段选择器（2026-12-27）：日期+时间，范围由日志实际保存时间决定。
+  // 点「实时跟随」永远有效：退出历史/上下文视图、取消暂停、滚到最新一条
+  const _enterLive = () => {
+    $("log-window").value = "live";
+    syncLogLiveBtn();
+    if (_logHist.on) enterLogLive();
+    _setLogPaused(false);
+    const h = $("log");
+    if (h) h.scrollTop = h.scrollHeight;
   };
-  // 设置起止框可选范围：最早 = 现在 - 保留天数；最晚 = 现在（未来日志不存在）。
-  const applyLogWinBounds = () => {
-    const st = $("log-ts-start"), en = $("log-ts-end");
-    if (!st || !en) return;
-    const now = new Date();
-    const lo = new Date(now.getTime() - _logRetainDays() * 86400e3);
-    const loS = _fmtDL(lo), hiS = _fmtDL(now);
-    st.min = loS; st.max = hiS;
-    en.min = loS; en.max = hiS;
+  const _rangeChanged = () => {
     _logWinDayWarn();
-  };
-  // 起止跨天（不在同一天）时亮提醒；差距超过 7 天也提示（后端会自动夹到 7 天）。
-  const _logWinDayWarn = () => {
-    const st = $("log-ts-start"), en = $("log-ts-end"), w = $("log-day-warn");
-    if (!st || !en || !w) return;
-    const a = st.value, b = en.value;
-    if (!a || !b) { w.hidden = true; return; }
-    const da = new Date(a), db = new Date(b);
-    const dayA = da.toDateString(), dayB = db.toDateString();
-    const spanDays = Math.round((Math.max(da, db) - Math.min(da, db)) / 86400e3);
-    const msgs = [];
-    if (dayA !== dayB) msgs.push("跨天");
-    if (spanDays > 7) msgs.push("超过 7 天，后端会自动夹到最近 7 天");
-    if (msgs.length) {
-      w.textContent = msgs.join(" · ");
-      w.hidden = false;
+    if ($("log-ts-start").value && $("log-ts-end").value) {
+      $("log-window").value = "range";
+      syncLogLiveBtn();
+      runLogSearch(1);
     } else {
-      w.hidden = true;
+      _enterLive();
     }
   };
-  $("log-window").onchange = () => {
-    $("log-range-wrap").hidden = $("log-window").value !== "range";
-    if ($("log-window").value === "range") applyLogWinBounds();
-    if (logWinMode().mode === "sel") runLogSearch(1);
-    else enterLogLive();
-  };
-  const _rangeChanged = () => { _logWinDayWarn(); if ($("log-window").value === "range") runLogSearch(1); };
   $("log-ts-start").onchange = _rangeChanged;
   $("log-ts-end").onchange = _rangeChanged;
+  $("log-live-btn").onclick = _enterLive;
   $("log-page-prev").onclick = () => runLogSearch(_logHist.page + 1);  // 上一页 = 更早
   $("log-page-next").onclick = () => runLogSearch(_logHist.page - 1);  // 下一页 = 更新
-  $("log-back-live").onclick = () => {
-    $("log-window").value = "live";
-    enterLogLive();
-  };
+  $("log-back-live").onclick = _enterLive;
+  const _ctxBack = $("log-ctx-back");
+  if (_ctxBack) _ctxBack.onclick = () => { if (_logHist.r) renderLogSearch(_logHist.r); };
+  // 行数 / 页签上的条数：点一下回到最新实时日志（清筛选、退出历史、恢复跟随、滚到底）
+  const _cntEl = $("log-cnt");
+  if (_cntEl) { _cntEl.title = "点击回到最新实时日志（退出搜索/历史，恢复自动滚动）"; _cntEl.onclick = jumpToLiveLog; }
+  // 日志区点击：实时筛选态点结果 → 跳到实时日志里那一条（看上下文）；历史结果态点结果 → 展开前后文
+  $("log").addEventListener("click", (e) => {
+    const ln = e.target.closest ? e.target.closest(".ln") : null;
+    if (!ln || ln.classList.contains("hide")) return;
+    if (_logHist.on) {
+      if (_logHist.ctx) return;
+      const it = (_logHist.items || [])[Number(ln.dataset.hist)];
+      if (it) showLogContext(it);
+      return;
+    }
+    if (S.q && ln.dataset.k) jumpToLiveLine(ln.dataset.k);
+  });
+  applyLogWinBounds();
+  syncLogLiveBtn();
   smBindKeys($("log-search"), _logNav);
   // 定时攒批开关一动，下面的攒批参数立刻淡掉 / 恢复
   document.addEventListener("change", (e) => {
@@ -7910,7 +8758,14 @@ document.addEventListener("DOMContentLoaded", () => {
     runParamSearch();
   };
   document.querySelectorAll(".tab").forEach((t) => {
-    t.onclick = () => switchTabTo(t.dataset.tab);
+    t.onclick = () => {
+      const was = S.tab;
+      switchTabTo(t.dataset.tab);
+      // 已经停在「实时日志」页时再点它（或点上面的条数）= 跳到最新实时日志位置
+      if (t.dataset.tab === "log" && was === "log") {
+        try { jumpToLiveLog(); } catch (e) { /* 面板刚加载还没绑完 */ }
+      }
+    };
   });
   // 页面真的要没了（关标签页/关浏览器/刷新）：用 bye 明确告诉服务端「我这个标签页走了」。
   // 只挂 beforeunload——pagehide 在睡眠标签页/冻结/进 bfcache 时也会触发，拿它发 bye

@@ -676,7 +676,7 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
            news: bool = False, minor_from_image: bool = False,
            medical: bool = False, political_domestic: bool = False,
            anime: bool = False, visual_sexual: bool = False,
-           text_targeted: bool = False) -> dict:
+           text_targeted: bool = False, cloud_gore_block: bool = False) -> dict:
     """
     二维判定 → (status, code, 人话理由, 角标文案)。
 
@@ -730,22 +730,31 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
     #     保留原图供人工确认，但绝不自动投放
     # 其余硬规则同时命中（渠道/教程/明示性内容等）时仍然照拦，不会被涉未成年的隔离区放走。
     if minor:
-        if minor_from_image:
-            return out("blocked", "minor",
-                       "疑似涉未成年（幼态/观感未成年 + 性化语境）·画面性化 → 拦截，不保存原图")
-        if visual_sexual:
-            return out("blocked", "minor",
-                       "疑似涉未成年（幼态/观感未成年 + 性化语境）·画面性化 → 拦截，不保存原图")
-        if text_targeted and not news:
-            return out("blocked", "minor",
-                       "疑似涉未成年（幼态/观感未成年 + 性化语境）·文字明确性化 → 拦截，不保存原图")
+        # 2026-12-27 用户口径：只有「三次元 + 性化 + 未成年」才直接拦截；
+        # 二次元/动漫/3D 虚拟画风误杀率太高，一律不直接拦死，走隔离区送审核群人工确认。
+        if anime:
+            _other_codes_a = [c for c in codes if c != "minor"]
+            if not _other_codes_a:
+                return out("quarantined", "minor",
+                           "疑似涉未成年（二次元/动漫画风 + 幼态/性化线索）→ 不直接拦截，"
+                           "隔离区送审核群人工确认（保留原图，不自动投放）")
+        else:
+            if minor_from_image:
+                return out("blocked", "minor",
+                           "疑似涉未成年（幼态/观感未成年 + 性化语境）·画面性化 → 拦截，不保存原图")
+            if visual_sexual:
+                return out("blocked", "minor",
+                           "疑似涉未成年（幼态/观感未成年 + 性化语境）·画面性化 → 拦截，不保存原图")
+            if text_targeted and not news:
+                return out("blocked", "minor",
+                           "疑似涉未成年（幼态/观感未成年 + 性化语境）·文字明确性化 → 拦截，不保存原图")
         _other_codes = [c for c in codes if c != "minor"]
         if not _other_codes:
             if news and bool(sens.get("minor_news_quarantine", True)):
                 return out("quarantined", "minor",
                            "疑似涉未成年（幼态/观感未成年 + 性化语境）"
                            "·报道/科普打码语境 → 隔离区，人工确认前不投放")
-            if bool(sens.get("minor_soft_review", True)):
+            if bool(sens.get("minor_soft_review", True)) or anime:
                 return out("quarantined", "minor",
                            "疑似涉未成年（幼态/观感未成年 + 性化语境）"
                            "·未确认性化（合影/亲子/校园/纯可爱Q版/拿不准）→ 隔离区，人工确认前不投放")
@@ -757,6 +766,11 @@ def decide(kind, role, fictional=False, cfg: dict | None = None,
     # 只认真实/逼真 + 主体即卖点（虚构血浆、side/mention 不算），命中一律强制隔离区。
     _hs = sc_hardstop.gore_hard_reason(kind, role, fictional, codes)
     if _hs:
+        # 2026-12-27 用户口径：云端模型对「纯血腥」高置信确认（非虚构、主体即卖点）
+        # 时直接拦截、不保存原图，只做消息通知（审核群仅收到拦截通知，不带原图）。
+        if cloud_gore_block:
+            return out("blocked", "gore",
+                       "云端模型高置信确认纯血腥（真实/逼真、主体即卖点）→ 直接拦截，不保存原图，只做消息通知")
         return out("quarantined", "gore", _hs)
 
     if not kind and codes:

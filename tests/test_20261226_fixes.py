@@ -396,8 +396,8 @@ chk("裸露/半裸" in _fields["local_model.safety_scope"]["hint"]
     and "人形未中+器官命中" in _fields["local_model.safety_scope"]["hint"],
     "safety_scope 字段说明同步四分支口径")
 
-chk("一个本地模型兼任全部角色" in appjs and "setRole" not in appjs and "ROLE_LABEL" not in appjs,
-    "面板模型页：单模型兼任全部角色，不再有分角色指派按钮")
+chk("一个本地模型兼任全部角色" not in appjs and "setRole" not in appjs and "ROLE_LABEL" not in appjs,
+    "面板模型页：单模型兼任全部角色（2026-12-27 已按用户要求删掉该说明块），不再有分角色指派按钮")
 chk("hard_vlm" in _read("sc_panel.py") and "rule_vlm_review" in _read("sc_panel.py"),
     "面板 /api/lex 返回 hard_vlm（含统一开关状态 review）")
 

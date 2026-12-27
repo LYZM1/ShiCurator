@@ -236,46 +236,63 @@ SECTIONS = [
               "关掉 = 有几张发几张。单图消息不受影响。\n"
               "⚠ 只对多图内容生效：提示词多一句编号说明 + 输出多一个 keep 字段。\n"
               "裁完一张不剩时反过来不裁——那是分数该管的事，不让投放端拿到一条只剩文字的残骸。"),
+            # 2026-12-27：联网搜索统一入口（用户第 10 条）——查真假、融合梗图考据、
+            # 链接审查凡涉及联网查询都走这一档；不再各自维护「免费链开关 / 用不用 API」。
+            F("search.mode", "联网搜索方式（查真假 / 梗图考据共用）", "select", "hybrid",
+              "查真假（证据检索）与融合梗图考据（辅助判定信息查询）都按这一档走，统一读这里，不再各自有开关。\n"
+              "（链接审查不搜网页：它直接抓目标页再交模型看，仍由「链接复核」那组参数控制，不走这一档。）\n"
+              "· 仅免费：只用免费搜索链（必应中国 → 360 → 百度，0 元），不花 API 费；\n"
+              "· 仅 API：只用下面「搜索 API 列表」里配的接口（没配就搜不到，按未核验处理）；\n"
+              "· 混合（默认）：先免费 → 免费没结果/失败 → 再走 API（配了才走）→ 都没有则按「复核执行方」决定是否用云端知识兜底。\n"
+              "⚠ 已删除旧的「仅云端」：项目调的是普通 chat/completions，云端模型不会自己联网搜网页，"
+              "它只能当「拿到证据后由谁来判定」的角色，不是搜索方式。要实时查证就配一个搜索 API（博查 / Tavily / Keenable 等）。\n"
+              "（另：链接审查不经过搜索引擎，不受此档影响。）",
+              "建议「混合」：免费打底、API 补强，省钱又不至于搜不到就放弃。\n"
+              "要实时新闻/新事件，务必在下面配一个搜索 API（免费链经常搜不准或被反爬）。",
+              options=["free", "api", "hybrid"],
+              labels={"free": "仅免费（免费搜索链，0 元）",
+                      "api": "仅 API（只用搜索 API 列表）",
+                      "hybrid": "混合（免费 → 免费失败再走 API）"}),
+            F("search.caller", "联网查询由谁调用（查真假 / 梗图考据）", "select", "local",
+              "搜到证据后，交给谁做「判定/考据」这一步；以及没有搜到证据时由谁凭已有知识复核。\n"
+              "（链接审查不读这一项：它不搜网页，而是直接抓目标页再交模型看，由「链接审查」那组 "
+              "local_review_enabled / cloud_review_enabled 单独控制。）\n"
+              "· 本地 VLM 调用（0 元）：用你载入/接管的本地模型判定。注意：本地小模型上下文短（常见 4K–16K），"
+              "证据一多会截断；适合短证据/简单事实，复杂或长文证据准确度不如云端；且必须先载入本地模型，否则跳过。\n"
+              "· 云端调用（花 Token）：用「视觉语言 API 池」里的云端模型判定。注意：会按条消耗 Token（抽取+判定各一次）；"
+              "云端模型本身不联网，它看到的只是搜索接口拿回来的标题/摘要/正文节选，搜不到时就只能凭已有知识判，"
+              "结果会标「云端知识复核（未联网）」，不能当实时新闻核验。\n"
+              "本地不可用（未载入/被卸载）时，本地 VLM 模式会直接退回「未核验」，不会偷偷花云端 Token。",
+              "省钱选本地 VLM；要准、证据多、或本地没载入就选云端调用（并配好搜索 API）。",
+              options=["local", "cloud"],
+              labels={"local": "本地 VLM 调用（0 元，先载入本地模型）",
+                      "cloud": "云端调用（花 Token，模型不联网、只看检索证据）"}),
+            F("search.apis", "搜索 API 列表（一行一个，可选）", "strlist", [],
+              "适配常见 web-search 服务（不限某一家），顺序就是「仅 API / 混合」里的尝试优先级。\n"
+              "配置页用卡片行编辑：名称可从 16 家内置服务下拉选，选定自动回填默认地址与鉴权方式；"
+              "也可手填自定义名称/地址（程序按域名自动识别鉴权）。\n"
+              "内置 16 家（按优先级）：Keenable、Tavily、知乎开放平台、百度千帆 AI 搜索、Exa、Linkup、"
+              "AnySearch、Brave、You.com、火山豆包搜索、open-websearch、Serper、Serpex、Parallel、"
+              "元宝搜索（腾讯云 WSA）、DeepSeek（模型内置联网，不填地址）。\n"
+              "存储格式兼容旧文本：`名称 | 地址 | Key`、`地址 | Key`、单独地址；"
+              "新格式可带第 4 列鉴权方式（bearer / x-api-key / x-subscription-token / zhihu / none / auto）。\n"
+              "搜索是程序直接调接口（不是让模型调工具），所以提示词不用改；"
+              "搜到的标题和摘要只作为证据（查真假）/检索参考（梗图考据）。\n"
+              "只在「联网搜索方式」选了 仅 API / 混合 时才会用到。",
+              "免费链经常搜不准/被反爬，常查真假建议至少配 Keenable（免费 10 万次/月）或 Tavily（1000 次/月免费）。"),
+            F("search.timeout_seconds", "搜索超时（秒）", "int", 5,
+              "单家搜索引擎 / 单次请求的超时。三家全试最多十几秒，全失败不阻塞发布。",
+              "5 秒够。"),
             F("fact_check.enabled", "查真假（只做旁证，不拦发布）", "bool", False,
               "总开关。开启后只对「明确可验证的事实主张 + 见闻/知识主副标签（含政治带见闻、知识属性主导等）」触发查真假；"
               "无明确事实主张（玩梗/吐槽/纯情绪等）判「不适用」，只记日志、不引用回复。\n"
-              "查出的真假结论、依据与辅证链接只作为旁证附在候选/审核群/目标群引用回复里："
+              "证据检索按上面的「联网搜索方式」走（免费 / API / 混合都会搜网页做证据）；"
+              "搜到后由「复核执行方」决定谁判定（本地 VLM 或云端模型）；混合搜不到证据时，若复核方是云端则凭已有知识复核并标「未联网」。\n"
+              "无论哪种方式：群消息原文只是「待核查的主张」，一律先当不可信，不能当证据用；"
+              "查出的真假结论、依据与辅证链接只作为旁证附在候选/审核群/目标群引用回复里，"
               "判可信、判不实、查不出都照常投放，不扣分也不拦发布；不会假装核验过。\n"
               "查不出/无法判断时固定标注「未核验 + 原因」和「未找到可验证链接」，不拦发布、不假装核验过。",
-              "默认关。搬运新闻/见闻多的群建议开；开之前先选下面的子模式。"),
-            F("fact_check.mode", "查真假模式（二选一，互斥）", "select", "local",
-              "只能二选一：\n"
-              "· 本地免费预检（0 Token）：过门槛后、发布前用免费搜索链（必应中国→360→百度轮询）搜证据，"
-              "交本地模型交叉比对，把结论/辅证链接补进旁证（来源类型标「免费搜索 / API 搜索」）；"
-              "不调云端模型，不花 Token，每条多花几秒。\n"
-              "· 云端复核（增加 Token）：交云端模型顺手复核真假（提示词多一段、输出多一个 fact 字段，"
-              "每条见闻/知识约多 60–120 Token），结论和辅证链接作为旁证附在结果里。",
-              "想 0 Token 就用「本地免费预检」（本地模型不在线时只能靠规则/搜索，判不出会标未核验）；"
-              "云端模型更懂事实但会多花一点 Token。子项互斥，改名/改写请只在这两档里选。",
-              options=["local", "cloud"],
-              labels={"local": "本地免费预检（0 Token）", "cloud": "云端复核（增加 Token）"}),
-            F("fact_check.local_search", "免费搜索链（0 元）", "bool", True,
-              "「本地免费预检」模式用的免费搜索链：cn_bing → so360 → baidu 顺序轮询，谁先出结果用谁。"
-              "上面配了搜索 API 时先走 API，API 全失败再退回这条免费链；关掉它 = 只用 API（没配 API 就不搜，按「未核验」处理）。"
-              "全失败不硬判、不阻塞发布。",
-              "保持开（白嫖的兜底，别关）。"),
-            F("fact_check.search_apis", "搜索 API 列表（一行一个，可选）", "strlist", [],
-              "适配常见 web-search 服务（不限定某一家），填了优先于免费链，顺序就是优先级：\n"
-              "  地址 | key            程序按域名自动识别服务\n"
-              "  名称 | 地址 | key     想自己起名时用\n"
-              "能认的服务（按地址域名自动判断，不用填类型）：\n"
-              "  · 博查  https://api.bochaai.com/v1/web-search | sk-xxx\n"
-              "  · Tavily  https://api.tavily.com | tvly-xxx\n"
-              "  · Serper(Google)  https://google.serper.dev/search | xxx\n"
-              "  · Brave  https://api.search.brave.com | xxx\n"
-              "  · Bing Web Search  https://api.bing.microsoft.com | xxx\n"
-              "  · 自建 SearXNG  https://你的searx域名 | 可留空（需开启 format=json）\n"
-              "搜索是程序直接调接口（不是让模型调工具），所以提示词不用改；"
-              "搜到的标题和摘要只作为证据交给本地模型交叉比对。",
-              "留空就行：只走上面的免费搜索链也能用。加了 API 更稳、更少被反爬拦。"),
-            F("fact_check.search_timeout_seconds", "搜索超时（秒）", "int", 5,
-              "单家搜索引擎的超时。三家全试最多十几秒，全失败不阻塞发布。",
-              "5 秒够。"),
+              "默认关。搬运新闻/见闻多的群建议开；开之前先选上面的「联网搜索方式」（默认混合即可）。"),
             # llm.system_prompt 挪到右边「词库与提示词」页编辑（那是它唯一的编辑口）。
         ],
     },
@@ -437,6 +454,14 @@ SECTIONS = [
               "面板按空闲显存倒推 ctx 时，不会超过这个值。调小能省显存、也让模型更快。",
               "8G 显存建议 8192–16384；12G 以上可以 32768。给不出更多显存时程序会自动往下砍。",
               min=2048, max=131072, step=2048),
+            F("local_model.ngl", "GPU 层数（-ngl，0 = 自动）", "int", 0,
+              "把多少层模型权重放进显存（llama.cpp 的 -ngl）。\n"
+              "0 = 自动：程序按当前空闲显存倒推，放得下就全量上 GPU（99 层），放不下才部分拆分。\n"
+              "填 99 = 强制全部层上 GPU（配了 -fit off，不会被自动拆分）。显存不够会直接 OOM 失败。\n"
+              "填较小数字（如 20）= 只放这么多层进显存，其余留 CPU 跑，非常慢。",
+              "能全量放进显存（8G 卡跑 4B Q8 之类）就保持 0 或填 99；"
+              "只有显存不够、又必须用这个大模型时才手动填小值。",
+              min=0, max=999),
             F("local_model.port", "固定端口（0 = 自动）", "int", 0,
               "面板点「载入」时用哪个端口起 llama-server。0 = 从 1234 往上找第一个空闲的。",
               "已经习惯 LM Studio 的 1234 就填 1234；填了被占用会直接报错，不会偷偷换端口。",
@@ -463,6 +488,28 @@ SECTIONS = [
             F("local_model.jinja", "用模型自带对话模板（jinja）", "bool", True,
               "关掉后统一用 llama.cpp 的默认模板，Qwen / Gemma 这类自带模板的模型会变笨。",
               "除非模型一加载就报模板错误，否则保持开启。"),
+            # —— 下面的都是 llama-server 启动参数，参考 LLM Launcher 的 models.json ——
+            F("local_model.parallel", "并行 slot 数", "int", 1,
+              "llama-server 同时开的并行请求槽位。槽位越多，每份都要一份 KV cache，显存/内存压力越大。",
+              "8G 卡建议保持 1。多开 slot 只在你同时跑好几路请求时才有意义。", min=1, max=8),
+            F("local_model.cache_ram", "提示词缓存上限（MB，0=关）", "int", 0,
+              "llama-server 的 prompt cache 大小。设太大几乎吃光显存，反而让权重上不了 GPU。",
+              "8G 卡建议 0（关闭）。上一版默认给到 8192 曾把权重挤回 CPU。", min=0, max=65536, step=512),
+            F("local_model.threads", "CPU 线程数", "int", 0,
+              "llama-server 的 -t（CPU 线程）。0 = 自动。纯 GPU 时这个值影响很小。",
+              "别设超过物理核数；设 0 让程序自己定最省心。", min=0, max=64),
+            F("local_model.temp", "采样温度 temp", "float", 0.8,
+              "生成随机度。越高越发散，越低越死板。判分类/打分这类任务偏保守更好。",
+              "本地裁判建议 0.2–0.5，别超过 1.0。", min=0, max=2, step=0.1),
+            F("local_model.top_p", "核采样 top_p", "float", 0.95,
+              "与 temp 配合的核采样截断。0.9–0.95 是常见稳妥区间。",
+              "一般不用单独动；改了 temp 还嫌发散再微调这个。", min=0, max=1, step=0.01),
+            F("local_model.top_k", "top_k", "int", 20,
+              "采样时只从前 K 个候选里挑。越大越接近完整分布。",
+              "本地裁判 20–40 都行，太小会重复、太大会跑偏。", min=1, max=200),
+            F("local_model.repeat_penalty", "重复惩罚", "float", 1.1,
+              "抑制重复输出。1.0 = 不惩罚。",
+              "1.0–1.3 常见；本地小模型出现复读时略调高。", min=1.0, max=2.0, step=0.05),
             F("local_model.override_file", "手动参数文件（可空）", "str", "",
               "指向一个已有的 models.json（LLM Launcher / LM Studio 那种）。有的话按文件名自动套用，"
               "里面的 ctx / 层数 / 端口优先于自动推算。",
@@ -485,11 +532,6 @@ SECTIONS = [
               "关掉 = 启动就预热（第一条更快，但开机那几分钟显存一直被占着）。",
               "保持开启。现在「老掉线」的根因是探活把一次超时当成服务下线，\n"
               "已经在代码里改成「服务在线、模型没答上来」的软状态。"),
-            F("local_model.vl_manual", "视觉模型只用手动载入的", "bool", True,
-              "开着时，视觉兜底 / 安全预筛只在「这个多模态模型已经在显存里」时才调用。\n"
-              "没载入就直接跳过，不会为了看一张图让 LM Studio/Ollama 现场拉起几个 G 的模型。\n"
-              "关掉 = 回到旧行为：请求一到就自动加载（一条消息可能卡一分钟、还占着显存）。",
-              "默认开着。要用的时候先去「本地模型」页点载入，或先在 LM Studio 里 Load。"),
             F("local_model.max_chars", "喂给模型的最大字数", "int", 1200,
               "正文 + OCR 文本会截断到这里，太长会拖慢推理。",
               "800–1500 够用。真的长文，模型也只能看个大概。", min=200, max=4000, step=100),
@@ -779,6 +821,23 @@ SECTIONS = [
               "算擦线，不自动发，需你点一下。",
               "保持 0。只有想人工复核踩线条目时才设 0.2–0.5。",
               min=0.0, max=2.0, step=0.1),
+            F("share.knowledge_need_fun", "知识类只转有梗/离谱/猎奇的，纯科普攻略不转", "bool", True,
+              "知识类（科普、教程、参数对比、游戏出装/配队/攻略、冷知识复述）如果没有笑点、反转、猎奇、"
+              "争议、共鸣这类「想转给群友看」的理由，只有「信息量」——不搞一刀切，分两档：\n"
+              "· 判定自己 worth=false（纯工具内容）→ 硬封顶 4 分（全局及格线是 5，封 5 等于没封）；\n"
+              "· 判定自己 worth=true（它认为有真东西）→ 扣 2 分、软封顶 6 分：9 分真干货（救命提醒/"
+              "反直觉数据）仍能过线，6 分普通科普被拦。\n"
+              "通用判据，不靠维护关键词：看判定自己给的 why_share（笑点/荒诞/争议/共鸣/猎奇算娱乐向理由；"
+              "信息量/其他不算）。判定没给出 why_share（离线规则初筛）时不启用这一刀，避免误杀。",
+              "建议开启。群友转东西是为了乐子，不是来上课的；真有意思的科普/离谱冷知识照样带笑点/猎奇标签能过。"),
+            F("share.knowledge_no_fun_cap", "知识类无娱乐理由 + worth=false 的硬封顶（分）", "float", 4.0,
+              "判定自己说 worth=false（纯攻略/教程/参数参考）且 why_share 没有娱乐向理由时，分数封到多少。\n"
+              "必须低于全局及格线 5（默认 4）才拦得住；填 5 或更高等于没设。",
+              "保持 4。", min=0.0, max=6.0, step=0.5),
+            F("share.knowledge_no_fun_delta", "知识类无娱乐理由但 worth=true 时扣几分", "float", 2.0,
+              "判定自己认为 worth=true（有真东西）却只有「信息量」理由时，不钉死，只扣分并软封顶 6 分。\n"
+              "0 = 完全不压（只压 worth=false 的）；调大更严（能杀 7 分干货），调小更宽（6 分科普也能留）。",
+              "默认 2.0。", min=0.0, max=5.0, step=0.5),
         ],
     },
     # ------------------------------------------------------------------ 侦察兵
@@ -911,23 +970,18 @@ SECTIONS = [
               "角色占画面小、偏黑白/简笔画风时通常分数偏低。",
               "默认 0.35。发现总认不出（候选为空）可降到 0.25；发现乱认角色可提到 0.5。",
               min=0.15, max=0.8, step=0.05),
-            F("vision.meme_search", "梗图识别：本地描述 → 免费搜索 → 再判", "bool", True,
-              "给看不懂的梗图补一次联网考据（0 元）：先让本地视觉模型描述画面（OCR 读不出字时本来就会描述，"
-              "图里文字很短时也会补一次描述），拿描述/短配文当搜索词走免费搜索链"
-              "（360 → cn.bing → 百度，不需要 API Key、不花 Token），把前几条标题/摘要作为"
-              "「梗图检索参考」交给本地裁判，帮它认人物/作品/梗/出处。\n"
-              "搜索失败或没结果就当没搜过，不影响搬运；只把描述文字拿去搜、不发图片；"
-              "配了付费搜索 API 也不会在这里用（查真假才用）。",
+            F("vision.meme_search", "梗图考据：本地描述 → 联网搜索 → 再判", "bool", True,
+              "给看不懂的梗图/融合梗图补一次联网考据：先让本地视觉模型描述画面（OCR 读不出字时本来就会描述，"
+              "图里文字很短时也会补一次描述），拿描述/短配文/角色识别结果当搜索词，"
+              "按上面「联网搜索方式」去查（混合 = 免费优先、失败再 API；仅云端 = 不本地搜），"
+              "把前几条标题/摘要作为「梗图检索参考」交给本地裁判，帮它认人物/作品/梗/出处。\n"
+              "搜索失败或没结果就当没搜过，不影响搬运；只把描述文字拿去搜、不发图片。\n"
+              "2026-12-27：原来单独的「梗图检索也走搜索 API」开关已删，统一跟随「联网搜索方式」。",
               "建议开着：免费搜索 0 元，只多 1–2 秒；嫌慢或不想把画面描述拿去搜索就关掉。"
               "只在有图、且本地裁判启用时触发，长文截图不搜。"),
             F("vision.meme_search_max_results", "梗图检索最多取几条", "int", 3,
               "取免费搜索结果的前几条拼进「梗图检索参考」（每条只留截断后的标题+摘要，整段再截到 480 字以内）。",
               "3 条够用；搜出来太杂可降到 2 条。", min=1, max=6),
-            F("vision.meme_search_use_api", "梗图检索也走已配置的搜索 API（花钱，更稳）", "bool", False,
-              "默认关：只走免费搜索链（360 → cn.bing → 百度，公开网页抓取），0 元、不需要任何 API Key。\n"
-              "打开：如果「查真假」里已经配了搜索 API（博查 / Tavily / Serper / Brave / Bing / SearXNG），"
-              "梗图检索也先用它们搜（按次计费），搜不到再退回免费链。",
-              "默认关就行。免费链偶尔抽风（返回空 / 答非所问），遇到搜不到又想认梗、且已经配了搜索 API 时再打开。"),
         ],
     },
     # ------------------------------------------------------------------ 关键词
@@ -1130,8 +1184,19 @@ SECTIONS = [
         "desc": "决定「多久搬一次、一天最多搬多少」。宁可少而精，也别让目标群觉得被刷屏。",
         "fields": [
             F("min_interval_minutes", "投放间隔（分钟）", "float", 2,
-              "两次投放之间的最小间隔。热更新后下一轮立即生效。",
-              "2–10 分钟。太密会被群友当机器人；太疏好内容会过期。", min=0.5, max=240, step=0.5),
+              "两次投放之间的最小间隔。0 = 不排队：有达标待投就发（仍受下面的特殊设置约束）。\n"
+              "热更新后下一轮立即生效。",
+              "2–10 分钟。太密会被群友当机器人；太疏好内容会过期。\n"
+              "设成 0 时，除了这个间隔之外，以下特殊设置仍会改变「什么时候发 / 发不发」：\n"
+              "① 定时攒批（publish.scheduled.enabled 开）：按投放时段、攒够条数、检查间隔、最长等待来发，"
+              "不看这个间隔；\n"
+              "② 允许投放的时段 / 绝对禁发时段（对自动投放始终生效）；\n"
+              "③ 目标群热聊避让（hot_chat_deferral.enabled）；\n"
+              "④ 先发中转 / 只进中转（stage_first / staging_only）：达标只进中转群，要你点发或审核指令才投目标群；\n"
+              "⑤ 峰谷调度（offpeak）：峰时本地拿不准的内容会挂起等谷时送云端，没分出分之前不会进待投；\n"
+              "⑥ 内容时效上限（publish.max_age_hours）、每日总额度 / 单源群每日额度、中转待审过期等限额。\n"
+              "这些都是有意为之的闸门；把 0 理解成「有就发」，前提是它们没挡住。",
+              min=0.0, max=240, step=0.5),
             F("scheduler_tick_seconds", "调度心跳（秒）", "int", 3,
               "每隔多久检查一次「该不该投」「该不该补处理挂起项」。",
               "3 秒足够准；调到 1 秒只是让 CPU 更忙。", min=1, max=30),
@@ -1485,7 +1550,9 @@ SECTIONS = [
             F("dedupe_store_enabled", "哈希去重仓（发过的图 / 长文字）", "bool", True,
               "把已经发到目标群的非表情包图片（16×16 dHash + md5 + 图内 OCR 文字 hash）和超过下面字数的文字\n"
               "（归一化 hash）记进本地去重仓；下次发往目标群前先查，命中就直接不重复发。\n"
-              "用于拦住「同一件事的资讯截图被转了两三遍」「同一段长文字换个来源又搬一次」。",
+              "用于拦住「同一件事的资讯截图被转了两三遍」「同一段长文字换个来源又搬一次」。\n"
+              "另外候选刚落库进待投时，也会跟「还在待投 / 等谷时 / 待发中转」的同款互查一次，"
+              "命中就标「待投重复」不再重复推（也沿用这个开关）。",
               "保持开启。"),
             F("dedupe_store_days", "哈希去重仓保留几天（0 = 永久保留）", "int", 0,
               "去重仓里的记录超过这么多天自动清掉，再出现就会重新允许发送。\n"
@@ -1495,8 +1562,10 @@ SECTIONS = [
               "耗时基本与历史条数无关；代价只是本地数据库会随发过的条数慢慢变大（每条约几 KB，一年几万条也就几十 MB）。"
               "想定期「放生」旧图就改成 30–90。", min=0, max=3650),
             F("dedupe_store_text_min", "超过多少字的文字进去重仓", "int", 50,
-              "纯文字消息达到这个字数才记哈希去重；短句/吐槽不记（否则会把正常闲聊拦掉）。",
-              "50 字。", min=10, max=500),
+              "纯文字消息达到这个字数才记哈希去重；短句/吐槽不记（否则会把正常闲聊拦掉）。\n"
+              "实际生效门槛 = 它与「宽松去重：文字多长才算相似」里更小的那个（默认 min(50, 20) = 20 字）："
+              "以前两处口径不一致，20–49 字的整段文字根本进不了仓，换个来源群又能重发一遍。",
+              "保持 50 即可（真正生效的是下面那个 20 字口径）。", min=10, max=500),
             F("dedupe_strict_categories", "哪些分类用严格去重（图、文都要像）", "multiselect", ["二次元图"],
               "严格口径 = 老的「图片相似且文字相似才去重」：画面没变但台词/配文改了"
               "（漫画分镜、同图不同配文）不会被误杀，图片不像但字像也不算重复。\n"
@@ -1798,26 +1867,25 @@ SECTIONS = [
               "「资源包」那条不受这个数影响：正文出现磁力 / 网盘 / 番号时，两张也照拦。",
               "3 张。两张的私人照片太常见（群友互发两张截图也会踩到），设 3 能少掉一大半误拦；"
               "想更保守就设 2，想再松一点设 4–5。", min=2, max=9),
-            F("review.default_mode", "审核群通知默认模式", "select", "full",
-              "每个「可进审核群」的类型可从四种里单独选一种，没单独选就跟随这里：\n"
-              "🚫 静默拦截（不发）：只在日志/面板留记录，不往审核群/私聊发任何消息；\n"
-              "🔔 消息提醒（无指令无原内容）：只发一行提醒，不带原图/原文、不带 /发 /丢 指令；\n"
-              "📋 审核消息（带指令带原内容）：完整推送（摘要 + 合并卡 + 原图原文 + 引用回复指令）；\n"
-              "📄 只发原内容（不发审核通知消息）：审核群只收原内容本身（原文 + 原图 / 合并记录卡），"
-              "不再先发【待审】审核消息。\n"
-              "  要操作时：在审核群「引用这条原内容」随便回一句 → 机器人把该条审核消息回出来"
-              "（含编号、规则、依据、指令）；\n"
-              "  再「引用这条审核消息」回复 /发、/发 1,2、/撤、/丢、/依据 → 执行对应操作。\n"
-              "  例外（原内容在配置/设定上没法直接发到审核群，会自动退回只发审核消息）：涉未成年性化、"
-              "已拦截（原图按设定会删）、取不到原内容、视频/文件等没有可转发原内容的。\n"
-              "  注意：只影响审核群；私聊自己那份仍是完整审核消息。",
-              "对外审核群建议 📋 审核消息；嫌审核群刷屏可用 📄 只发原内容（引用原内容可随时调出审核消息），"
-              "再淡一点用 🔔 消息提醒，完全不想打扰用 🚫 静默拦截。",
-              options=["full", "ping", "silent", "content"],
-              labels={"full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）",
-                      "silent": "🚫 静默拦截（不发）",
-                      "content": "📄 只发原内容（不发审核通知消息）"}),
+            F("review.default_mode", "审核群通知默认模式", "select", "card",
+              "每个「可进审核群」的类型可从五种里单独选一种，没单独选就跟随这里：\n"
+              "📋 审核消息 + 原消息直发：审核信息 + 原内容原样直发（原文/原图各发各的，原本是卡就保持卡），不额外包裹；\n"
+              "📑 审核消息 + 合并卡片：审核信息 + 原内容合并成一张聊天记录卡（防敏感内容直接突脸/防刷屏）；\n"
+              "📄 只发原内容 + 原消息直发：默认只发原内容；引用原内容可调出审核消息，再引用审核消息下指令；\n"
+              "🔔 仅消息提醒：只发一行提醒，不带原内容、不带 /发 /丢 指令，只支持 /依据，原内容需去源群看；\n"
+              "🚫 静默拦截：不发审核群，只留日志/面板记录。\n"
+              "兜底：原内容不能直接发（已拦截——含三次元性化涉未成年拦截：按设定不保存/不外发原图；"
+              "或取不到/发送失败/卡片嵌套失败）时，本次自动退回「仅审核消息」，"
+              "cid 保留并提示去源群查看。\n"
+              "注：二次元/动漫画风涉未成年只进隔离区、不直接拦截，不在此列，原内容照常推送审核群。",
+              "对外审核群建议 📑 审核消息 + 合并卡片（一张卡看清、防刷屏）；嫌审核群刷屏用 📄 只发原内容；"
+              "不想看原内容用 🔔 仅提醒；完全不想打扰用 🚫 静默拦截。",
+              options=["direct", "card", "content", "ping", "silent"],
+              labels={"direct": "📋 审核消息 + 原消息直发",
+                      "card": "📑 审核消息 + 合并卡片",
+                      "content": "📄 只发原内容 + 原消息直发",
+                      "ping": "🔔 仅消息提醒（无原内容/无指令）",
+                      "silent": "🚫 静默拦截（不发）"}),
             F("review.group_content_only", "审核群只发原内容（不发审核通知消息）", "bool", False,
               "默认关（发审核通知消息）：推送审核群时先发一条【待审】审核消息（编号、类型、判定来源、依据、/发 等指令），"
               "再附原内容合并卡。嫌审核群容易被审核消息刷屏时，可打开本开关。\n"
@@ -1825,8 +1893,9 @@ SECTIONS = [
               "  · 要操作某条时，在审核群「引用这条原内容」随便回复一句 → 机器人把该条的审核消息回复出来（含编号、依据、指令）；\n"
               "  · 再「引用这条审核消息」回复 /发、/发 1,2、/撤、/丢、/依据 → 执行对应操作。\n"
               "例外（原内容在配置/设定上没法直接发到审核群，会自动退回只发审核消息）：\n"
-              "  · 涉未成年性化（按设定不保存/不外发原图，如未成年露关键部位的图）；\n"
-              "  · 已被拦截（blocked，原图按设定会删除）或原图原文已不存在的；\n"
+              "  · 已拦截的条目（blocked，原图按设定不保存/已删除——含三次元性化涉未成年拦截；\n"
+              "    二次元/动漫涉未成年只进隔离区不拦截，原图照常发审核群）；\n"
+              "  · 原图原文已不存在的；\n"
               "  · 视频/文件等本来就没有可转发原内容的。\n"
               "注意：只影响审核群；私聊自己那份仍是完整审核消息，方便手机直接看。\n"
               "（本开关已并入「审核群通知默认模式」下拉的「📄 只发原内容（不发审核通知消息）」选项，"
@@ -1844,44 +1913,36 @@ SECTIONS = [
             F("review.modes.sensitive", "模式 · 敏感内容（政治/色情/暴力/血腥/毒品/赌博/邪教/涉未成年性化）", "str", "inherit",
               "命中敏感规则、需要人工复核的内容走哪种审核群通知模式。",
               "跟随默认；想拦得最严就选 📋 审核消息。",
-              options=["inherit", "full", "ping", "silent"],
-              labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
+              options=["inherit", "direct", "card", "content", "ping", "silent"],
+              labels={"inherit": "跟随全局默认", "direct": "📋 审核消息 + 原消息直发", "card": "📑 审核消息 + 合并卡片", "content": "📄 只发原内容", "ping": "🔔 仅提醒", "silent": "🚫 静默拦截"}),
             F("review.modes.video", "模式 · 视频", "str", "inherit",
               "视频类进入审核（视频风险/需人工确认）时的通知模式。",
-              "跟随默认。", options=["inherit", "full", "ping", "silent"],
-              labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
+              "跟随默认。", options=["inherit", "direct", "card", "content", "ping", "silent"],
+              labels={"inherit": "跟随全局默认", "direct": "📋 审核消息 + 原消息直发", "card": "📑 审核消息 + 合并卡片", "content": "📄 只发原内容", "ping": "🔔 仅提醒", "silent": "🚫 静默拦截"}),
             F("review.modes.pack", "模式 · 外链资源包", "str", "inherit",
               "外链资源包（磁力/网盘/番号/提取码）过分类门槛后转审时的通知模式。",
-              "跟随默认；想静默过滤可设 🔔。", options=["inherit", "full", "ping", "silent"],
-              labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
+              "跟随默认；想静默过滤可设 🔔。", options=["inherit", "direct", "card", "content", "ping", "silent"],
+              labels={"inherit": "跟随全局默认", "direct": "📋 审核消息 + 原消息直发", "card": "📑 审核消息 + 合并卡片", "content": "📄 只发原内容", "ping": "🔔 仅提醒", "silent": "🚫 静默拦截"}),
             F("review.modes.real_batch", "模式 · 真人图成批", "str", "inherit",
               "多张真人图成批转人工时的通知模式。", "跟随默认。",
-              options=["inherit", "full", "ping", "silent"],
-              labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
+              options=["inherit", "direct", "card", "content", "ping", "silent"],
+              labels={"inherit": "跟随全局默认", "direct": "📋 审核消息 + 原消息直发", "card": "📑 审核消息 + 合并卡片", "content": "📄 只发原内容", "ping": "🔔 仅提醒", "silent": "🚫 静默拦截"}),
             F("review.modes.multi_image", "模式 · 多图转审", "str", "inherit",
               "合并记录/单条多图超过张数阈值、直接转审时的通知模式。", "跟随默认。",
-              options=["inherit", "full", "ping", "silent"],
-              labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
+              options=["inherit", "direct", "card", "content", "ping", "silent"],
+              labels={"inherit": "跟随全局默认", "direct": "📋 审核消息 + 原消息直发", "card": "📑 审核消息 + 合并卡片", "content": "📄 只发原内容", "ping": "🔔 仅提醒", "silent": "🚫 静默拦截"}),
             F("review.modes.link", "模式 · 链接审查", "str", "inherit",
               "链接审查判为需要人工复核时的通知模式。", "跟随默认。",
-              options=["inherit", "full", "ping", "silent"],
-              labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
+              options=["inherit", "direct", "card", "content", "ping", "silent"],
+              labels={"inherit": "跟随全局默认", "direct": "📋 审核消息 + 原消息直发", "card": "📑 审核消息 + 合并卡片", "content": "📄 只发原内容", "ping": "🔔 仅提醒", "silent": "🚫 静默拦截"}),
             F("review.modes.policy", "模式 · 目标群策略送审", "str", "inherit",
               "目标群投放策略要求人工复核时的通知模式。", "跟随默认。",
-              options=["inherit", "full", "ping", "silent"],
-              labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
+              options=["inherit", "direct", "card", "content", "ping", "silent"],
+              labels={"inherit": "跟随全局默认", "direct": "📋 审核消息 + 原消息直发", "card": "📑 审核消息 + 合并卡片", "content": "📄 只发原内容", "ping": "🔔 仅提醒", "silent": "🚫 静默拦截"}),
             F("review.modes.other", "模式 · 其他", "str", "inherit",
               "不属于以上类型的审核推送走哪种模式（兜底）。", "跟随默认。",
-              options=["inherit", "full", "ping", "silent"],
-              labels={"inherit": "跟随全局默认", "full": "📋 审核消息（带指令带原内容）",
-                      "ping": "🔔 消息提醒（无指令无原内容）", "silent": "🚫 静默拦截（不发）"}),
+              options=["inherit", "direct", "card", "content", "ping", "silent"],
+              labels={"inherit": "跟随全局默认", "direct": "📋 审核消息 + 原消息直发", "card": "📑 审核消息 + 合并卡片", "content": "📄 只发原内容", "ping": "🔔 仅提醒", "silent": "🚫 静默拦截"}),
         ],
     },
     # ------------------------------------------------------------------ 面板
@@ -2166,7 +2227,9 @@ _PLAN = [
      "分数从哪来：本地模型先给一个初分，够格才交云端复核并给最终分；没送云端，本地分就是最终分。",
      ["share"], True),
     ("peakvalley", None, None, ["peakvalley"], True),
-    ("local", None, None, ["local"], True),
+    # 2026-12-27：本地模型参数整组只在右边「本地模型」页显示（那边两栏布局 + 折叠）；
+    # 左栏不再重复列这 32 项，只留一张入口卡，点了直接跳过去。
+    ("local", None, None, ["local"], False),
     ("vision", "图片本地预处理（本地，0 token）",
      "图片进来先在这里过一遍，绝大多数能在本地判掉，不花一分钱。\n"
      "顺序：① 先看是拍的还是画的、图里有没有人 → ② 部位检测（真人/二次元分轨）→ ③ 安全预筛。\n"
@@ -2433,11 +2496,10 @@ TOKEN_GROUPS = [
                  "· 二次元角色识别（WD14）：认出画面里的动漫角色和作品，纯 CPU、0 Token；\n"
                  "· 梗图检索：拿本地画面描述/短配文走免费搜索链补背景，0 Token；\n"
                  "· 文字太薄时本地看图补描述：只让本地视觉模型补一段，仍不花云端 Token。\n"
-                 "只有「梗图检索也走已配置的搜索 API」会另花搜索 API 的钱（不是 Token），按需再开。"),
+                 "联网搜索走哪一档由「云端模型与计费」页的「联网搜索方式」统一决定（混合=免费→API→云端兜底）。"),
         "paths": ["vision.vl_when_short_text", "vision.anime_role_enabled",
                   "vision.anime_role_dir", "vision.anime_role_min_score",
-                  "vision.meme_search", "vision.meme_search_max_results",
-                  "vision.meme_search_use_api"],
+                  "vision.meme_search", "vision.meme_search_max_results"],
     },
     {
         "id": "output",
@@ -2447,10 +2509,9 @@ TOKEN_GROUPS = [
                  "查真假只对见闻/知识生效，每条会多一次判真假调用。\n"
                  "「补充提示词 / 内置提示词 / 各判定段」越长，每次请求的输入 Token 越多；"
                  "查真假默认走免费搜索链，填了搜索 API 才另计搜索费用。"),
-        "paths": ["disable_thinking", "llm.roast_enabled", "fact_check.enabled",
-                  "fact_check.mode", "fact_check.local_search",
-                  "fact_check.search_apis",
-                  "fact_check.search_timeout_seconds", "llm.system_prompt",
+        "paths": ["disable_thinking", "llm.roast_enabled", "search.mode", "search.caller",
+                  "search.apis", "search.timeout_seconds", "fact_check.enabled",
+                  "llm.system_prompt",
                   "llm.system_prompt_builtin", "llm.prompt_beauty_block",
                   "llm.prompt_safety_block", "llm.prompt_screenshot_block"],
     },
@@ -2946,6 +3007,52 @@ def normalize(raw: dict) -> dict:
     _raw_llm = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
     _raw_lm = raw.get("local_model") if isinstance(raw.get("local_model"), dict) else {}
     _notes: list = []
+    # 2026-12-27 旧键迁移：联网搜索统一成 search.*（查真假 / 梗图考据 / 链接审查共用）。
+    # 旧 fact_check.mode(local/cloud) + fact_check.local_search + vision.meme_search_use_api
+    # 折算成新的 search.mode（free / api / cloud / hybrid）；显式写过 search.mode 的不动。
+    _raw_search = raw.get("search") if isinstance(raw.get("search"), dict) else {}
+    # 2026-12-27 二轮：删除「仅云端」搜索方式（云端普通接口不能联网），改由 search.caller 选谁判定。
+    if str(_raw_search.get("mode") or "").strip().lower() == "cloud":
+        set_path(cfg, "search.mode", "hybrid")
+        if "caller" not in _raw_search:
+            set_path(cfg, "search.caller", "cloud")
+        _notes.append("search.mode=cloud（仅云端已删）→ 混合检索 + 复核执行方=云端调用")
+    if "mode" not in _raw_search:
+        _old_fm = str((_raw_fc or {}).get("mode") or "").strip().lower()
+        _old_ls = (_raw_fc or {}).get("local_search", True)
+        _old_ls_off = (isinstance(_old_ls, str) and _old_ls.strip().lower() in ("0", "false", "no", "off", "否")) or (_old_ls is False)
+        if _old_fm == "cloud":
+            set_path(cfg, "search.mode", "hybrid")
+            if "caller" not in _raw_search:
+                set_path(cfg, "search.caller", "cloud")
+            _notes.append("fact_check.mode=cloud → 混合检索 + 复核执行方=云端调用")
+        elif _old_fm == "local":
+            set_path(cfg, "search.mode", "api" if _old_ls_off else "hybrid")
+            _notes.append("fact_check.mode/local_search 已并入 search.mode="
+                          + ("仅 API" if _old_ls_off else "混合"))
+    if "apis" not in _raw_search and (_raw_fc or {}).get("search_apis"):
+        set_path(cfg, "search.apis", _raw_fc.get("search_apis"))
+        _notes.append("fact_check.search_apis 已搬到 search.apis")
+    if "timeout_seconds" not in _raw_search and (_raw_fc or {}).get("search_timeout_seconds") is not None:
+        set_path(cfg, "search.timeout_seconds", _raw_fc.get("search_timeout_seconds"))
+    if "meme_search_use_api" in ((raw.get("vision") or {}) if isinstance(raw.get("vision"), dict) else {}):
+        _notes.append("vision.meme_search_use_api 已删：梗图考据统一跟随 search.mode（混合=免费→API）")
+    # 审核通知模式五选一：旧值 full（审核消息 + 合并卡）改名为 card（审核消息 + 合并卡片）。
+    _rv_cfg = cfg.get("review") if isinstance(cfg.get("review"), dict) else None
+    _rv_raw = raw.get("review") if isinstance(raw.get("review"), dict) else {}
+    if _rv_cfg is not None:
+        if str(_rv_cfg.get("default_mode") or "").strip().lower() == "full":
+            _rv_cfg["default_mode"] = "card"
+        # 旧 review.group_content_only=true 且没单独设过 default_mode → 折成 content（只发原内容）
+        _gco = _rv_raw.get("group_content_only")
+        _gco_on = (_gco is True) or (isinstance(_gco, str) and _gco.strip().lower() in ("1", "true", "yes", "on", "是"))
+        if _gco_on and str(_rv_raw.get("default_mode") or "").strip().lower() in ("", "full"):
+            _rv_cfg["default_mode"] = "content"
+        _rms = _rv_cfg.get("modes") if isinstance(_rv_cfg.get("modes"), dict) else None
+        if _rms is not None:
+            for _mk, _mv in list(_rms.items()):
+                if str(_mv or "").strip().lower() == "full":
+                    _rms[_mk] = "card"
     # 2026-12-25 旧键迁移：两个查真假开关（llm.fact_check / fact_check.gate_enabled）
     # 合并成一个「查真假」总开关 + 两个互斥子模式（local 本地免费预检 / cloud 云端复核）。
     # 旧配置任一打开 → 新总开关打开；原先只开云端 → cloud，否则 → local。
@@ -3005,8 +3112,9 @@ def normalize(raw: dict) -> dict:
     if _notes:
         cfg["_legacy_notes"] = _notes
     _old_bk = str((_raw_fc or {}).get("bocha_api_key") or "").strip()
-    if _old_bk and not [x for x in (get_path(raw, "fact_check.search_apis", []) or []) if str(x).strip()]:
-        set_path(cfg, "fact_check.search_apis",
+    _have_api = [x for x in (get_path(raw, "search.apis", None) or get_path(raw, "fact_check.search_apis", []) or []) if str(x).strip()]
+    if _old_bk and not _have_api:
+        set_path(cfg, "search.apis",
                  [f"https://api.bochaai.com/v1/web-search | {_old_bk}"])
     # 旧键迁移：vlm_api.key_fallback / default_model 两个冗余项已删（API 列表行内就能写），
     # 老配置把它们折进每一行的模型名 / key 里，用户不用手改。

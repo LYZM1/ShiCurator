@@ -416,6 +416,37 @@ def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) ->
             return {**_STATUS, "ok": False}
     if force and _DETACHED.get("on"):
         _DETACHED.update({"on": False, "base": ""})     # 主动体检/载入 = 重新接上
+    # 2026-12-27：检测到本机有服务 ≠ 已接管。以前 detect 会自动连上任何在 1234/8080 答话
+    # 的服务（哪怕不是这次搬屎起的），结果面板链路/胶囊自动显示「本地VLM可用」、
+    # 安全预核也去调它——和「发现已有服务只提示、不自动接管」的设计相反。
+    # 现在只有「面板载入（我们起的）」或「手动点接管」之后才真正连。
+    try:
+        import sc_models
+        _adopted = bool(sc_models.manager(cfg).alive())
+    except Exception:  # noqa: BLE001
+        _adopted = True
+    if not _adopted:
+        _pr = {}
+        try:
+            _pr = sc_models.probe_running(cfg) or {}
+        except Exception:  # noqa: BLE001
+            _pr = {}
+        if _pr.get("ok"):
+            res = {"ok": False, "not_adopted": True, "base": _pr.get("base") or "",
+                   "port": _pr.get("port") or 0, "model": _pr.get("model") or "",
+                   "models": _pr.get("models") or [], "backend": _pr.get("backend") or "",
+                   "error": "检测到本机有本地服务在跑，但还没接管", "hint":
+                   "去「本地模型」页点「接管当前模型」（用现成的）或直接「载入」自己的模型；不接管就不调用它。",
+                   "checked_at": time.time(), "latency_ms": 0, "warm": None}
+        else:
+            res = {"ok": False, "not_adopted": False, "base": "", "port": 0, "model": "",
+                   "models": [], "backend": "", "error": "本地模型没在运行",
+                   "hint": "去「本地模型」页点「载入」拉起一个模型，或点「接管当前模型」。",
+                   "checked_at": time.time(), "latency_ms": 0, "warm": None}
+        with _LOCK:
+            _STATUS.clear()
+            _STATUS.update(res)
+        return dict(res)
     with _LOCK:
         age = time.time() - _STATUS["checked_at"]
         # 连不上时缓存 60 秒：用户在 LM Studio 里点一下 Start Server 就能恢复，
@@ -926,8 +957,8 @@ def _vl_ready(vm: str, st: dict, cfg: dict) -> tuple:
     8G 卡上这一下就是几十秒，还把显存占住。用户明确要求改成手动载入，
     所以没载入就跳过——少一次描述，不会让搬运停摆。
     """
-    if not bool(((cfg or {}).get("local_model") or {}).get("vl_manual", True)):
-        return True, ""
+    # 视觉模型只用手动载入的：写死为开（不再提供开关）。
+    # 逻辑：没载入就跳过，绝不为了看一张图现场拉起几个 G 的模型。
     loaded = [x for x in ((st or {}).get("loaded") or []) if x]
     if loaded:
         if _model_loaded(vm, loaded):
@@ -1312,15 +1343,22 @@ def rule_review(text: str, cfg: dict | None = None, codes=None) -> dict:
     local_err = err
     if vm:
         try:
-            raw = _chat_raw(prompt, {**((cfg.get("local_model") or {})), "model": vm},
-                            system=sysmsg, json_mode=True, max_tokens=180)
+            _lmr = dict(cfg.get("local_model") or {})
+            _lmr["model"] = vm
+            if isinstance(st, dict) and st.get("base"):
+                _lmr["base"] = st.get("base")
+            if isinstance(st, dict) and st.get("backend"):
+                _lmr["backend"] = st.get("backend")
+            raw = _chat_raw(prompt, _lmr, system=sysmsg, json_mode=True, max_tokens=180)
             data = _parse_json(raw) or {}
             if data:
                 out.update(_norm(data, "local", vm))
                 return out
             local_err = "模型没返回 JSON"
         except Exception as exc:  # noqa: BLE001
-            local_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+            # 2026-12-27：[:80] 会把 "port=11434" 截成 "port=1"，日志看起来像连了端口 1；
+            # 放宽到 160 字，错误原因能看全（base 地址/端口/超时）。
+            local_err = f"{type(exc).__name__}: {str(exc)[:160]}"
     out["skipped"] = True
     out["error"] = local_err
     # 看门狗触发卸载本地模型 → 转交云端文本复核；平时（VLM 没开/没载入）退回纯规则

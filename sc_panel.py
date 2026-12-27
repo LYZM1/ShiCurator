@@ -19,7 +19,7 @@ import re
 import socket
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -217,8 +217,8 @@ def export_config_scrubbed(cfg: dict | None = None) -> dict:
     except Exception:  # noqa: BLE001
         pass
     try:
-        sc_config.set_path(cfg, "fact_check.search_apis",
-                           _scrub_search_apis(sc_config.get_path(cfg, "fact_check.search_apis", []) or []))
+        sc_config.set_path(cfg, "search.apis",
+                           _scrub_search_apis(sc_config.get_path(cfg, "search.apis", []) or []))
     except Exception:  # noqa: BLE001
         pass
     return cfg
@@ -319,7 +319,46 @@ def _cfg() -> dict:
 # 实时日志页以前只有内存里最近几百行，搜索框搜不到更早的——「好像搜索是假的」。
 # 这里直接读日志文件：关键词 + 时间窗 + 分级 + 分页，一次给齐。
 # 时间窗只筛「能被搜到/显示」的结果，不改日志文件的保留策略。
-_LOG_WIN_MAX_H = 24 * 7          # 时间窗上限：7 天，过大自动夹住
+def _log_bounds(now: datetime | None = None) -> tuple:
+    """日志文件实际还能查到的起止时间 (start, end)。
+
+    2026-12-27：时间窗改成日期+时间选择器后，可选范围必须是「日志里真有的」：
+    以前写死 7 天上限、前端又拿「原始消息保留天数」当范围，可日志文件实际
+    存了一个多月（11-26 起），选到保存时间外根本搜不到。这里直接读文件
+    首行/末行；读不到才退回按 retention_days 估。
+    """
+    now = now or datetime.now()
+    log_file = str((_cfg().get("log_file") or "logs/shicurator.log"))
+    if not os.path.isabs(log_file):
+        log_file = os.path.join(ROOT, log_file)
+    start = end = None
+    if os.path.exists(log_file):
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                first = f.readline().strip()
+            if len(first) >= 14:
+                start = _parse_log_dt(first[:14], now)
+            with open(log_file, "rb") as f:
+                try:
+                    f.seek(-8192, os.SEEK_END)
+                except OSError:
+                    f.seek(0)
+                tail = f.read().decode("utf-8", "replace").splitlines()
+            for line in reversed(tail):
+                if len(line) >= 14:
+                    _e = _parse_log_dt(line[:14], now)
+                    if _e:
+                        end = _e
+                        break
+        except OSError:
+            pass
+    if not start:
+        start = now - timedelta(days=max(1, int(_cfg().get("retention_days") or 90)))
+    if not end or end < start:
+        end = now
+    return start, end
+
+
 _LOG_SCAN_MAX = 200_000          # 文件太长时只扫最近 20 万行
 _LOG_HITS_MAX = 5000             # 命中太多只保留最新的 5000 条（防止响应炸掉）
 
@@ -358,7 +397,8 @@ def _log_search(qs: dict) -> dict:
         size = 200
 
     clamped = False
-    t1 = now
+    _avail0, _avail1 = _log_bounds(now)
+    t1 = min(now, max(now, _avail1))
     mode = str((qs.get("window") or ["recent"])[0])
     if mode == "range":
         def _pd(s, default):
@@ -380,13 +420,18 @@ def _log_search(qs: dict) -> dict:
             mins = float((qs.get("minutes") or ["60"])[0])
         except Exception:  # noqa: BLE001
             mins = 60.0
-        if mins > _LOG_WIN_MAX_H * 60:
-            mins = _LOG_WIN_MAX_H * 60
+        if mins > 24 * 60:
+            mins = 24 * 60
             clamped = True
         t0 = now - timedelta(minutes=mins)
-    if (t1 - t0).total_seconds() > _LOG_WIN_MAX_H * 3600:
-        t0 = t1 - timedelta(hours=_LOG_WIN_MAX_H)
+    # 超出日志实际保存范围的部分直接夹掉（保存时间外本来就搜不到，也选不到）
+    if t1 > now:
+        t1 = now
+    if t0 < _avail0:
+        t0 = _avail0
         clamped = True
+    if t1 < t0:
+        t1 = t0
 
     log_file = str((_cfg().get("log_file") or "logs/shicurator.log"))
     if not os.path.isabs(log_file):
@@ -432,8 +477,69 @@ def _log_search(qs: dict) -> dict:
                        "start": t0.strftime("%Y-%m-%d %H:%M:%S"),
                        "end": t1.strftime("%Y-%m-%d %H:%M:%S")},
             "clamped": clamped, "truncated": truncated,
+            "clamped_msg": (f"时间窗超出日志保存范围，已按 {_avail0.strftime('%m-%d %H:%M')} 起夹取"
+                            if clamped else ""),
+            "avail": {"start": _avail0.strftime("%Y-%m-%d %H:%M"),
+                      "end": _avail1.strftime("%Y-%m-%d %H:%M")},
             "truncated_scan": truncated_scan, "scanned": scanned,
             "items": hits[start_i:end_i]}
+
+
+def _log_context(qs: dict) -> dict:
+    """（2026-12-27）点搜索结果看上下文：按「HH:MM:SS + 原文」定位日志文件里那一行，
+    取前后若干行返回。用于历史搜索时每条结果可点 → 直接看前后文，不用按时间拖滚动条。"""
+    ts = str((qs.get("ts") or [""])[0] or "").strip()
+    text = str((qs.get("text") or [""])[0] or "")
+    try:
+        before = max(0, min(200, int((qs.get("before") or ["40"])[0])))
+    except Exception:  # noqa: BLE001
+        before = 40
+    try:
+        after = max(0, min(200, int((qs.get("after") or ["40"])[0])))
+    except Exception:  # noqa: BLE001
+        after = 40
+    log_file = str((_cfg().get("log_file") or "logs/shicurator.log"))
+    if not os.path.isabs(log_file):
+        log_file = os.path.join(ROOT, log_file)
+    buf: list = []
+    if os.path.exists(log_file):
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    buf.append(line.rstrip("\n"))
+        except OSError:
+            buf = []
+    if len(buf) > _LOG_SCAN_MAX:
+        buf = buf[-_LOG_SCAN_MAX:]
+    idx = -1
+    if ts:
+        if text:
+            for i in range(len(buf) - 1, -1, -1):
+                ln = buf[i]
+                if len(ln) >= 15 and ln[6:14] == ts and ln[15:] == text:
+                    idx = i
+                    break
+        if idx < 0:
+            for i in range(len(buf) - 1, -1, -1):
+                ln = buf[i]
+                if len(ln) >= 15 and ln[6:14] == ts and (not text or text in ln[15:]):
+                    idx = i
+                    break
+    if idx < 0:
+        return {"ok": False, "error": "日志文件里已经找不到这一行（可能已轮转清理）",
+                "items": [], "idx": -1, "before": 0, "after": 0}
+    b = max(0, idx - before)
+    e = min(len(buf), idx + after + 1)
+    items = []
+    for j in range(b, e):
+        ln = buf[j]
+        if len(ln) < 15:
+            items.append({"ts": "", "level": "info", "text": ln, "hit": j == idx})
+            continue
+        items.append({"ts": ln[6:14], "level": sc_bus.classify_log(ln[15:]),
+                      "text": ln[15:], "hit": j == idx})
+    return {"ok": True, "items": items, "idx": idx - b,
+            "before": idx - b, "after": e - idx - 1}
 
 
 def model_roots(configured: str) -> tuple:
@@ -891,6 +997,17 @@ class Handler(BaseHTTPRequestHandler):
                 # 2026-12-26：日志文件全量搜索（关键词+时间窗+分级+分页），
                 # 只筛显示结果，不动日志保留策略。
                 return _json(self, _log_search(parse_qs(parsed.query)))
+            if path == "/api/log_context":
+                # 2026-12-27：点搜索结果看上下文（前后各 40 行）
+                return _json(self, _log_context(parse_qs(parsed.query)))
+            if path == "/api/log_range":
+                # 2026-12-27：时间选择器的可选范围 = 日志文件里真实存在的起止时间。
+                _s, _e = _log_bounds()
+                return _json(self, {
+                    "start": _s.strftime("%Y-%m-%d %H:%M"),
+                    "end": _e.strftime("%Y-%m-%d %H:%M"),
+                    "now": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                })
             if path == "/api/models":
                 q = parse_qs(parsed.query)
                 force = (q.get("env") or [""])[0] in ("1", "force", "true")
