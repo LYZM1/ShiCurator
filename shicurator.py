@@ -1941,6 +1941,7 @@ def _fact_row_info(row) -> dict:
         links = _fact_links(source) or _fact_links(basis)
     return {"verdict": verdict,
             "basis": basis,
+            "reason": str(f.get("reason") or "").strip(),
             "source": source,
             "mode": str(f.get("mode") or "").strip(),
             "via": str(f.get("via") or "").strip(),
@@ -1981,7 +1982,8 @@ def _fact_entry_from_gate(fgv: dict) -> dict:
         if not basis:
             basis = {"真": "联网检索交叉比对支持该说法", "假": "联网检索发现与该说法矛盾",
                      "半真半假": "部分事实成立、部分与证据不符", "存疑": "证据不足或互相矛盾"}.get(v, "")
-        ent = {"verdict": v, "basis": basis, "source": "\n".join(links)[:400],
+        ent = {"verdict": v, "basis": basis, "reason": str(fgv.get("reason") or "").strip()[:200],
+               "source": "\n".join(links)[:400],
                "mode": str(fgv.get("mode") or ""), "via": str(fgv.get("via_name") or ""),
                "claim": str(fgv.get("claim") or "")[:120],
                "claim_type": str(fgv.get("claim_type") or ""),
@@ -2134,12 +2136,49 @@ def _fact_links(source) -> list:
     return out
 
 
-def _fact_quote_text(fact: dict) -> str:
-    """引用「史消息」时附的那段：AI 判断/辟谣 + 依据 + 分组辅证链接。
+def _fact_short_part(txt: str, limit: int = 44) -> str:
+    """把一条成立/不实部分压成短句：去多余空白，超长在标点处收尾（不硬切半句）。"""
+    t = re.sub(r"\s+", " ", str(txt or "").strip())
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    pos = max(cut.rfind(x) for x in "，。；;,、")
+    if pos >= limit // 2:
+        cut = cut[:pos]
+    return cut.rstrip("，。；;,、") + "…"
 
-    2026-12-24 第 3 条：verdict ∈ 真/半真半假/存疑/假/无法判断；
-    半真半假/半真半存疑时，成立部分与不实/存疑部分都要标出并各贴辅证链接；
-    链接统一叫「辅证链接」，找到了全部贴出，找不到写「未找到可验证链接」。
+
+def _fact_basis_extra(basis: str, sup, uns) -> str:
+    """旧数据没有单独 reason 字段：从 basis（成立：…｜不实：…｜说明：…）里剥掉重复的成立/不实段，
+    只留真正补充说明的部分。全是复述就返回空串。"""
+    b = str(basis or "").strip()
+    if not b:
+        return ""
+    parts = [p for p in (sup or []) + (uns or []) if str(p).strip()]
+    out = []
+    for seg in re.split(r"[｜|]\s*", b):
+        s = seg.strip()
+        if not s:
+            continue
+        if re.match(r"^(?:成立部分?|不实部分|不实/无依据|不实/存疑部分?)\s*[：:]", s):
+            continue
+        if parts and any(str(p).strip() and str(p).strip() in s for p in parts):
+            continue
+        s = re.sub(r"^说明\s*[：:]\s*", "", s)
+        if s:
+            out.append(s)
+    txt = "；".join(out).strip()
+    return "" if (parts and any(str(p).strip() and str(p).strip() == txt for p in parts)) else txt
+
+
+def _fact_quote_text(fact: dict) -> str:
+    """引用「史消息」时附的那段：AI 判断/辟谣 + 简短要点 + 辅证链接。
+
+    2026-12-27 优化（用户反馈太长、复述、还被截断）：
+      · 成立/不实部分只列短语（每条 ≤44 字、最多 3 条），不再每行塞一串辅证链接；
+      · basis 里与成立/不实部分重复的段落不再二次展示，只留「说明」补充；
+      · 链接统一在下面编号列一次（带支持/反驳+匹配度），不再重复；
+      · 不再对最终文本硬切 [:1300]，超长时按优先级整行省略并标「略」，结尾永远完整。
     """
     verdict = str((fact or {}).get("verdict") or "无法判断").strip()
     links = (fact or {}).get("links")
@@ -2170,13 +2209,19 @@ def _fact_quote_text(fact: dict) -> str:
     else:
         lines = [f"【AI 判断】{verdict or '无法判断'}"]
     if sup:
-        _sl = ("（辅证：" + "、".join(sup_links[:3]) + "）") if sup_links else "（未找到可验证链接）"
-        lines.append("成立部分：" + "；".join(sup)[:180] + _sl)
+        lines.append("成立部分：" + "；".join(_fact_short_part(x) for x in sup[:3]))
     if uns:
-        _ul = ("（辅证：" + "、".join(uns_links[:3]) + "）") if uns_links else "（未找到可验证链接）"
         lines.append(("不实/存疑部分：" if verdict != "假" else "不实部分：")
-                     + "；".join(uns)[:180] + _ul)
-    if basis:
+                     + "；".join(_fact_short_part(x) for x in uns[:3]))
+    if sup or uns:
+        # 有成立/不实要点时，只展示不重复的补充说明；旧数据从 basis 里剥，新数据读 reason。
+        _raw_extra = str((fact or {}).get("reason") or "").strip() or _fact_basis_extra(basis, sup, uns)
+        # 引用编号（[1]/[3]）对应的是检索证据序号，引用回复里链接已重新编号，带编号的说明只会让人看晕 → 不展示。
+        _extra = "" if re.search(r"\[\d+\]", _raw_extra) else _raw_extra
+        _joined = "；".join(sup + uns)
+        if _extra and _extra not in _joined:
+            lines.append("说明：" + _fact_short_part(_extra, 90))
+    elif basis:
         _lbl = ("未核验原因" if verdict.startswith("未核验")
                 else ("证伪依据" if verdict in ("假", "不实", "虚假") else "依据"))
         # basis 里可能已经带了「未核验原因：」前缀（_fact_entry_from_gate 存的就是这样），
@@ -2186,30 +2231,47 @@ def _fact_quote_text(fact: dict) -> str:
             if _bt.startswith(_pre):
                 _bt = _bt[len(_pre):].lstrip()
                 break
-        lines.append(f"{_lbl}：{_bt}")
+        lines.append(f"{_lbl}：{_fact_short_part(_bt, 140)}")
     if mode:
         lines.append(f"来源类型：{mode}")
+
+    # 辅证链接：按整行预算拼，宁可不放也不切半截；链接本身完整保留。
+    footer = "（AI 判断，仅供参考）"
+    fixed = "\n".join(lines)
+    budget = 1000
+    link_lines = []
     if links:
-        # 2026-12-26：每条辅证链接标出「对应哪部分主张 + 匹配度」
         _lm = {}
         for x in ((fact or {}).get("link_matches") or []):
             if isinstance(x, dict) and str(x.get("url") or "").strip():
                 _lm[str(x["url"])] = x
-        lines.append("辅证链接：")
+        cand_lines = []
         for i, u in enumerate(links[:6], 1):
             x = _lm.get(u) or {}
             _tag = ""
             if x:
-                _tag = f"（{x.get('match') or '已核'}·{x.get('level') or '—'}"
-                _tag += f"，对应：{str(x.get('part') or '').strip()[:24]}）" if x.get("part") else "）"
-            lines.append(f"{i}. {u}{_tag}")
+                _mk = str(x.get("match") or "").strip()
+                _lv = str(x.get("level") or "").strip()
+                if _mk or _lv:
+                    _tag = f"（{'·'.join(t for t in (_mk, _lv) if t)}）"
+            cand_lines.append(f"{i}. {u}{_tag}")
+        used = len(fixed) + len(footer) + len("\n辅证链接：\n")
+        for i, ln in enumerate(cand_lines):
+            if i >= 2 and used + len(ln) + 1 > budget:
+                break
+            link_lines.append(ln)
+            used += len(ln) + 1
+        if len(link_lines) < len(cand_lines):
+            link_lines.append(f"（另有 {len(cand_lines) - len(link_lines)} 条辅证链接略）")
         _unused = [u for u in ((fact or {}).get("unused_links") or []) if u not in links]
-        if _unused:
-            lines.append(f"（另有 {len(_unused)} 条首页/列表/无关链接未采用）")
+        if _unused and used < budget - 30:
+            link_lines.append(f"（另有 {len(_unused)} 条首页/列表/无关链接未采用）")
+        lines.append("辅证链接：")
+        lines.extend(link_lines)
     else:
         lines.append("辅证链接：未找到可验证链接")
-    lines.append("（AI 判断，仅供参考）")
-    return "\n".join(lines)[:1300]
+    lines.append(footer)
+    return "\n".join(lines)
 
 
 def _quote_fact_to_target(row, target_label: str, message_id) -> bool:
@@ -6924,9 +6986,11 @@ _FACT_JUDGE_SYS = (
     '{"verdict":"真|半真半假|存疑|假|无法判断",'
     '"supported_parts":["被直接证据支持的部分"],'
     '"unsupported_parts":["与证据矛盾/无依据的部分（无直接来源的写「未核验」）"],'
-    '"reason":"一句话说明依据，写明每条被引用的链接对应哪部分主张",'
+    '"reason":"一句话说明依据（不写[1]这类编号，链接对应关系由 link_matches 给）",'
     '"supported_links":["支持部分的来源编号"],"unsupported_links":["证伪部分的来源编号"],'
     '"link_matches":[{"id":"1","match":"支持|反驳|无关","level":"高|中|低","part":"对应哪条主张/子问题"}]}\n'
+    "supported_parts/unsupported_parts 每条≤25字、最多3条，写短语不写整句；"
+    "reason 一句话说清为什么，不重复罗列成立/不实要点。\n"
     "【铁律（2026-12-26 用户要求，违反即判无效；2026-12-27 补充第 0 条）】\n"
     "0. 【核心主张】和群消息原文只是待核查的对象，默认不可信，不是证据。不得用「原文称」「截图显示」"
     "「消息里写着」「内容提到」当作支持或反驳的依据；只能使用下面【检索证据】里列出的外部网页。"
@@ -7504,7 +7568,7 @@ def _fact_cloud_fallback(claim: str) -> dict:
         ("说明：" + reason) if reason else "",
     ) if x)[:320] or "云端知识复核（未联网）"
     links = _fact_links(d.get("source"))[:4]
-    return {"verdict": v, "why": reason or basis, "basis": basis,
+    return {"verdict": v, "why": reason or basis, "basis": basis, "reason": reason[:200],
             "claim": claim, "supported_parts": sup, "unsupported_parts": uns,
             "supported_links": [], "unsupported_links": [],
             "links": links, "source": "\n".join(links), "results": 0,
@@ -7641,7 +7705,8 @@ def _fact_gate_run(row) -> dict:
                 basis_parts.append(reason)
             basis = "｜".join(basis_parts)[:320] or "联网检索交叉比对"
             return {"verdict": jd["verdict"], "why": reason or basis, "basis": basis,
-                    "claim": claim, "claim_type": ex.get("claim_type") or "",
+                    "reason": reason[:200], "claim": claim,
+                    "claim_type": ex.get("claim_type") or "",
                     "key_entities": ex.get("key_entities") or [],
                     "query_goals": goals, "queries": queries,
                     "per_goal": per_goal, "evidence": [
@@ -21747,6 +21812,46 @@ def panel_action(name: str, payload: dict) -> dict:
             log(f"[guard] 手动检查触发卸载：{r.get('reason')} → {'、'.join(r.get('done') or [])}")
         return {"ok": True, "title": "资源检查", "message": msg,
                 "detail": r, "refresh": True}
+
+    if name in ("search_api_probe", "vlm_probe_one"):
+        # 2026-12-27：每条 API 行一个连通性测试按钮（测当前填写值，没保存也能测）。
+        line = str((payload or {}).get("line") or "").strip()
+        if not line:
+            return {"ok": False, "error": "这一行还是空的，先填接口地址"}
+        try:
+            if name == "search_api_probe":
+                import sc_linkfetch as _lf
+                _apis = _lf.parse_search_apis([line])
+                if not _apis:
+                    return {"ok": False, "error": "接口地址为空或不是 http(s) 开头"}
+                _api = _apis[0]
+                r = _lf.probe_search_api(_api, query=str((payload or {}).get("query") or "人工智能"),
+                                         timeout=12.0)
+                _nm = str(r.get("name") or _api.get("name") or "搜索 API")
+                if r.get("ok"):
+                    _msg = f"{_nm} 连通正常（{r.get('ms')}ms，返回 {r.get('count')} 条）"
+                    log(f"[search] 连通性测试 {_nm}：OK {r.get('ms')}ms，{r.get('count')} 条")
+                else:
+                    _msg = f"{_nm} 不通（{r.get('ms')}ms）：{r.get('error') or '未知错误'}"
+                    log(f"[search] 连通性测试 {_nm}：FAIL {r.get('error')}")
+                return {"ok": bool(r.get("ok")), "title": "连通性测试", "message": _msg, "detail": r}
+            # 视觉语言 API 池单行测试
+            import sc_vlmapi as _va
+            _items = _va.parse({"vlm_api": {"items": [line]}})
+            if not _items:
+                return {"ok": False, "error": "这一行格式不对（需要：名称 | 地址 | 模型 | key）"}
+            r = _va.probe_one(_items[0], _cfg)
+            _nm = str(r.get("name") or "API")
+            if r.get("ok"):
+                _msg = f"{_nm} 连通正常（{r.get('ms')}ms，{r.get('model') or '自动'}）"
+                log(f"[vlmapi] 单行连通性测试 {_nm}：OK {r.get('ms')}ms")
+            else:
+                _msg = f"{_nm} 不通（{r.get('ms')}ms）：{r.get('error') or '未知错误'}"
+                log(f"[vlmapi] 单行连通性测试 {_nm}：FAIL {r.get('error')}")
+            return {"ok": bool(r.get("ok")), "title": "连通性测试", "message": _msg, "detail": r}
+        except Exception as exc:  # noqa: BLE001
+            log(f"[{name}] 连通性测试异常：{type(exc).__name__}: {str(exc)[:100]}")
+            return {"ok": False, "error": f"测试异常：{type(exc).__name__}: {str(exc)[:100]}"}
 
     if name == "vlm_probe":
         # 面板上点「探活」：强制重打一遍，不用缓存的 60 秒结果。

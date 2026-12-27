@@ -1230,6 +1230,27 @@ function _searchApiWarnings(val) {
   });
   return out;
 }
+// 2026-12-27：每行 API 独立的连通性测试结果（按当前填写的行内容做 key，改了字段自然失效）。
+const _searchTestState = new Map();
+const _vlmTestState = new Map();
+async function _probeApiRow(kind, line, stateMap) {
+  if (!String(line || "").trim()) {
+    stateMap.set(line, { cls: "err", text: "✗ 这一行还是空的，先填接口地址" });
+    return;
+  }
+  stateMap.set(line, { cls: "loading", text: "⏳ 测试中…" });
+  try {
+    const r = await api("/api/action", { method: "POST",
+      body: JSON.stringify({ action: kind, payload: { line: line } }) });
+    if (r && r.ok) {
+      stateMap.set(line, { cls: "ok", text: "✓ " + (r.message || "连通正常") });
+    } else {
+      stateMap.set(line, { cls: "err", text: "✗ " + ((r && (r.error || r.message)) || "不通") });
+    }
+  } catch (e) {
+    stateMap.set(line, { cls: "err", text: "✗ " + (e.message || "测试请求失败") });
+  }
+}
 function searchApiEditor(f, val) {
   const box = el("div", "api-editor search-api");
   const rows = _searchRowsFromLines(val);
@@ -1275,6 +1296,13 @@ function searchApiEditor(f, val) {
         b.onclick = (e) => { e.preventDefault(); fn(); };
         return b;
       };
+      const _stNow = _searchTestState.get(_searchApiSerializeRow(r));
+      const testBtn = mkMini("测试", "测试这一行的连通性（用当前填写、未保存的值）", !!(_stNow && _stNow.cls === "loading"), () => {
+        const line = _searchApiSerializeRow(r);
+        _probeApiRow("search_api_probe", line, _searchTestState).then(draw);
+        draw();
+      });
+      top.appendChild(testBtn);
       top.appendChild(mkMini("↑", "上移（提高优先级）", idx === 0, () => {
         if (idx <= 0) return;
         [rows[idx - 1], rows[idx]] = [rows[idx], rows[idx - 1]];
@@ -1359,6 +1387,12 @@ function searchApiEditor(f, val) {
       }
       meta.innerHTML = bits.join("<br>");
       card.appendChild(meta);
+      const _tst = _searchTestState.get(_searchApiSerializeRow(r));
+      if (_tst) {
+        const td = el("div", "api-test " + (_tst.cls || ""));
+        td.textContent = _tst.text;
+        card.appendChild(td);
+      }
       const warns = [];
       const u = String(r.base || "").trim();
       if (u && !/^https?:\/\//i.test(u)) warns.push("接口地址不是 http(s) 开头，后端会忽略这一行");
@@ -1424,11 +1458,37 @@ function apiListEditor(f, val) {
       rowEl.appendChild(mk("base", isSearch ? "https://api.bochaai.com/v1/web-search" : "https://api.deepseek.com", "api-in api-base"));
       if (hasModel) rowEl.appendChild(mk("model", "留空自动选", "api-in api-model"));
       rowEl.appendChild(mk("key", "sk-… / tvly-… / 可留空", "api-in api-key"));
+      const acts = el("div", "api-row-acts");
+      if (hasModel) {
+        const _vline = () => _apiSerializeRow(r, true);
+        const _vst = _vlmTestState.get(_vline());
+        const tbtn = el("button", "btn xs ghost api-mini", "测试");
+        tbtn.type = "button";
+        tbtn.title = "测试这一行的连通性（用当前填写、未保存的值）";
+        tbtn.disabled = !!(_vst && _vst.cls === "loading");
+        tbtn.onclick = (e) => {
+          e.preventDefault();
+          _probeApiRow("vlm_probe_one", _vline(), _vlmTestState).then(draw);
+          draw();
+        };
+        acts.appendChild(tbtn);
+      }
       const del = el("button", "btn sm ghost", "×");
       del.type = "button"; del.title = "删掉这一行";
       del.onclick = () => { rows.splice(idx, 1); commit(); draw(); };
-      rowEl.appendChild(del);
-      box.appendChild(rowEl);
+      acts.appendChild(del);
+      rowEl.appendChild(acts);
+      const wrapRow = el("div", "api-row-wrap");
+      wrapRow.appendChild(rowEl);
+      if (hasModel) {
+        const _vst2 = _vlmTestState.get(_apiSerializeRow(r, true));
+        if (_vst2) {
+          const td = el("div", "api-test " + (_vst2.cls || ""));
+          td.textContent = _vst2.text;
+          wrapRow.appendChild(td);
+        }
+      }
+      box.appendChild(wrapRow);
     });
     const add = el("button", "btn sm", "+ 添加一行");
     add.type = "button";

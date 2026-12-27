@@ -39,3 +39,7 @@ _shot.py
 # WD14 二次元角色标签模型（可选，361MB，用 tools/fetch_anime_tagger.py 下载）
 models/
 data/models/
+
+# 内部开发文档与测试不进分发仓库
+/docs/
+/tests/

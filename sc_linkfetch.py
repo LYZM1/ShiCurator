@@ -613,6 +613,152 @@ def _ws_call(api: dict, q: str, timeout: float, n: int) -> list:
     return []
 
 
+def probe_search_api(api: dict, query: str = "人工智能", timeout: float = 12.0) -> dict:
+    """单条搜索 API 的连通性测试（面板每行的「测试」按钮用；只测这一条，不影响其他行）。
+
+    用和正式请求同一套服务识别/地址补全/鉴权头/请求体，但把 HTTP 状态、耗时、错误原文带回来，
+    而不是像 _ws_call 那样失败一律吞成 []。返回：
+      {ok, name, provider, url, status, ms, count, error, sample: [{title,url}]}
+    """
+    api = dict(api or {})
+    kind = str(api.get("provider") or "").lower()
+    key = str(api.get("key") or "")
+    url = str(api.get("url") or "")
+    auth = str(api.get("auth") or "auto")
+    name = str(api.get("name") or _WS_NAMES.get(kind, "搜索 API"))
+    q = str(query or "人工智能").strip()
+    out = {"ok": False, "name": name, "provider": kind, "url": url, "status": 0,
+           "ms": 0, "count": 0, "error": "", "sample": []}
+    t0 = time.time()
+    if not url or not re.match(r"^https?://", url):
+        out["error"] = "接口地址为空或不是 http(s) 开头"
+        return out
+    if kind == "deepseek":
+        out["error"] = "DeepSeek 走模型内置联网，没有独立搜索 API 可测"
+        return out
+    out["url"] = _ws_url(kind, url)
+    headers = {"User-Agent": UA, "Accept": "application/json"}
+    headers.update(_auth_headers(auth, key))
+    n = 3
+    rows: list = []
+
+    def _j(r):
+        try:
+            return r.json() or {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _err_msg(data) -> str:
+        if not isinstance(data, dict):
+            return ""
+        e = data.get("error")
+        if isinstance(e, dict):
+            e = e.get("message") or e.get("msg") or e.get("code") or ""
+        if not e:
+            e = data.get("message") or data.get("msg") or data.get("detail") or data.get("error_msg") or ""
+        return str(e or "").strip()[:120]
+
+    def _mark(r, extract=None):
+        out["status"] = int(getattr(r, "status_code", 0) or 0)
+        data = _j(r)
+        if 200 <= out["status"] < 300:
+            if extract is not None:
+                try:
+                    rows[:] = extract(data) or []
+                except Exception:  # noqa: BLE001
+                    rows[:] = []
+            if not rows:
+                try:
+                    rows[:] = _extract_results(data, n)
+                except Exception:  # noqa: BLE001
+                    rows[:] = []
+            out["ok"] = True
+            out["count"] = len(rows)
+            out["sample"] = [{"title": str(x.get("title") or "")[:40], "url": str(x.get("url") or "")[:120]}
+                             for x in rows[:2] if isinstance(x, dict)]
+            return
+        msg = _err_msg(data)
+        hint = ("鉴权失败（Key 无效或没权限）" if out["status"] in (401, 403)
+                else ("限流或额度用完" if out["status"] == 429 else "接口返回错误"))
+        out["error"] = f"HTTP {out['status']} {hint}" + (f"：{msg}" if msg else "")
+
+    try:
+        if kind == "brave":
+            headers.setdefault("X-Subscription-Token", key)
+            _mark(requests.get(out["url"], params={"q": q, "count": n}, headers=headers, timeout=timeout),
+                  lambda d: [{"title": w.get("title", ""), "url": w.get("url", "")}
+                             for w in ((d.get("web") or {}).get("results") or []) if isinstance(w, dict)])
+        elif kind == "bing":
+            headers.setdefault("Ocp-Apim-Subscription-Key", key)
+            _mark(requests.get(out["url"], params={"q": q, "count": n}, headers=headers, timeout=timeout),
+                  lambda d: [{"title": w.get("name", ""), "url": w.get("url", "")}
+                             for w in ((d.get("webPages") or {}).get("value") or []) if isinstance(w, dict)])
+        elif kind == "you":
+            _mark(requests.get(out["url"], params={"query": q, "count": n}, headers=headers, timeout=timeout),
+                  lambda d: _extract_results((d.get("results") or {}).get("web") or d.get("results") or [], n))
+        elif kind == "keenable":
+            if not key:
+                if "/v1/search" in out["url"]:
+                    out["url"] = out["url"].replace("/v1/search", "/v1/search/public")
+                headers["X-Keenable-Title"] = "ShiCurator"
+            _mark(requests.post(out["url"], json={"query": q, "limit": n}, headers=headers, timeout=timeout),
+                  lambda d: _extract_results(d, n))
+        elif kind == "zhihu_open":
+            headers.setdefault("X-Request-Timestamp", str(int(time.time())))
+            _mark(requests.post(out["url"], json={"query": q, "count": n}, headers=headers, timeout=timeout),
+                  lambda d: _extract_results(d, n))
+        elif kind == "qianfan_ai_search":
+            body = {"model": "ernie-4.0-turbo-8k",
+                    "messages": [{"role": "user", "content": q}], "stream": False}
+            _mark(requests.post(out["url"], json=body, headers=headers, timeout=timeout),
+                  lambda d: _extract_results(d, n))
+        elif kind == "tavily":
+            body = {"query": q, "max_results": n, "search_depth": "basic"}
+            if key:
+                body["api_key"] = key
+            _mark(requests.post(out["url"], json=body, headers=headers, timeout=timeout),
+                  lambda d: [{"title": w.get("title", ""), "url": w.get("url", "")}
+                             for w in (d.get("results") or []) if isinstance(w, dict)])
+        elif kind == "serper":
+            headers.setdefault("X-API-KEY", key)
+            _mark(requests.post(out["url"], json={"q": q, "num": n}, headers=headers, timeout=timeout),
+                  lambda d: [{"title": w.get("title", ""), "url": w.get("link") or w.get("url", "")}
+                             for w in ((d.get("organic") or d.get("news") or [])) if isinstance(w, dict)])
+        else:
+            # 通用 JSON 搜索：先 POST 两种常见形状，再 GET。记录最后一个 HTTP 状态/错误。
+            last_err, last_status = "", 0
+            for body in ({"query": q, "max_results": n, "numResults": n, "count": n, "limit": n},
+                         {"q": q, "num": n}):
+                r = requests.post(out["url"], json=body, headers=headers, timeout=timeout)
+                last_status = int(r.status_code or 0)
+                if 200 <= last_status < 300:
+                    _mark(r)
+                    break
+                last_err = _err_msg(_j(r)) or f"HTTP {last_status}"
+            if not out["ok"]:
+                r = requests.get(out["url"], params={"q": q, "query": q, "format": "json", "limit": n},
+                                 headers=headers, timeout=timeout)
+                last_status = int(r.status_code or 0)
+                if 200 <= last_status < 300:
+                    _mark(r)
+                else:
+                    last_err = _err_msg(_j(r)) or f"HTTP {last_status}"
+                    out["status"] = last_status
+                    out["error"] = f"HTTP {last_status} 接口返回错误" + (f"：{last_err}" if last_err else "")
+    except requests.Timeout:
+        out["ok"] = False
+        out["error"] = f"请求超时（{timeout:g}s 内没响应）"
+    except requests.ConnectionError as exc:
+        out["ok"] = False
+        out["error"] = "连接失败：" + str(exc)[:120]
+    except Exception as exc:  # noqa: BLE001
+        out["ok"] = False
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:100]}"
+    finally:
+        out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
 def _filter_garbage(res: list, max_results: int) -> list:
     """搜索结果预过滤（2026-12-26 底层通用）：丢弃首页/导航页/搜索页/列表页/百科聚合页，
     只留正文页（article）和无法判别的 other，避免把 gov.cn 首页、baike 词条首页、

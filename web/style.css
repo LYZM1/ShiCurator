@@ -1757,7 +1757,14 @@ select.tw-in {
 /* 需求 15（2026-12-22）：API 池 / 搜索 API 卡片行编辑 */
 .api-editor { display: flex; flex-direction: column; gap: 6px; }
 .api-head, .api-row { display: grid; grid-template-columns: 110px 1fr 0.9fr 150px 28px; gap: 6px; align-items: center; }
-.api-head.four, .api-row.four { grid-template-columns: 100px 1fr 0.85fr 140px 28px; }
+.api-head.four, .api-row.four { grid-template-columns: 100px 1fr 0.85fr 140px 60px; }
+.api-row-wrap { display: flex; flex-direction: column; gap: 3px; }
+.api-row-acts { display: flex; gap: 3px; align-items: center; justify-content: flex-end; }
+.api-row .api-mini, .api-row-acts .api-mini { height: 24px; min-width: 24px; padding: 0 5px; font-size: 11px; line-height: 1; flex: 0 0 auto; }
+.api-test { font-size: 10.5px; line-height: 1.5; word-break: break-word; color: var(--muted); }
+.api-test.ok { color: var(--teal, #3fb8af); }
+.api-test.err { color: #ff8a8a; }
+.search-api .api-test { padding-left: 1px; }
 .api-head:not(.four), .api-row:not(.four) { grid-template-columns: 110px 1fr 150px 28px; }
 .api-head span { font-size: 10.5px; color: var(--muted); padding-left: 2px; }
 .api-in { width: 100%; min-width: 0; font-size: 12px; padding: 5px 7px; border-radius: 6px; border: 1px solid var(--line); background: var(--input-bg, #0b1017); color: var(--text); font-family: inherit; }

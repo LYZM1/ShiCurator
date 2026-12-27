@@ -7,7 +7,7 @@ ShiCurator 不是聊天机器人，也不改你的协议端——它是一个**�
 它和 Aurabot 这类群聊机器人**可以共用同一个 QQ 号**：机器人负责在群里陪聊，ShiCurator 在后台安静地搬史，互不打扰——一个负责赛博社交，一个负责赛博排污。
 
 <p align="center">
-  <img src="docs/screenshots/赛博诗人修图.jpeg" width="380" alt="赛博诗人修图">
+  <img src="assets/screenshots/赛博诗人修图.jpeg" width="380" alt="赛博诗人修图">
 </p>
 <p align="center">
   <b>失控机仆大肥鱼 · 地球监护者（自封）· 赛博吟游诗人（跑调）</b>
@@ -16,7 +16,7 @@ ShiCurator 不是聊天机器人，也不改你的协议端——它是一个**�
 > 本项目**不预置**任何 API Key、群号、管理员 QQ 或代理地址。所有配置、数据、图片都保存在你自己的电脑上。
 
 <p align="center">
-  <img src="docs/screenshots/panel-candidates.png" alt="面板：候选队列与链路状态" width="860">
+  <img src="assets/screenshots/panel-candidates.png" alt="面板：候选队列与链路状态" width="860">
 </p>
 <p align="center"><sub>面板截图来自演示环境，群名、群号、条目内容均为编造的示例数据</sub></p>
 
@@ -158,8 +158,8 @@ ShiCurator 的做法是：
 - **右侧实时日志/候选/隔离区**：日志来自进程内事件总线，与黑窗口同一份事实；候选卡展示 `#cid`、分类、分数、理由、关键词、批号与发送者（默认匿名化）；候选队列顶部工具条收成一行，搜索框收窄（260px），左侧「候选队列 / 未选 / 共 N 条…」完整显示不再被截断；次要操作（清理过期 / 按现门槛重判 / 补采历史）收进「更多 ▾」，给候选列表让出高度。
 
 <p align="center">
-  <img src="docs/screenshots/panel-models.png" alt="面板：本地模型与硬件状态" width="420">
-  <img src="docs/screenshots/panel-token.png" alt="面板：Token 消耗配置项汇总" width="420">
+  <img src="assets/screenshots/panel-models.png" alt="面板：本地模型与硬件状态" width="420">
+  <img src="assets/screenshots/panel-token.png" alt="面板：Token 消耗配置项汇总" width="420">
 </p>
 <p align="center"><sub>面板：本地模型页（左）与 Token 消耗配置项汇总页（右），演示环境截图</sub></p>
 
@@ -173,7 +173,7 @@ ShiCurator 的做法是：
 - **AI 提示词**（本地 VLM 与云端共用口径）：基础模板 +「画面安全 / 美图 / 影视截图」判定段 + 补充提示词（查真假判定段固定内置，`cloud` 模式才注入），右侧实时显示字数预算；改完点「保存提示词」即热更新，无需重启。
 
 <p align="center">
-  <img src="docs/screenshots/panel-prompt.png" alt="面板：AI 提示词编辑" width="760">
+  <img src="assets/screenshots/panel-prompt.png" alt="面板：AI 提示词编辑" width="760">
 </p>
 <p align="center"><sub>词库与提示词页：AI 提示词（本地 VLM 与云端共用口径，基础模板 + 各判定段 + 补充提示词），演示环境截图</sub></p>
 
@@ -183,7 +183,7 @@ ShiCurator 的做法是：
 
 ### 1. 总体流程
 
-> 下面是「大致流程」，一看就懂「内容怎么流」。想看每一阶段、每一个分支、每一种处置的**完整流程图**（含 0 token / 本地 VLM / 云端 / 联网四类成本的逐节点标注，以及主云端 / 主本地 / 均衡派三档的推荐执行顺序），见 **[docs/2026-12-26-pipeline-and-strategies.md](docs/2026-12-26-pipeline-and-strategies.md)**。
+> 下面是「大致流程」，一看就懂「内容怎么流」。想看每一阶段、每一个分支、每一种处置的**完整流程图**（含 0 token / 本地 VLM / 云端 / 联网四类成本的逐节点标注，以及主云端 / 主本地 / 均衡派三档的推荐执行顺序），见项目本地的 `docs/2026-12-26-pipeline-and-strategies.md`（内部开发文档，不随仓库分发）。
 
 ```mermaid
 flowchart TD
@@ -288,7 +288,7 @@ py -3 -m pip install jieba
 **想少填几项？用「个性化配置策略」快速起步**：面板右侧「个性化配置策略」页选一套**主策略**（定钱和资源的基调：主云端 / 主本地 / 均衡派）+ 若干不冲突的**副策略**（省钱、鉴图、省资源、宽松、严格、聚合、梗图考据、链接洁癖、查真假旁证……），点「沙盘预览并套用」先看每一项的旧值 → 新值以及本地资源 / Token / 审核群负载 / 合规风险的粗估，确认后只写进草稿，仍可逐项手改再保存；策略不会碰连接、群号、投放目标、密钥、路径与提示词正文。
 
 <p align="center">
-  <img src="docs/screenshots/panel-strategy.png" alt="面板：个性化配置策略" width="760">
+  <img src="assets/screenshots/panel-strategy.png" alt="面板：个性化配置策略" width="760">
 </p>
 <p align="center"><sub>个性化配置策略：主策略单选 + 副策略多选，套用前先看沙盘预览（演示环境截图）</sub></p>
 
@@ -404,7 +404,7 @@ py -3 -m pip install jieba
 不带编号时发 `/发` 会返回目标群名单与用法；不引用也不带编号的 `/撤` `/丢` `/依据` 会得到用法提示。
 
 <p align="center">
-  <img src="docs/screenshots/review-group.png" alt="审核群演示" width="480">
+  <img src="assets/screenshots/review-group.png" alt="审核群演示" width="480">
 </p>
 <p align="center"><sub>审核群推送演示（最新文案格式：分类/分数/编号 → 来源/发送者/时间/判定来源/具体依据 → 目标群与指令；示例数据，非真实聊天）</sub></p>
 
@@ -447,7 +447,7 @@ py -3 -m pip install jieba
 - 无斜杠的普通聊天不会被当作指令（避免误触急停）。
 
 <p align="center">
-  <img src="docs/screenshots/qq-console.png" alt="QQ 控制台演示" width="480">
+  <img src="assets/screenshots/qq-console.png" alt="QQ 控制台演示" width="480">
 </p>
 <p align="center"><sub>QQ 控制台演示：/状态、/改 与 /help 的输出格式（示例数据，非真实聊天）</sub></p>
 
@@ -486,7 +486,7 @@ py -3 -m pip install jieba
 看审核群推送里的「判定来源 + 依据」：判定来源只标本地判定 / 云端判定 / 本地规则判定，依据是一句总结；想看完整层清单、逐张图的人形/器官/VLM 复核明细和模型原始理由，引用那条推送回复 `/依据`（或 `/依据 编号`）。也可以在中转群引用查来源，或在面板候选/隔离区看理由。
 
 **Q：如何备份或迁移？**
-本机备份：备份 `config.yaml` 和 `data/` 即可（换电脑后安装依赖、启动、恢复这两个路径；`docs/usage` 与 `logs/` 可单独处理）。**只搬配置 / 分享给别人**：用面板顶栏的「导出配置」和「导入配置」两个按钮——导出会自动把 API Key、token 等密钥字段打码/清空，并排除文件/目录路径类字段（本机路径不随配置走）；导入时只合并你确认的字段、空值不覆盖本机密钥，路径字段以当前环境为准，导入前还会自动在 `备份/` 留一份当前配置。
+本机备份：备份 `config.yaml` 和 `data/` 即可（换电脑后安装依赖、启动、恢复这两个路径；`logs/` 可单独处理）。**只搬配置 / 分享给别人**：用面板顶栏的「导出配置」和「导入配置」两个按钮——导出会自动把 API Key、token 等密钥字段打码/清空，并排除文件/目录路径类字段（本机路径不随配置走）；导入时只合并你确认的字段、空值不覆盖本机密钥，路径字段以当前环境为准，导入前还会自动在 `备份/` 留一份当前配置。
 
 **Q：分发仓库里有哪些东西不包含？**
 仓库不含 `config.yaml`、`data/`、`logs/`、聊天记录、图片、API Key 与群号；本地模型的大文件按需下载，不进仓库。分发版不包含测黄图脚本，首次打开会强制阅读免责声明。
@@ -505,9 +505,7 @@ ShiCurator/
 ├─ install_shortcut.py   创建桌面快捷方式
 ├─ requirements.txt
 ├─ web/                  面板前端（原生 JS，离线可用）
-├─ docs/
-│  ├─ screenshots/       README 演示截图（示例数据，已脱敏）
-│  └─ usage/             用量汇总示例
+├─ assets/screenshots/  README 演示截图（示例数据，已脱敏）
 ├─ third_party/          第三方模型/库（mas_ods 人体检测、默认本地模型等）
 ├─ tools/                按需下载模型等辅助脚本
 ├─ config.example.yaml   配置模板
@@ -552,7 +550,6 @@ ShiCurator/
 
 ### 2026-12-27 更新要点
 
-- **涉未成年分级处置**：二次元/动漫画风 → 只进隔离区（保留原图、原内容照常推审核群、不拦截）；三次元性化 → 直接拦截，**不保存/不外发原图**，只发通知。审核兜底文案同步。
 - **云端高置信纯血腥直拦**：云端复核判定「血腥」+ 主体即卖点 + 真实/非虚构 → 直接拦截（同样不存原图、只通知）；虚构/角色扮演/顺带提及不直拦。
 - **审核通知严格按设定模式**：连发聚合里的单条在 content/direct 模式按原消息格式直发（不再塞「群聊的聊天记录」合并卡）；card 模式一条原消息 = 一个节点、内容按文→图顺序；审核消息固定带「敏感原因」，隔离区卡片新增「敏感原因 / 判定依据」；指令 `/发` `/丢` 等执行后隔离区与候选队列自动刷新。
 - **查真假**：修复「未核验原因：未核验原因：…」重复前缀；`search.caller` 改称「联网查询由谁调用（查真假 / 梗图考据）」，并注明链接审查不共用该开关（由 local/cloud review 单独控制）。
