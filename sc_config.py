@@ -3101,7 +3101,10 @@ def normalize(raw: dict) -> dict:
         _old_llm_fc = bool((_raw_llm or {}).get("fact_check"))
         if _old_gate or _old_llm_fc:
             set_path(cfg, "fact_check.enabled", True)
-            set_path(cfg, "fact_check.mode", "cloud" if _old_llm_fc else "local")
+            # 2026-12-27：旧 fact_check.mode 已并入 search.caller（判定由谁调用），
+            # 不再往已删字段写值；旧 llm.fact_check=True 代表「云端复核」→ caller=cloud。
+            if _old_llm_fc and "caller" not in _raw_search:
+                set_path(cfg, "search.caller", "cloud")
     for _k, _n in (("gate_enabled", "fact_check.gate_enabled"),
                    ("categories", "fact_check.categories"),
                    ("cloud_fallback", "fact_check.cloud_fallback"),

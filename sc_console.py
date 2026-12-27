@@ -5,17 +5,21 @@
 免得群里闲人发个 /help 就把参数面板抖出来。
 
 交互完全用中文、纯序号：
-    /help            → 列出参数大类（1..N）
-    回大类序号        → 列出该类参数（大类号.序号 中文名：当前值）
+    /常用            → 最常改的参数一张表，回序号直接改
+    /help            → 列出参数大类（1..N，带每类参数数量）
+    回大类序号        → 列出该类参数（大类号.序号 中文名：当前值；超过一页自动分页，回 下页/上页）
     回子项序号        → 显示说明、范围、等新值
     回新值            → 校验并保存（热更新）
-    /取消            → 退出当前交互
-    /查找 关键字      → 在中文名、路径、说明、当前值里模糊匹配
-    /改 参数名 新值    → 跳过目录直接改（参数名不唯一会列出候选）
+    /看 参数名        → 只看当前值与说明（不进入修改态）
+    /开 参数名 /关 参数名 → 布尔开关一键改
+    /改 参数名 新值    → 跳过目录直接改（参数名不唯一会列出候选；也支持 参数名=新值）
+    /找 关键字        → 在中文名、路径、说明、当前值里模糊匹配（/查找 同义）
+    /撤销            → 撤回上一次控制台改的参数；/历史 看最近改动
+    /取消 /返回       → 退出当前交互 / 回上一层
     /状态             → 今天的投放概况
     /急停             → 暂停搬屎（不采集/不判分/不投放），并立即释放本地 VLM/鉴图/OCR 内存；QQ 协议保持在线
 
-状态存在内存里，按 (QQ, 会话) 隔离；5 分钟无操作自动失效。
+状态存在内存里，按 (QQ, 会话) 隔离；10 分钟无操作自动失效。
 """
 from __future__ import annotations
 
@@ -26,8 +30,17 @@ from datetime import datetime
 
 import sc_config
 
-TTL = 300.0
+TTL = 600.0
 _STATE: dict = {}
+_HISTORY: dict = {}          # 每个用户最近的控制台修改，供 /撤销、/历史
+_HISTORY_MAX = 20
+_PAGE_SIZE = 12              # 大类参数列表每页条数（QQ 单条消息有限长，分页避免被截断）
+_HOT_PATHS = (               # /常用 展示的高频参数（按展示顺序；配置里没有的自动跳过）
+    "sensitive.enforcement", "review.default_mode", "mode.engine",
+    "score_threshold", "dry_run", "max_publish_per_day",
+    "min_interval_minutes", "targets", "source_groups",
+    "mode.keywords", "images.drop_meme", "offpeak.enabled",
+)
 
 # 不进控制台的段：纯界面/内部迁移项，改了也没意义
 _SKIP_SECS = {"keywords"}  # 关键词抽取在「OCR 侦察兵」里已有明确项，避免重复
@@ -136,42 +149,89 @@ def _show(val, field: dict) -> str:
     return str(val)
 
 
+def _clip(text: str, n: int = 80) -> str:
+    s = str(text or "")
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
 def _field_line(num: str, f: dict, cfg: dict) -> str:
     val = sc_config.get_path(cfg, f["path"], f.get("default"))
-    return f"{num} {f['label']}：{_mask(val, f)}"
+    return f"{num} {f['label']}：{_clip(_mask(val, f))}"
+
+
+def _norm_tok(s) -> str:
+    """比较用归一化：去大小写、空格与常见标点符号。"""
+    return re.sub(r"[\s_\-./\\·:：（）()【】\[\]、，,]+", "", str(s or "").strip().lower())
+
+
+def _all_fields() -> list:
+    """[(所在大类标题, 字段), ...]，按 schema 顺序。"""
+    out = []
+    for sec in _sections():
+        for f in _visible_fields(sec):
+            out.append((str(sec.get("title") or ""), f))
+    return out
 
 
 def _find_field(token: str, fields: list | None = None):
-    """按路径 / 精确中文名 / 唯一包含匹配找字段。返回 (field, matches)。"""
+    """按路径 / 精确中文名 / 归一化名 / 唯一包含匹配找字段。返回 (field, matches)。"""
     tok = str(token or "").strip()
     if not tok:
         return None, []
-    pool = []
+    m_ref = re.fullmatch(r"(\d+)\.(\d+)", tok)
+    if m_ref:
+        # 支持列表里的「大类.序号」直接当参数名用（/看 6.9、/改 6.9 新值）
+        _secs = _sections()
+        _si, _j = int(m_ref.group(1)), int(m_ref.group(2))
+        if 1 <= _si <= len(_secs):
+            _fs = _visible_fields(_secs[_si - 1])
+            if 1 <= _j <= len(_fs):
+                return _fs[_j - 1], [_fs[_j - 1]]
     if fields is not None:
-        pool = fields
+        pool = [x[2] if isinstance(x, tuple) else x for x in fields]
+        titled = [("", f) for f in pool]
     else:
-        for sec in _sections():
-            for i, f in enumerate(_visible_fields(sec), 1):
-                pool.append((sec, i, f))
-    fields_only = [x[2] if isinstance(x, tuple) else x for x in pool]
+        titled = _all_fields()
+        pool = [f for _t, f in titled]
     # 路径精确
-    for f in fields_only:
+    for f in pool:
         if f["path"] == tok:
             return f, [f]
     # 中文名精确
-    for f in fields_only:
+    for f in pool:
         if str(f["label"]) == tok:
             return f, [f]
-    # 中文名/路径/说明/当前值包含
+    # 归一化后精确（忽略空格/下划线/大小写/标点），再试路径末段（share.min_score 的 min_score）
+    nt = _norm_tok(tok)
+    if nt:
+        exact = [f for f in pool
+                 if _norm_tok(f.get("label")) == nt or _norm_tok(f.get("path")) == nt
+                 or _norm_tok(str(f.get("path") or "").split(".")[-1]) == nt]
+        if len(exact) == 1:
+            return exact[0], exact
+        if exact:
+            exact.sort(key=lambda f: len(str(f.get("label") or "")))
+            return None, exact
+    # 包含匹配：中文名 / 路径 / 大类标题 / 说明 / 建议 / 当前值
     cfg = _cfg()
-    hits = []
     low = tok.lower()
-    for f in fields_only:
+    nlow = nt
+    hits = []
+    rank = {}
+    for title, f in titled:
         hay = " ".join([str(f.get("label") or ""), str(f.get("path") or ""),
                         str(f.get("hint") or ""), str(f.get("advice") or ""),
-                        _show(sc_config.get_path(cfg, f["path"], f.get("default")), f)]).lower()
-        if low in hay:
+                        _show(sc_config.get_path(cfg, f["path"], f.get("default")), f), title]).lower()
+        if low in hay or (nlow and nlow in _norm_tok(hay)):
             hits.append(f)
+            nm = _norm_tok(f.get("label")) + _norm_tok(f.get("path"))
+            if nlow and nlow in nm:
+                rank[f["path"]] = 0
+            elif title and low in title.lower():
+                rank[f["path"]] = 1
+            else:
+                rank[f["path"]] = 2
+    hits.sort(key=lambda f: (rank.get(f["path"], 2), len(str(f.get("label") or ""))))
     if len(hits) == 1:
         return hits[0], hits
     return None, hits
@@ -261,6 +321,10 @@ def _fmt_detail(f: dict) -> str:
         bits.append(f"范围：{f.get('min', '…')} ~ {f.get('max', '…')}")
     if f.get("restart"):
         bits.append("改完需要重启搬屎")
+    if t == "multiselect":
+        opts = [str(x) for x in (f.get("options") or [])]
+        if opts:
+            bits.append("可选：" + " / ".join(opts))
     if t in ("strlist", "intlist", "multiselect", "targetlist"):
         bits.append("多个值用逗号/顿号分隔（或用换行）")
     return "；".join(bits)
@@ -342,9 +406,13 @@ def _back_text(evt: dict, cfg: dict) -> str:
             except (TypeError, ValueError):
                 sec = 0
             if 1 <= sec <= len(_sections()):
-                return _list_section(evt, cfg, sec)
+                return _list_section(evt, cfg, sec, page=int(b.get("page") or 0))
         if bstage == "matches" and b.get("fields"):
             return _list_matches(evt, b.get("fields") or [], cfg, str(b.get("title") or ""))
+        if bstage == "hot":
+            return _hot_text(evt, cfg)
+        return _help_text(evt, cfg)
+    if stage == "hot":
         return _help_text(evt, cfg)
     if stage in ("params", "matches"):
         return _help_text(evt, cfg)
@@ -385,10 +453,15 @@ def _apply(field: dict, value, apply_cb) -> dict:
 
 def _help_text(evt: dict, cfg: dict) -> str:
     secs = _sections()
+    total = sum(len(_visible_fields(s)) for s in secs)
     lines = ["📋 搬屎控制台 · 参数大类"]
+    lines.append("⚡ 快捷：/常用 常改参数 · /看 名称 看值 · /开 名称 / /关 名称 一键开关 · "
+                 "/改 名称 新值 · /找 关键字 · /撤销 撤回上次修改")
+    lines.append(f"── 全部 {len(secs)} 类 / {total} 项 ──")
     for i, sec in enumerate(secs, 1):
-        lines.append(f"{i}. {sec.get('title')}")
-    lines.append("回复序号继续，/返回 回上一层，/取消 退出；也可 /查找 关键字 或 /改 参数名 新值。")
+        lines.append(f"{i}. {sec.get('title')}（{len(_visible_fields(sec))} 项）")
+    lines.append("回复序号进入（长列表自动分页，回「下页」/「上页」翻页），/返回 上一层，/取消 退出；"
+                 "也可 /查找 关键字 或 /改 参数名 新值。")
     lines.append("🛑 急停：/急停（暂停采集/判分/投放，QQ 协议保持在线）")
     lines.append("📊 状态：/状态（看投放概况）")
     lines.append("▶ 恢复：/恢复（继续搬屎）")
@@ -397,17 +470,28 @@ def _help_text(evt: dict, cfg: dict) -> str:
     return "\n".join(lines)
 
 
-def _list_section(evt: dict, cfg: dict, sec_idx: int) -> str:
+def _list_section(evt: dict, cfg: dict, sec_idx: int, page: int = 0) -> str:
     secs = _sections()
     if sec_idx < 1 or sec_idx > len(secs):
         return f"⚠ 序号超出范围（1–{len(secs)}）"
     sec = secs[sec_idx - 1]
     fields = _visible_fields(sec)
-    lines = [f"📂 {sec.get('title')}"]
-    for j, f in enumerate(fields, 1):
+    pages = max(1, (len(fields) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    page = max(0, min(int(page or 0), pages - 1))
+    start = page * _PAGE_SIZE
+    lines = [f"📂 {sec.get('title')}" + (f"（第 {page + 1}/{pages} 页）" if pages > 1 else "")]
+    for j, f in enumerate(fields[start:start + _PAGE_SIZE], start + 1):
         lines.append(_field_line(f"{sec_idx}.{j}", f, cfg))
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append("上页")
+        if page < pages - 1:
+            nav.append("下页")
+        lines.append(f"共 {len(fields)} 项 · 回「{'」/「'.join(nav)}」翻页")
     lines.append("回复「大类.序号」继续，/返回 大类，/取消 退出。")
-    _set_state(evt, stage="params", sec=sec_idx, fields=fields, secs=secs)
+    _set_state(evt, stage="params", sec=sec_idx, fields=fields, secs=secs,
+               page=page, pages=pages)
     return "\n".join(lines)
 
 
@@ -426,7 +510,97 @@ def _show_field(evt: dict, f: dict) -> str:
     if extra:
         lines.append(extra)
     lines.append(f"参数名：{f['path']}")
+    if f.get("type") == "bool":
+        lines.append("👉 直接回复 开 / 关，或直接发 /开 参数名、/关 参数名")
     lines.append("请输入新值，/取消 放弃：")
+    return "\n".join(lines)
+
+
+def _hot_fields() -> list:
+    """常用参数对象列表（按 _HOT_PATHS 顺序；schema 里找不到的跳过）。"""
+    by_path = {f["path"]: f for _t, f in _all_fields()}
+    return [by_path[p] for p in _HOT_PATHS if p in by_path]
+
+
+def _hot_text(evt: dict, cfg: dict, note: str = "") -> str:
+    fields = _hot_fields()
+    lines = ["⭐ 常用参数（回复序号直接改）"]
+    if note:
+        lines.append(note)
+    for i, f in enumerate(fields, 1):
+        lines.append(_field_line(str(i), f, cfg))
+    lines.append("也可以直接 /看 名称、/开 名称、/关 名称、/改 名称 新值；"
+                 "没在这里的用 /查找 关键字 或 /help 看全部大类。")
+    _set_state(evt, stage="hot", fields=fields, secs=_sections())
+    return "\n".join(lines)
+
+
+def _view_text(f: dict, cfg: dict) -> str:
+    """/看：只看值 + 说明，不改状态（不会误把下一句话当新值）。"""
+    val = sc_config.get_path(cfg, f["path"], f.get("default"))
+    lines = [f"🔍 {f['label']}",
+             f"当前值：{_mask(val, f)}",
+             f"说明：{f.get('hint') or '（无）'}"]
+    if f.get("advice"):
+        lines.append(f"建议：{f.get('advice')}")
+    extra = _fmt_detail(f)
+    if extra:
+        lines.append(extra)
+    lines.append(f"参数名：{f['path']}")
+    lines.append(("要改请发 /改 参数名 新值，或直接回 /开 /关"
+                  if f.get("type") == "bool" else "要改请发 /改 参数名 新值"))
+    return "\n".join(lines)
+
+
+def _hist_key(evt: dict) -> tuple:
+    return _key(evt)
+
+
+def _record_change(evt: dict, f: dict, old, new) -> None:
+    k = _hist_key(evt)
+    lst = _HISTORY.setdefault(k, [])
+    lst.append({"path": f["path"], "label": f.get("label") or f["path"],
+                "old": old, "new": new, "at": time.time()})
+    del lst[:-_HISTORY_MAX]
+
+
+def _do_apply(evt: dict, f: dict, value, apply_cb) -> dict:
+    """走 _apply 保存，成功后在用户历史里记一笔（供 /撤销、/历史）。"""
+    old = sc_config.get_path(_cfg(), f["path"], f.get("default"))
+    r = _apply(f, value, apply_cb)
+    try:
+        _record_change(evt, f, old, value)
+    except Exception:  # noqa: BLE001
+        pass
+    return r
+
+
+def _undo_text(evt: dict, apply_cb) -> str:
+    k = _hist_key(evt)
+    lst = _HISTORY.get(k) or []
+    if not lst:
+        return "没有可撤销的修改（只记控制台里改过的参数）。"
+    last = lst[-1]
+    f, _hits = _find_field(last.get("path") or "")
+    if not f:
+        return f"⚠ 撤销失败：字段 {last.get('path')} 已不存在。"
+    try:
+        r = _apply(f, last.get("old"), apply_cb)
+    except Exception as exc:  # noqa: BLE001
+        return f"⚠ 撤销失败：{exc}"
+    lst.pop()
+    return (f"↩ 已撤销上一处修改：{last.get('label')} 恢复为 "
+            f"{_show(last.get('old'), f)}\n{r.get('message') or ''}").strip()
+
+
+def _history_text(evt: dict) -> str:
+    lst = _HISTORY.get(_hist_key(evt)) or []
+    if not lst:
+        return "还没有控制台修改记录。"
+    lines = ["🕘 最近的控制台修改（/撤销 撤回最后一条）"]
+    for it in reversed(lst[-5:]):
+        ts = time.strftime("%m-%d %H:%M", time.localtime(float(it.get("at") or 0)))
+        lines.append(f"· {ts} {it.get('label')} → {it.get('new')}")
     return "\n".join(lines)
 
 
@@ -776,6 +950,51 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
     if text.lower() in ("/返回", "/back", "/上一级"):
         _reply(ob, evt, _back_text(evt, cfg))
         return True
+    # ---- 2026-12-28 控制台易用性：/常用 /看 /开 /关 /撤销 /历史 ----
+    if text == "/常用" or text.startswith("/常用 "):
+        _reply(ob, evt, _hot_text(evt, cfg))
+        return True
+    if text in ("/撤销", "/撤回", "/回滚"):
+        _reply(ob, evt, _undo_text(evt, apply_cb))
+        return True
+    if text in ("/历史", "/记录", "/修改记录"):
+        _reply(ob, evt, _history_text(evt))
+        return True
+    m_view = re.match(r"^/(?:查看|看)\s*(.*)$", text, re.S)
+    if m_view:
+        kw = m_view.group(1).strip()
+        if not kw:
+            _reply(ob, evt, "用法：/看 参数名（只看当前值与说明，不改）")
+            return True
+        f, hits = _find_field(kw)
+        if f:
+            _reply(ob, evt, _view_text(f, cfg))
+        elif hits:
+            _reply(ob, evt, _list_matches(evt, hits, cfg, kw))
+        else:
+            _reply(ob, evt, f"没找到参数「{kw}」，可用 /查找 关键字。")
+        return True
+    m_sw = re.match(r"^/(开启|关闭|开|关)\s*(.+)$", text, re.S)
+    if m_sw:
+        want = m_sw.group(1) in ("开", "开启")
+        name = m_sw.group(2).strip()
+        f, hits = _find_field(name)
+        if not f:
+            if hits:
+                _reply(ob, evt, _list_matches(evt, hits, cfg, name))
+            else:
+                _reply(ob, evt, f"没找到参数「{name}」，可用 /查找 关键字。")
+            return True
+        if f.get("type") != "bool":
+            _reply(ob, evt, f"⚠「{f['label']}」不是开关参数（类型 {f.get('type')}），"
+                            f"请用 /改 {f['label']} 新值")
+            return True
+        try:
+            r = _do_apply(evt, f, want, apply_cb)
+            _reply(ob, evt, r["message"])
+        except Exception as exc:  # noqa: BLE001
+            _reply(ob, evt, f"⚠ {exc}")
+        return True
     # 急停：只暂停业务，不断 QQ 协议（断了重启就补采不了）。
     # 回复先发（发不出去也照样停），再置暂停位；进程留着，/恢复 或 /重启 都行。
     if text.lower() in ("/急停", "/紧急停止", "/停止", "/stop", "/emergency"):
@@ -826,10 +1045,11 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
     if text.startswith("/状态"):
         _reply(ob, evt, _status_text())
         return True
-    if text.startswith("/查找"):
-        kw = text[len("/查找"):].strip()
+    m_find = re.match(r"^/(?:查找|找)\s*(.*)$", text, re.S)
+    if m_find:
+        kw = m_find.group(1).strip()
         if not kw:
-            _reply(ob, evt, "用法：/查找 关键字")
+            _reply(ob, evt, "用法：/查找 关键字（或简写 /找 关键字）")
             return True
         f, hits = _find_field(kw)
         if f:
@@ -849,6 +1069,25 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             _reply(ob, evt, "用法：/改 参数名 新值")
             return True
         m = re.match(r"^(\S+)\s+(.+)$", rest, re.S)
+        if not m and re.search(r"[=＝]", rest):
+            # 支持 /改 参数名=新值（免去长中文名里的空格问题）
+            _n, _v = re.split(r"[=＝]", rest, maxsplit=1)
+            if _n.strip() and _v.strip():
+                name, val = _n.strip(), _v.strip()
+                f, hits = _find_field(name)
+                if not f:
+                    if hits:
+                        _reply(ob, evt, _list_matches(evt, hits, cfg, name))
+                    else:
+                        _reply(ob, evt, f"没找到参数「{name}」，可用 /查找 关键字。")
+                    return True
+                try:
+                    v = _coerce_value(f, val)
+                    r = _do_apply(evt, f, v, apply_cb)
+                    _reply(ob, evt, r["message"])
+                except Exception as exc:  # noqa: BLE001
+                    _reply(ob, evt, f"⚠ {exc}")
+                return True
         if not m:
             # 需求 8：/改 target_policy（不带值）直接进分步菜单，而不是回一句「用法」
             _tpf, _tph = _find_field(rest)
@@ -869,7 +1108,7 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             return True
         try:
             v = _coerce_value(f, val)
-            r = _apply(f, v, apply_cb)
+            r = _do_apply(evt, f, v, apply_cb)
             _reply(ob, evt, r["message"])
         except Exception as exc:  # noqa: BLE001
             _reply(ob, evt, f"⚠ {exc}")
@@ -881,13 +1120,33 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
     plain = text.lstrip("/").strip()
     stage = st.get("stage")
     if stage == "cats":
-        if not re.fullmatch(r"\d+", plain):
-            _reply(ob, evt, "请回复大类序号（例如 6），或 /取消。")
+        if re.fullmatch(r"\d+", plain):
+            _reply(ob, evt, _list_section(evt, cfg, int(plain)))
             return True
-        _reply(ob, evt, _list_section(evt, cfg, int(plain)))
+        # 也允许直接回大类名里的关键字（唯一命中时直接进入）
+        secs = _sections()
+        kw = _norm_tok(plain)
+        hits_s = [i for i, sc_ in enumerate(secs, 1)
+                  if kw and kw in _norm_tok(sc_.get("title"))]
+        if len(hits_s) == 1:
+            _reply(ob, evt, _list_section(evt, cfg, hits_s[0]))
+        elif len(hits_s) > 1:
+            _reply(ob, evt, "匹配到多个大类：" + "；".join(
+                f"{i}. {secs[i - 1].get('title')}" for i in hits_s) + "\n请回复序号。")
+        else:
+            _reply(ob, evt, "请回复大类序号（例如 6），或 /取消。")
         return True
     if stage == "params":
         fields = st.get("fields") or []
+        if plain in ("下页", "下一页", "下", "n", "next", "p", "上页", "上一页", "上一页", "prev"):
+            sec_i = int(st.get("sec") or 1)
+            page = int(st.get("page") or 0) + (1 if plain in ("下页", "下一页", "下", "n", "next") else -1)
+            pages = int(st.get("pages") or 1)
+            if page < 0 or page >= pages:
+                _reply(ob, evt, "已经是" + ("第一页" if page < 0 else "最后一页") + "了。")
+                return True
+            _reply(ob, evt, _list_section(evt, cfg, sec_i, page=page))
+            return True
         m = re.fullmatch(r"(\d+)\.(\d+)", plain)
         idx = None
         if m:
@@ -907,8 +1166,21 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
         f = idx[1]
         _set_state(evt, stage="value", field=f, secs=st.get("secs") or _sections(),
                    back={"stage": "params", "sec": st.get("sec"), "fields": fields,
-                         "secs": st.get("secs") or _sections()})
+                         "secs": st.get("secs") or _sections(),
+                         "page": int(st.get("page") or 0)})
         _reply(ob, evt, _show_field(evt, f))
+        return True
+    if stage == "hot":
+        fields = st.get("fields") or _hot_fields()
+        if re.fullmatch(r"\d+", plain):
+            j = int(plain)
+            if 1 <= j <= len(fields):
+                f = fields[j - 1]
+                _set_state(evt, stage="value", field=f, secs=_sections(),
+                           back={"stage": "hot"})
+                _reply(ob, evt, _show_field(evt, f))
+                return True
+        _reply(ob, evt, "请回复常用参数序号（例如 1），或 /常用 重看，/取消 退出。")
         return True
     if stage == "matches":
         fields = st.get("fields") or []
@@ -1053,7 +1325,7 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             return True
         try:
             v = _coerce_value(f, plain)
-            r = _apply(f, v, apply_cb)
+            r = _do_apply(evt, f, v, apply_cb)
             _reply(ob, evt, r["message"])
         except Exception as exc:  # noqa: BLE001
             _reply(ob, evt, f"⚠ {exc}\n请重新输入新值，/取消 放弃。")

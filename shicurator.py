@@ -7447,6 +7447,7 @@ def _fact_extract(text: str, fc: dict) -> dict:
     # 2026-12-27：380 token 对本地 VLM 不够——输出常在 queries 数组中间被截断成半截 JSON，
     # 解析失败后整条退回规则（主张变成整段原文）。放宽到 900，超时给到 75 秒。
     d, via = _fact_model(prompt, _FACT_EXTRACT_SYS, max_tokens=900, timeout=75.0)
+    _model_answered = bool(d)
     checkable = d.get("checkable")
     if isinstance(checkable, str):
         checkable = checkable.strip().lower() in ("true", "1", "yes", "是", "有")
@@ -7501,7 +7502,9 @@ def _fact_extract(text: str, fc: dict) -> dict:
     # 2026-12-26：查询词强制实体锚点。没有 key_entities（无具体人/地/时间/机构），
     # 就无法定位核实对象，搜索必然返回泛泛的首页/百科/论坛 → 判 checkable=false，
     # 不进搜索，省 token 且避免搜到垃圾。
-    if checkable and not ents:
+    # 实体锚点闸门只针对「模型抽出来的计划」；模型不可用退回规则抽取时没有 key_entities，
+    # 不能因此判「不适用」假装内容不用查——让下游搜索/判定走 unavailable（未核验）。
+    if checkable and not ents and _model_answered:
         return {"checkable": False, "claim": claim[:120],
                 "claim_type": str(d.get("claim_type") or "").strip()[:20],
                 "key_entities": [], "query_goals": goals[:4], "queries": queries,
@@ -13095,9 +13098,21 @@ def process_source_event(evt: dict) -> None:
                                           "hits": ss.get("hits")} if ss.get("hit") else {}),
                           "text_only": ({"kind": tflag.get("kind"), "score": tflag.get("score")}
                                         if tflag else {}),
-                          "disposition": disposition_of(sens_status, score, category, route_tag,
-                                                        engine=engine, extra=_ev),
+                          "disposition": _disp_with_hold(
+                              disposition_of(sens_status, score, category, route_tag,
+                                             engine=engine, extra=_ev),
+                              defer=_sens_reason_text(sens_status, block_code, vd["kind"]),
+                              cat=category, source_group=group),
                           **_score_evt_meta(sender, nickname, _mid, body)})
+
+
+def _sse_sg(row):
+    """从数据库行/字典里安全取 source_group（给 SSE 待投原因用）。"""
+    try:
+        rk = row.keys() if hasattr(row, "keys") else []
+        return row["source_group"] if "source_group" in rk else 0
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def rescore_deferred(row) -> bool:
@@ -13211,7 +13226,9 @@ def rescore_deferred(row) -> bool:
                               "status": sens_status, "engine": "cloud+谷时", "route": "cloud",
                               "sensitive_kind": vd["kind"], "safety_role": vd["role"],
                               "block_reason": vd["code"],
-                              "disposition": disposition_of(sens_status, result["score"], final_cat),
+                              "disposition": _disp_with_hold(
+                                  disposition_of(sens_status, result["score"], final_cat),
+                                  cat=final_cat, source_group=_sse_sg(row)),
                               **_score_evt_meta(row["raw_sender_uin"], row["raw_sender_name"],
                                                 row["source_msg_id"], row["content_text"])})
         return True
@@ -21051,18 +21068,32 @@ def _pending_hold_ctx() -> dict:
     return ctx
 
 
-def _pending_hold_why(row) -> str:
+def _pending_hold_why(row=None, *, defer=None, cat=None, source_group=None) -> str:
     """「达标待投」为什么还没发出去（2026-12-27 用户要求：显示成「达标待投 · [原因]」）。
 
     优先级：条目自己的 defer_reason > 等攒批进中转群 > 来源群今日额度满 >
-    全局今日额度满 > 排队等投放轮次（正常排队）。"""
+    全局今日额度满 > 排队等投放轮次（正常排队）。
+
+    2026-12-28：SSE 推送「刚判完的候选」时还没有数据库行可传，允许直接用关键字
+    defer/cat/source_group 传；否则实时卡片上只会显示「达标待投」，要刷新才带原因。
+    """
+    if row is not None:
+        try:
+            rk = row.keys() if hasattr(row, "keys") else []
+            if defer is None:
+                defer = str(row["defer_reason"] or "") if "defer_reason" in rk else ""
+            if cat is None:
+                cat = str(row["category"] or "") if "category" in rk else ""
+            if source_group is None:
+                source_group = row["source_group"] if "source_group" in rk else 0
+        except Exception:  # noqa: BLE001
+            pass
+    defer = str(defer or "")
+    cat = str(cat or "")
     try:
-        rk = row.keys() if hasattr(row, "keys") else []
-        defer = str(row["defer_reason"] or "") if "defer_reason" in rk else ""
-        cat = str(row["category"] or "") if "category" in rk else ""
-        sg = int(row["source_group"] or 0) if "source_group" in rk else 0
+        sg = int(source_group or 0)
     except Exception:  # noqa: BLE001
-        defer, cat, sg = "", "", 0
+        sg = 0
     if defer:
         return defer[:24]
     # 2026-12-27：常见的人为/全局原因先讲清楚，否则面板只剩一句「达标待投」
@@ -21114,11 +21145,14 @@ def _pending_hold_why(row) -> str:
     return "排队等投放轮次"
 
 
-def _disp_with_hold(disp: str, row) -> str:
-    """「达标待投」后面补上原因；其余状态原样返回。"""
-    if disp == "达标待投":
+def _disp_with_hold(disp: str, row=None, **kw) -> str:
+    """「达标待投」后面补上原因；其余状态原样返回。
+
+    row 可传数据库行/dict；SSE 实时推送时可改用关键字 defer=/cat=/source_group=。
+    """
+    if disp == "达标待投" and (row is not None or kw):
         try:
-            why = _pending_hold_why(row)
+            why = _pending_hold_why(row, **kw) if row is not None else _pending_hold_why(**kw)
         except Exception:  # noqa: BLE001
             why = ""
         if why:
