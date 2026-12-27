@@ -59,7 +59,11 @@ def case_abc_one_cid():
     assert len(_imgs(ev)) == 2
     assert ev["_agg"]["parts"] == 3 and ev["_agg"]["images"] == 2 and ev["_agg"]["texts"] == 3
     assert "batch" not in ev["_agg"], "整组一个 cid，无 1/3 之类角标"
-    assert len(ev.get("_bundle_segs") or []) == 1
+    # 2026-12-27：_bundle_segs 改成「一条原消息 = 一组原始段」（审核群要按原消息逐条直发，
+    # 不能把多条连发拼成一条带两张图的消息）；3 条原消息 → 3 组，摊平后仍是全部 5 段。
+    _bs = ev.get("_bundle_segs") or []
+    assert len(_bs) == 3, f"3 条原消息应 3 组原始段，实际 {len(_bs)}"
+    assert sum(len(g) for g in _bs) == 5, [len(g) for g in _bs]
     print("    ✓ 1 条内容完整（3 条消息 + 2 图），parts/texts/images 正确")
 
 

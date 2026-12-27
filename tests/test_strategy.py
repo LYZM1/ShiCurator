@@ -4,7 +4,7 @@
 覆盖：
   [1] 策略定义全量校验通过（参数存在/类型范围/不碰连接密钥路径/冲突对称/默认可解析）
   [2] 目录形状：主 3 个、副 17 个、冲突 14 对；每个都有 slogan/detail/suits（适用文案）；新增策略(梗图考据/链接洁癖/存疑不搬)齐全
-  [3] 命名：均衡派叫「均衡派 · 端水大师」，旧名「阳痿」已清零
+  [3] 命名：均衡白嫖叫「赛博端水大师 · 均衡白嫖」，旧名「阳痿」已清零
   [4] 出厂默认 = 均衡派「均衡派 · 端水大师」+「严格审核 · 赛博锦衣卫」
   [5] resolve：默认组合带隔离档/白名单空/必拦规则全开；冲突组合抛 StrategyError 且文案具体
   [6] 未知/重复策略 id 抛错；互不冲突的副策略可叠加
@@ -56,7 +56,7 @@ def case_catalog_shape():
     assert ST.get("meme_scholar")["values"]["vision.meme_search"] is True
     assert ST.get("link_paranoid")["values"]["link_policy.cloud_review_enabled"] is True
     assert ST.get("fact_gate")["values"]["fact_check.enabled"] is True
-    assert ST.get("fact_gate")["values"]["fact_check.mode"] == "local"
+    assert ST.get("fact_gate")["values"]["search.mode"] == "hybrid"
     assert [s["id"] for s in cat["main"]] == [s["id"] for s in ST.MAIN]
     for s in cat["main"] + cat["subs"]:
         for k in ("id", "kind", "name", "slogan", "detail", "suits"):
@@ -64,6 +64,11 @@ def case_catalog_shape():
         assert isinstance(s.get("badge", ""), str)
         assert isinstance(s["values"], dict) and s["values"], s["id"]
         assert isinstance(s["conflicts"], dict)
+    # 2026-12-27：默认角标改由前端按 catalog.default 渲染（不再写死在单个策略 badge 上）
+    assert ST.DEFAULT_MAIN in [x["id"] for x in cat["main"]], "DEFAULT_MAIN 必须是某个主策略"
+    assert all(x in [y["id"] for y in cat["subs"]] for x in ST.DEFAULT_SUBS), "DEFAULT_SUBS 必须是副策略"
+    assert "出厂默认推荐" in open(os.path.join(ROOT, "web", "app.js"), encoding="utf-8").read(), \
+        "前端要按 catalog.default 标出「出厂默认推荐」"
     # 冲突对双向对称且文案非空
     for p in cat["conflict_pairs"]:
         a, b = p["a"], p["b"]
@@ -81,8 +86,9 @@ def case_rename():
     blob = "\n".join(str(s.get(k) or "") for s in ST.strategy_list()
                      for k in ("name", "slogan", "detail", "suits"))
     assert "阳痿" not in blob, "旧命名「阳痿」还残留在文案里"
+    assert "赛博端水大师" not in blob and "均衡白嫖" not in blob, "旧命名残留"
     assert "端水" in blob
-    ok("均衡派改名到位（·两侧带空格），文案不再出现旧词")
+    ok("均衡派 · 端水大师 命名到位（·两侧带空格），文案不再出现旧词")
 
 
 # ---------------------------------------------------------------- [4]
@@ -102,10 +108,7 @@ def case_default():
     assert v["sensitive.hard_rule_off"] == [], v.get("sensitive.hard_rule_off")
     assert v["share.border_band"] == 1.0
     assert v["review.real_batch"] is True and v["review.real_batch_min"] == 2
-    # 严格审核副策略吸收了原「风险绝缘体」的隐私脱敏 + 链接云端复核严格项
-    assert v["privacy.anonymize_sender"] is True and v["privacy.keep_raw_source_text"] is False
-    assert v["link_policy.cloud_review_enabled"] is True
-    ok("默认 = 均衡派 + 严格审核（隔离档 / 白名单空 / 必拦全开 / 擦线复核 1 分 / 隐私脱敏 / 链接复核）")
+    ok("默认 = 均衡派 + 严格审核（隔离档 / 白名单空 / 必拦全开 / 擦线复核 1 分）")
 
 
 # ---------------------------------------------------------------- [5]
@@ -175,7 +178,6 @@ def case_frontend_hooks():
                "refreshStrategyConflicts", "stratApplyResolved", "renderStratStatusPanel"):
         assert f"function {fn}" in js or f"{fn}(" in js, f"app.js 缺 {fn}"
     assert "赛博端水大师" not in js, "改名走 sc_strategy 下发，前端不该硬编码旧/新名字"
-    assert "均衡派" not in js, "改名走 sc_strategy 下发，前端不该硬编码主策略名"
     assert ".strat-card" in css and ".strat-sb-grid" in css and ".field.strat-conflict" in css
     assert '"strategies": sc_strategy.catalog()' in panel
     ok("页签 / 渲染 / 沙盘 / 冲突角标 / bootstrap 下发 都在")

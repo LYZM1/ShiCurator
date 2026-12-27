@@ -77,7 +77,11 @@ def read_gguf_meta(path: str, max_kv: int = 4096) -> dict:
                     etype = struct.unpack("<I", f.read(4))[0]
                     cnt = struct.unpack("<Q", f.read(8))[0]
                     step = _GGUF_SCALAR.get(etype)
-                    if step:
+                    if step and key.endswith("sliding_window_pattern") and int(cnt) <= 512:
+                        # 逐层 SWA 开关（True=滑动窗口层）。只读 bool 型短数组，别的照旧跳过。
+                        fmt, sz = step
+                        val = [bool(struct.unpack(fmt, f.read(sz))[0]) for _ in range(int(cnt))]
+                    elif step:
                         # 定长元素：按字节数跳过，不解析内容
                         f.seek(step[1] * int(cnt), os.SEEK_CUR)
                         val = f"<array:{cnt}>"
@@ -108,6 +112,13 @@ def read_gguf_meta(path: str, max_kv: int = 4096) -> dict:
             ("attention.head_count", "n_head"),
             ("attention.head_count_kv", "n_head_kv"),
             ("expert_count", "n_expert"),
+            ("attention.key_length", "key_len"),
+            ("attention.value_length", "val_len"),
+            ("attention.sliding_window", "swa"),
+            ("attention.key_length_swa", "key_len_swa"),
+            ("attention.value_length_swa", "val_len_swa"),
+            ("attention.shared_kv_layers", "shared_kv"),
+            ("attention.sliding_window_pattern", "swa_pattern"),
         ):
             key = f"{arch}.{suffix}"
             if key in meta:
@@ -134,20 +145,43 @@ def _is_mmproj(name: str) -> bool:
     return ("mmproj" in low) or ("projector" in low) or ("vision" in low and low.endswith(".gguf"))
 
 
-def _kv_bytes_per_token(meta: dict) -> int:
-    """每 token 的 KV cache 字节数（按 F16 估算）。算不出来给个保守值。"""
+def _kv_bytes(meta: dict, ctx: int) -> int:
+    """估算 ctx 长度下的 KV cache 字节数（F16）。
+
+    2026-12-27 实测修正：旧版一律按「全部层 × 全上下文 × 缺省 32 头 × 128 维」算，
+    对 Gemma-4-E4B（n_head_kv=2、key_length 512/256、SWA=512、共享 18 层）高估十几倍
+    （4096 ctx 算出 2.6G，实测全层 16384 ctx 总占用才 ~5.0G）→ plan() 误判「全层放不下」
+    → 退到「部分层上 GPU」→ 必崩 GGML_ASSERT(n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS)。
+    这里按真实元数据算：SWA 层只算 min(ctx, swa) 个 token，共享 KV 的层不重复算。
+    """
     n_layer = int(meta.get("n_layer") or 32)
     n_kv = int(meta.get("n_head_kv") or meta.get("n_head") or 32)
-    emb = int(meta.get("emb_dim") or 4096)
     n_head = int(meta.get("n_head") or 32)
-    head_dim = max(1, emb // max(1, n_head))
-    return 2 * n_layer * n_kv * head_dim * 2      # K+V × F16
+    emb = int(meta.get("emb_dim") or 4096)
+    key_len = int(meta.get("key_len") or 0) or max(1, emb // max(1, n_head))
+    val_len = int(meta.get("val_len") or 0) or key_len
+    swa = int(meta.get("swa") or 0)
+    key_len_swa = int(meta.get("key_len_swa") or 0) or key_len
+    val_len_swa = int(meta.get("val_len_swa") or 0) or key_len_swa
+    pattern = meta.get("swa_pattern")
+    if not (isinstance(pattern, list) and len(pattern) == n_layer):
+        pattern = None
+    shared = int(meta.get("shared_kv") or 0)
+    counted = max(1, n_layer - shared) if shared else n_layer
+    total = 0
+    for i in range(counted):
+        is_swa = bool(pattern[i]) if pattern is not None else bool(swa)
+        if is_swa and swa > 0:
+            total += (key_len_swa + val_len_swa) * n_kv * 2 * min(ctx, swa)
+        else:
+            total += (key_len + val_len) * n_kv * 2 * ctx
+    return total
 
 
 def estimate_vram_gb(meta: dict, file_gb: float, ctx: int, ngl_ratio: float = 1.0) -> float:
-    kv = _kv_bytes_per_token(meta) * ctx / (1024 ** 3)
+    kv = _kv_bytes(meta, ctx) / (1024 ** 3)
     weights = file_gb * max(0.0, min(1.0, ngl_ratio))
-    compute = 0.55 + ctx / 8192 * 0.25
+    compute = 0.45 + ctx / 8192 * 0.15
     return round(weights + kv + compute, 2)
 
 
@@ -160,6 +194,8 @@ def plan(meta: dict, file_gb: float, vram_free_gb: float, ctx_max: int = 32768) 
          要 ~2482 tokens，ctx 2048 的 llama-server 直接 400：模型「载入了」却
          每条都失败。上下文低于 4096 对这pipeline 等于不能用，所以保底 4096
          （ctx_max 本来就设得比 4096 小则听用户的），优先保上下文。
+    2026-12-27 二次校准：_kv_bytes 按真实元数据算后，全层上 GPU 的判定才准；
+    余量从 0.5G 收到 0.3G（实测 Gemma-4-E4B 全层 ctx16384 总占用 ~5.0G）。
     """
     ctx_train = int(meta.get("ctx_train") or 8192)
     cap = max(2048, min(int(ctx_max or 32768), ctx_train))
@@ -168,13 +204,13 @@ def plan(meta: dict, file_gb: float, vram_free_gb: float, ctx_max: int = 32768) 
         cands = [cap]
     for ctx in cands:
         need = estimate_vram_gb(meta, file_gb, ctx, 1.0)
-        # 留 0.5G 余量：估算是纸面值，WDDM 下桌面/浏览器还会吃一点；卡着边上线
+        # 留 0.3G 余量：估算是纸面值，WDDM 下桌面/浏览器还会吃一点；卡着边上线
         # 会 OOM 触发降档重试（反而把 ngl 砍成半速）。8G 卡上 16384 因此不会硬上。
-        if need + 0.5 <= vram_free_gb:
+        if need + 0.3 <= vram_free_gb:
             return {"ctx": ctx, "ngl": 99, "est_vram": need, "full_offload": True}
     c = min(4096, cap)
-    kv = _kv_bytes_per_token(meta) * c / (1024 ** 3)
-    room = max(0.3, vram_free_gb - kv - 1.1)   # 0.6 运行时开销 + 0.5 余量
+    kv = _kv_bytes(meta, c) / (1024 ** 3)
+    room = max(0.3, vram_free_gb - kv - 0.8)   # 0.45 运行时开销 + 0.3 余量
     ratio = max(0.05, min(0.95, room / max(0.1, file_gb)))
     n_layer = int(meta.get("n_layer") or 32)
     return {"ctx": c, "ngl": max(1, int(n_layer * ratio)),
@@ -224,6 +260,17 @@ def scan(models_root: str, max_depth: int = 3) -> list:
             "ctx_train": int(meta.get("ctx_train") or 0),
             "n_layer": int(meta.get("n_layer") or 0),
             "arch": str(meta.get("arch") or ""),
+            # 2026-12-27：显存/KV 估算要用的真实注意力元数据（缺省值只会把 KV 高估十几倍）
+            "n_head": int(meta.get("n_head") or 0),
+            "n_head_kv": int(meta.get("n_head_kv") or 0),
+            "emb_dim": int(meta.get("emb_dim") or 0),
+            "key_len": int(meta.get("key_len") or 0),
+            "val_len": int(meta.get("val_len") or 0),
+            "swa": int(meta.get("swa") or 0),
+            "key_len_swa": int(meta.get("key_len_swa") or 0),
+            "val_len_swa": int(meta.get("val_len_swa") or 0),
+            "shared_kv": int(meta.get("shared_kv") or 0),
+            "swa_pattern": meta.get("swa_pattern") or None,
             "meta_ok": bool(meta),
         })
     out.sort(key=lambda x: (not x["vision"], x["size_gb"]))
@@ -649,6 +696,8 @@ class Server:
         port = (int(model.get("port") or 0) or int(lm.get("port") or 0)
                 or pick_port(*(lm.get("port_range") or [1234, 1300])[:2]))
         tries = max(1, int(lm.get("oom_retry", 3) or 0) + 1)
+        n_layer = int(model.get("n_layer") or 0)
+        full_ngl = max(99, n_layer or 0)
         retries = []
         last: dict = {}
         for i in range(tries):
@@ -660,20 +709,32 @@ class Server:
                                 free_gb=float(vram_free_gb or 0), lm=lm)
                 return r
             last = r
-            if i + 1 >= tries or ngl <= 1:
+            if i + 1 >= tries:
                 break
-            # 降档：先砍层数（显存大头），再砍上下文（KV cache）
-            new_ngl = 1 if ngl <= 2 else max(1, int(ngl * 0.6))
-            # 调度器断言（GGML_SCHED_MAX_SPLIT_INPUTS）只跟「多少层上 GPU」有关，
-            # 跟 ctx 无关 → 只降 ngl，别白白把 ctx 砍半（2026-12-27 实测 Gemma-4-E4B）。
-            # 其他失败才连 ctx 一起降；降档只砍层数，别把 ctx 砍到 2048 以下：
-            # 联合复核提示词实测要 ~2482 tokens，ctx 2048 起来也每条 400（2026-12-27 实测）。
-            new_ctx = ctx if r.get("sched_assert") else max(min(ctx, 4096), ctx // 2)
             retries.append({"ngl": ngl, "ctx": ctx, "error": r.get("error", "")})
-            ngl, ctx = new_ngl, new_ctx
+            is_full = ngl >= 99 or (n_layer and ngl >= n_layer)
+            if r.get("sched_assert"):
+                # 2026-12-27 实测（RTX 5060 8G + Gemma-4-E4B）：部分层上 GPU（ngl 20）
+                # 必崩 GGML_ASSERT(n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS)，全层上 GPU
+                # （ngl 99）反而正常载入、首字 ~0.1–0.4s。断言时先试全层，别再连环 0.6
+                # 往下砍层数；ctx 与断言无关，保持不变（联合复核要 >2482 tokens）。
+                if not is_full:
+                    ngl, ctx = full_ngl, ctx
+                    continue
+                ngl = 1 if ngl <= 2 else max(1, int(ngl * 0.6))
+            else:
+                # 真 OOM：全层且 ctx 还大 → 先砍 ctx 保全层；否则才连层数一起降。
+                new_ctx = max(min(ctx, 4096), ctx // 2)
+                new_ngl = 1 if ngl <= 2 else max(1, int(ngl * 0.6))
+                if is_full and ctx > 4096:
+                    ctx = new_ctx
+                else:
+                    ngl, ctx = new_ngl, new_ctx
+                if ngl <= 1 and not r.get("sched_assert"):
+                    break
         last["retries"] = retries
         if retries:
-            last["hint"] = (last.get("hint") or "") + f"（已自动降档 {len(retries)} 次：层数/上下文减半）"
+            last["hint"] = (last.get("hint") or "") + f"（已自动调整 {len(retries)} 次）"
         return last
 
     def _watch(self, est_gb: float, free_gb: float, lm: dict) -> None:
@@ -817,14 +878,16 @@ class Server:
             pass
         _sched = ("GGML_SCHED_MAX_SPLIT_INPUTS" in _tail) or ("GGML_ASSERT" in _tail)
         if _sched:
-            # 2026-12-27 实测（Gemma-4-E4B 多模态 mmproj + -ngl 全部层 + -fit off）：
-            # llama.cpp 调度器把每个 GPU split 当一路 input，全层上 GPU 时 input 数超过
-            # GGML_SCHED_MAX_SPLIT_INPUTS(32) 直接断言崩。是 llama.cpp 自身限制，不是模型坏：
-            # 只需少上几层（-ngl 降档）就能过；日志里紧接着的第二次启动（降档后）是成功的。
+            # 2026-12-27 实测（RTX 5060 8G + Gemma-4-E4B 多模态 mmproj）：
+            # 崩的是「部分层上 GPU、部分留 CPU」的混合切分（如 -ngl 20），全部层上 GPU
+            # （-ngl 99）反而正常载入；同一张卡上 -fit off + -fa on 最稳。
+            # 是 llama.cpp 调度器 split input 上限（32），不是模型坏。Server.start 会自动
+            # 改用全层重试，不再往下砍层数。
             err = "llama.cpp 调度器断言失败（GGML_ASSERT: n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS）"
-            hint = ("llama.cpp 的 GPU 调度拆分输入数超过上限：多见于 Gemma4 这类新架构 + 全部层上 GPU"
-                    "（-ngl 满）+ 多模态 mmproj。不是模型损坏。已自动降档重试；若仍失败，把"
-                    "「GPU 层数（-ngl）」调低一些（如 99 → 60），或更新 llama.cpp 到最新 release。")
+            hint = ("llama.cpp 的 GPU 调度拆分输入数超过上限：多见于 Gemma4 这类新架构在"
+                    "「部分层上 GPU」的混合切分下（-ngl 既不满层也不为 0）。不是模型损坏。"
+                    "已自动改用全层上 GPU 重试；若仍失败，多为显存不足：关掉占显存的程序、"
+                    "换更小量化，或更新 llama.cpp 到最新 release。")
         self.stop()
         return {"ok": False, "error": err, "cmd": " ".join(cmd), "hint": hint,
                 "sched_assert": _sched}
@@ -1103,7 +1166,11 @@ def estimate_table(models: list, cfg: dict | None = None) -> dict:
     ctx_max = int(lm.get("ctx_max", 32768) or 32768)
     rows = []
     for m in models or []:
-        meta = {"n_layer": m.get("n_layer"), "ctx_train": m.get("ctx_train")}
+        # 2026-12-27：把真实注意力元数据（n_head_kv / SWA / 共享 KV）一起带上，
+        # 否则 plan 只能按缺省 32 头算，KV 高估十几倍、分级全偏低。
+        meta = dict(m)
+        meta["n_layer"] = m.get("n_layer")
+        meta["ctx_train"] = m.get("ctx_train")
         try:
             p = plan(meta, float(m.get("size_gb") or 0), max(0.2, free - floor), ctx_max)
         except Exception:  # noqa: BLE001

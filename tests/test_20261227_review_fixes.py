@@ -187,6 +187,65 @@ def main():
             "引用查真假只出现一次「未核验原因：」")
         chk("来源类型：API 搜索" in _fq, "搜索来源类型显示为「API 搜索」")
 
+        # ---------- 7. 连发「单图 + 单图」按原消息逐条直发 ----------
+        print("== 7. 连发原消息逐条直发 ==")
+        p2 = os.path.join(tmp, "img", "n2.png")
+        Image.new("RGB", (36, 28), "blue").save(p2)
+        _evt2 = {
+            "message": [
+                {"type": "image", "data": {"file": "a.jpg"}},
+                {"type": "image", "data": {"file": "b.jpg"}},
+            ],
+            "_agg": {"parts": 2, "images": 2, "texts": 0, "has_text": False,
+                     "unit_counts": [1, 1]},
+            "_bundle_segs": [[{"type": "image", "data": {"file": "a.jpg"}}],
+                             [{"type": "image", "data": {"file": "b.jpg"}}]],
+        }
+        _g = S._agg_orig_groups(_evt2)
+        chk(len(_g) == 2 and len(_g[0]) == 1 and len(_g[1]) == 1,
+            f"连发按原消息分出 2 组：{[len(x) for x in _g]}")
+        _dl2 = S.download_images
+        try:
+            S.download_images = lambda segs, cap=200: (
+                [p1] if segs and "a.jpg" in str(segs) else [p2])
+            _n2 = S._bundle_review_nodes(_evt2)
+            chk(len(_n2) == 2, f"卡片模式：一条原消息一个节点（实际 {len(_n2)}）")
+        finally:
+            S.download_images = _dl2
+
+        # 真实走一遍 notify_review（content 模式）→ 审核群应收到 2 条消息，每条 1 张图
+        sent_msgs = []
+
+        class _FakeOB:
+            @staticmethod
+            def call(act, payload, timeout=30):
+                sent_msgs.append((act, payload))
+                return {"message_id": len(sent_msgs)}
+
+        _orig_ob, _orig_cat2, _orig_block = S.OB, S._cand_category, S._review_orig_block_reason
+        try:
+            S.OB = _FakeOB
+            S._cand_category = lambda cid: ""
+            S._review_orig_block_reason = lambda cid: ""
+            _c2 = dict(cfg)
+            _c2["review"] = dict(_base_rev, default_mode="content", modes={})
+            _c2["sensitive"] = dict(_c2.get("sensitive") or {}, staging_channel="group")
+            _c2["review_group"] = 999001
+            _c2["image_send_delay_ms"] = 0
+            S._cfg = _c2
+            ok7 = S.notify_review(
+                "审核消息", [p1, p2],
+                orig_text="", orig_segments=_evt2["message"],
+                orig_groups=_g, cid=0)
+            _gm = [pl["message"] for act, pl in sent_msgs if act == "send_group_msg"]
+            chk(ok7 and len(_gm) == 2,
+                f"content 模式：连发 2 条 → 审核群收到 2 条消息（实际 {len(_gm)}）")
+            chk(all(len(m) == 1 and m[0].get("type") == "image" for m in _gm),
+                "每条原消息只带自己那张图（不再一条消息塞两张）")
+        finally:
+            S.OB, S._cand_category, S._review_orig_block_reason = _orig_ob, _orig_cat2, _orig_block
+            S._cfg = cfg
+
     S._cfg = old
     print(f"\n全部通过（{OK_N} 项）")
 

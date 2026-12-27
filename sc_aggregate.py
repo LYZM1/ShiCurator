@@ -561,8 +561,12 @@ class Aggregator:
         # 2026-12-26：不再按 max_images 在本地把一组图硬切成多包——整组一个 cid，
         # 交给判定端按画面相关性自行判断（同一套/连拍/同类美图放一起，不相关也能分开判）。
         # 一条消息自己的多图 / 多条连发都在同一个 cid 下，按原消息顺序保留。
+        # 2026-12-27 用户反馈：连发（单图 + 单图）在审核群被拼成「一条消息带两张图」，
+        # 要的是「原来单条单条发」。_bundle_segs 改成「一条原消息 = 一组原始段」：
+        # 下游原消息直发按原消息逐条发、卡片模式一条原消息一个节点，不再摊平。
         base["message"] = segs
-        base["_bundle_segs"] = [list(segs)]
+        _unit_segs = [[s for s in _segs_of(e) if isinstance(s, dict)] for e in evts]
+        base["_bundle_segs"] = [u for u in _unit_segs if u] or [list(segs)]
         base["_agg"] = a
         return [base]
 

@@ -8018,7 +8018,8 @@ def _cand_category(cid: int) -> str:
 
 def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list | None = None,
                   texts: list | None = None, orig_text: str = "", fwd_text: str = "",
-                  orig_segments: list | None = None, cid: int = 0, kind: str = "") -> bool:
+                  orig_segments: list | None = None, orig_groups: list | None = None,
+                  cid: int = 0, kind: str = "") -> bool:
     """把拦截/隔离条目推送到「审核群」和/或私聊自己（sensitive.staging_channel 控制）。
 
     2026-12-27 用户定稿：五种审核群通知模式（每类型可单独选，默认跟随 review.default_mode）：
@@ -8089,7 +8090,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     # 2026-12-27：原来只在「调用方既没给原文也没给图」才回库查原文——结果只给了图、
     # 没传 orig_text 的几条路径（谷时补处理 / 连发单条 / 热聊转审 等）在直发模式下
     # 只发了图、原文丢了。改成只要有 cid 且缺原文就回库补，图已有就只补原文。
-    if cid and not _norm_orig and not nodes and not texts and not fwd_text and not orig_segments:
+    if cid and not _norm_orig and not nodes and not texts and not fwd_text and not orig_segments and not orig_groups:
         try:
             with db() as conn:
                 _cr = conn.execute(
@@ -8128,7 +8129,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         if _t and _t not in _orig_texts:
             _orig_texts.append(_t)
     _body_for_card = _norm_orig or str(fwd_text or "").strip() or next((t for t in _texts if t), "")
-    _has_orig = bool(_orig_is_card or card_nodes or pics or _orig_texts or orig_segments)
+    _has_orig = bool(_orig_is_card or card_nodes or pics or _orig_texts or orig_segments or orig_groups)
     # 2026-12-27：缓存「完整审核消息」——引用原内容时回这份；卡片/直发/只发原内容/仅提醒都能回。
     if cid:
         try:
@@ -8192,14 +8193,15 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         return _n
 
     def _send_orig_direct(act: str, base: dict, target_desc: str) -> bool:
-        """原消息原本啥样就啥样进群：原本是卡片 → 发原卡；否则原文 / 原图按原顺序**整条一条消息**直发。
+        """原消息原本啥样就啥样进群：原本是卡片 → 发原卡；否则按原始消息直发。
 
-        2026-12-27 用户截图反馈：一条「文字+图」或「两张图」在审核群被拆成两三条消息
-        （每条都带独立时间/头像），不像原消息。QQ 的 message 数组本来就支持一条里
-        混排 text + image；把原段按顺序拼成一条数组发出去，才是「原消息直发」。
+        2026-12-27 用户截图反馈：一条「文字+图」在审核群被拆成两三条消息（每条都带独立
+        时间/头像），不像原消息——所以**一条原消息内部**按段顺序拼成一条消息数组直发。
+        2026-12-27 再次反馈（连发合图）：同一个人连发「单图 + 单图」两条被并成一个 cid 后，
+        不能拼成「一条消息带两张图」——**原消息有几条就发几条**（orig_groups 按原消息分组，
+        一组 = 一条 QQ 消息）；卡片模式同样一条原消息一个节点。
         """
         nonlocal sent_any
-        _ok = False
         if _orig_is_card:
             if _send_card_msg(act, base, card_nodes, target_desc, "content"):
                 sent_any = True
@@ -8216,10 +8218,37 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
                 return None
 
         segs = orig_segments if isinstance(orig_segments, list) else None
-        msg: list = []
-        if segs:
-            pi, txt_sent = 0, False
-            for sg in segs:
+        groups = [list(g) for g in (orig_groups or [])
+                  if isinstance(g, list) and g] if orig_groups else []
+        if not groups and segs:
+            groups = [segs]
+        if not groups:
+            # 没段信息（只给了 orig_text / images）：一条纯文本/纯图消息
+            msg = []
+            for _t in _orig_texts:
+                msg.append({"type": "text", "data": {"text": _t}})
+            for p in pics:
+                _s = _img_seg(p)
+                if _s:
+                    msg.append(_s)
+            groups = [msg] if msg else []
+            _need_body = False
+        else:
+            _need_body = True
+
+        if not groups:
+            return False
+        # 逐组（逐条原消息）构造消息数组：图片按全局顺序消耗 pics，不跨组错位
+        _any_txt = any(
+            str((s.get("data") or {}).get("text") or "").strip()
+            for g in groups for s in g
+            if isinstance(s, dict) and s.get("type") == "text")
+        built: list = []
+        pi = 0
+        for gi, gsegs in enumerate(groups):
+            msg = []
+            txt_sent = False
+            for sg in gsegs:
                 if not isinstance(sg, dict):
                     continue
                 if sg.get("type") == "text":
@@ -8233,58 +8262,45 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
                         pi += 1
                         if _s:
                             msg.append(_s)
+            built.append([msg, txt_sent])
+        # 图片比段数多 / 走兜底：多余图片只补到最后一条原消息
+        if pi < len(pics) and built:
             for p in pics[pi:]:
                 _s = _img_seg(p)
                 if _s:
-                    msg.append(_s)
-            if not txt_sent and _body_for_card:
-                msg.insert(0, {"type": "text", "data": {"text": _body_for_card}})
-        else:
-            for _t in _orig_texts:
-                msg.append({"type": "text", "data": {"text": _t}})
-            for p in pics:
-                _s = _img_seg(p)
-                if _s:
-                    msg.append(_s)
-        if msg:
+                    built[-1][0].append(_s)
+        # 整条内容一个文字段都没有（只给了 orig_text）：才把正文补到第一条消息前
+        if _need_body and not _any_txt and _body_for_card and built:
+            built[0][0].insert(0, {"type": "text", "data": {"text": _body_for_card}})
+            built[0][1] = True
+        msgs = [m for m, _t in built if m]
+        if not msgs:
+            return False
+
+        _ok = False
+        _failed: list = []
+        for gi, msg in enumerate(msgs):
             try:
                 _sent = OB.call(act, {**base, "message": msg}, timeout=120)
                 _review_map_note(_sent, cid, "content")
                 sent_any = True
-                return True
+                _ok = True
+                if len(msgs) > 1:
+                    time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
             except Exception as exc:  # noqa: BLE001
-                log(f"[review] {target_desc} 整条直发失败（{str(exc)[:60]}）→ 退回逐条补发")
-        # 兜底：逐条发（老路径，至少内容不丢）
-        if segs:
-            pi2, txt_sent2 = 0, False
-            for sg in segs:
-                if not isinstance(sg, dict):
-                    continue
-                if sg.get("type") == "text":
-                    _t = str((sg.get("data") or {}).get("text") or "").strip()
-                    if _t and _send_text(act, base, _t, target_desc, "content"):
-                        _ok, txt_sent2 = True, True
-                elif sg.get("type") == "image":
-                    if pi2 < len(pics):
-                        if _send_one_img(act, base, pics[pi2], target_desc, "content"):
-                            _ok = True
-                        pi2 += 1
-            for p in pics[pi2:]:
-                if _send_one_img(act, base, p, target_desc, "content"):
+                _failed.append((gi, msg))
+                log(f"[review] {target_desc} 第{gi + 1}/{len(msgs)}条原消息直发失败"
+                    f"（{str(exc)[:60]}）→ 退回逐段补发")
+        # 兜底：失败的那条拆成单段逐条发（老路径，至少内容不丢）
+        for gi, msg in _failed:
+            for item in msg:
+                try:
+                    _s2 = OB.call(act, {**base, "message": [item]}, timeout=90)
+                    _review_map_note(_s2, cid, "content")
+                    sent_any = True
                     _ok = True
-            if not txt_sent2 and _body_for_card:
-                if _send_text(act, base, _body_for_card, target_desc, "content"):
-                    _ok = True
-        else:
-            for _t in _orig_texts:
-                if _send_text(act, base, _t, target_desc, "content"):
-                    _ok = True
-            for p in pics:
-                if _send_one_img(act, base, p, target_desc, "content"):
-                    _ok = True
-                time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
-        if _ok:
-            sent_any = True
+                except Exception as exc2:  # noqa: BLE001
+                    log(f"[review] {target_desc} 第{gi + 1}条逐段补发失败：{str(exc2)[:60]}")
         return _ok
 
     def _one(act: str, base: dict, target_desc: str) -> bool:
@@ -8757,6 +8773,20 @@ def _agg_orig_segments(evt: dict) -> list:
     return out
 
 
+def _agg_orig_groups(evt: dict) -> list:
+    """连发事件按「原始每条消息」分组的段列表（一条原消息一组）。
+
+    2026-12-27：连发聚合把一梭子消息并成一个 cid，但审核群「原消息直发」要按原消息
+    逐条发——不能把「单图 + 单图」两条拼成一条消息带两张图。优先用 _agg.unit_counts
+    切出原消息边界；没有边界信息时退回 _bundle_segs（每条源消息一组）。
+    """
+    units = [list(u) for u in _agg_seg_units(evt) if u]
+    if units:
+        return units
+    segs_list = evt.get("_bundle_segs") or ([evt.get("message")] if evt.get("message") else [])
+    return [list(x) for x in segs_list if x]
+
+
 def _notify_agg_bundle(text: str, evt: dict, images=None, cid: int = 0) -> bool:
     """连发里某一条独立 cid 被隔离/拦截 → 只把**这条 cid 自己的内容**推审核群。
 
@@ -8771,6 +8801,7 @@ def _notify_agg_bundle(text: str, evt: dict, images=None, cid: int = 0) -> bool:
     _m = _review_mode(_review_kind_of(_cat), _cat)
     if _m in ("content", "direct"):
         segs = _agg_orig_segments(evt)
+        groups = _agg_orig_groups(evt)
         imgs = [p for p in (images or []) if p]
         if not imgs and segs:
             try:
@@ -8781,9 +8812,11 @@ def _notify_agg_bundle(text: str, evt: dict, images=None, cid: int = 0) -> bool:
                  for s in segs if s.get("type") == "text"]
         _txt0 = "\n".join(t for t in texts if t).strip()
         ok = notify_review(text, imgs, orig_text=_txt0,
-                           orig_segments=(segs or None), cid=cid)
+                           orig_segments=(segs or None),
+                           orig_groups=(groups if len(groups) > 1 else None), cid=cid)
         if ok:
-            log(f"[review] #{cid} 连发单条（原消息直发：{len(segs)} 段 / 图 {len(imgs)}）已发审核群")
+            log(f"[review] #{cid} 连发单条（原消息直发：{len(groups) or 1} 条 / "
+                f"{len(segs)} 段 / 图 {len(imgs)}）已发审核群")
         return ok
     nodes = _bundle_review_nodes(evt)
     if nodes:
@@ -10424,6 +10457,8 @@ def _maybe_split_burst(evt: dict, images: list, segments: list, group: int,
         sub = dict(evt)
         sub.pop("_agg", None)
         sub["message"] = [img_segs[i] for i in idxs]
+        # 拆出来的子事件只带自己这几张图的段（父事件 _bundle_segs 是整包的，不能沿用）
+        sub["_bundle_segs"] = [list(sub["message"])]
         sub["_pre_images"] = [images[i] for i in idxs]
         sub["_agg"] = {"parts": 1, "images": len(idxs), "texts": 0, "has_text": False,
                        "span": agg.get("span") or 0, "why": agg.get("why") or "",
@@ -22459,8 +22494,9 @@ def main() -> None:
         log(f"[model] 启动清理遗留本地模型失败（忽略）：{exc}")
     # 守护联动：服务起来了就删「故意停止」标记，崩溃守护恢复正常工作
     try:
-        if os.path.exists(os.path.join("logs", "watchdog.pause")):
-            os.remove(os.path.join("logs", "watchdog.pause"))
+        _wp = os.path.join("logs", "watchdog.pause")
+        if os.path.exists(_wp):
+            _rm_file(_wp)
     except Exception:  # noqa: BLE001
         pass
     init_db()

@@ -209,7 +209,8 @@ chk("aggregate.same_enabled" not in _ST.get("agg_conservative")["values"],
 chk(_ST.get("fact_gate")["name"] == "查真假旁证 · 吃瓜先求真", "策略：fact_gate 更名查真假旁证（第 5 条口径）")
 chk("不扣分、不转审" in _ST.get("fact_gate")["detail"] and "转审核群" not in _ST.get("fact_gate")["detail"],
     "策略：查真假旁证不再声称转审/拦发布")
-chk("不联网搜证据" in _ST.get("ai_mouth")["detail"], "策略：AI 嘴替说明更正为云端顺手判真假")
+chk("本地 VLM" in _ST.get("ai_mouth")["detail"] and "0 元" in _ST.get("ai_mouth")["detail"],
+    "策略：AI 嘴替说明更正为本地 VLM 也能嘴替（0 Token）")
 chk("cn.bing → 360 → 百度" in _ST.get("meme_scholar")["detail"], "策略：梗图免费搜索链顺序更新")
 chk("存疑不搬" not in io.open(os.path.join(ROOT, "README.md"), encoding="utf-8").read(), "README：旧策略名已清理")
 chk("还打算做人" not in page and "以上只是参考，请确认是否套用这组策略" in page,
