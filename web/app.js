@@ -2512,9 +2512,11 @@ function renderGauge(c) {
   $("b-margin").style.width = `${Math.max(0, Math.min(100, (margin / 3) * 100))}%`;
   $("gauge-tag").textContent = c.ts ? `${c.ts} 最新` : "最近一条";
   const kws = (c.keywords || []).slice(0, 4);
+  // 2026-12-27 21:30 用户要求：仪表盘这里不要再显示长理由（reason 那一大段）：
+  // 有高频词就显示词，没有就固定显示说明句；理由/判定依据去候选卡片/隔离区看。
   $("d-legend").innerHTML = kws.length
     ? kws.map((k) => `<span class="kw hot">${esc(k)}</span>`).join(" ")
-    : esc(c.reason || "门槛取「及格线」和「分类门槛」里更严的那个。");
+    : esc("同一条内容只有一个分，门槛取「及格线」和「分类门槛」里更严的那个。");
   S.latest = c;
 }
 
