@@ -173,7 +173,8 @@
         <button class="tab hot" data-tab="lex" title="词库决定哪些内容被免费挡住；提示词决定剩下的怎么分类、打几分（本地模型与云端共用一套分类口径)">词库与提示词</button>
         <button class="tab" data-tab="token" title="Token消耗配置项汇总：所有会让 token 花多/花少的参数，按 8 组集中在一页（门槛/时段/带图/本地过滤/本地增强/输出提示词/链接复核/每日上限）">Token消耗配置项汇总</button>
         <button class="tab" data-tab="audit" title="审核相关配置项汇总：审核推给谁、哪些情况进审核/隔离、审核通知模式（卡片三栏并排）、连发与嵌套记录转审、链接审查、隐私，全部集中一页（配置组可一键折叠）">审核配置项汇总</button>
-        <button class="tab" data-tab="strategy" title="个性化配置策略：主策略单选 + 副策略多选，一键预配置参数；冲突自动拦截，套用前先看沙盘">个性化配置策略</button>
+        <button class="tab" data-tab="strategy" title="个性化快速配置策略：主策略单选 + 副策略多选，一键预配置参数；冲突自动拦截，套用前先看沙盘">个性化快速配置策略</button>
+        <button class="tab hot" data-tab="cp" title="定制化内容处理策略：按内容语义让 AI 判断某类内容怎么处理（不转 / 送审 / 只记录 / 降权 / 加权）。它不是一键参数预设，和「个性化快速配置策略」是两回事">✦ 定制化内容处理策略</button>
         <div class="spacer"></div>
         <span class="badge-sm" id="save-state">配置已同步</span>
       </div>
@@ -318,10 +319,17 @@
         </div>
       </div>
 
-      <!-- 个性化配置策略（个性化配置策略） -->
+      <!-- 个性化快速配置策略（一键参数预设） -->
       <div class="pane" id="pane-strategy">
         <div class="models strat-page" id="strategy-page">
           <div class="callout">正在读策略…</div>
+        </div>
+      </div>
+
+      <!-- 定制化内容处理策略（按内容语义让 AI 判断某类内容怎么处理） -->
+      <div class="pane" id="pane-cp">
+        <div class="models" id="cp-page">
+          <div class="callout">正在读定制化内容处理策略…</div>
         </div>
       </div>
     </section>

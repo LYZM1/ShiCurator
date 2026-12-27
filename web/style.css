@@ -1906,3 +1906,62 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .rm-pill:hover { border-color: var(--accent-line); color: var(--text); background: var(--accent-soft); }
 .rm-tip { line-height: 1.6; }
 .rm-tip code { color: #b7d6f5; }
+
+/* ------------------------------------------------------------------ 定制化内容处理策略（2026-12-27） */
+/* 醒目提醒：它和「个性化快速配置策略」名字很像，但不是一回事——页内顶部大横幅 + 页签高亮 */
+.cp-banner {
+  border: 1px solid var(--accent-line);
+  border-left: 4px solid var(--accent);
+  border-radius: 9px;
+  padding: 10px 13px;
+  background: var(--accent-soft);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.8;
+}
+.cp-banner h3 { margin: 0 0 4px; font-size: 14px; color: var(--accent); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cp-banner b { color: var(--text); }
+.cp-banner .cp-diff { margin-top: 6px; color: var(--text-2); font-size: 11.5px; }
+.cp-banner .cp-diff i { color: var(--red); font-style: normal; font-weight: 600; }
+.cp-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cp-bar .cp-grow { flex: 1; }
+.cp-card {
+  border: 1px solid var(--line-soft); border-radius: 9px; padding: 9px 11px;
+  background: #0f1520; display: flex; flex-direction: column; gap: 6px;
+}
+.cp-card.off { opacity: .55; }
+.cp-card .cp-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cp-card .cp-name { font-size: 13px; font-weight: 600; color: var(--text); }
+.cp-card .cp-meta { font-size: 11.5px; color: var(--muted); line-height: 1.7; word-break: break-all; }
+.cp-tag {
+  display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 10.5px;
+  border: 1px solid var(--line); color: var(--text-2); background: #0b1017;
+}
+.cp-tag.block { color: var(--red); border-color: rgba(255,107,107,.45); }
+.cp-tag.review { color: var(--accent); border-color: var(--accent-line); }
+.cp-tag.weight_down, .cp-tag.weight_up { color: var(--teal); border-color: rgba(62,207,178,.4); }
+.cp-tag.log_only { color: var(--muted); }
+.cp-form { display: flex; flex-direction: column; gap: 8px; }
+.cp-form label.cp-lb { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); }
+.cp-form input[type=text], .cp-form input[type=number], .cp-form textarea, .cp-form select {
+  background: #0b1017; border: 1px solid var(--line); color: var(--text); border-radius: 6px;
+  padding: 5px 7px; font-size: 12px; font-family: inherit;
+}
+.cp-form textarea { min-height: 58px; resize: vertical; }
+.cp-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.cp-row > * { flex: 1 1 150px; min-width: 0; }
+.cp-checks { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; color: var(--text-2); }
+.cp-checks label { display: inline-flex; align-items: center; gap: 3px; cursor: pointer; }
+.cp-prev-box { font-size: 11.5px; color: var(--text-2); }
+.cp-prev-item { border-top: 1px dashed var(--line); padding: 6px 0; line-height: 1.7; }
+.cp-prev-item .cp-hit { color: var(--accent); }
+.cp-prev-item .cp-miss { color: var(--muted); }
+
+/* 定制化内容处理策略编辑器：每个字段下面的白话说明（干什么用 / 有什么后果） */
+.cp-hint { color: var(--muted); font-size: 11px; line-height: 1.65; margin-top: 3px; }
+.cp-hint b { color: var(--text-2); font-weight: 600; }
+.cp-hint.warn { color: var(--warn, #e8b04a); }
+.cp-help { border: 1px dashed var(--line); border-radius: 7px; padding: 7px 10px; font-size: 11.5px; line-height: 1.8; color: var(--text-2); background: rgba(255,255,255,.015); }
+.cp-help b { color: var(--text); }
+.cp-help .cp-help-row { display: flex; gap: 6px; }
+.cp-help .cp-help-k { flex: 0 0 84px; color: var(--accent); }

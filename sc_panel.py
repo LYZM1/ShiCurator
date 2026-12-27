@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlparse
 
 import sc_bus
 import sc_config
+import sc_custom_policy as sc_cp
 import sc_env
 import sc_local
 import sc_models
@@ -785,7 +786,7 @@ def bootstrap() -> dict:
         # 目标群策略（可视化卡片用）：解析好的 dict + 校验错误（高级源码模式保存前提示）
         "target_policies": _tp_doc,
         "target_policy_errors": _tp_errs,
-        # 个性化配置策略（个性化配置策略）：只是预设参数包，不新增配置项
+        # 个性化快速配置策略（个性化快速配置策略）：只是预设参数包，不新增配置项
         "strategies": sc_strategy.catalog(),
         "categories": cfg.get("categories") or {},
         "legal": cfg.get("legal") or {},
@@ -1247,7 +1248,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._save_config()
             if path == "/api/config/export":
                 cfg = _cfg()
-                return _json(self, {"ok": True, "config": export_config_scrubbed(cfg),
+                _ec = export_config_scrubbed(cfg)
+                # 定制化内容处理策略不含密钥，随配置一起导出/导入
+                try:
+                    _ec["_custom_policies"] = sc_cp.load()
+                except Exception:  # noqa: BLE001
+                    _ec["_custom_policies"] = []
+                return _json(self, {"ok": True, "config": _ec,
                                     "note": _EXPORT_SCRUB_NOTE,
                                     "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
             if path == "/api/config/import":
@@ -1256,6 +1263,20 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(inc, dict):
                     return _json(self, {"ok": False, "error": "导入内容不是配置对象"}, 400)
                 old = sc_config.load()
+                # 定制化内容处理策略：从导入文件里取出来单独存（不要混进 config.yaml）
+                try:
+                    _cps = inc.pop("_custom_policies", None)
+                    if isinstance(_cps, list):
+                        os.makedirs(os.path.join(ROOT, "data", "config_backup"), exist_ok=True)
+                        _bp = os.path.join(ROOT, "data", "config_backup",
+                                           "custom_policies.json.before-import-"
+                                           + datetime.now().strftime("%Y%m%d%H%M%S"))
+                        if os.path.isfile(sc_cp.store_path()):
+                            import shutil as _sh2
+                            _sh2.copyfile(sc_cp.store_path(), _bp)
+                        sc_cp.save_all(_cps)
+                except Exception:  # noqa: BLE001
+                    pass
                 merged = merge_import_config(old, inc)
                 # 先备份当前配置再覆盖
                 try:

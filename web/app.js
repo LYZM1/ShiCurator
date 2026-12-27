@@ -35,7 +35,7 @@ const S = {
   spark: [],
   savedCfg: {},
   savedCats: {},
-  strat: null,          // 个性化配置策略策略目录（/api/bootstrap 的 strategies）
+  strat: null,          // 个性化快速配置策略目录（/api/bootstrap 的 strategies）
   conflicts: [],        // 第 6 条：参数互斥关系（/api/bootstrap 的 conflicts）
   candPaged: false, candQ: "", candTotal: 0, candDone: false, candLoading: false, candReqSeq: 0,
   stratPick: null,      // 当前勾选：{main, subs:[]}（未必已套用）
@@ -6812,6 +6812,7 @@ function switchTabTo(name) {
   if (name === "token") renderTokenPage();
   if (name === "audit") renderAuditPage();
   if (name === "strategy") renderStrategyPage();
+  if (name === "cp") renderCpPage();
 }
 
 /* ------------------------------------------------------------------ 审核配置项汇总页
@@ -7330,7 +7331,7 @@ function renderGuide() {
       <div class="guide-chk">云端 API：${line(ck.api)}</div>
       <p class="guide-note">${wsOk ? "协议端通了，可以开始干活；没通的项可以关掉窗口后去对应页面改完再测。"
         : "协议端没通：先确认 SnowLuma 在跑、端口 / 令牌对，再去「连接与群号」页重连。"}</p>
-      <div class="callout">最后一步（可选）：去左栏的 <b>「个性化配置策略」</b> 页挑一个一键预设
+      <div class="callout">最后一步（可选）：去左栏的 <b>「个性化快速配置策略」</b> 页挑一个一键预设
         （主策略单选 + 副策略多选），几十项参数自动配好、冲突自动拦截，套用后每一项仍可单独微调。</div>`;
   } else {
     body.innerHTML = `<p>核对一下要写入的内容（空着的项保持默认值）：</p>
@@ -7386,7 +7387,7 @@ function renderGuide() {
       <button class="btn ghost" id="guide-prev">← 上一步</button>
       <button class="btn primary" id="guide-finish">快速启用</button>`;
   } else {
-    foot.innerHTML = `<button class="btn ghost" id="guide-strategy">去挑个性化配置策略 →</button>
+    foot.innerHTML = `<button class="btn ghost" id="guide-strategy">去挑个性化快速配置策略 →</button>
       <span style="flex:1"></span><button class="btn primary" id="guide-done">完成</button>`;
   }
   const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
@@ -7416,7 +7417,7 @@ async function guideSubmit(action) {
       await loadOnboard();
       await refreshCfgQuiet();
       toast(action === "skip" ? "已跳过引导，按默认配置运行" : "已按默认配置开始", "ok",
-        "想省事可以去左栏「个性化配置策略」一键套预设；之后可随时点顶栏「配置引导」回来补全", 6000);
+        "想省事可以去左栏「个性化快速配置策略」一键套预设；之后可随时点顶栏「配置引导」回来补全", 6000);
     }
   } catch (e) { toast("提交失败", "err", e.message); }
 }
@@ -7658,7 +7659,7 @@ function mdRender(md) {
   return html;
 }
 
-/* ------------------------------------------------------------------ 个性化配置策略（策略预设）
+/* ------------------------------------------------------------------ 个性化快速配置策略（策略预设）
    只是一组参数预设包：套用后写进当前草稿（S.cfg / S.cats），仍然走底部「保存」热更新，
    之后左栏每一项都能照常单独改。主策略单选、副策略多选，冲突项实时拦截并给出解决出口；
    套用前弹沙盘（资源/Token/审核群/合规 + 逐项旧值→新值，敏感项红字二次确认）；
@@ -7825,7 +7826,7 @@ function stratPaintFieldConflicts() {
       top.appendChild(tag);
     }
     const tag = row.querySelector(".strat-tag");
-    if (tag) tag.title = c.why || "与已套用的个性化配置策略策略冲突，点击回策略页处理";
+    if (tag) tag.title = c.why || "与已套用的个性化快速配置策略冲突，点击回策略页处理";
   });
 }
 
@@ -8124,7 +8125,7 @@ function renderStratStatusPanel(box) {
   box.innerHTML = "";
   if (!app) {
     box.appendChild(el("div", "strat-empty-status",
-      "还没套用任何个性化配置策略。下面挑一个主策略（单选）+ 若干副策略（多选），点「沙盘预览并套用」；套用后每一项仍可在左栏单独改。"));
+      "还没套用任何个性化快速配置策略。下面挑一个主策略（单选）+ 若干副策略（多选），点「沙盘预览并套用」；套用后每一项仍可在左栏单独改。"));
     return;
   }
   const d = S.stratDev || [];
@@ -8195,13 +8196,15 @@ function renderStrategyPage() {
   host.innerHTML = "";
 
   const intro = el("div", "strat-intro");
-  intro.innerHTML = `<h3>个性化配置策略 <span class="badge-sm">主策略单选 · 副策略多选</span></h3>
+  intro.innerHTML = `<h3>个性化快速配置策略 <span class="badge-sm">主策略单选 · 副策略多选</span></h3>
     <p>选一套人设，把参数快速预配置到当前草稿：<b>主策略单选</b>（定钱和资源的基调），
     <b>副策略可多选</b>（前提是不冲突，冲突项会自动拦下来并告诉你怎么解决）。</p>
     <p class="strat-hint">套用前会弹「沙盘」列出每一项的旧值 → 新值，并粗估本地资源、Token、审核群负载与合规风险；
     敏感放宽项标红二次确认。套用只是写进草稿，<b>不会自动保存</b>，之后每一项仍可在左栏单独改；
     已套用后若手改出冲突，会在左栏字段旁和本页顶部一起标出来。
-    策略不会动连接 / 群号 / 投放目标 / 密钥 / 路径 / 管理员 / 端口。最下面的「出厂默认推荐」是默认安全档（主策略叠上严格审核副策略的加固组合）。</p>`;
+    策略不会动连接 / 群号 / 投放目标 / 密钥 / 路径 / 管理员 / 端口。最下面的「出厂默认推荐」是默认安全档（主策略叠上严格审核副策略的加固组合）。</p>
+    <p class="strat-hint">⚠ 本页是「个性化快速配置策略」＝一键参数预设（调门槛/开关/风格）。
+    想按内容语义定义「某一类内容怎么处理」（不转 / 送审 / 降权 / 加权），去右栏 <b>「✦ 定制化内容处理策略」</b>，两回事。</p>`;
   host.appendChild(intro);
 
   const statusBox = el("div", "strat-status-host");
@@ -8853,3 +8856,374 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   boot();
 });
+
+/* ------------------------------------------------------------------ 定制化内容处理策略（2026-12-27）
+   按内容语义让 AI 判断「某类内容怎么处理」：不转 / 送审 / 只记录 / 降权 / 加权。
+   数据存 data/custom_policies.json（不在 config.yaml 里）；这里走 /api/action 的
+   custom_policy_list / save / delete / reorder / preview / ai_criteria。 */
+if (!S.cp) S.cp = { list: null, meta: {}, targets: [], sourceGroups: [], edit: null, preview: null, busy: false };
+
+function cpAction(action, payload) {
+  return api("/api/action", { method: "POST", body: JSON.stringify({ action, payload: payload || {} }) });
+}
+
+function cpLabel2(kind, v) {
+  const arr = ((S.cp.meta || {})[kind] || []);
+  const f = arr.find((x) => x.v === v);
+  return f ? f.label : (v || "");
+}
+
+async function cpEnsureLoaded(force) {
+  if (S.cp.list && !force) return true;
+  try {
+    const r = await cpAction("custom_policy_list");
+    if (r.ok === false) { toast("读取定制化内容处理策略失败", "err", r.error || "", 6000); return false; }
+    S.cp.list = r.policies || [];
+    S.cp.meta = r.meta || {};
+    S.cp.targets = r.targets || [];
+    S.cp.sourceGroups = r.source_groups || [];
+    return true;
+  } catch (e) {
+    toast("读取失败", "err", String((e && e.message) || e), 6000);
+    return false;
+  }
+}
+
+function cpBlankDraft(order) {
+  return {
+    id: "", name: "", enabled: true, order: order || 100,
+    match: { description: "", criteria: [], granularity: "both" },
+    action: "review", reviewNotifyMode: null, cutAll: true,
+    localFirst: { enabled: false, fallback: "review" },
+    scope: { groupMode: "all", groupIds: [], sourceGroupIds: [] },
+    weight: null,
+  };
+}
+
+async function renderCpPage() {
+  const host = $("cp-page");
+  if (!host) return;
+  if (S.tab !== "cp") return;
+  if (S.cp.list === null) {
+    host.innerHTML = '<div class="callout">正在读定制化内容处理策略…</div>';
+    const ok = await cpEnsureLoaded(true);
+    if (!ok || S.tab !== "cp") return;
+  }
+  const meta = S.cp.meta || {};
+  const list = S.cp.list || [];
+  host.innerHTML = "";
+
+  const banner = el("div", "cp-banner");
+  banner.innerHTML = `<h3>✦ 定制化内容处理策略 <span class="badge-sm">${list.length} 条 · ${meta.enabled ? "总开关已开" : "总开关已关"}</span></h3>
+    <div>按<b>内容语义</b>让 AI 判断：<b>某类内容该怎么处理</b> —— 不转 / 送审 / 只记录 / 降权 / 加权。
+    判定在内容判分之后、候选落库后跑；<b>全局安全（敏感 / 违法 / 涉未成年）永远先跑，这里不能放行</b>。</div>
+    <div class="cp-diff">⚠ 注意区分：本页是 <b>「定制化内容处理策略」</b>（你自己写条件，AI 按语义判）；<i>不是</i> 旁边的「个性化快速配置策略」（那个是一键参数预设）。</div>
+    <div class="cp-help" style="margin-top:6px"><b>第一次用看这里（三步）：</b>
+      ① 点「＋ 新建策略」→ ② 用大白话写<b>这类内容长什么样</b>（例如「某个游戏的配装攻略」「商品开箱晒单」）→
+      ③ 选<b>命中后怎么办</b>：不想发就选「不转」；想让你先瞄一眼再定就选「送审」；只是不想让它排前面就选「降权」→ 保存。<br>
+      拿不准会不会误伤？保存前先点右上角<b>「试判最近内容」</b>：拿最近 N 条候选跑一遍，只告诉你<b>会命中哪几条</b>，<b>不改状态、不发消息、不推审核</b>（会真的调一次模型）。</div>`;
+  if (!meta.enabled) {
+    banner.innerHTML += `<div class="cp-diff">总开关在左栏「定制化内容处理策略（全局参数）」里关着，现在所有策略都不会跑。</div>`;
+  }
+  host.appendChild(banner);
+
+  const bar = el("div", "cp-bar");
+  bar.innerHTML = `<span class="cp-grow"></span>
+    <button class="btn sm" id="cp-refresh" type="button">刷新</button>
+    <button class="btn sm" id="cp-preview" type="button" title="对最近 N 条候选跑一遍判定，只算命中、不改状态、不推审核（会真的调模型）">试判最近内容</button>
+    <button class="btn sm primary" id="cp-new" type="button">＋ 新建策略</button>`;
+  host.appendChild(bar);
+  $("cp-refresh").onclick = () => { S.cp.list = null; renderCpPage(); };
+  $("cp-new").onclick = () => {
+    S.cp.edit = { isNew: true, draft: cpBlankDraft(list.length ? Math.max(...list.map((p) => intOr(p.order, 100))) + 1 : 1) };
+    S.cp.preview = null; renderCpPage();
+  };
+  $("cp-preview").onclick = () => cpPreview();
+
+  if (S.cp.edit) host.appendChild(cpEditorNode());
+  if (S.cp.preview) host.appendChild(cpPreviewNode());
+
+  if (!list.length) {
+    const empty = el("div", "callout");
+    empty.innerHTML = "还没有任何定制化内容处理策略。点右上角「新建策略」：写清这类内容长什么样（内容描述 / 判定要点）、命中后怎么处理就行。";
+    host.appendChild(empty);
+  }
+  list.forEach((p, i) => host.appendChild(cpCardNode(p, i, list.length)));
+}
+
+function intOr(v, dv) { const n = parseInt(v, 10); return isNaN(n) ? dv : n; }
+
+function cpCardNode(p, i, n) {
+  const box = el("div", "cp-card" + (p.enabled ? "" : " off"));
+  const m = p.match || {};
+  const sc = p.scope || {};
+  const lf = p.localFirst || {};
+  const scopeTxt = sc.groupMode === "include"
+    ? ("仅目标群：" + (sc.groupIds || []).map((id) => {
+        const t = (S.cp.targets || []).find((x) => x.id === id);
+        return t ? (t.name || ("群 " + id)) : ("群 " + id);
+      }).join("、"))
+    : "全部目标群";
+  const srcTxt = (sc.sourceGroupIds || []).length
+    ? ("仅源群：" + sc.sourceGroupIds.map((id) => {
+        const g = (S.cp.sourceGroups || []).find((x) => x.id === id);
+        return g ? (g.name || ("群 " + id)) : ("群 " + id);
+      }).join("、"))
+    : "不限源群";
+  const modeTxt = p.reviewNotifyMode ? cpLabel2("modes", p.reviewNotifyMode) : "跟随全局默认";
+  const isW = p.action === "weight_down" || p.action === "weight_up";
+  const wTxt = isW ? ("｜幅度：" + (p.weight != null && p.weight !== "" ? p.weight : "用全局默认")) : "";
+  box.innerHTML = `<div class="cp-head">
+      <span class="cp-name">${esc(p.name || "未命名")}</span>
+      <span class="cp-tag ${esc(p.action || "")}">${esc(cpLabel2("actions", p.action))}</span>
+      <span class="cp-tag">${p.enabled ? "启用" : "停用"}</span>
+      <span class="cp-tag">排序 ${esc(String(p.order))}</span>
+      <span style="flex:1"></span>
+      <button class="btn sm ghost" data-cp-up type="button" ${i === 0 ? "disabled" : ""}>↑</button>
+      <button class="btn sm ghost" data-cp-down type="button" ${i === n - 1 ? "disabled" : ""}>↓</button>
+      <button class="btn sm ghost" data-cp-toggle type="button">${p.enabled ? "停用" : "启用"}</button>
+      <button class="btn sm" data-cp-edit type="button">编辑</button>
+      <button class="btn sm danger" data-cp-del type="button">删除</button>
+    </div>
+    <div class="cp-meta">${esc((m.description || "").slice(0, 140)) || "（无内容描述）"}
+      ${(m.criteria || []).length ? `<br>判定要点 ${m.criteria.length} 条：${esc((m.criteria || []).join("；").slice(0, 180))}` : ""}
+      <br>判定粒度：${esc(cpLabel2("granularity", m.granularity))}｜${esc(scopeTxt)}｜${esc(srcTxt)}｜审核通知：${esc(modeTxt)}${esc(wTxt)}${lf.enabled ? ("｜本地模型优先（兜底：" + esc(cpLabel2("fallback", lf.fallback)) + "）") : ""}
+    </div>`;
+  const q = (s) => box.querySelector(s);
+  q("[data-cp-up]").onclick = () => cpMove(i, -1);
+  q("[data-cp-down]").onclick = () => cpMove(i, 1);
+  q("[data-cp-toggle]").onclick = () => { const c = JSON.parse(JSON.stringify(p)); c.enabled = !c.enabled; cpSavePolicy(c); };
+  q("[data-cp-edit]").onclick = () => { S.cp.edit = { isNew: false, draft: JSON.parse(JSON.stringify(p)) }; S.cp.preview = null; renderCpPage(); };
+  q("[data-cp-del]").onclick = () => cpDelete(p);
+  return box;
+}
+
+function cpEditorNode() {
+  const ed = S.cp.edit;
+  const d = ed.draft;
+  const m = d.match || {};
+  const lf = d.localFirst || {};
+  const sc = d.scope || {};
+  const isW = d.action === "weight_down" || d.action === "weight_up";
+  const box = el("div", "lexcard cp-form");
+  box.id = "cp-editor";
+  const opt = (kind, cur) => ((S.cp.meta || {})[kind] || []).map((o) =>
+    `<option value="${esc(o.v)}"${String(cur) === String(o.v) ? " selected" : ""} title="${esc(o.desc || "")}">${esc(o.label)}</option>`).join("");
+  box.innerHTML = `<div class="cp-head"><b>${ed.isNew ? "新建策略" : "编辑策略"}</b>
+      <span class="badge-sm">只在点「保存策略」后生效 · 只影响保存之后新进来的内容 · 已发送/已隔离的不动</span></div>
+    <div class="cp-help">
+      填这张表就三步：<b>① 这类内容长什么样</b>（内容描述 + 判定要点）→ <b>② 命中后怎么办</b>（不转 / 送审 / 只记录 / 降权 / 加权）→ <b>③ 对哪些群生效</b>。
+      每一格下面都写了「填了会怎样、不填会怎样」。
+    </div>
+
+    <div class="cp-row">
+      <label class="cp-lb">策略名称（必填）
+        <input type="text" id="cp-f-name" maxlength="40" value="${esc(d.name || "")}" placeholder="例如：圈内攻略">
+        <span class="cp-hint">只给<b>你自己和审核群</b>看：命中后审核文案、候选原因、日志里会写「命中策略：圈内攻略」。不超过 40 字。</span></label>
+      <label class="cp-lb">排序号（越小越优先）
+        <input type="number" id="cp-f-order" min="0" max="9999" value="${esc(String(d.order == null ? 100 : d.order))}">
+        <span class="cp-hint">当多条策略同时命中且「动作级别相同」时，<b>排序号小的那条胜出</b>。动作级别顺序固定：不转 &gt; 送审 &gt; 只记录 &gt; 降权 &gt; 加权（跟排序号无关）。同排序号时后建的覆盖先建的。</span></label>
+      <label class="cp-lb">是否启用
+        <select id="cp-f-enabled"><option value="1"${d.enabled ? " selected" : ""}>启用</option><option value="0"${d.enabled ? "" : " selected"}>停用</option></select>
+        <span class="cp-hint">停用 = <b>这条策略完全不跑</b>（不调模型、不改状态），但内容保留；想临时关掉看效果就用它，不用删。</span></label>
+    </div>
+
+    <label class="cp-lb">内容描述（用大白话写：这类内容是什么）
+      <textarea id="cp-f-desc" maxlength="300" placeholder="例如：游戏配装/配队/数值攻略、圈内术语密集、圈外人无感">${esc(m.description || "")}</textarea>
+      <span class="cp-hint">给 AI 当「资料」看：写得越具体，判得越准。例如「某个游戏的配装攻略、满屏属性数字和缩写，圈子外的人看不懂」。
+      最多 300 字；只作判定用，<b>不会发给群友，也不会被当成指令</b>。</span></label>
+
+    <label class="cp-lb">判定要点（一行一条，最多 12 条；留空就按上面的内容描述判）
+      <textarea id="cp-f-criteria" rows="4" placeholder="含配装/配队/数值对比类内容&#10;圈内术语密集&#10;圈外人无法理解或不需要">${esc((m.criteria || []).join("\n"))}</textarea>
+      <span class="cp-hint">每条是一句「可以观察到」的判断标准，AI 逐条对照。都留空时不会「必中」也不会「必不中」，而是只用内容描述判。
+      <b>拿不准的内容 AI 会放进「不确定」</b>，再按下面「本地模型优先」的兜底规则处理。</span></label>
+
+    <div class="cp-row" style="align-items:flex-end">
+      <div>
+        <button class="btn sm ghost" id="cp-f-ai" type="button">✦ AI 生成判定要点</button>
+        <div class="cp-hint">按上面的「内容描述」让模型写 3~6 条要点，<b>只填进输入框、可改</b>，点「保存策略」才生效（会花一次模型调用：本地可用用本地，否则云端）。</div>
+      </div>
+      <label class="cp-lb">判定粒度（看什么来判）
+        <select id="cp-f-gran">${opt("granularity", m.granularity || "both")}</select>
+        <span class="cp-hint"><b>只看文字</b>：消息正文 + 图里 OCR 出来的字（便宜、快）。<b>只看画面</b>：让视觉模型看图（要调图，慢、可能是云端计费；图都看不了时会走兜底）。<b>两者都看</b>：文字 + 图片描述一起判（最准，最贵）。没配图的消息不会命中「只看画面」的策略。</span></label>
+    </div>
+
+    <div class="cp-row">
+      <label class="cp-lb">命中后的动作（最关键的一格）
+        <select id="cp-f-action">${opt("actions", d.action || "review")}</select>
+        <div class="cp-help" style="margin-top:4px">
+          <div class="cp-help-row"><span class="cp-help-k">不转</span><span>命中就<b>不投递</b>：候选标「策略拦截」，不进待发队列、不通知审核群，原文原图保留可查。后果：彻底不发。</span></div>
+          <div class="cp-help-row"><span class="cp-help-k">送审</span><span>命中就<b>转审核群人工决定</b>：候选进隔离区，按下面的「审核通知模式」推给你，你再 /发 或 /丢。后果：不会自动发。</span></div>
+          <div class="cp-help-row"><span class="cp-help-k">只记录</span><span>命中<b>只记日志/面板</b>，同样不投递，但不推审核群、不打扰你。后果：静默不发，事后可查。</span></div>
+          <div class="cp-help-row"><span class="cp-help-k">降权</span><span>命中不减状态，只给这条候选<b>减分</b>（默认 -1.0，见左栏「定制化内容处理策略（全局参数）」），排到后面、可能掉到门槛下发不出去；原始分数保留不变。后果：很可能不发，但不是硬拦。</span></div>
+          <div class="cp-help-row"><span class="cp-help-k">加权</span><span>命中只给候选<b>加分</b>（默认 +0.5，累计最多 +1.0 封顶），往前排。后果：更容易过线、更早发；<b>不能把已被安全拦截/隔离的内容捞回来</b>。</span></div>
+        </div></label>
+    </div>
+
+    <div class="cp-row">
+      <label class="cp-lb">审核通知模式（只有动作 = 送审 时才用）
+        <select id="cp-f-mode"><option value=""${!d.reviewNotifyMode ? " selected" : ""}>跟随全局默认</option>${opt("modes", d.reviewNotifyMode)}</select>
+        <span class="cp-hint"><b>跟随全局默认</b>：直接读「审核通知默认模式」（左栏 敏感内容与隐私 → 审核通知默认模式），不受「其他类型的单独设置」影响。
+        想只对这条策略换一种通知方式（例如这条策略的送审只发一行提醒、不发原图），就在这里单独选。
+        选「静默拦截」= 候选仍进隔离区，但<b>不往审核群发任何消息</b>（只在面板里看得到）。</span></label>
+      <label class="cp-lb" id="cp-f-weight-wrap" style="${isW ? "" : "display:none"}">加减分幅度（留空 = 用全局默认）
+        <input type="number" id="cp-f-weight" step="0.1" min="0" max="5" value="${d.weight == null ? "" : esc(String(d.weight))}">
+        <span class="cp-hint">填正数即可，降权会自动当负数用、加权自动当正数用。留空 = 左栏全局默认（降权 -1.0 / 加权 +0.5）。
+        加权无论填多大，实际最多加到全局的「加权封顶」（默认 +1.0）。</span></label>
+    </div>
+
+    <div class="cp-row">
+      <label class="cp-lb">本地模型优先？
+        <select id="cp-f-lf"><option value="1"${lf.enabled ? " selected" : ""}>是：先本地判，不偷偷上云</option><option value="0"${lf.enabled ? "" : " selected"}>否：直接云端判</option></select>
+        <span class="cp-hint"><b>是</b>：先用本机模型判（0 元）；本地没开/没这个模型/拿不准 → 严格按右边「兜底」走，<b>不会悄悄改调云端</b>，只有兜底选「改调云端」才花钱。<b>否</b>：直接走云端 API 池（要 Key、按量计费）。</span></label>
+      <label class="cp-lb">本地不可用 / 拿不准时的兜底
+        <select id="cp-f-fb">${opt("fallback", lf.fallback || "review")}</select>
+        <span class="cp-hint">只对上面选「是」生效。<b>改调云端</b>：换云端模型再判一次（计费）。<b>按本策略送审</b>（推荐，默认）：直接按本策略的动作为准送审。<b>按本策略降权 / 不转</b>：直接按降权 / 不转处理。无论选哪个，都不会当成「没命中」放过去。</span></label>
+    </div>
+
+    <div class="cp-row">
+      <label class="cp-lb">作用到哪些目标群
+        <select id="cp-f-gm"><option value="all"${sc.groupMode !== "include" ? " selected" : ""}>全部目标群</option><option value="include"${sc.groupMode === "include" ? " selected" : ""}>仅指定目标群（下面勾选）</option></select>
+        <span class="cp-hint"><b>全部目标群</b>：所有投放目标都按本策略处理。<b>仅指定目标群</b>：只对下面勾的目标群生效，同一条内容在别的目标群<b>照常发</b>（逐目标过滤）。
+        注意：降权 / 加权是整条一个分，没法对不同群给不同分，所以只能选「全部目标群」；想只限某些群请改用「不转」或「送审」。</span></label>
+    </div>
+    <div id="cp-f-gids-wrap" style="${sc.groupMode === "include" ? "" : "display:none"}">
+      <div class="cp-lb">指定目标群（至少勾一个，否则保存会报错）</div>
+      <div class="cp-checks" id="cp-f-gids">${(S.cp.targets || []).map((t) =>
+        `<label><input type="checkbox" value="${t.id}"${(sc.groupIds || []).includes(t.id) ? " checked" : ""}>${esc(t.name || ("群 " + t.id))}（${t.id}）</label>`).join("") || "<span class='cp-miss'>（左栏还没配投放目标）</span>"}</div>
+      <div class="cp-hint">没勾的群不受这条策略影响：所有群都被策略挡住时这条内容才会整体标「策略拦截」；有群带「送审」而没群可发时转审核群。</div>
+    </div>
+
+    <div>
+      <div class="cp-lb">只对哪些源群来的消息生效（不勾 = 不限源群）</div>
+      <div class="cp-checks" id="cp-f-sgs">${(S.cp.sourceGroups || []).map((g) =>
+        `<label><input type="checkbox" value="${g.id}"${(sc.sourceGroupIds || []).includes(g.id) ? " checked" : ""}>${esc(g.name || ("群 " + g.id))}（${g.id}）</label>`).join("") || "<span class='cp-miss'>（左栏还没配源群）</span>"}</div>
+      <div class="cp-hint">勾了就<b>只判从这些源群搬来的消息</b>（其它源群的内容连这个模型都不调，省 token）；全不勾 = 所有源群都判。</div>
+    </div>
+
+    <div class="cp-hint warn">⚠ 本版「命中后统一按整条处理」（一条消息的图和文字一起按策略走；把一条消息拆成几个单元分别处理，是下一阶段的单元级状态机）。
+      全局安全判定（敏感 / 违法 / 涉未成年）永远在定制策略之前跑，<b>任何定制策略都不能把已被安全拦下/隔离的内容放行</b>。</div>
+
+    <div class="cp-head"><span style="flex:1"></span>
+      <button class="btn sm ghost" id="cp-f-cancel" type="button">取消</button>
+      <button class="btn sm primary" id="cp-f-save" type="button">保存策略</button></div>`;
+
+  const $f = (id) => box.querySelector(id);
+  $f("#cp-f-action").onchange = () => {
+    const a = $f("#cp-f-action").value;
+    $f("#cp-f-weight-wrap").style.display = (a === "weight_down" || a === "weight_up") ? "" : "none";
+  };
+  $f("#cp-f-gm").onchange = () => {
+    $f("#cp-f-gids-wrap").style.display = $f("#cp-f-gm").value === "include" ? "" : "none";
+  };
+  $f("#cp-f-cancel").onclick = () => { S.cp.edit = null; renderCpPage(); };
+  $f("#cp-f-ai").onclick = async () => {
+    const desc = $f("#cp-f-desc").value.trim();
+    if (!desc) { toast("请先填内容描述", "err", "AI 按「内容描述」生成判定要点", 4000); return; }
+    $f("#cp-f-ai").disabled = true; $f("#cp-f-ai").textContent = "生成中…";
+    try {
+      const r = await cpAction("custom_policy_ai_criteria", { name: $f("#cp-f-name").value.trim(), description: desc });
+      if (r.ok === false) { toast("没生成成功", "err", r.error || "", 6000); return; }
+      $f("#cp-f-criteria").value = (r.criteria || []).join("\n");
+      toast("已生成判定要点", "ok", "只是填进输入框，可改；点「保存策略」才生效", 3600);
+    } catch (e) { toast("生成失败", "err", String((e && e.message) || e), 6000); }
+    finally { const b = $("cp-f-ai"); if (b) { b.disabled = false; b.textContent = "✦ AI 生成判定要点"; } }
+  };
+  $f("#cp-f-save").onclick = async () => {
+    const wRaw = $f("#cp-f-weight").value.trim();
+    const gids = Array.from(box.querySelectorAll("#cp-f-gids input:checked")).map((c) => intOr(c.value, 0)).filter((x) => x);
+    const sgs = Array.from(box.querySelectorAll("#cp-f-sgs input:checked")).map((c) => intOr(c.value, 0)).filter((x) => x);
+    const pol = {
+      id: d.id || "",
+      name: $f("#cp-f-name").value.trim(),
+      enabled: $f("#cp-f-enabled").value === "1",
+      order: intOr($f("#cp-f-order").value, 100),
+      match: {
+        description: $f("#cp-f-desc").value.trim(),
+        criteria: $f("#cp-f-criteria").value.split(/\r?\n/).map((x) => x.trim()).filter((x) => x),
+        granularity: $f("#cp-f-gran").value,
+      },
+      action: $f("#cp-f-action").value,
+      reviewNotifyMode: $f("#cp-f-mode").value || null,
+      cutAll: true,
+      localFirst: { enabled: $f("#cp-f-lf").value === "1", fallback: $f("#cp-f-fb").value },
+      scope: { groupMode: $f("#cp-f-gm").value, groupIds: gids, sourceGroupIds: sgs },
+      weight: wRaw === "" ? null : Number(wRaw),
+      createdAt: d.createdAt || "", updatedAt: d.updatedAt || "",
+    };
+    if (!pol.name) { toast("保存失败", "err", "策略名称不能为空", 4000); return; }
+    if (!pol.match.description && !pol.match.criteria.length) { toast("保存失败", "err", "内容描述和判定要点至少填一样", 4000); return; }
+    const ok = await cpSavePolicy(pol);
+    if (ok) { S.cp.edit = null; renderCpPage(); }
+  };
+  return box;
+}
+
+function cpPreviewNode() {
+  const pv = S.cp.preview;
+  const box = el("div", "lexcard cp-prev-box");
+  const items = pv.items || [];
+  box.innerHTML = `<div class="cp-head"><b>试判结果</b>
+      <span class="badge-sm">${esc(pv.message || "")}</span>
+      <span style="flex:1"></span><button class="btn sm ghost" id="cp-prev-close" type="button">关闭</button></div>` +
+    (items.length ? items.map((it) => `<div class="cp-prev-item">
+        <b>#${it.id}</b> ${esc(it.category || "")}｜${esc(String(it.score))} 分｜${esc(it.status || "")}｜${esc((it.excerpt || "").replace(/\s+/g, " ").slice(0, 60))}
+        ${(it.hits || []).length
+          ? it.hits.map((h) => `<br><span class="cp-hit">▸ 命中「${esc(h.name)}」→ ${esc(cpLabel2("actions", h.action))}（置信度 ${esc(String(h.confidence))}）${h.reason ? "｜" + esc(h.reason) : ""}${(h.units || []).length ? "｜涉及：" + esc(h.units.join("、")) : ""}</span>`).join("")
+          : `<br><span class="cp-miss">未命中任何策略</span>`}
+      </div>`).join("") : `<div class="cp-miss">${esc(pv.message || "没有可试判的条目")}</div>`);
+  const cb = box.querySelector("#cp-prev-close");
+  if (cb) cb.onclick = () => { S.cp.preview = null; renderCpPage(); };
+  return box;
+}
+
+async function cpPreview() {
+  if (S.cp.busy) return;
+  S.cp.busy = true;
+  const b = $("cp-preview");
+  if (b) { b.disabled = true; b.textContent = "试判中…"; }
+  try {
+    const r = await cpAction("custom_policy_preview", {});
+    if (r.ok === false) { toast("试判失败", "err", r.error || "", 7000); return; }
+    S.cp.preview = r;
+    renderCpPage();
+    const pb = $("cp-preview"); if (pb) { pb.disabled = false; pb.textContent = "试判最近内容"; }
+  } catch (e) {
+    toast("试判失败", "err", String((e && e.message) || e), 7000);
+    const pb = $("cp-preview"); if (pb) { pb.disabled = false; pb.textContent = "试判最近内容"; }
+  } finally { S.cp.busy = false; }
+}
+
+async function cpSavePolicy(pol) {
+  try {
+    const r = await cpAction("custom_policy_save", { policy: pol });
+    if (r.ok === false) { toast("保存失败", "err", r.error || "", 7000); return false; }
+    S.cp.list = r.policies || S.cp.list;
+    toast(r.title || "已保存", "ok", r.message || "", 3600);
+    return true;
+  } catch (e) { toast("保存失败", "err", String((e && e.message) || e), 7000); return false; }
+}
+
+async function cpDelete(p) {
+  if (!window.confirm(`删除策略「${p.name || p.id}」？\n删除后这条策略不再生效（不影响已经发出去/已隔离的内容）。`)) return;
+  try {
+    const r = await cpAction("custom_policy_delete", { id: p.id });
+    if (r.ok === false) return toast("删除失败", "err", r.error || "", 6000);
+    S.cp.list = r.policies || (S.cp.list || []).filter((x) => x.id !== p.id);
+    if (S.cp.edit && S.cp.edit.draft && S.cp.edit.draft.id === p.id) S.cp.edit = null;
+    renderCpPage();
+  } catch (e) { toast("删除失败", "err", String((e && e.message) || e), 6000); }
+}
+
+async function cpMove(i, dir) {
+  const list = (S.cp.list || []).slice();
+  const j = i + dir;
+  if (j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  try {
+    const r = await cpAction("custom_policy_reorder", { ids: list.map((p) => p.id) });
+    if (r.ok === false) return toast("排序没保存成功", "err", r.error || "", 6000);
+    S.cp.list = r.policies || list;
+    renderCpPage();
+  } catch (e) { toast("排序失败", "err", String((e && e.message) || e), 6000); }
+}
