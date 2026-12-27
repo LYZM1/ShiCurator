@@ -254,6 +254,7 @@ SYSTEM_PROMPT = (
     "conf=0-1 的小数，你对「分类 + 分数」的把握；拿不准（要素没看全、"
     "梗看不懂、图里信息不够）就给 0.4 以下，别硬猜；"
     "keywords=3 个最具体的中文名词短语；comment=12 字内的旁白；"
+    "roast=20 字内的吐槽/锐评（配在内容前的弹幕式一句话：具体、抓住正文或图里的梗，不编造；内容平淡没槽点就留空 \"\"）；"
     "need_image=true/false（这条内容光靠正文+图内文字能不能正确打分："
     "看点就藏在画面本身里——梗图的画面笑点、美图的脸/画工、前后对比的画面差异、"
     "现场照片的细节——文字说不清、必须看画面才算数 → true；"
@@ -1146,7 +1147,20 @@ RULE_REVIEW_PROMPT = (
     "- conf：0-1 把握；why：20 字内依据。"
 )
 
-_JOINT_FMT = ('{"judge":{"category":"","tags":[],"why":"","why_share":[""],"worth":true,"score":0,"conf":0.0,'
+def _clean_roast(v) -> str:
+    """本地 VLM 写的吐槽/锐评：去引号换行、限 40 字；「无/空/没有」当没写。
+
+    2026-12-27 用户：「AI 嘴替，本地 VLM 也能办到吧」——以前 roast 只由云端 LLM 写，
+    本地定稿一律留空；现在本地 VLM 的 judge 也能带一个 roast，0 Token 也能当嘴替。
+    """
+    s = str(v or "").strip().strip('"\'“”‘’「」')
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s or s.lower() in ("none", "null", "无", "空", "没有", "暂无"):
+        return ""
+    return s[:40]
+
+
+_JOINT_FMT = ('{"judge":{"category":"","tags":[],"why":"","roast":"","why_share":[""],"worth":true,"score":0,"conf":0.0,'
               '"keywords":[],"comment":"","need_image":true},'
               '"safety":{"closeup":false,"suggestive":false,"minor_suspect":false,"gore":false,'
               '"conf":0.0,"verdict":"确认|疑似存疑|误判可能|无法判断","why":"",'
@@ -1213,8 +1227,10 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
         "【同时做安全复核】" + _safety_prompt_for(scope) + "\n"
         "另外对文案/图内文字顺带判断词库语境（rule_context）：文字有没有真的在做"
         "留渠道/交易/教程/涉未成年性化/煽动号召这类行为，还是玩梗/新闻科普/正常讨论。\n"
-        "把两部分合并输出到一个 JSON：judge=分类打分（category/tags/why/why_share/worth/score/conf/keywords/comment），"
+        "把两部分合并输出到一个 JSON：judge=分类打分（category/tags/why/roast/why_share/worth/score/conf/keywords/comment），"
         "safety=安全复核（closeup/suggestive/minor_suspect/gore/conf/verdict/why + rule_context）；"
+        "roast=20 字内的吐槽/锐评（发出去时配在内容前的那句弹幕式吐槽：要具体、抓住正文或图里的梗，不编造；"
+        "内容平淡没槽点就留空 \"\"）；"
         "judge 先写 why（具体看点或为什么普通）再定 score，宁低勿高；"
         "只回这个 JSON，不要解释：\n" + _JOINT_FMT + "\n"
         f"【正文】{(text or '（无正文）')[:max_chars]}\n"
@@ -1287,6 +1303,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
                 "why": str(jd.get("why") or jd.get("comment") or "")[:40],
                 "keywords": kws or list(keywords or [])[:5],
                 "comment": str(jd.get("comment") or "")[:20],
+                "roast": _clean_roast(jd.get("roast")),
                 "category": main, "tags": tags,
                 "engine": f"local:{vm}",
                 "prompt_type": "judge_joint_full" if _pmode == "full" else "judge_joint_lite",
@@ -2098,6 +2115,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "why": str(data.get("why") or data.get("comment") or "")[:40],
                 "keywords": kws or keywords[:5],
                 "comment": str(data.get("comment") or "")[:20],
+                "roast": _clean_roast(data.get("roast")),
                 "category": main,
                 # 副标签交给上层清洗：这里不认识配置里有哪些分类，也不知道哪些是敏感类。
                 "tags": tags,

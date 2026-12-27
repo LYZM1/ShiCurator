@@ -12425,7 +12425,10 @@ def process_source_event(evt: dict) -> None:
         score = max(0, min(10, score))
         category = "关键词" if kw_hit else _pick_category(local.get("category") or hint)
         reason = _local_reason(local) + ("｜" + "、".join(keywords[:3]) if keywords else "")
+        # 2026-12-27：本地 VLM 的 judge 也产 roast（AI 嘴替，0 Token）；开关仍看 llm.roast_enabled
         roast = ""
+        if isinstance(local, dict) and bool((_cfg.get("llm") or {}).get("roast_enabled", True)):
+            roast = str(local.get("roast") or "")[:40]
         engine = "keyword" if kw_hit else local.get("engine", "")
         sc_bus.bump("scored_local")
         route_tag = "keyword" if kw_hit else "local"
