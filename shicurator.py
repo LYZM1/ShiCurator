@@ -2211,6 +2211,18 @@ def _fact_prepare_row(row, tag: str = "", force: bool = False):
             _v = str(d.get(_k) or "").strip()
             if _v:
                 _txt_parts.append(_v)
+        # 2026-12-28 第 9 条：画面/图文结合的事实主张也要查——把本地/云端对画面的
+        # 描述、OCR 图内文字（以及合并记录文字）一起交给核查，不只依赖正文。
+        try:
+            _ex0 = json.loads(d.get("extra") or "{}")
+            _loc0 = _ex0.get("local") if isinstance(_ex0, dict) else None
+            if isinstance(_loc0, dict):
+                for _k in ("why", "comment", "roast"):
+                    _v = str(_loc0.get(_k) or "").strip()
+                    if _v and _v not in _txt_parts:
+                        _txt_parts.append(_v)
+        except Exception:  # noqa: BLE001
+            pass
         d["_fact_text"] = " ".join(_txt_parts)
         if not force:
             try:
@@ -2411,12 +2423,35 @@ def _fact_quote_text(fact: dict) -> str:
     return "\n".join(lines)
 
 
-def _quote_fact_to_target(row, target_label: str, message_id) -> bool:
-    """在目标群**引用刚发出去的那条史**，追一条查真假判定和证据。
+def _fact_short_verdict(fact: dict) -> str:
+    """引用原消息后先发的短判定（2026-12-28 第 9 条）：只给结论、不塞证据。"""
+    v = str((fact or {}).get("verdict") or "").strip()
+    if v.startswith("未核验"):
+        return "【查真假未完成】该条未核验，请自行判断"
+    if v in ("真", "属实", "真实"):
+        return "【AI 判断】属实"
+    if v in ("假", "不实", "虚假"):
+        return "【AI 判断】虚假"
+    if v in ("半真半假",):
+        return "【AI 判断】半真半假"
+    if v == "存疑":
+        return "【AI 判断】存疑"
+    if "半真" in v and "存疑" in v:
+        return "【AI 判断】半真半存疑"
+    if v in ("无法判断", "不适用", ""):
+        return "【AI 判断】存疑"
+    return f"【AI 判断】{v}"
 
-    只在候选旁证里有 fact、且目标是群（group:ID）、拿到了 message_id 时才发；
-    私聊目标、没拿到 id（协议端没回执）、没有 fact 都静默跳过。
-    失败只记日志，绝不影响已经成功的投放。
+
+def _quote_fact_to_target(row, target_label: str, message_id, in_card: bool = False) -> bool:
+    """在目标群**引用刚发出去的那条史**，追查真假判定和证据。
+
+    2026-12-28 第 9 条改版：
+      · 先引用原消息，只回一条短判定（【AI 判断】属实/虚假/存疑/半真半假/半真半存疑）；
+      · 紧接着发第二条：详细查证内容用合并聊天记录卡片包起来；
+      · 原内容本身已经以合并卡形式发出（in_card=True）时，详情直接作为引用文本回复，
+        不再套一层嵌套卡片。
+    私聊目标、没拿到 id（协议端没回执）、没有 fact 都静默跳过；失败只记日志。
     """
     if OB is None or message_id in (None, "", 0) or not str(target_label or "").startswith("group:"):
         return False
@@ -2428,15 +2463,40 @@ def _quote_fact_to_target(row, target_label: str, message_id) -> bool:
         gid = int(str(target_label).split(":", 1)[1])
     except (TypeError, ValueError):
         return False
-    msg = [{"type": "reply", "data": {"id": str(message_id)}},
-           {"type": "text", "data": {"text": _fact_quote_text(fact)}}]
+    short_txt = _fact_short_verdict(fact)
+    detail_txt = _fact_quote_text(fact)
+    # 1) 引用原消息，只回短判定
     try:
+        msg = [{"type": "reply", "data": {"id": str(message_id)}},
+               {"type": "text", "data": {"text": short_txt}}]
         OB.call("send_group_msg", {"group_id": gid, "message": msg}, timeout=90)
-        log(f"[fact] 已在目标群 {gid} 引用消息 {message_id} 附查真假：{fact['verdict']}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[fact] 目标群 {gid} 引用短判定失败（不影响已发内容）：{str(exc)[:80]}")
+        return False
+    # 2) 详细查证：普通消息用合并记录卡片；原内容本身就是合并卡时用引用文本，不嵌套卡片
+    try:
+        if in_card:
+            msg2 = [{"type": "reply", "data": {"id": str(message_id)}},
+                    {"type": "text", "data": {"text": detail_txt}}]
+            OB.call("send_group_msg", {"group_id": gid, "message": msg2}, timeout=90)
+        else:
+            node = {"type": "node", "data": {
+                "name": "查真假详情", "uin": "0",
+                "content": [{"type": "text", "data": {"text": detail_txt}}]}}
+            OB.call("send_forward_msg", {"group_id": gid, "messages": [node]}, timeout=120)
+        log(f"[fact] 已在目标群 {gid} 引用消息 {message_id} 附查真假：{fact['verdict']}"
+            f"（短判定 + {'引用详情' if in_card else '详情合并卡'}）")
         return True
     except Exception as exc:  # noqa: BLE001
-        log(f"[fact] 目标群 {gid} 引用附查真假失败（不影响已发内容）：{str(exc)[:80]}")
-        return False
+        log(f"[fact] 目标群 {gid} 详情合并卡失败，回退纯文本：{str(exc)[:80]}")
+        try:
+            msg3 = [{"type": "reply", "data": {"id": str(message_id)}},
+                    {"type": "text", "data": {"text": detail_txt}}]
+            OB.call("send_group_msg", {"group_id": gid, "message": msg3}, timeout=90)
+            return True
+        except Exception as exc2:  # noqa: BLE001
+            log(f"[fact] 目标群 {gid} 详情文本也失败（不影响已发内容）：{str(exc2)[:80]}")
+            return False
 
 
 def _send_card_nodes(nodes, targets, tag: str = "card", out_ids: dict | None = None) -> tuple:
@@ -2928,7 +2988,7 @@ def forward_staged(cids: list, dry: bool = False, only=None) -> dict:
                 for _lbl in _lbls:
                     _mids = _g_cards.get(_lbl) or []
                     if _mids:
-                        _quote_fact_to_target(_r, _lbl, _mids[-1])
+                        _quote_fact_to_target(_r, _lbl, _mids[-1], in_card=True)
             log(f"[staging] 批次 {key}：{len(g['ids'])} 条中转消息合并成 {len(chunks)} 张卡 → "
                 f"{len(_lbls)} 个目标")
         else:
@@ -3072,6 +3132,14 @@ def publish_via_staging(text_segs, imgs, targets, dry=False, nodes=None, staged_
     ids = []
     node_imgs = 0
     
+    def _local_img_seg(pth):
+        try:
+            with open(pth, "rb") as _f:
+                _b = base64.b64encode(_f.read()).decode()
+            return {"type": "image", "data": {"file": f"base64://{_b}"}}
+        except Exception:  # noqa: BLE001
+            return None
+
     # 1. 如果有节点（合并转发），只把节点（文字+图）发到中转群，不再单独发 text_segs
     if nodes:
         # 第 13 条：卡片里的发言人标识。
@@ -3085,6 +3153,7 @@ def publish_via_staging(text_segs, imgs, targets, dry=False, nodes=None, staged_
         # 否则中转群和卡片里都会多出一份同样的图。
         node_imgs = 0
         nd_delay = max(0, int(fw.get("per_msg_delay_ms", 500) or 0)) / 1000.0
+        _img_ii = 0
         for node in nodes:
             nd = node.get("data") or {}
             raw = str(nd.get("name") or "").strip()
@@ -3105,7 +3174,16 @@ def publish_via_staging(text_segs, imgs, targets, dry=False, nodes=None, staged_
                     msg.append({"type": "text", "data": {"text": f"{label}：{seg['data']['text']}"}})
                 elif seg.get("type") in ("image", "mface"):
                     # 图片前面不再塞「群友：[图片]」——图自己会显示，那行字只会碍眼
-                    msg.append(seg)
+                    # 2026-12-28 第 1 条根因：合并记录节点里的图片还是源消息的远程 URL，
+                    # 谷时延迟几小时后才发→URL 过期（HTTP download failed 400），整条节点丢失。
+                    # 有本地已下载图片就优先用本地图发。
+                    _seg_use = seg
+                    if _img_ii < len(imgs or []):
+                        _ls = _local_img_seg(imgs[_img_ii])
+                        if _ls:
+                            _seg_use = _ls
+                        _img_ii += 1
+                    msg.append(_seg_use)
                     node_imgs += 1
             if not msg:
                 continue
@@ -3760,7 +3838,12 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
             # 连昵称都没有（极少）按节点序号单独编号——宁可多给一个号，也别焊成一个。
             if uid in ("", "0"):
                 hint = str(sender.get("card") or sender.get("nickname") or "").strip()
-                uid = ("n:" + hint) if hint else ("i:%d" % len(alias))
+                # 2026-12-28 第 13 条：转发记录里的节点常没有 user_id，昵称还统一是
+                # 「QQ用户 / 群友 / 未知」这类占位词——以前拿占位词当身份键，整张卡
+                # 不同人的话全撞成「群友1」。占位昵称一律按节点顺序各编一个号。
+                _generic = {"", "QQ用户", "qq用户", "群友", "某群友", "用户", "未知",
+                            "匿名", "对方", "QQ"}
+                uid = ("i:%d" % len(alias)) if hint in _generic else ("n:" + hint)
             # 编号按首次出现顺序给，卡片里既不带昵称也不带 QQ 号。
             # 叫「群友N」而不是「用户N」：正文前缀、节点名、气泡前缀三处
             # 必须是同一个词，否则群里看到「群友1：用户1：…」（2026-11-29 反馈）。
@@ -4113,7 +4196,7 @@ def _safety_img_decision(person_hit: bool, organ_hit: bool, rev: dict, vok: bool
 
 
 def _rule_vlm_review(blob: str, hard_detail: list, group_name: str = "",
-                     where: str = "") -> dict:
+                     where: str = "", images=None) -> dict:
     """2026-12-26：词库（必拦）规则命中后的「本地 VLM 复核」动作。
 
     统一总开关 sensitive.rule_vlm_review；开着才调本地 VLM 看语境
@@ -4126,13 +4209,21 @@ def _rule_vlm_review(blob: str, hard_detail: list, group_name: str = "",
     if not sc_safety.rule_vlm_review(_cfg):
         return {"applied": False, "downgrade": False, "verdict": "", "why": "",
                 "via": "", "codes": []}
-    codes = list(dict.fromkeys(str(d.get("code") or "") for d in (hard_detail or [])
-                              if d.get("code")))
+    codes = []
+    for d in (hard_detail or []):
+        c = str(d.get("code") or "")
+        if not c:
+            continue
+        _h = [str(x) for x in (d.get("hits") or []) if str(x)]
+        if _h:
+            c = f"{c}({'/'.join(_h[:3])})"
+        if c not in codes:
+            codes.append(c)
     if not codes:
         return {"applied": False, "downgrade": False, "verdict": "", "why": "",
                 "via": "", "codes": []}
     try:
-        rr = sc_local.rule_review(blob or "", _cfg, codes=codes)
+        rr = sc_local.rule_review(blob or "", _cfg, codes=codes, images=images)
     except Exception as exc:  # noqa: BLE001
         rr = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:80]}"}
     if not rr.get("ok"):
@@ -4258,7 +4349,7 @@ CATEGORY_HELP = {'搞笑': '真好笑/神反转',
  '色情': '露骨性内容：全裸/露点/性行为特写',
  '暴力': '单纯打架冲突',
  '血腥': '真实或逼真的伤口/尸体/内脏/重度创伤（虚构血浆/轻伤/红色食物/医疗科普不算）',
- '政治': '严肃政治：国内敏感议题或负面煽动',
+ '政治': '严肃政治：国内敏感议题或负面煽动；画面/图内文字出现国内政治人物被恶搞/侮辱/调侃/P图/丑化漫画、国家象征（国旗/国徽/国歌等）被丑化/攻击 → 一律归敏感/政治 ≤2、worth=false（不看画工、不当美图/搞笑）',
  '敏感': '旧分类，其他不宜传播',
  '三次元图': '真人非美图：截图/梗图/整活/翻车，看梗不看颜值',
  '三次元美图': '真人纯美图：写真/自拍/街拍/高颜值（非聊天/网页截图壳），只看颜值画质',
@@ -7099,6 +7190,8 @@ def _link_gate_apply(links: list, *, body: str = "", ocr_text: str = "", ocr_all
 #  只有「真 / 半真半假 / 存疑 / 假」才随目标群/中转群引用回复、审核群旁证一起展示。
 _FACT_EXTRACT_SYS = (
     "你是事实核查编辑。先从群消息里判断有没有「明确、可验证」的事实性主张，并拆出核查计划。"
+    "消息可能是纯文字、纯图片的图内文字，或图文结合：只看画面/OCR 文字能得出的事实主张也要核查；"
+    "配文说法与截图/证据指向不一致时（例如把处罚原因、人物身份张冠李戴）要当存疑/虚假处理，不能照抄配文。"
     '只回 JSON：{"checkable":true|false,"claim":"核心事实主张（一句话，不超过60字）",'
     '"claim_type":"事件|数据|政策|科学|历史|人物|其他",'
     '"key_entities":["主体/地点/机构/时间等"],'
@@ -8208,9 +8301,16 @@ def _review_orig_block_reason(cid: int) -> str:
     if str(r["status"] or "").strip().lower() != "blocked":
         return ""
     _blob = " ".join(str(r[k] or "") for k in ("category", "sensitive_kind"))
-    if str(r["block_reason"] or "").strip().lower() == "minor" or "未成年" in _blob:
+    _code = str(r["block_reason"] or "").strip().lower()
+    if _code == "minor" or "未成年" in _blob:
         return "涉未成年已拦截（三次元性化；按设定不保存/不外发原图）"
-    return "已拦截条目（原图按设定已删除）"
+    _lbl = (_code or str(r["category"] or "敏感"))
+    try:
+        if _code:
+            _lbl = sc_safety.code_label(_code) or _code
+    except Exception:  # noqa: BLE001
+        pass
+    return f"已拦截条目（命中必拦规则「{_lbl}」，原图按设定已删除；可在面板「必拦规则」卡片关闭该规则）"
 
 
 # 2026-12-26：审核消息原文缓存 —— 审核群只发原内容时，引用原内容就回这份审核消息；
@@ -8507,7 +8607,15 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         _failed: list = []
         for gi, msg in enumerate(msgs):
             try:
-                _sent = OB.call(act, {**base, "message": msg}, timeout=120)
+                try:
+                    _sent = OB.call(act, {**base, "message": msg}, timeout=120)
+                except Exception as _e1:  # noqa: BLE001
+                    if "not been confirmed" in str(_e1) or "delivery" in str(_e1):
+                        # 协议端偶发「送达未确认」，先等一拍重试一次再判失败（2026-12-28 #2273）
+                        time.sleep(1.5)
+                        _sent = OB.call(act, {**base, "message": msg}, timeout=120)
+                    else:
+                        raise
                 _review_map_note(_sent, cid, "content")
                 sent_any = True
                 _ok = True
@@ -9277,6 +9385,33 @@ def _reply_source(evt: dict, gid: int) -> None:
         log(f"[source] 回来源失败: {exc}")
 
 
+def _seg_wide_image(seg, ratio: float = 1.6) -> bool:
+    """黑名单按图片规格放行用：这张图是不是宽屏影视截图比例（宽/高 >= ratio）。"""
+    try:
+        if not isinstance(seg, dict) or seg.get("type") != "image":
+            return False
+        url = str((seg.get("data") or {}).get("url") or "")
+        if not url:
+            return False
+        r = requests.get(url, timeout=8, stream=True)
+        r.raise_for_status()
+        buf = BytesIO()
+        total = 0
+        for chunk in r.iter_content(65536):
+            total += len(chunk)
+            if total > 6 * 1024 * 1024:
+                break
+            buf.write(chunk)
+        if not total:
+            return False
+        buf.seek(0)
+        with Image.open(buf) as im:
+            w, h = im.size
+        return h > 0 and (float(w) / float(h)) >= float(ratio or 1.6)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _sender_ignored(sender) -> bool:
     """这个 QQ 号在不在「不发的人（QQ 号黑名单）」里。
 
@@ -9404,10 +9539,34 @@ def handle_event(evt: dict) -> None:
     # 只认源群：审核群/目标群的指令和反馈照旧，那是你自己的操作台。
     if (mtype == "group" and group in (_cfg.get("source_groups") or [])
             and _sender_ignored(sender)):
-        _drop_note(str(group), "发送者在黑名单",
-                   f"发送者 {sender} 在黑名单，整条跳过（不下载、不 OCR、不判分）",
-                   every=3600)
-        return
+        if not bool(_cfg.get("ignore_senders_aspect_filter", True)):
+            _drop_note(str(group), "发送者在黑名单",
+                       f"发送者 {sender} 在黑名单，整条跳过（不下载、不 OCR、不判分）",
+                       every=3600)
+            return
+        # 2026-12-28 第 12 条：黑名单也按图片规格放行——
+        # 宽屏影视截图（宽/高 >= 阈值，默认 1.6≈16:9）才拦；其他比例图不拦；文字够长也不拦。
+        _segs0 = evt.get("message") or []
+        _txt0 = seg_text(_segs0) if not isinstance(_segs0, str) else _segs0
+        _tmin = int(_cfg.get("ignore_senders_aspect_text_min", 30) or 0)
+        _ratio = float(_cfg.get("ignore_senders_aspect_ratio", 1.6) or 1.6)
+        _imgs0 = ([s for s in _segs0 if isinstance(s, dict) and s.get("type") == "image"]
+                  if isinstance(_segs0, list) else [])
+        if len(str(_txt0 or "")) >= _tmin:
+            pass  # 文字达到门槛，放行
+        elif not _imgs0:
+            _drop_note(str(group), "发送者在黑名单",
+                       f"发送者 {sender} 在黑名单且无图/文字未达 {_tmin} 字，整条跳过",
+                       every=3600)
+            return
+        elif any(_seg_wide_image(s, _ratio) for s in _imgs0):
+            _drop_note(str(group), "发送者在黑名单·影视截图比例",
+                       f"发送者 {sender} 在黑名单且含宽屏（{_ratio:g}:1）影视截图，整条跳过",
+                       every=3600)
+            return
+        else:
+            log(f"[blacklist] 源群 {group} 发送者 {sender} 在黑名单，但非影视截图比例"
+                f"（{_imgs0 and '其他规格图' or '文字'}）→ 放行照常判")
     # 中转群里引用我们发的卡 → 回一条来源。只在**中转群**接这件事（用户 2026-12-13
     # 22:30）：目标群是给群友看的，引用一张卡却冒出一条机器人说明，等于在群里自言自语。
     # 一条史可能拆成好几个气泡（吐槽/原文/每张图），staging_msg_ids 全记了，
@@ -10451,8 +10610,13 @@ def _burst_img_kind(cat: str, ocr_text: str = "") -> str:
         c = sc_config.canonical_cat(c) or c
     except Exception:  # noqa: BLE001
         pass
+    # 2026-12-28 第 6 条：套图不拆。二次元图/二次元美图、三次元图/三次元美图只是
+    # 同一套图的近似分类抖动，归成同一「画风族」，免得一套图因为个别张被叫成
+    # 「图」有的叫「美图」就被拆成两条。
+    _fam = {"二次元图": "二次元", "二次元美图": "二次元",
+            "三次元图": "三次元", "三次元美图": "三次元"}.get(c, c)
     _txt = re.sub(r"\s+", "", str(ocr_text or ""))
-    return f"{c or '未分类'}|{'text' if len(_txt) >= _BURST_KIND_TEXT_MIN else 'img'}"
+    return f"{_fam or '未分类'}|{'text' if len(_txt) >= _BURST_KIND_TEXT_MIN else 'img'}"
 
 
 def _agg_seg_units(evt: dict) -> list:
@@ -11450,7 +11614,10 @@ def process_source_event(evt: dict) -> None:
     _rr_ocr_detail = list(hard_detail)
     if sens_ocr:
         _rr_ocr_detail.append({"code": "敏感词"})
-    _rr_ocr = (_rule_vlm_review(ocr_all, _rr_ocr_detail, group_name, "图内文字规则")
+    if sens_ocr and not any(d.get("hits") for d in _rr_ocr_detail):
+        _rr_ocr_detail.append({"code": "敏感词", "hits": list(sens.get("raw_words") or sens_ocr)[:3],
+                               "layer": str(sens.get("layer") or "")})
+    _rr_ocr = (_rule_vlm_review(ocr_all, _rr_ocr_detail, group_name, "图内文字规则", images=images)
                if (hard_ocr or sens_ocr) else {"applied": False, "downgrade": False})
     # 2026-12-21 第 12 条：只命中「涉未成年」一条时不再在这里直接拦截删图——
     # 交给后面的画面证据 + 正常判分去分辨「二次元美图/新闻提到未成年」与真正的性化内容；
@@ -11590,9 +11757,28 @@ def process_source_event(evt: dict) -> None:
             _prv_eval = {"level": "joke", "kinds": _prv_eval["kinds"],
                          "why": f"本地裁判判值得发（{_pw['share']:.1f} 分），规则让路"}
         else:
+            # 2026-12-28 第 2 条：未达本地门槛的隐私条目只在隔离区留档，不推审核群刷屏。
+            _prv_cfg = _cfg.get("privacy") or {}
+            _pfloor = float(_cfg.get("score_threshold", 5) or 5)
+            _under_floor = False
+            if _pw.get("ok"):
+                try:
+                    _pcat = str(_pw.get("category") or "")
+                    _pcf = float(((_cfg.get("categories") or {}).get(_pcat) or {}).get("min_score", 0) or 0)
+                    _pfloor = max(_pfloor, _pcf)
+                except Exception:  # noqa: BLE001
+                    pass
+                _under_floor = float(_pw.get("share") or 0) + 1e-9 < _pfloor
+            _quiet_prv = bool(
+                (_under_floor and not bool(_prv_cfg.get("review_under_threshold")))
+                or ((not _pw.get("ok")) and not bool(_prv_cfg.get("review_without_vlm"))))
             _pii_why = (f"含个人信息（{_kinds_txt}）：{_prv_eval['why']} → 不自动发，先隔离待人工确认"
                         if _prv_eval["level"] == "real" else
                         f"疑似含个人信息（{_kinds_txt}）：{_prv_eval['why']} → 拿不准，送审核群")
+            if _under_floor:
+                _pii_why += f"（本地裁判 {float(_pw.get('share') or 0):.1f} 分低于门槛 {_pfloor:g}，仅隔离区留档）"
+            elif not _pw.get("ok"):
+                _pii_why += "（本地 VLM 未载入，已在送云端前拦下，仅隔离区留档）"
             cid = save_candidate(raw_id, group, category="隐私", score=0,
                                  reason=_pii_why, roast="", local={}, keywords=[],
                                  ocr_text=scrub_pii(ocr_text, sender, nickname),
@@ -11612,7 +11798,10 @@ def process_source_event(evt: dict) -> None:
                                       if _prv_eval["level"] == "real" else
                                       "疑似隐私（语境不明，拿不准）"),
                                 evidence=f"命中类型：{_kinds_txt}；{_prv_eval['why']}")
-            if int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg:
+            if _quiet_prv:
+                log(f"[隐私] {group_name} #{cid} {_pii_why} → 只在隔离区留档，不推审核群"
+                    f"（可在面板隔离区查看/放行；要改行为搜「隐私未达门槛也推审核群」）")
+            elif int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg:
                 _notify_agg_bundle(_prv, evt, images, cid=cid)
             else:
                 notify_review(_prv, images, bundle=len(images) > 3,
@@ -17573,8 +17762,21 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
                 log(f"[review] #{_pc['id']} 策略转审推送失败：{_exc}")
             return False
         if not row:
+            # 2026-12-28 第 15 条：没有达标候选是常态，不能每次轮询都刷日志。
+            # 同一种状态 5 分钟内只记一次，且只在确实有 pending 候选时提示（完全没候选不吵）。
             if not quiet:
-                log("[pub] 没有达标候选")
+                try:
+                    _np = 0
+                    with db() as _c0:
+                        _np = int(_c0.execute("SELECT COUNT(*) c FROM candidate_pool "
+                                              "WHERE status IN ('pending','deferred')").fetchone()["c"] or 0)
+                except Exception:  # noqa: BLE001
+                    _np = 0
+                if _np > 0:
+                    _now = time.time()
+                    if _now - globals().get("_NOCAND_LOG_AT", 0.0) >= 300.0:
+                        globals()["_NOCAND_LOG_AT"] = _now
+                        log(f"[pub] 没有达标候选（待投 {_np} 条暂未轮到，5 分钟内只提示一次）")
             return False
 
     # 2026-12-21 第 8 条：原消息是分享卡片（B站/小黑盒/贴吧小程序等）→ 原样以卡片发出，
@@ -20279,7 +20481,7 @@ def digest_tick() -> bool:
             for _r in rows:
                 for _lbl, _mids in _card_ids.items():
                     if _lbl in _tl and _mids:
-                        _quote_fact_to_target(_r, _lbl, _mids[-1])
+                        _quote_fact_to_target(_r, _lbl, _mids[-1], in_card=True)
             _flat = [m for v in _card_ids.values() for m in (v or [])]
             _mark_published(rows, [], _cards, {}, sent_ids=_flat)
             log(f"[digest] 直发合并卡：{len(rows)} 条合成 1 张卡发到 {_cards} 个目标（不经中转群）")
@@ -20667,7 +20869,7 @@ def scheduled_tick(dry: bool = False, quiet: bool = False) -> dict:
                     for _r in pick:
                         for _lbl, _mids in _card_ids.items():
                             if _lbl in _tl and _mids:
-                                _quote_fact_to_target(_r, _lbl, _mids[-1])
+                                _quote_fact_to_target(_r, _lbl, _mids[-1], in_card=True)
                     _flat = [m for v in _card_ids.values() for m in (v or [])]
                     _mark_published(pick, [], _cards, {}, sent_ids=_flat)
                     log(f"[sched] 定时转发：{len(pick)} 条直接合成卡发到 {_cards} 个目标（不经中转群）")

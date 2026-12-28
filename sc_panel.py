@@ -401,7 +401,10 @@ def _log_search(qs: dict) -> dict:
     _avail0, _avail1 = _log_bounds(now)
     t1 = min(now, max(now, _avail1))
     mode = str((qs.get("window") or ["recent"])[0])
-    if mode == "range":
+    if mode == "all":
+        # 2026-12-28 第 16 条：去掉时间窗口，日志保存范围内全都能查
+        t0, t1 = _avail0, now
+    elif mode == "range":
         def _pd(s, default):
             s = str(s or "").strip().replace("T", " ")
             if not s:

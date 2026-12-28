@@ -2907,10 +2907,8 @@ function _syncLogMode() {
 const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false, items: [], r: null, ctx: false };
 
 function logWinMode() {
-  // 只有「用户主动选了起止时段」才走后端全量搜索；
-  // 默认「实时跟随」+ 关键词 = 前端即时过滤（原来的搜索能力，快、不丢实时）。
-  const w = ($("log-window") && $("log-window").value) || "live";
-  if (w === "range" && $("log-ts-start")?.value && $("log-ts-end")?.value) return { mode: "sel", w: "range" };
+  // 2026-12-28 第 16 条：去掉时间窗口，有搜索词/在历史搜索里就按「日志保存范围内全量」查。
+  if (_logHist.on || S.q) return { mode: "sel", w: "all" };
   return { mode: "live" };
 }
 
@@ -3141,19 +3139,7 @@ async function runLogSearch(page = 1) {
     if (S.q) p.set("q", S.q);
     if (S.level !== "all") p.set("level", S.level);
     p.set("page", String(page));
-    if (w === "today") {
-      p.set("window", "range");
-      const d = new Date(); d.setHours(0, 0, 0, 0);
-      p.set("start", _fmtLocal(d));
-      p.set("end", _fmtLocal(new Date()));
-    } else if (w === "range") {
-      p.set("window", "range");
-      p.set("start", $("log-ts-start").value || "");
-      p.set("end", $("log-ts-end").value || "");
-    } else {
-      p.set("window", "recent");
-      p.set("minutes", w);
-    }
+    p.set("window", "all");   // 2026-12-28：不再按时间窗裁剪，保存范围全查
     const r = await api("/api/log_search?" + p.toString());
     _logHist.on = true;
     _logHist.page = r.page; _logHist.pages = r.pages; _logHist.total = r.total;

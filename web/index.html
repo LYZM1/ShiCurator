@@ -204,11 +204,11 @@
           </div>
           <div class="logbar-row logbar-row2">
             <span class="lbl">时段</span>
-            <select id="log-window" hidden>
+            <select id="log-window" hidden style="display:none">
               <option value="live">实时跟随</option>
               <option value="range">自定义起止</option>
             </select>
-            <span class="lrange" id="log-range-wrap">
+            <span class="lrange" id="log-range-wrap" style="display:none">
               <span class="lr-lab">开始</span>
               <input type="datetime-local" id="log-ts-start" step="60" title="开始时间（日期+时间）。可选范围以日志文件实际保存时间为准，更早的早已清掉">
               <span class="lr-sep">—</span>

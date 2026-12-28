@@ -1141,9 +1141,11 @@ RULE_REVIEW_PROMPT = (
     "只回一个 JSON，不要任何解释：\n"
     '{"verdict":"确认|误判可能|无法判断","context":"玩梗|新闻科普|正常讨论|真实违规|其他",'
     '"conf":0.0,"why":""}\n'
-    "- verdict：确认=确实在做规则要拦的事（留渠道/交易/教程/涉未成年性化/煽动号召等，"
+    "- verdict：确认=确实在做规则要拦的事（留渠道/交易/教程/涉未成年性化/煽动号召/涉政攻击等，"
     "且主体就是它）；误判可能=语境显示是玩梗、反讽、新闻转述、科普、正常讨论或单纯附带提到；"
     "无法判断=信息不足/拿不准。\n"
+    "- 涉政提示：国内政治人物被恶搞/侮辱/调侃/P图/丑化漫画、国家象征被丑化攻击属于确认；"
+    "只是正常新闻截图/纪念/科普则不是；有图时以画面为准，不要只凭 OCR 乱字猜。\n"
     "- conf：0-1 把握；why：20 字内依据。"
 )
 
@@ -1226,7 +1228,9 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
         sys_txt + "\n\n"
         "【同时做安全复核】" + _safety_prompt_for(scope) + "\n"
         "另外对文案/图内文字顺带判断词库语境（rule_context）：文字有没有真的在做"
-        "留渠道/交易/教程/涉未成年性化/煽动号召这类行为，还是玩梗/新闻科普/正常讨论。\n"
+        "留渠道/交易/教程/涉未成年性化/煽动号召这类行为，还是玩梗/新闻科普/正常讨论；"
+        "画面涉及国内政治人物被恶搞/侮辱/调侃/P图/丑化漫画，或国旗国徽等国家象征被丑化/攻击的，"
+        "也算真实违规（rule_context 写「真实违规」，judge 分类归 政治 ≤2、worth=false）。\n"
         "把两部分合并输出到一个 JSON：judge=分类打分（category/tags/why/roast/why_share/worth/score/conf/keywords/comment），"
         "safety=安全复核（closeup/suggestive/minor_suspect/gore/conf/verdict/why + rule_context）；"
         "roast=20 字内的吐槽/锐评（发出去时配在内容前的那句弹幕式吐槽：要具体、抓住正文或图里的梗，不编造；"
@@ -1303,7 +1307,9 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
                 "why": str(jd.get("why") or jd.get("comment") or "")[:40],
                 "keywords": kws or list(keywords or [])[:5],
                 "comment": str(jd.get("comment") or "")[:20],
-                "roast": _clean_roast(jd.get("roast")),
+                "roast": (_clean_roast(jd.get("roast"))
+                          if bool(((cfg or {}).get("llm") or {}).get("roast_enabled", True))
+                          else ""),
                 "category": main, "tags": tags,
                 "engine": f"local:{vm}",
                 "prompt_type": "judge_joint_full" if _pmode == "full" else "judge_joint_lite",
@@ -1327,7 +1333,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
     return out
 
 
-def rule_review(text: str, cfg: dict | None = None, codes=None) -> dict:
+def rule_review(text: str, cfg: dict | None = None, codes=None, images=None) -> dict:
     """本地 VLM 复核词库规则命中：看语境（玩梗/新闻科普/正常讨论/真实违规）。
 
     本地不可用时：看门狗刚触发过 → 有云端 API 就转交云端文本复核；
@@ -1366,7 +1372,18 @@ def rule_review(text: str, cfg: dict | None = None, codes=None) -> dict:
                 _lmr["base"] = st.get("base")
             if isinstance(st, dict) and st.get("backend"):
                 _lmr["backend"] = st.get("backend")
-            raw = _chat_raw(prompt, _lmr, system=sysmsg, json_mode=True, max_tokens=180)
+            raw = ""
+            _img0 = next((str(x) for x in (images or []) if x and os.path.exists(str(x))), "")
+            if _img0:
+                try:
+                    # 2026-12-28 第 14 条：复核词库规则时带上原图，避免只读 OCR 乱字判「无法判断」
+                    raw = _vl_post(_img_b64(_img0, max_side=768), prompt, vm,
+                                   st if isinstance(st, dict) else {}, cfg,
+                                   max_tokens=180, temperature=0.2)
+                except Exception:  # noqa: BLE001
+                    raw = ""
+            if not raw:
+                raw = _chat_raw(prompt, _lmr, system=sysmsg, json_mode=True, max_tokens=180)
             data = _parse_json(raw) or {}
             if data:
                 out.update(_norm(data, "local", vm))
@@ -2115,7 +2132,9 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "why": str(data.get("why") or data.get("comment") or "")[:40],
                 "keywords": kws or keywords[:5],
                 "comment": str(data.get("comment") or "")[:20],
-                "roast": _clean_roast(data.get("roast")),
+                "roast": (_clean_roast(data.get("roast"))
+                          if bool(((cfg or {}).get("llm") or {}).get("roast_enabled", True))
+                          else ""),
                 "category": main,
                 # 副标签交给上层清洗：这里不认识配置里有哪些分类，也不知道哪些是敏感类。
                 "tags": tags,

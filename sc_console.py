@@ -773,6 +773,15 @@ def _status_text() -> str:
                 "AND date(published_at)=date('now','localtime')").fetchone()["c"]
             quar = conn.execute(
                 "SELECT COUNT(*) c FROM candidate_pool WHERE status='quarantined'").fetchone()["c"]
+            try:
+                _tk = conn.execute(
+                    "SELECT COALESCE(SUM(COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0)),0) t, "
+                    "COUNT(*) n FROM api_logs WHERE date(created_at)=date('now','localtime')"
+                ).fetchone()
+                tok_txt = str(int(_tk["t"] or 0))
+                tok_n = int(_tk["n"] or 0)
+            except Exception:  # noqa: BLE001
+                tok_txt, tok_n = "0", 0
     except Exception as exc:  # noqa: BLE001
         return f"状态读取失败：{exc}"
     cfg = _cfg()
@@ -870,6 +879,7 @@ def _status_text() -> str:
             f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"今日已发：{today} 条 ｜ 待处理：{pending} 条\n"
             f"隔离区：{quar} 条 ｜ 队列：{q_txt}\n"
+            f"Token 估算：今日云端约 {tok_txt}（{tok_n} 次调用，按官方用量累计；本地 VLM 0 Token）\n"
             f"搬运模式：{eng}\n"
             f"执法档位：{_enforcement_desc(enf)}\n"
             f"🔗 链路状态\n" + "\n".join(link_lines))
