@@ -1136,7 +1136,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "hard_vlm": (lambda _v: {"ready": bool(_v[0]),
                                                              "model": str(_v[0] or ""),
                                                              "why": str(_v[2] or ""),
-                                                             "review": bool(sc_safety.rule_vlm_review(_cfg()))})(
+                                                             "review": bool(sc_safety.rule_vlm_review(_cfg())),
+                                                             "intercept": bool(sc_safety.hard_intercept_on(_cfg()))})(
                                         _scl._safety_model(_cfg())),
                                     "reveal": _reveal,
                                     "sensitive_words": (sc_lex.words("sensitive", _cfg())

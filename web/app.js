@@ -752,6 +752,9 @@ function renderSections() {
         if (String(f.path || "").indexOf("review.modes.") === 0) return;
         if (f.group && f.group !== curGroup && visGroup.has(f.group)) {
           fields.appendChild(el("div", "group-title", esc(f.group)));
+          // 2026-12-28：分组级说明（如「链接审查」），可折叠/展开，受全局「展开/收起全部说明」控制
+          const _gd = (sec.group_descs || {})[f.group];
+          if (_gd) fields.appendChild(foldNote("group-desc", esc(_gd).replace(/\n/g, "<br>"), _gd, 150));
         }
         curGroup = f.group || null;
         fields.appendChild(renderField(f));
@@ -3594,7 +3597,7 @@ function candCard(c) {
         `查真假判定：${fc.verdict}`
         + (fc.claim ? `\n核心主张：${fc.claim}` : "")
         + (fcSup.length ? `\n成立部分：${fcSup.join("；")}` : "")
-        + (fcUns.length ? `\n不实/存疑部分：${fcUns.join("；")}` : "")
+        + (fcUns.length ? `\n${String(fc.verdict) === "假" ? "不实部分" : (["存疑", "无法判断"].includes(String(fc.verdict)) ? "未核验/无依据部分" : "不实/无依据部分")}：${fcUns.join("；")}` : "")
         + (fc.basis ? `\n依据：${fc.basis}` : "")
         + (fcMode ? `\n来源类型：${fcMode}${fc.via ? "（" + fc.via + "）" : ""}` : "")
         + (fcLinks.length ? `\n辅证链接：\n${fcLinks.join("\n")}` : "\n辅证链接：未找到可验证链接"))}">查真假·${esc(fc.verdict)}${fcMode && fcMode !== "不适用" ? "·" + esc(fcMode) : ""}</span>`
@@ -3917,32 +3920,40 @@ function hardCard() {
   const card = el("div", "lexcard hardcard");
   const data = LEX.hard || { rules: [] };
   const rules = data.rules || [];
-  const onN = rules.filter((r) => r.on).length;
+  const onN = rules.filter((r) => (r.intercept !== undefined ? r.intercept : r.on)).length;
   card.innerHTML = `
     <div class="lexhead">
       <b>必拦规则</b>
-      <span class="chip manual">本地VLM复核（开/关）</span>
-      <span class="chip">${onN}/${rules.length} 条开着</span>
+      <span class="chip manual">命中即拦截内容（开/关）</span>
+      <span class="chip">${onN}/${rules.length} 条勾选拦截</span>
     </div>
     <div class="lexhint prompt-why">
-      这几条不看「是不是擦边项」、不问模型、不花一分钱：
-      只要文字或图里的话<b>踩中「做了这件事」</b>，就直接拦下——原图删除、不进候选、不发任何群。
+      这几条是「行为规则」：不看「是不是擦边项」、不问模型、不花一分钱。命中后怎么处理，看下面两个开关：<br>
+      · <b>命中规则时拦截内容 = 开</b>：<b>勾选</b>的规则命中 → 直接拦截内容
+      （删原图 / 文字类不收录原消息 / 合并聊天记录卡不进审核群），只在审核群留一条拦截提醒，不展示原内容，
+      避免被攻击到眼睛与心灵；<br>
+      · <b>关</b>：命中不拦截，<b>保留原内容和原图转审核群</b>，方便人工审核判断。<br>
       和下面的词库的区别是：词库管「<b>看到某个词</b>」，这里管「<b>出现了某种行为</b>」，
-      所以误伤更少、也更难被「只是顺手提了一句」糊弄过去。<br>
-      最下面还有三张<b>词表规则</b>（广告词、敏感词、政治类）：判定也看条件，但和上面不同<br>
-      ——广告要「拉人 + 给好处」凑齐，敏感词看「这词是不是结论」，政治类看「点名 + 动作」。
+      所以误伤更少、也更难被「只是顺手提了一句」糊弄过去。
     </div>
     <div class="lexhint">
-      每条都能展开看它认哪些词、能单独关掉某个词；每条规则右侧还有一个<b>启用开关</b>（无本地模型可用时可选择性关闭整条规则）。
-      改动即时生效，下一轮就按新的来。
+      每条规则右侧的<b>勾选框 = 这条规则命中后是否直接拦截</b>（可多选；需总开关打开才生效）。
+      <b>没勾选</b>的规则仍然会检测，只是命中后不拦截，保留原内容转审核群，方便你先看再决定。
+      每条都能展开看它认哪些词、能单独停用某个词。改动即时生效，下一轮就按新的来。
     </div>
     <div class="lexhint">
-      <b>本地VLM复核（开/关）</b>是整张卡唯一的统一开关（就在下面）：
-      关 = 命中后直接按规则处置（纯规则 0 Token 兜底）；
+      <b>和审核群通知默认模式的关系：</b>默认模式（直发 / 卡片 / 只发原内容 / 仅提醒 / 静默）只决定
+      <b>未被拦截</b>的内容怎么展示；<b>已被拦截</b>的条目永远不把原内容推进审核群——
+      卡片/直发/只发原内容模式会自动退回「只发拦截提醒」，静默模式只记日志，仅提醒模式仍然只提醒。
+      拦截只是「不给你看原内容」，不会放行：条目仍留在隔离区，可在面板人工处理。
+    </div>
+    <div class="lexhint">
+      <b>本地VLM复核（开/关）</b>是另一个总开关（就在下面）：
+      关 = 命中后直接按规则/拦截开关处置（纯规则 0 Token 兜底）；
       开 = 必拦规则命中、以及下面三张词表规则（广告词 / 敏感词 / 政治类）命中后，先交本地 VLM
-      看语境（玩梗 / 新闻科普 / 正常讨论 / 主体还是附带）：判误判可能则<b>不直接一刀切</b>（必拦规则降级隔离区待人工，
-      词表规则放行到正常判定或降级隔离），确认/无法判断仍按规则处置。
-      本地 VLM 不在/未载入/被资源看门狗卸载时视同关闭，自动退回纯规则（0 Token 兜底），看门狗触发时该复核转交云端。
+      看语境（玩梗 / 新闻科普 / 正常讨论 / 主体还是附带）：判误判可能则<b>不直接一刀切</b>（改为保留原内容送审核/隔离），
+      确认/无法判断仍按规则处置。本地 VLM 不在/未载入/被资源看门狗卸载时视同关闭，自动退回纯规则（0 Token 兜底），
+      看门狗触发时该复核转交云端。
     </div>
     <div class="lexhint">
       <b>它和下面的「敏感词」不是二选一，是两种粒度的筛子：</b>
@@ -3975,7 +3986,47 @@ function hardCard() {
   }
   card.appendChild(list2);
 
-  // 统一「命中后动作」总开关（2026-12-26）：直拦 / 本地 VLM 复核，整张卡只有这一个。
+  // 2026-12-28 第 02 条：总开关「命中规则时拦截内容」。
+  // 开 = 勾选规则命中后删原图/不收录原消息/合并卡不进审核群；关 = 保留原内容转审核群方便审核。
+  let interceptOn = !!(LEX.hardVlm && LEX.hardVlm.intercept !== false);
+  const inRow = el("div", "hard-sw hard-action-sw");
+  const paintIntercept = () => {
+    inRow.innerHTML = `<b>命中规则时拦截内容（开/关）</b><span class="lexhint">${interceptOn
+      ? "开 = 勾选的规则命中就拦截内容（删原图 / 文字类不收录原消息 / 合并聊天记录卡不进审核群），只在审核群留一条拦截提醒，不展示原内容"
+      : "关 = 命中不拦截：保留原图和原内容、照常按审核群通知默认模式推送，方便人工审核判断"}</span>`;
+    const sw = el("label", "switch");
+    const inp = el("input");
+    inp.type = "checkbox";
+    inp.checked = interceptOn;
+    inp.onchange = async () => {
+      const next = inp.checked;
+      try {
+        const res = await api("/api/action", {
+          method: "POST",
+          body: JSON.stringify({ action: "hard_intercept", payload: { on: next } }),
+        });
+        if (res.ok === false) { inp.checked = interceptOn; return toast("没保存", "err", res.error || "", 7000); }
+        if (res.config) Object.assign(S.cfg, res.config);
+        interceptOn = next;
+        if (LEX.hardVlm) LEX.hardVlm.intercept = interceptOn;
+        toast(res.title || "已保存", "ok", res.message || "", 4000);
+        paintIntercept();
+        const fresh = await api("/api/lex");
+        LEX.hard = fresh.hard || LEX.hard; LEX.hardVlm = fresh.hard_vlm || LEX.hardVlm;
+        renderLex();
+      } catch (e) {
+        inp.checked = interceptOn;
+        toast("保存失败", "err", String((e && e.message) || e), 7000);
+      }
+    };
+    sw.appendChild(inp);
+    sw.appendChild(el("span", "track"));
+    sw.appendChild(el("span", "state", interceptOn ? "开" : "关"));
+    inRow.appendChild(sw);
+  };
+  paintIntercept();
+
+  // 统一「命中后动作」总开关（2026-12-26）：本地 VLM 复核。
   let vlmReview = !!(LEX.hardVlm && LEX.hardVlm.review === true);
   const vlmReady = !(LEX.hardVlm && LEX.hardVlm.ready === false);
   const actRow = el("div", "hard-sw hard-action-sw");
@@ -4016,8 +4067,13 @@ function hardCard() {
   };
   paintAct();
   const listNode = card.querySelector(".hardlist");
-  if (listNode) card.insertBefore(actRow, listNode);
-  else card.appendChild(actRow);
+  if (listNode) {
+    card.insertBefore(inRow, listNode);
+    card.insertBefore(actRow, listNode);
+  } else {
+    card.appendChild(inRow);
+    card.appendChild(actRow);
+  }
   return card;
 }
 
@@ -4372,7 +4428,7 @@ function hardRow(r) {
   let words = [...(r.any || []), ...((r.all || []).flat())];
   // 去重保序：组合规则里两组可能有同一个词
   words = words.filter((w, i) => words.indexOf(w) === i);
-  let on = !!r.on;
+  let on = (r.intercept !== undefined) ? !!r.intercept : !!r.on;
   let dirty = false;
 
   const paintHead = () => {
@@ -4394,8 +4450,8 @@ function hardRow(r) {
       ${chips}
       ${dirty ? `<span class="badge-sm warn">未保存</span>` : ""}
       <span class="spacer"></span>
-      <label class="switch hard-en-sw" title="这条规则的启用开关：关掉后本规则不再拦截（无本地模型可用的用户可选择性关闭）">
-        <input type="checkbox"${on ? " checked" : ""}><span class="track"></span><span class="state">${on ? "启用" : "已关"}</span>
+      <label class="switch hard-en-sw" title="勾选后，这条规则命中时直接拦截内容（需总开关「命中规则时拦截内容」打开）；取消勾选 = 仍检测，但命中只标记并转审核群，方便人工审核">
+        <input type="checkbox"${on ? " checked" : ""}><span class="track"></span><span class="state">${on ? "拦截" : "不拦"}</span>
       </label>
       <button class="btn xs ghost hard-toggle">${LEX.hardOpen.has(r.code) ? "收起" : "查看 / 改词"}</button>`;
     const _en = head.querySelector(".hard-en-sw input");
@@ -4512,7 +4568,7 @@ function hardRow(r) {
       if (nr) {
         words = [...(nr.any || []), ...((nr.all || []).flat())]
           .filter((w, i, a) => a.indexOf(w) === i);
-        on = !!nr.on;
+        on = (nr.intercept !== undefined) ? !!nr.intercept : !!nr.on;
         Object.assign(r, nr);
       }
       dirty = false;
@@ -4537,7 +4593,7 @@ function hardRow(r) {
       if (nr) {
         words = [...(nr.any || []), ...((nr.all || []).flat())]
           .filter((w, i, a) => a.indexOf(w) === i);
-        on = !!nr.on;
+        on = (nr.intercept !== undefined) ? !!nr.intercept : !!nr.on;
         Object.assign(r, nr);
       }
       dirty = false;
@@ -6325,9 +6381,9 @@ function reviewModesCard(opts) {
     wrap.appendChild(head);
     const note = el("div", "rm-note");
     note.innerHTML = "每个类型可单独选五种模式之一（没单独选就跟随全局默认）："
-      + "<b>📋 审核消息 + 原消息直发</b>（审核信息 + 原内容原样直发：原文/原图各发各的，原本是卡片就保持卡片，不额外包裹）；"
+      + "<b>📋 审核消息 + 原消息直发</b>（审核信息 + 原内容原样直发：原文/原图各发各的，原本是卡片就保持卡片，不额外包裹；连发里来自多条原消息的图按原消息逐条发，不合并成一条）；"
       + "<b>📑 审核消息 + 合并卡片</b>（审核信息 + 原内容合并成一张聊天记录卡，卡片内带 cid/来源/原因/旁证/操作提示，防突脸防刷屏；原内容本身是卡片会嵌套，失败自动退回仅审核消息）；"
-      + "<b>📄 只发原内容 + 原消息直发</b>（审核群只收原内容，引用原内容可调出审核消息，再引用审核消息下指令）；"
+      + "<b>📄 只发原内容 + 原消息直发</b>（审核群只收原内容，按原消息格式逐条发、不并成一条；引用原内容可调出审核消息，再引用审核消息下指令）；"
       + "<b>🔔 仅消息提醒</b>（只发提醒，原内容不推送、需去源群看；不提供 /发 /丢，只支持 /依据）；"
       + "<b>🚫 静默拦截</b>（不发，只留日志/面板记录）。"
       + " 兜底：原内容不能直接发（已拦截——含三次元性化涉未成年拦截、原图不保存；或取不到/发送失败/嵌套失败）→ 本次自动退回「仅审核消息」，cid 保留并提示去源群；二次元涉未成年只进隔离区不拦截，原内容照常推送。";
@@ -7286,6 +7342,9 @@ function renderGuide() {
   if (i === 0) {
     body.innerHTML = `<p>跟着填 <b>4 步</b>，每一步都能跳过；拿不准的留空，用默认值。</p>
       <div class="callout">顺序：<b>免责声明</b>（已确认）→ <b>必要配置</b> → <b>云端 API</b> → <b>完成并启用</b>。</div>
+      <div class="callout">先知道后面怎么按自己口味改：左栏 <b>「✦ 定制化内容处理策略」</b>可以按内容语义自定义
+        「某一类内容怎么处理」（不转 / 送审 / 只记录 / 降权 / 加权，支持指定目标群）；它和
+        <b>「个性化快速配置策略」</b>（一键参数预设）是两回事。第一次跑先不用配，跑一阵有具体需求再来写。</div>
       <div class="guide-f"><label>管理员 QQ（只有这个号能在 QQ 里用 /状态、/急停 等指令）</label>${inp("admin_qq", "例如 123456789（可留空，之后在面板填）")}</div>
       <div class="guide-f"><label>协议端 WS 地址（SnowLuma 的 OneBot v11 正向 WS）</label>${inp("snowluma_ws", "ws://127.0.0.1:3001")}
         <div class="guide-note">端口要和 SnowLuma 的 OneBot 配置里 wsServers[0].port 一致；改这一项需要重启。</div></div>
@@ -7318,7 +7377,11 @@ function renderGuide() {
       <p class="guide-note">${wsOk ? "协议端通了，可以开始干活；没通的项可以关掉窗口后去对应页面改完再测。"
         : "协议端没通：先确认 SnowLuma 在跑、端口 / 令牌对，再去「连接与群号」页重连。"}</p>
       <div class="callout">最后一步（可选）：去左栏的 <b>「个性化快速配置策略」</b> 页挑一个一键预设
-        （主策略单选 + 副策略多选），几十项参数自动配好、冲突自动拦截，套用后每一项仍可单独微调。</div>`;
+        （主策略单选 + 副策略多选），几十项参数自动配好、冲突自动拦截，套用后每一项仍可单独微调。</div>
+      <div class="callout">用起来后想按内容定制？去左栏 <b>「✦ 定制化内容处理策略」</b>新建策略：
+        写清这类内容长什么样（内容描述 / 判定要点）+ 命中后怎么处理（不转 / 送审 / 只记录 / 降权 / 加权），
+        AI 按语义判断；可限定只对某些目标群生效，也能在「词库与提示词 → 必拦规则」里把个别规则改成命中只送审核群。
+        它不是一键参数预设，和「个性化快速配置策略」可以同时用。</div>`;
   } else {
     body.innerHTML = `<p>核对一下要写入的内容（空着的项保持默认值）：</p>
       <ul class="guide-sum">
@@ -7329,7 +7392,11 @@ function renderGuide() {
         <li>中转群：${esc(v.staging_group || "（未填）")} · 审核群：${esc(v.review_group || "（未填）")}</li>
         <li>云端 API：${v.api_url ? esc(v.api_url) + (v.api_model ? " · " + esc(v.api_model) : "") + (v.api_key ? " · Key 已填" : "") : "（未填）"}</li>
       </ul>
-      <div class="callout">「<b>快速启用</b>」= 保存以上内容并立即做一次连通检查；「<b>用默认配置</b>」= 什么都不改、按默认参数开始跑；「<b>跳过引导</b>」= 同上，但标记为跳过（之后面板顶部会提示去补全）。</div>`;
+      <div class="callout">「<b>快速启用</b>」= 保存以上内容并立即做一次连通检查；「<b>用默认配置</b>」= 什么都不改、按默认参数开始跑；「<b>跳过引导</b>」= 同上，但标记为跳过（之后面板顶部会提示去补全）。</div>
+      <div class="callout">之后想定制：「<b>个性化快速配置策略</b>」（左栏）是一键参数预设；
+        「<b>✦ 定制化内容处理策略</b>」（左栏）是按内容语义自定义某类内容怎么处理
+        （不转 / 送审 / 只记录 / 降权 / 加权，可指定目标群），两者不是一回事、可同时用。
+        不知道从哪改时，先点左栏「定制化内容处理策略」看页头说明。</div>`;
   }
   body.querySelectorAll("[data-gk]").forEach((elx) => {
     elx.oninput = () => { st.vals[elx.dataset.gk] = elx.value; };
@@ -8909,9 +8976,22 @@ async function renderCpPage() {
       ③ 选<b>命中后怎么办</b>：不想发就选「不转」；想让你先瞄一眼再定就选「送审」；只是不想让它排前面就选「降权」→ 保存。<br>
       拿不准会不会误伤？保存前先点右上角<b>「试判最近内容」</b>：拿最近 N 条候选跑一遍，只告诉你<b>会命中哪几条</b>，<b>不改状态、不发消息、不推审核</b>（会真的调一次模型）。</div>`;
   if (!meta.enabled) {
-    banner.innerHTML += `<div class="cp-diff">总开关在左栏「定制化内容处理策略（全局参数）」里关着，现在所有策略都不会跑。</div>`;
+    banner.innerHTML += `<div class="cp-diff">总开关在下方「全局参数」里关着，现在所有策略都不会跑。</div>`;
   }
   host.appendChild(banner);
+
+  // 2026-12-28：全局参数从左侧配置列移到这里（移动，不复制），三栏显示充分利用横向空间
+  const gsec = ((S.schema && S.schema.sections) || []).find((x) => x.id === "custom_policy");
+  if (gsec && (gsec.fields || []).length) {
+    const gbox = el("div", "cp-global");
+    gbox.innerHTML = `<div class="cp-global-head"><b>全局参数</b>
+      <span class="badge-sm">所有策略共用 · 改完点底部「保存并热更新」生效</span>
+      <span class="cp-global-tip">降权/加权幅度、置信度下限、缓存时间等阈值都在这里调；单项策略里没单独填幅度时用这里的默认值。</span></div>`;
+    const grid = el("div", "cp-global-grid");
+    (gsec.fields || []).forEach((f) => { if (!f.hidden) grid.appendChild(renderField(f)); });
+    gbox.appendChild(grid);
+    host.appendChild(gbox);
+  }
 
   const bar = el("div", "cp-bar");
   bar.innerHTML = `<span class="cp-grow"></span>
@@ -9041,7 +9121,7 @@ function cpEditorNode() {
           <div class="cp-help-row"><span class="cp-help-k">不转</span><span>命中就<b>不投递</b>：候选标「策略拦截」，不进待发队列、不通知审核群，原文原图保留可查。后果：彻底不发。</span></div>
           <div class="cp-help-row"><span class="cp-help-k">送审</span><span>命中就<b>转审核群人工决定</b>：候选进隔离区，按下面的「审核通知模式」推给你，你再 /发 或 /丢。后果：不会自动发。</span></div>
           <div class="cp-help-row"><span class="cp-help-k">只记录</span><span>命中<b>只记日志/面板</b>，同样不投递，但不推审核群、不打扰你。后果：静默不发，事后可查。</span></div>
-          <div class="cp-help-row"><span class="cp-help-k">降权</span><span>命中不减状态，只给这条候选<b>减分</b>（默认 -1.0，见左栏「定制化内容处理策略（全局参数）」），排到后面、可能掉到门槛下发不出去；原始分数保留不变。后果：很可能不发，但不是硬拦。</span></div>
+          <div class="cp-help-row"><span class="cp-help-k">降权</span><span>命中不减状态，只给这条候选<b>减分</b>（默认 -1.0，见本页上方「全局参数」），排到后面、可能掉到门槛下发不出去；原始分数保留不变。后果：很可能不发，但不是硬拦。</span></div>
           <div class="cp-help-row"><span class="cp-help-k">加权</span><span>命中只给候选<b>加分</b>（默认 +0.5，累计最多 +1.0 封顶），往前排。后果：更容易过线、更早发；<b>不能把已被安全拦截/隔离的内容捞回来</b>。</span></div>
         </div></label>
     </div>

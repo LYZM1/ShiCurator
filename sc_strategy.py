@@ -56,12 +56,7 @@ _BALANCED_BASE = {
     "dedupe_target": True,
     # 最新版新增：梗图联网考据 / 链接审查漏斗 / 查真假闸门 / 连发未达门槛是否刷审核群
     "vision.meme_search": True,
-    "link_policy.expand_short_links": True,
-    "link_policy.local_review_enabled": True,
-    "link_policy.cloud_review_enabled": False,
-    "link_policy.unknown_action": "review",
-    "link_policy.on_unreachable": "review",
-    "image_link_gate.mode": "risky",
+    # 2026-12-28：链接审查改为固定漏斗（黑白名单/短链展开/本地预筛→云端接手/超时转审），不再有开关
     "review_under_threshold": False,
     # 2026-12-23：最低送云端分移入「本地模型」分节配置；新增连发两道省 token 闸与短配文本地补描述
     "offpeak.api_floor": 4.5,
@@ -179,7 +174,6 @@ MAIN = [
             "vision_triage.person_enabled": True,
             "vision_triage.organ_enabled": True,
             "vision.meme_search": True,
-            "link_policy.cloud_review_enabled": False,
             "vision_triage.fold_min": 10,
             "vision_triage.fold_similar": 10,
             "vision_triage.idle_release_s": 120.0,
@@ -364,10 +358,6 @@ SUBS = [
             "privacy.anonymize_sender": True,
             "privacy.strip_qq_number": True,
             "privacy.keep_raw_source_text": False,
-            "link_policy.cloud_review_enabled": True,
-            "link_policy.unknown_action": "review",
-            "link_policy.on_unreachable": "review",
-            "image_link_gate.unknown_risky": True,
         },
         "cats": {},
         "guards": [
@@ -584,34 +574,24 @@ SUBS = [
     {
         "id": "link_paranoid",
         "kind": "sub",
-        "name": "链接洁癖 · 全链接本地+云端双审",
-        "slogan": "链接点开之前谁知道是天堂还是劝退；连白名单也过一遍本地和云端模型，干净的才放行。",
+        "name": "链接洁癖 · 陌生链接全审查",
+        "slogan": "链接点开之前谁知道是天堂还是劝退；陌生链接一律先看网页再判，干净的才放行。",
         "detail": (
-            "所有链接（连白名单域名也送审）都走链接审查：本地 VLM 抓页面预筛 + 云端复核双保险；"
+            "链接审查固定漏斗（2026-12-28 起为底层固定行为，无需开关）："
+            "黑名单 / 拉人头参数 / 风险特征一票否决 → 白名单放行 → 短链自动展开再判 → "
+            "陌生链接交本地 VLM 预筛（抓网页看内容）；本地不在/没把握/抓不到时云端接手；"
             "判无风险 → 正常判分、够门槛直发；低风险 / 抓不到 / 没结论 → 转审核群；"
-            "高风险 → 直接拦截跳过（不推审）；拉人头/邀请助力参数、黑名单一票否决、短链先展开再判照常。"
+            "高风险 → 直接拦截跳过（不推审）。"
         ),
         "suits": (
             "群里什么链接都有人点、三天两头冒可疑短链的群主；"
-            "连 B 站 / 知乎这类白名单链接也想让模型看一眼内容的谨慎派；"
             "适合「链接=薛定谔的猫」信徒：先开箱验证，确认干净再放行。"
         ),
         "values": {
-            "link_policy.unknown_action": "review",
-            "link_policy.on_unreachable": "review",
-            "link_policy.cloud_review_enabled": True,
-            "link_policy.expand_short_links": True,
-            "link_policy.local_review_enabled": True,
-            "image_link_gate.mode": "all",
-            "image_link_gate.unknown_risky": True,
+            "link_policy.whitelist": [],
         },
         "cats": {},
-        "guards": [
-            {"path": "link_policy.unknown_action", "bad": ["publish"],
-             "why": "「链接洁癖」要求没结论的陌生链接一律转审，你改成直接放行——洁癖当场破功。"},
-            {"path": "link_policy.on_unreachable", "bad": ["publish"],
-             "why": "「链接洁癖」要求抓不到网页也转审，你改成放行——打不开的网页才最可疑。"},
-        ],
+        "guards": [],
     },
     {
         "id": "fact_gate",

@@ -155,7 +155,7 @@ SECTIONS = [
             F("ignore_senders_aspect_text_min", "黑名单文字达到多少字也放行", "int", 30,
               "黑名单 QQ 号发的文字达到这个字数（含图片配文）就不拦，避免把认真讨论误杀。\n"
               "只有开启「黑名单按图片规格放行」时才生效。", "保持 30。", min=0, max=2000),
-            F("targets", "投放目标", "targetlist", [],
+            F("targets", "投放目标（目标群）", "targetlist", [],
               "群号直接写数字；私聊写 private:QQ号。可混排多行。",
               "先填一个自测小群，跑顺了再铺开。中转群、审核群都不算投放目标，别填这里。"
               "多目标会逐个去重后再投。只在投放目标里、没填进「源群」的群不会被采集，"
@@ -255,7 +255,7 @@ SECTIONS = [
             # 链接审查凡涉及联网查询都走这一档；不再各自维护「免费链开关 / 用不用 API」。
             F("search.mode", "联网搜索方式（查真假 / 梗图考据共用）", "select", "hybrid",
               "查真假（证据检索）与融合梗图考据（辅助判定信息查询）都按这一档走，统一读这里，不再各自有开关。\n"
-              "（链接审查不搜网页：它直接抓目标页再交模型看，仍由「链接复核」那组参数控制，不走这一档。）\n"
+              "（链接审查不搜网页：它直接抓目标页再交模型看，不走这一档。）\n"
               "· 仅免费：只用免费搜索链（必应中国 → 360 → 百度，0 元），不花 API 费；\n"
               "· 仅 API：只用下面「搜索 API 列表」里配的接口（没配就搜不到，按未核验处理）；\n"
               "· 混合（默认）：先免费 → 免费没结果/失败 → 再走 API（配了才走）→ 都没有则按「复核执行方」决定是否用云端知识兜底。\n"
@@ -270,8 +270,7 @@ SECTIONS = [
                       "hybrid": "混合（免费 → 免费失败再走 API）"}),
             F("search.caller", "联网查询由谁调用（查真假 / 梗图考据）", "select", "local",
               "搜到证据后，交给谁做「判定/考据」这一步；以及没有搜到证据时由谁凭已有知识复核。\n"
-              "（链接审查不读这一项：它不搜网页，而是直接抓目标页再交模型看，由「链接审查」那组 "
-              "local_review_enabled / cloud_review_enabled 单独控制。）\n"
+              "（链接审查不读这一项：它不搜网页，而是直接抓目标页再交模型看；本地 VLM 预筛→云端接手是固定流程。）\n"
               "· 本地 VLM 调用（0 元）：用你载入/接管的本地模型判定。注意：本地小模型上下文短（常见 4K–16K），"
               "证据一多会截断；适合短证据/简单事实，复杂或长文证据准确度不如云端；且必须先载入本地模型，否则跳过。\n"
               "· 云端调用（花 Token）：用「视觉语言 API 池」里的云端模型判定。注意：会按条消耗 Token（抽取+判定各一次）；"
@@ -1693,23 +1692,6 @@ SECTIONS = [
               "关掉则退回「直接拦截并删图」——省空间，但事后无法复核这条判得对不对。",
               "建议开启。删了就再也看不到，阈值永远没法校准。",
               risk="关闭后，主体色情内容会直接拦截并删除原图，不再留隔离区复核；删图后无法恢复，漏判时也可能直接进入后续流程。建议保留开启，请确认。"),
-            F("image_link_gate.mode", "图中链接处理范围", "select", "risky",
-              "图内 OCR 出网址（正文里的链接也一样）时怎么处理：\n"
-              "risky=走下面的链接审查漏斗（黑名单一票否决→拉人头参数直接拦→白名单豁免→"
-              "风险特征直接拦→短链展开再判→陌生链接交本地 VLM / 云端模型复核）；\n"
-              "all=所有链接（连白名单也审）都进漏斗过模型复核——仍然按判定分级："
-              "无风险正常判分、低风险/没结论转审、高风险直接拦截，不是一律转审；\n"
-              "off=完全不管链接。",
-              "risky。图里带个 B 站链接就进审核群太吵了；要防的引流/博彩/血腥/邪教站漏斗会拦。"
-              "想让白名单链接也过一遍模型就选 all（记得把本地或云端复核至少开一个）。",
-              options=["risky", "all", "off"],
-              labels={"risky": "漏斗分级（推荐）", "all": "全部链接也过模型复核",
-                      "off": "不管图内链接"}),
-            F("image_link_gate.unknown_risky", "陌生链接没结论时转审（兼容老配置）", "bool", True,
-              "漏斗最后一道（老字段）：本地预筛和云端复核都没能确认安全的陌生链接，转审核群人工复核。"
-              "新配置请直接用 link_policy.unknown_action；这个只在那边没写/写错时兜底。"
-              "默认开——陌生网站可能是血腥/邪教/诈骗站，宁可多看一眼。关掉=陌生链接直接放行（不推荐）。",
-              "保持开。"),
             F("link_policy.blacklist", "链接黑名单（追加）", "strlist", [],
               "命中直接一票否决整条：不投放、不进候选队列、不推审核群。一行一个域名，支持「域名/路径前缀」。\n"
               "自带一份内置黑名单（血腥/邪教/反动类站点，编码随仓库分发、加载时解码、只读不可删；"
@@ -1721,51 +1703,35 @@ SECTIONS = [
               "自己常搬运的领域名加这里。\n"
               "命中后跳过链接目标检查——但 OCR、本地判分、敏感词这些内容判断照常，不是免检金牌。",
               "只豁免「链接目标检查」。"),
-            F("link_policy.expand_short_links", "短链先展开再判", "bool", True,
-              "t.cn/bit.ly 这类短链先跟随 30x 展开到最终地址，用最终域名判黑白名单和风险；"
-              "展开失败按原域名继续往下走。",
-              "建议开：短链是引流最爱用的马甲。"),
-            F("link_policy.local_review_enabled", "陌生链接·本地 VLM 预筛", "bool", True,
-              "白名单和风险特征都没接住的陌生链接：程序自己把网页抓回来（硬超时、剥标签截断、不落盘），"
-              "交本地模型判风险等级：high 直接拦截、low 转审核群、none 放行（正常判分够格就直发），"
-              "0 云端 token。主策略/左列里的「启用本地模型」总闸关着、或本地模型不在线时自动跳过这层。"
-              "不要求推理栈支持工具调用（抓取是程序做的，模型只管判断）。",
-              "建议开。"),
-            F("link_policy.fetch_timeout_seconds", "抓取/判断超时（秒）", "int", 8,
-              "抓网页和模型判断的硬超时。陌生链接最多细看 2 条，单条消息这层最多多花十几秒。",
-              "8 秒够用；网络差可调到 12。"),
             F("link_policy.html_max_chars", "喂给模型的正文长度", "int", 4000,
               "网页剥掉标签后截断到这个长度再给模型看，防止长页面撑爆上下文。",
               "4000 字足够看出一个站是什么货色。"),
-            F("link_policy.cloud_review_enabled", "陌生链接·云端复核", "bool", False,
-              "本地预筛判不出（uncertain）、本地模型不在线/已关时，把抓到的正文送云端再判一次。"
-              "花钱，默认关。云端判 high → 直接拦截；判 low → 转审核群；判 none → 放行；"
-              "云端也拿不准/抓不到才走兜底（unknown_action）。",
-              "想更稳再开；关着时没结论的走兜底直接转审核群，也安全。"),
-            F("link_policy.on_unreachable", "网页抓不到时", "select", "review",
-              "链接审查里网页抓取不可达（被墙/403/验证页/超时）：不可达 ≠ 风险高，也 ≠ 可信。"
-              "review=转审核群人工看一眼（默认）；publish=按「兜底」那条的配置处理（没结论时放行）。",
-              "保持 review。抓不到内容的链接没法替用户背书。",
-              options=["review", "publish"], labels={"review": "转审核群", "publish": "按兜底配置"}),
-            F("link_policy.unknown_action", "漏斗兜底：审查无结果的陌生链接", "select", "review",
-              "模型复核没结论（uncertain）、预筛关着/不可用时，陌生链接怎么处理。"
-              "review=转审核群（默认，安全第一）；publish=放行（血腥/邪教站就是这么漏进去的，不推荐）。"
-              "注意：模型判 low（低风险）始终转审核群，判 none（无风险）才放行，不走这项。",
-              "保持 review。",
-              options=["review", "publish"], labels={"review": "转审核群人工复核", "publish": "放行"}),
-            F("sensitive.hard_block_codes", "必拦规则：哪几条开着", "strlist",
+            F("sensitive.hard_intercept", "命中规则时拦截内容（不进审核群）", "bool", True,
+              "「必拦规则」卡片顶部那个总开关。开 = 勾选的规则命中后直接拦截内容："
+              "删原图 / 文字类不收录原消息 / 合并聊天记录卡不进审核群，只在审核群留一条拦截提醒（不展示原内容），"
+              "避免被攻击到眼睛与心灵；关 = 命中不拦截，保留原内容并转审核群，方便人工审核判断。\n"
+              "注意：审核群默认模式（直发/卡片/只发原内容/仅提醒/静默）只决定「未被拦截的内容」怎么展示；"
+              "已被拦截的条目永远不把原内容推进审核群——卡片/直发模式会退回只发拦截提醒，静默模式只记日志。\n"
+              "关掉不会放行：命中规则的内容照样进隔离区、等你在审核群或面板人工处理。",
+              "建议保持开。想先人工看看规则会不会误伤时，可临时关掉或只取消勾选个别规则。",
+              hidden=False),
+            F("sensitive.hard_block_codes", "命中后直接拦截的规则（勾选多选）", "strlist",
               ["channel", "contraband", "minor", "explicit", "tutorial", "incitement", "gore", "cult_recruit",
                "political_negative"],
-              "命中这些「行为性」信号就不再看主体/擦边项，直接拦。"
-              "面板上的「必拦规则」卡片管的就是这一项，不用在这里手填。",
-              "建议全留。关掉哪一条，就等于允许「擦边项身份」为那种行为开脱。",
+              "面板「必拦规则」卡片里每条规则前面的勾选框就是这一项（可多选）。"
+              "勾选的规则在总开关打开时命中直接拦截内容；没勾选的规则仍会检测，命中只标记并转审核群，"
+              "不会删原图/不丢原内容。由面板自动维护，不用在这里手填。",
+              "默认全勾。哪条误伤多就取消勾选它，它会改为送审核群人工判断。",
               hidden=True),
             # 下面三项都由「词库与提示词 → 必拦规则」卡片自动维护：
             # 用户在卡片上逐词增删、逐条开关，保存时反推成这三份清单。
             # 放在 config.yaml 里而不是数据库，是为了让「恢复默认」和手改都还成立。
-            F("sensitive.hard_rule_off", "必拦规则：停用的条目", "strlist", [],
-              "面板上关掉的必拦规则代号，一行一个。由「必拦规则」卡片自动维护，不用手填。",
-              "留空 = 7 条全开。", hidden=True),
+            F("sensitive.hard_rule_off", "必拦规则：完全停用的条目（旧配置）", "strlist", [],
+              "旧版逐条「启用/停用」留下的停用清单，一行一个代号。完全停用的规则不再检测、也不再转审核。"
+              "新版面板改为「勾选拦截」：取消勾选会从 hard_block_codes 移除并清掉这里的停用记录，"
+              "让规则改为「命中只标记、转审核群」。一般不用手填。",
+              "留空。旧配置里如果留了代号，面板里对应规则会显示为未启用；重新勾选一次即可恢复为送审。",
+              hidden=True),
             F("sensitive.hard_words_extra", "必拦规则：自己加的词", "strlist", [],
               "一行一个，格式「规则代号:词」。由「必拦规则」卡片自动维护，不用手填。",
               "自己加的词会并入该规则：原来两组同时命中的，加在最后一组。", hidden=True),
@@ -1779,9 +1745,9 @@ SECTIONS = [
               "由「必拦规则」卡片顶部的统一开关「本地VLM复核（开/关）」维护：\n"
               "开 = 必拦规则（引流渠道/违禁品/涉未成年/露骨性描述/制作教程/煽动组织/血腥特写/拉人入教/政治类）"
               "以及词表规则（广告词/敏感词）命中后，先把内容交本地 VLM 复核语境"
-              "（玩梗/新闻科普/正常讨论/主体还是附带）；判误判可能 → 降级处理（不直接一刀切），"
+              "（玩梗/新闻科普/正常讨论/主体还是附带）；判误判可能 → 降级处理（不直接一刀切，改为保留原内容送审核），"
               "确认/无法判断 → 维持规则处置。\n"
-              "关 = 全部规则命中直接按规则处理（纯规则 0 token 兜底）。本地 VLM 不在/未载入视同关闭；"
+              "关 = 命中后直接按规则/拦截开关处理（纯规则 0 token 兜底）。本地 VLM 不在/未载入视同关闭；"
               "资源看门狗刚触发过时改交云端文本复核。",
               "默认关（纯规则 0 token）。本地 VLM 可用、想减少一刀切误伤时再开。",
               hidden=True),
@@ -1916,7 +1882,7 @@ SECTIONS = [
               "  · 要操作某条时，在审核群「引用这条原内容」随便回复一句 → 机器人把该条的审核消息回复出来（含编号、依据、指令）；\n"
               "  · 再「引用这条审核消息」回复 /发、/发 1,2、/撤、/丢、/依据 → 执行对应操作。\n"
               "例外（原内容在配置/设定上没法直接发到审核群，会自动退回只发审核消息）：\n"
-              "  · 已拦截的条目（blocked，原图按设定不保存/已删除——含三次元性化涉未成年拦截；\n"
+              "  · 已拦截的条目（blocked：命中拦截开关勾选的规则→删原图、文字不收录原消息、合并卡不进审核群；含三次元性化涉未成年拦截；\n"
               "    二次元/动漫涉未成年只进隔离区不拦截，原图照常发审核群）；\n"
               "  · 原图原文已不存在的；\n"
               "  · 视频/文件等本来就没有可转发原内容的。\n"
@@ -2247,10 +2213,23 @@ _GROUPS = {
         ("sensitive.hard_", "必拦规则"),
         ("sensitive.variant_match", "必拦规则"),
         ("sensitive.political_", "政治类"),
+        ("link_policy.", "链接审查"),
         ("privacy.", "隐私"),
         ("preserve_original_images", "隐私"),
         ("sensitive.safety_vl_max_images", "本地安全预筛"),
     ],
+}
+
+# 分组级说明（面板在小组标题下以可折叠说明显示，受全局「展开/收起全部说明」控制）。
+_GROUP_DESC = {
+    ("safety", "链接审查"): (
+        "图内 OCR 出网址或正文带链接时，固定走这条漏斗：黑名单一票否决 → 拉人头/助力参数直接拦 → "
+        "白名单豁免（常见网站直接放行）→ 风险特征直接拦 → 短链自动展开再判 → 陌生链接交本地 VLM 预筛；"
+        "本地模型不在线、没把握或抓不到网页时，自动由云端模型接手判定。判定分级：无风险正常判分发；"
+        "高风险直接拦截（不进审核群）；低风险 / 抓不到 / 都没结论 → 一律转审核群人工复核"
+        "（遵守「审核通知模式」设置）。抓取与模型判断超时底层默认 60 秒，超时按「网页抓不到」转审核群。\n"
+        "这里只留三个可调项：黑名单、白名单、喂给模型的正文长度；其余行为已固定，不再提供开关。"
+    ),
 }
 
 # 从原段搬到别处的字段：隐私不该躲在「投放行为」里
@@ -2317,8 +2296,8 @@ _PLAN = [
      "要推给谁看由你在这里决定。\n"
      "放宽任何一档之前，先读一遍免责声明第 4 节。", ["safety"], True),
     ("custom_policy", "定制化内容处理策略（全局参数）",
-     "按内容语义定义「某类内容怎么处理」的策略在右栏「定制化内容处理策略」页签里增删改；"
-     "这里只放所有策略共用的幅度/阈值（降权几 分、加权封顶、置信度下限、缓存时间）。", ["custom_policy"], True),
+     "这些全局参数已移到右栏「✦ 定制化内容处理策略」页签顶部（三栏显示）；这里只保留 schema 供右栏渲染。",
+     ["custom_policy"], False),
     ("panel", None, None, ["panel"], True),
     ("guard", None, None, ["guard"], True),
     ("data", None, None, ["data"], True),
@@ -2396,6 +2375,9 @@ def _reflow_sections() -> list:
             "desc": desc if desc is not None else base.get("desc", ""),
             "fields": _regroup(merged, _GROUPS.get(sid, []), ordered=(sid in _STRICT_GROUP_ORDER)),
         }
+        _gds = {g: t for (gs, g), t in _GROUP_DESC.items() if gs == sid}
+        if _gds:
+            sec["group_descs"] = _gds
         if not visible:
             sec["hidden"] = True
         for key in ("icon", "order"):
@@ -2583,14 +2565,11 @@ TOKEN_GROUPS = [
         "title": "⑦ 链接复核：额外调用模型/抓取网页（花/省）",
         "desc": ("正文或图内出现陌生链接时触发链接审查：\n"
                  "黑名单/高风险直接拦截，不进审核群；无风险放行；低风险或拿不准才转审核。\n"
-                 "本地 VLM 预筛 0 Token；「云端复核」会额外调用云端模型并消耗 Token。\n"
-                 "把常见网站放进白名单、关掉云端复核或缩短网页正文，都能减少这部分消耗；"
+                 "固定流程：本地 VLM 预筛 0 Token → 本地不在/没把握时云端模型接手（会消耗 Token）→ 超时/没结论转审核。\n"
+                 "把常见网站放进白名单、缩短网页正文都能减少这部分消耗；"
                  "但别为此关掉黑名单——黑名单拦截不花 Token，还能省掉后续所有调用。"),
-        "paths": ["image_link_gate.mode", "link_policy.local_review_enabled",
-                  "link_policy.cloud_review_enabled", "link_policy.blacklist",
-                  "link_policy.whitelist", "link_policy.expand_short_links",
-                  "link_policy.fetch_timeout_seconds", "link_policy.html_max_chars",
-                  "link_policy.unknown_action", "link_policy.on_unreachable"],
+        "paths": ["link_policy.blacklist", "link_policy.whitelist",
+                  "link_policy.html_max_chars"],
     },
     {
         "id": "quota",
@@ -2784,15 +2763,10 @@ AUDIT_GROUPS = [
     {
         "id": "link",
         "title": "④ 链接审查（图里/正文里的陌生人链接）",
-        "desc": ("出现陌生链接时：黑名单直接拦、白名单放行，其余走本地 VLM 预筛 / 云端复核，"
-                 "拿不准的按「漏斗兜底」处理（默认转审核群）。\n"
-                 "「图中链接处理范围」选 不管链接 时，下面链接相关参数全部置灰。"),
-        "paths": ["image_link_gate.mode", "image_link_gate.unknown_risky",
-                  "link_policy.blacklist", "link_policy.whitelist",
-                  "link_policy.expand_short_links", "link_policy.local_review_enabled",
-                  "link_policy.cloud_review_enabled", "link_policy.fetch_timeout_seconds",
-                  "link_policy.html_max_chars", "link_policy.on_unreachable",
-                  "link_policy.unknown_action"],
+        "desc": ("出现陌生链接时固定走漏斗：黑名单直接拦、白名单放行，其余走本地 VLM 预筛 → "
+                 "本地不在/没把握时云端接手；超时/没结论转审核群。"),
+        "paths": ["link_policy.blacklist", "link_policy.whitelist",
+                  "link_policy.html_max_chars"],
     },
     {
         "id": "privacy",
@@ -3697,11 +3671,6 @@ FIELD_CONFLICTS = [
         "vision.max_images", "llm_max_images", "vision.token_estimate"],
      "reason": "选「从不传云端看图」：云端传图张数/估算参数不会生效",
      "wake": {"vision.policy": "auto"}},
-    {"if_path": "image_link_gate.mode", "if_in": ["off"], "disables": [
-        "link_policy.blacklist", "link_policy.whitelist", "link_policy.expand_short_links",
-        "link_policy.unknown_action"],
-     "reason": "图中链接处理选了「不管链接」：黑白名单与链接审查参数全部不生效",
-     "wake": {"image_link_gate.mode": "risky"}},
     {"if_path": "publish.scheduled.enabled", "if_in": [False], "disables": [
         "publish.scheduled.check_interval_minutes", "publish.scheduled.min_batch",
         "publish.scheduled.max_batch", "publish.scheduled.as_digest",

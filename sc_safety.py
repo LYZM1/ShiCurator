@@ -375,7 +375,8 @@ def rule_words(rule: dict, cfg: dict | None = None) -> tuple:
     return any_words, groups
 
 
-def hard_hits_detail(text: str, cfg: dict | None = None, kind: str = "") -> list:
+def hard_hits_detail(text: str, cfg: dict | None = None, kind: str = "",
+                     intercept_only: bool = False) -> list:
     """命中哪些必拦规则，以及**命中的那个词**。
 
     返回 [{"code","name","word","hits"}]。
@@ -385,12 +386,16 @@ def hard_hits_detail(text: str, cfg: dict | None = None, kind: str = "") -> list
     if not text:
         return []
     sens = (cfg or {}).get("sensitive") or {}
-    enabled = [str(x) for x in (sens.get("hard_block_codes") or list(CODES))]
+    # 2026-12-28 第 02 条：hard_block_codes 现在是「勾选了直接拦截的规则」，
+    # 未勾选的规则仍然要检测（命中只标记/转审核群，方便人工判断），
+    # 只有 hard_rule_off（旧的整条停用）才完全不检测。
+    intercept_codes = {str(x) for x in (sens.get("hard_block_codes") or list(CODES))}
+    intercept_on = bool(sens.get("hard_intercept", True))
     off_rules = {str(x) for x in (sens.get("hard_rule_off") or [])}
     out = []
     for rule in HARD_RULES:
         code = rule["code"]
-        if code not in enabled or code in off_rules:
+        if code in off_rules:
             continue
         if kind and kind not in rule["kinds"]:
             continue
@@ -419,19 +424,35 @@ def hard_hits_detail(text: str, cfg: dict | None = None, kind: str = "") -> list
                     found.extend(m.group(0) for m in rx.finditer(text) if m.group(0))
         if found:
             uniq = list(dict.fromkeys(found))
+            _itc = bool(intercept_on and code in intercept_codes)
+            if intercept_only and not _itc:
+                continue
             out.append({"code": code, "name": CODES.get(code, (code, "", ""))[0],
-                        "word": uniq[0], "hits": uniq[:5]})
+                        "word": uniq[0], "hits": uniq[:5], "intercept": _itc})
     return out
 
 
-def hard_hits(text: str, cfg: dict | None = None, kind: str = "") -> list:
+def hard_intercept_on(cfg: dict | None = None) -> bool:
+    """总开关：规则命中时是否拦截内容（删原图 / 文字不收录原消息 / 合并卡不进审核群）。
+
+    2026-12-28 第 02 条：关 = 命中不拦截，保留原内容转审核群方便人工审核；
+    开 = 只对 hard_block_codes 里勾选的那几条规则直接拦截内容。
+    """
+    return bool(((cfg or {}).get("sensitive") or {}).get("hard_intercept", True))
+
+
+def hard_hits(text: str, cfg: dict | None = None, kind: str = "",
+              intercept_only: bool = True) -> list:
     """
     窄硬规则命中哪些理由码。返回 [] 表示没命中。
 
+    2026-12-28：默认只返回「命中后会被拦截」的规则（intercept_only=True），
+    保证既有调用方（集中搬运闸/自检）语义不变；要看全部命中（含未勾选拦截的）
+    传 intercept_only=False 或直接用 hard_hits_detail()。
     kind 给了就只查适用于该类的规则（类别未知时全查）。
     只读文本、毫秒级、不花 token —— 这是「0 token 拦死」的那一层。
     """
-    return [d["code"] for d in hard_hits_detail(text, cfg, kind)]
+    return [d["code"] for d in hard_hits_detail(text, cfg, kind, intercept_only=intercept_only)]
 
 
 def rule_vlm_review(cfg: dict | None = None) -> bool:
@@ -470,7 +491,9 @@ def rules_view(cfg: dict | None = None) -> list:
             "builtin": builtin,
             "extra": [w for w in (add.get(code) or []) if w in any_words or any(w in g for g in groups)],
             "dropped": list(drop.get(code) or []),
-            "on": code in enabled and code not in off_rules,
+            "on": code not in off_rules,
+            "block": code in enabled and code not in off_rules,
+            "intercept": bool(sens.get("hard_intercept", True)) and code in enabled and code not in off_rules,
         })
     return out
 
@@ -499,9 +522,14 @@ def plan_hard(code: str, words, on: bool, cfg: dict | None = None) -> dict:
     bset = set(builtin)
     add = _word_map(sens.get("hard_words_extra"))
     drop = _word_map(sens.get("hard_words_drop"))
+    # 2026-12-28 第 02 条：on = 这条规则是否勾选「命中就拦截内容」。
+    # 勾上 → 进 hard_block_codes 并清掉旧的停用记录；取消 → 移出 hard_block_codes
+    # （规则仍会检测，命中只标记/转审核群，方便人工审核，不再整条消失）。
     off = [str(x) for x in (sens.get("hard_rule_off") or []) if str(x) != code]
-    if not on:
-        off.append(code)
+    blk = [str(x) for x in (sens.get("hard_block_codes") or list(CODES)) if str(x) != code]
+    if on:
+        blk.append(code)
+    blk = [r["code"] for r in HARD_RULES if r["code"] in blk]
     # 政治类是个例外：它的词来自 sensitive.political_terms，面板上那个开关只管开/关。
     # 若拿面板传来的空词表去比内置动作词，drop 会写满「倒台/被查/叛逃…」，
     # 用户只是关了一下这条规则，回头再打开就发现动作词全没了。
@@ -512,7 +540,7 @@ def plan_hard(code: str, words, on: bool, cfg: dict | None = None) -> dict:
     flat_add = [f"{c}:{w}" for c, ws in add.items() for w in (ws or []) if w]
     flat_drop = [f"{c}:{w}" for c, ws in drop.items() for w in (ws or []) if w]
     return {"hard_words_extra": flat_add, "hard_words_drop": flat_drop,
-            "hard_rule_off": off}
+            "hard_block_codes": blk, "hard_rule_off": off}
 
 
 def rule_vlm_on(code: str, cfg: dict | None = None) -> bool:
