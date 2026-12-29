@@ -2120,7 +2120,7 @@ function toggleCatEdit(row, name) {
     setCat(name, "rule", String(rI.value || "").trim().slice(0, 400));
     renderCats();
     syncSaveBar();
-    toast(`已改「${name}」`, "ok", "点右下「保存并热更新」才真正写进配置", 4200);
+    toast(`已改「${name}」`, "ok", "点底部「保存」或右上角「保存并热更新」才真正写进配置", 4200);
   };
   no.onclick = () => box.remove();
 
@@ -2446,6 +2446,11 @@ async function _saveNow() {
     S.savedCats = JSON.parse(JSON.stringify(S.cats || {}));
     // 保存后按服务端归一化后的值重画一遍：越界值被夹回、多行列表被清洗等都会立刻显示真实生效值。
     try { renderSectionsKeepScroll(); } catch (e) {}
+    // 2026-12-29：词库/必拦规则已改走统一草稿，保存后刷新词表状态（去掉各卡单独的保存按钮）
+    if (Object.keys(patch).some((k) => k.startsWith("lex.") || k.startsWith("sensitive.hard_")
+        || k === "sensitive.rule_vlm_review")) {
+      try { await loadLex(true); } catch (e) {}
+    }
     if (typeof renderTokenPage === "function" && $("token-page")) { try { renderTokenPage(); } catch (e) {} try { if (typeof renderAuditPage === "function") renderAuditPage(); } catch (e) {} }
     if (body.categories) {
       // 分类的含义 / 判定口径改了，右边「内置提示词」里那两段是按分类拼出来的，
@@ -4008,7 +4013,7 @@ function lexIntro() {
       <div class="lexdoc-row"><span class="lexdoc-k">按词封顶</span><span class="lexdoc-v">
         性别对立强信号命中一个，总分直接压到 3 分——再好笑也不搬。</span></div>
       <div class="lexdoc-row"><span class="lexdoc-k">改完生效</span><span class="lexdoc-v">
-        保存后下一轮就按新词表判，不用重启。想加就加你们群的黑话，误伤就删掉那个词。</span></div>
+        改完点底部「保存」或右上角「保存并热更新」，下一轮就按新词表判，不用重启。想加就加你们群的黑话，误伤就删掉那个词。</span></div>
     </div>`;
   return card;
 }
@@ -4031,39 +4036,11 @@ function hardCard() {
       <span class="chip">${onN}/${rules.length} 条勾选拦截</span>
     </div>
     <div class="lexhint prompt-why">
-      这几条是「行为规则」：不看「是不是擦边项」、不问模型、不花一分钱。命中后怎么处理，看下面两个开关：<br>
-      · <b>命中规则时拦截内容 = 开</b>：<b>勾选</b>的规则命中 → 直接拦截内容
-      （删原图 / 文字类不收录原消息 / 合并聊天记录卡不进审核群），只在审核群留一条拦截提醒，不展示原内容，
-      避免被攻击到眼睛与心灵；<br>
-      · <b>关</b>：命中不拦截，<b>保留原内容和原图转审核群</b>，方便人工审核判断。<br>
-      和下面的词库的区别是：词库管「<b>看到某个词</b>」，这里管「<b>出现了某种行为</b>」，
-      所以误伤更少、也更难被「只是顺手提了一句」糊弄过去。
-    </div>
-    <div class="lexhint">
-      每条规则右侧的<b>勾选框 = 这条规则命中后是否直接拦截</b>（可多选；需总开关打开才生效）。
-      <b>没勾选</b>的规则仍然会检测，只是命中后不拦截，保留原内容转审核群，方便你先看再决定。
-      每条都能展开看它认哪些词、能单独停用某个词。改动即时生效，下一轮就按新的来。
-    </div>
-    <div class="lexhint">
-      <b>和审核群通知默认模式的关系：</b>默认模式（直发 / 卡片 / 只发原内容 / 仅提醒 / 静默）只决定
-      <b>未被拦截</b>的内容怎么展示；<b>已被拦截</b>的条目永远不把原内容推进审核群——
-      卡片/直发/只发原内容模式会自动退回「只发拦截提醒」，静默模式只记日志，仅提醒模式仍然只提醒。
-      拦截只是「不给你看原内容」，不会放行：条目仍留在隔离区，可在面板人工处理。
-    </div>
-    <div class="lexhint">
-      <b>本地VLM复核（开/关）</b>是另一个总开关（就在下面）：
-      关 = 命中后直接按规则/拦截开关处置（纯规则 0 Token 兜底）；
-      开 = 必拦规则命中、以及下面三张词表规则（广告词 / 敏感词 / 政治类）命中后，先交本地 VLM
-      看语境（玩梗 / 新闻科普 / 正常讨论 / 主体还是附带）：判误判可能则<b>不直接一刀切</b>（改为保留原内容送审核/隔离），
-      确认/无法判断仍按规则处置。本地 VLM 不在/未载入/被资源看门狗卸载时视同关闭，自动退回纯规则（0 Token 兜底），
-      看门狗触发时该复核转交云端。
-    </div>
-    <div class="lexhint">
-      <b>它和下面的「敏感词」不是二选一，是两种粒度的筛子：</b>
-      这里认「<b>行为</b>」——留联系方式、教人制作、拉人入教，几个词凑一起才成立，
-      所以灵活、误伤少；敏感词认「<b>结论</b>」——平台名、毒品名、政治红线词。
-      两边都靠组合条件减少误伤，区别只在「凑的是什么」：
-      行为规则凑<b>动作</b>，敏感词凑<b>交易动作</b>。
+      按「行为 / 词表条件」直接判，不调模型、不花 Token。规则右侧勾选 = 命中后直接拦截（需打开「命中规则时拦截内容」总开关）：
+      拦截后删原图 / 文字不收录 / 不进审核群，只在审核群留一条拦截提醒；未勾选 = 仍检测，命中保留原内容转审核群。
+      「本地VLM复核」打开时，命中先交本地 VLM 看语境：判误判可能 → 降级隔离待人工；确认 / 无法判断 → 按原处置；
+      本地模型不可用时视同关闭，自动退回纯规则（0 Token）。<br>
+      改词或改开关后先记草稿，点底部「保存」或右上角「保存并热更新」统一生效。
     </div>`;
   // 政治类不是「行为规则」，是词表规则（点名 + 动作），所以它不跟着上面七条排，
   // 而是挪到下面和广告词、敏感词并排——用户的原话：「移到敏感词这里」。
@@ -4101,26 +4078,12 @@ function hardCard() {
     const inp = el("input");
     inp.type = "checkbox";
     inp.checked = interceptOn;
-    inp.onchange = async () => {
-      const next = inp.checked;
-      try {
-        const res = await api("/api/action", {
-          method: "POST",
-          body: JSON.stringify({ action: "hard_intercept", payload: { on: next } }),
-        });
-        if (res.ok === false) { inp.checked = interceptOn; return toast("没保存", "err", res.error || "", 7000); }
-        if (res.config) Object.assign(S.cfg, res.config);
-        interceptOn = next;
-        if (LEX.hardVlm) LEX.hardVlm.intercept = interceptOn;
-        toast(res.title || "已保存", "ok", res.message || "", 4000);
-        paintIntercept();
-        const fresh = await api("/api/lex");
-        LEX.hard = fresh.hard || LEX.hard; LEX.hardVlm = fresh.hard_vlm || LEX.hardVlm;
-        renderLex();
-      } catch (e) {
-        inp.checked = interceptOn;
-        toast("保存失败", "err", String((e && e.message) || e), 7000);
-      }
+    inp.onchange = () => {
+      interceptOn = !!inp.checked;
+      if (LEX.hardVlm) LEX.hardVlm.intercept = interceptOn;
+      _draftSet("sensitive.hard_intercept", interceptOn);
+      paintIntercept();
+      toast("已记入草稿", "ok", "点底部「保存」或右上角「保存并热更新」生效", 2600);
     };
     sw.appendChild(inp);
     sw.appendChild(el("span", "track"));
@@ -4145,23 +4108,12 @@ function hardCard() {
     const inp = el("input");
     inp.type = "checkbox";
     inp.checked = vlmReview;
-    inp.onchange = async () => {
-      const next = inp.checked;
-      try {
-        const res = await api("/api/action", {
-          method: "POST",
-          body: JSON.stringify({ action: "hard_vlm_review", payload: { on: next } }),
-        });
-        if (res.ok === false) { inp.checked = vlmReview; return toast("没保存", "err", res.error || "", 7000); }
-        if (res.config) Object.assign(S.cfg, res.config);
-        vlmReview = next;
-        if (LEX.hardVlm) LEX.hardVlm.review = vlmReview;
-        toast(res.title || "已保存", "ok", res.message || "", 4000);
-        paintAct();
-      } catch (e) {
-        inp.checked = vlmReview;
-        toast("保存失败", "err", String((e && e.message) || e), 7000);
-      }
+    inp.onchange = () => {
+      vlmReview = !!inp.checked;
+      if (LEX.hardVlm) LEX.hardVlm.review = vlmReview;
+      _draftSet("sensitive.rule_vlm_review", vlmReview);
+      paintAct();
+      toast("已记入草稿", "ok", "点底部「保存」或右上角「保存并热更新」生效", 2600);
     };
     sw.appendChild(inp);
     sw.appendChild(el("span", "track"));
@@ -4273,6 +4225,7 @@ function adRow() {
         n.onclick = () => {
           words.push(n.dataset.w);
           dirty = true;
+          _lexDraft("ad", words);
           paintBody(); paintHead();
         };
       });
@@ -4282,6 +4235,7 @@ function adRow() {
           e.stopPropagation();
           dropped.forEach((w) => { if (!words.includes(w)) words.push(w); });
           dirty = true;
+          _lexDraft("ad", words);
           paintBody(); paintHead();
         };
       }
@@ -4311,6 +4265,7 @@ function adRow() {
         if (!res.ok) return;
         words = words.filter((v) => v !== w);
         dirty = true;
+        _lexDraft("ad", words);
         paintBody(); paintHead();
       };
       return chip;
@@ -4325,6 +4280,7 @@ function adRow() {
       vals.forEach((v) => { if (!words.includes(v)) words.push(v); });
       inp.value = "";
       dirty = true;
+      _lexDraft("ad", words);
       paintBody(); paintHead();
     };
     inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } };
@@ -4333,15 +4289,15 @@ function adRow() {
     body.appendChild(addRow);
 
     const bar = el("div", "prompt-bar");
-    bar.appendChild(el("span", "cnt", dirty ? "有未保存的改动" : "已与配置同步"));
+    bar.appendChild(el("span", "cnt", "改动先记草稿，点底部「保存」或右上角「保存并热更新」生效"));
     bar.appendChild(el("span", "spacer"));
     bar.appendChild(mkBtn("恢复默认", "ghost", async () => {
       if (!window.confirm("把「广告词」恢复成程序自带的词表？\n\n· 你加的、停用的词都会清空")) return;
-      await postAction({ action: "lex_reset", payload: { kind: "ad" } }, "广告词已恢复默认");
-    }));
-    bar.appendChild(mkBtn("保存", "primary", async () => {
-      dirty = false;
-      await postAction({ action: "lex_save", payload: { kind: "ad", words } }, "广告词已保存");
+      words = [...builtinAll];
+      _draftSet("lex.ad_extra", "");
+      _lexDraft("ad", words, "");
+      dirty = true;
+      paintBody(); paintHead();
     }));
     body.appendChild(bar);
   };
@@ -4562,8 +4518,9 @@ function hardRow(r) {
       e.stopPropagation();
       const next = !!_en.checked;
       on = next;
+      dirty = true;
+      _hardDraft(r.code, words, next, r.builtin || []);
       paintHead();
-      await saveHard(r.code, words, next);
     };
     head.querySelector(".hard-en-sw").onclick = (e) => e.stopPropagation();
     head.querySelector(".hard-toggle").onclick = (e) => { e.stopPropagation(); toggle(); };
@@ -4617,6 +4574,7 @@ function hardRow(r) {
         if (!res.ok) return;
         words = words.filter((v) => v !== w);
         dirty = true;
+        _hardDraft(r.code, words, on, r.builtin || []);
         paintBody(); paintHead();
       };
       wordsBox.appendChild(chip);
@@ -4632,6 +4590,7 @@ function hardRow(r) {
       vals.forEach((v) => { if (!words.includes(v)) words.push(v); });
       addInp.value = "";
       dirty = true;
+      _hardDraft(r.code, words, on, r.builtin || []);
       paintBody(); paintHead();
     };
     addInp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } };
@@ -4640,15 +4599,15 @@ function hardRow(r) {
     body.appendChild(addRow);
 
     const bar = el("div", "prompt-bar");
-    bar.appendChild(el("span", "cnt", dirty ? "有未保存的改动" : "已与配置同步"));
+    bar.appendChild(el("span", "cnt", "改动先记草稿，点底部「保存」或右上角「保存并热更新」生效"));
     bar.appendChild(el("span", "spacer"));
     bar.appendChild(mkBtn("恢复默认", "ghost", async () => {
       if (!window.confirm(`把「${r.name}」恢复成程序自带的词表？\n\n· 你加的、停用的词都会清空\n· 7 条规则里其他规则不受影响`)) return;
-      await resetHard(r.code);
-    }));
-    bar.appendChild(mkBtn("保存", "primary", async () => {
-      dirty = false;
-      await saveHard(r.code, words);
+      words = [...(r.builtin || [])];
+      on = true;
+      _hardDraft(r.code, words, true, r.builtin || []);
+      dirty = true;
+      paintBody(); paintHead();
     }));
     body.appendChild(bar);
   };
@@ -5251,6 +5210,7 @@ function lexCard(kind) {
         if (!res.ok) return;
         words = words.filter((v) => v !== w);
         dirty = true;
+        _lexDraft(kind, words, extra);
         paintAll();
       };
       chip.ondblclick = () => startEdit(chip, w);
@@ -5272,6 +5232,7 @@ function lexCard(kind) {
           // 改名后可能出现重复，去重（保留第一次出现的位置）
           words = words.filter((x, i) => words.indexOf(x) === i);
           dirty = true;
+          _lexDraft(kind, words, extra);
         }
         paintAll();
       };
@@ -5298,6 +5259,7 @@ function lexCard(kind) {
         n.onclick = () => {
           words.push(n.dataset.w);
           dirty = true;
+          _lexDraft(kind, words, extra);
           paintAll();
         };
       });
@@ -5320,6 +5282,7 @@ function lexCard(kind) {
       vals.forEach((v) => { if (!words.includes(v)) words.push(v); });
       inp.value = "";
       dirty = true;
+      _lexDraft(kind, words, extra);
       paintAll();
     };
     inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } };
@@ -5331,7 +5294,7 @@ function lexCard(kind) {
     const reInp = el("input", "lex-inp mono");
     reInp.placeholder = "附加正则（可选），例如 加\\s*微\\s*信|vx[:：]";
     reInp.value = extra;
-    reInp.oninput = () => { extra = reInp.value; dirty = true; paintHead(); };
+    reInp.oninput = () => { extra = reInp.value; dirty = true; _lexDraft(kind, words, extra); paintHead(); };
     reRow.appendChild(reInp);
     body.appendChild(reRow);
     if (st2.error) body.appendChild(el("div", "lexre", `<span style="color:var(--red)">${esc(st2.error)}</span>`));
@@ -5339,19 +5302,14 @@ function lexCard(kind) {
     if (st2.hint) body.appendChild(el("div", "lexhint", esc(st2.hint)));
 
     const bar = el("div", "prompt-bar");
-    bar.appendChild(el("span", "cnt", dirty ? "有未保存的改动" : "已与配置同步"));
+    bar.appendChild(el("span", "cnt", "改动先记草稿，点底部「保存」或右上角「保存并热更新」生效"));
     bar.appendChild(el("span", "spacer"));
     bar.appendChild(mkBtn("恢复默认", "ghost", async () => {
       if (!window.confirm(`把「${st.label || meta.label}」恢复成内置默认？\n\n· 你加的、停用的、附加正则都会清空\n· 内置表本身不受影响`)) return;
-      await lexAction({ action: "lex_reset", payload: { kind } }, `「${st.label || meta.label}」已恢复默认`);
-      words = [...(LEX.status[kind]?.parts?.builtin || [])];
+      words = [...builtinAll];
       extra = "";
-      dirty = false;
-      paintAll();
-    }));
-    bar.appendChild(mkBtn("保存", "primary", async () => {
-      await lexAction({ action: "lex_save", payload: { kind, words, extra } }, "已保存");
-      dirty = false;
+      _lexDraft(kind, words, "");
+      dirty = true;
       paintAll();
     }));
     body.appendChild(bar);
@@ -6360,7 +6318,7 @@ function tpOpenEditor(host, key, rule, onDone) {
   drawRules(); srRow.appendChild(srHost); box.appendChild(srRow);
 
   const foot = el("div", "tp-foot");
-  const okB = el("button", "btn primary sm", "保存此群策略"); okB.type = "button";
+  const okB = el("button", "btn primary sm", "写入草稿"); okB.type = "button";
   okB.onclick = () => {
     const errs = [];
     r.semantic_rules = (r.semantic_rules || []);
@@ -6645,7 +6603,7 @@ function targetPolicyCard() {
           <ol>
             <li>在下面的目标群里点「添加策略」（已配过的点「查看/修改策略」）。</li>
             <li>填表：数值框直接输数字；分类点选；词语输入后按<b>回车或逗号</b>变成标签；语义规则点「+ 新增语义规则」。</li>
-            <li>点表单里的「保存此群策略」——注意这时只是<b>存进草稿</b>。</li>
+            <li>点表单里的「写入草稿」——注意这时只是<b>存进草稿</b>。</li>
             <li>点页面底部「保存并热更新」。日志出现「目标群策略已热更新生效：目标 xxx · …」才算真正生效。</li>
           </ol>
           <p><b>例子：</b>二次元群可以「只投分类 = 二次元图」+「最低分 6.5」+「偏好词：原神、崩铁、明日方舟」；闲聊群把「引战、加微信、代练」写进屏蔽词；影视群给「剧透」加一条「命中 → 不投」的语义规则。第一次用建议只填「最低分 + 只投分类」，观察两天再加词和规则。</p>
@@ -7987,6 +7945,66 @@ function _stratSetCfg(path, val) {
   S.cfg[path] = val;
   if (JSON.stringify(val) === JSON.stringify((S.savedCfg || {})[path])) delete S.dirty[path];
   else S.dirty[path] = val;
+}
+/* 2026-12-29：词库 / 必拦规则不再各卡单独「保存」——
+   一律写进配置草稿（S.dirty），和左栏参数一起由底部「保存」/ 右上「保存并热更新」统一落盘。 */
+function _draftSet(path, val) {
+  S.cfg[path] = val;
+  if (JSON.stringify(val) === JSON.stringify((S.savedCfg || {})[path])) delete S.dirty[path];
+  else S.dirty[path] = val;
+  try { syncSaveBar(); } catch (e) {}
+  try { refreshStrategyConflicts(); } catch (e) {}
+}
+function _lexDraft(kind, words, extra) {
+  const parts = ((LEX.status || {})[kind] || {}).parts || {};
+  const builtin = [...(parts.builtin || []), ...(parts.dropped || [])];
+  const bset = new Set(builtin);
+  const seen = new Set(); const clean = [];
+  (words || []).forEach((w0) => {
+    const w = String(w0 || "").trim();
+    if (w && !seen.has(w)) { seen.add(w); clean.push(w); }
+  });
+  _draftSet(`lex.${kind}_words`, clean.filter((w) => !bset.has(w)));
+  _draftSet(`lex.${kind}_drop`, builtin.filter((w) => !seen.has(w)));
+  _draftSet(`lex.${kind}_no_builtin`, false);
+  if (extra !== undefined) _draftSet(`lex.${kind}_extra`, String(extra || ""));
+}
+function _hardDraft(code, words, on, ruleBuiltin) {
+  const get = (p, d) => {
+    const v = Object.prototype.hasOwnProperty.call(S.cfg || {}, p) ? S.cfg[p] : (S.savedCfg || {})[p];
+    return v === undefined ? d : JSON.parse(JSON.stringify(v));
+  };
+  const mapOf = (arr) => {
+    const m = {};
+    (arr || []).forEach((x) => {
+      const i = String(x).indexOf(":");
+      if (i > 0) { const c = String(x).slice(0, i), w = String(x).slice(i + 1); if (w) (m[c] = m[c] || []).push(w); }
+    });
+    return m;
+  };
+  const flat = (m) => Object.keys(m).flatMap((c) => (m[c] || []).filter(Boolean).map((w) => c + ":" + w));
+  const addM = mapOf(get("sensitive.hard_words_extra", []));
+  const dropM = mapOf(get("sensitive.hard_words_drop", []));
+  const builtin = ruleBuiltin || [];
+  const seen = new Set(); const clean = [];
+  (words || []).forEach((w0) => {
+    const w = String(w0 || "").trim();
+    if (w && !seen.has(w)) { seen.add(w); clean.push(w); }
+  });
+  if (code !== "political_negative") {
+    const bset = new Set(builtin);
+    addM[code] = clean.filter((w) => !bset.has(w));
+    dropM[code] = builtin.filter((w) => !seen.has(w));
+  }
+  const codes = ((LEX.hard || {}).rules || []).map((r) => r.code);
+  let blk = (get("sensitive.hard_block_codes", codes.slice()) || []).filter((c) => c !== code);
+  if (on) blk.push(code);
+  blk = codes.filter((c) => blk.includes(c));
+  const off = (get("sensitive.hard_rule_off", []) || []).filter((c) => c !== code);
+  _draftSet("sensitive.hard_words_extra", flat(addM));
+  _draftSet("sensitive.hard_words_drop", flat(dropM));
+  _draftSet("sensitive.hard_block_codes", blk);
+  _draftSet("sensitive.hard_rule_off", off);
 }
 function _stratSetCat(cat, field, val) {
   S.cats[cat] = Object.assign({}, S.cats[cat] || {});
