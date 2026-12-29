@@ -3178,6 +3178,41 @@ def forward_staged(cids: list, dry: bool = False, only=None) -> dict:
             continue
         if _dup_bits:
             log(f"[staging] 批次 {key}：按目标去重跳过（{'；'.join(_dup_bits)[:80]}）")
+        # 2026-12-30：中转群里是一整张「合并聊天记录卡」（按源群形态直发）→
+        # 目标群整卡直转（失败按 forward_nodes 重建），不再拿中转 id 当节点再包一层。
+        _fn_rows = [r for r in g["rows"] if _row_forward_nodes(r)]
+        if _fn_rows and len(_fn_rows) == len(g["rows"]) and len(g["ids"]) == 1:
+            _mid0 = g["ids"][0]
+            _ok_lbls, _r_mids, _r_errs = [], {}, []
+            for _t in _todo_t:
+                _done = _direct_forward_all(_mid0, [_t], _r_mids, _r_errs)
+                if _done:
+                    _ok_lbls.extend(_done)
+            _miss0 = [_t for _t in _todo_t
+                      if f"{_t.get('kind')}:{_t.get('id')}" not in _ok_lbls]
+            if _miss0:
+                _ok2, _mids2, _how2, _errs2 = _send_forward_card_to(
+                    _fn_rows[0], _row_forward_nodes(_fn_rows[0]), _miss0,
+                    tag="staging", allow_rebuild=True, prefer_source=False)
+                _r_errs.extend(_errs2)
+                for _l in _ok2:
+                    if _l not in _ok_lbls:
+                        _ok_lbls.append(_l)
+                    _r_mids.setdefault(_l, []).extend(_mids2.get(_l) or [])
+            if _ok_lbls:
+                for _l in _ok_lbls:
+                    card_ids.setdefault(_l, []).extend(_r_mids.get(_l) or [])
+                sent_rows.extend(g["rows"])
+                cards += 1
+                for _r in g["rows"]:
+                    row_labels[int(_r["id"])] = list(_ok_lbls)
+                    for _l in _ok_lbls:
+                        _mm = _r_mids.get(_l) or []
+                        if _mm:
+                            _quote_fact_to_target(_r, _l, _mm[0], in_card=True)
+                log(f"[staging] 批次 {key}：合并记录卡整卡直转/重建 → {len(_ok_lbls)} 个目标")
+                continue
+            errs.append(f"批次 {key}：卡片直转失败，回退合并转发（{'；'.join(_r_errs)[:60]}）")
         # 「单条史也打包成卡」关着时：整批都是原本不是聊天记录卡的史（且不是美图
         # 攒批分类）→ 逐条原样直发，不再合成「查看N条转发消息」。混合批次只要有
         # 一条是聊天记录卡或攒批分类，就整批照旧打包，避免一半卡一半散看着乱。
@@ -12908,6 +12943,41 @@ def process_source_event(evt: dict) -> None:
         if vlm_checked == 0:
             sf["skipped"] = True
 
+    # 7.55 本地 VLM 文字类安全预筛（2026-12-30）：正文 + 图内文字（含本地视觉描述）。
+    #   纯文字消息此前只有词库规则，谐音/暗语/缩写能绕；带图消息若已跑过联合双段
+    #   （prompt 已含文字安全口径），这里不重复调模型；图未复核/无图时补一次。
+    sf.setdefault("hits", [])
+    sf.setdefault("suspect_hits", [])
+    sf.setdefault("why", "")
+    _ts_blob = (body or "") + "\n" + (ocr_text or "")
+    if (bool(((_cfg.get("local_model") or {}).get("text_safety", True)))
+            and len(_ts_blob.strip()) >= 8
+            and ((not images) or bool(sf.get("skipped")))):
+        _ts = sc_local.safety_text_review(body or "", ocr_text or "", cfg=_cfg)
+        if _ts.get("ok"):
+            _th, _tsus = list(_ts.get("hits") or []), list(_ts.get("suspect_hits") or [])
+            for _h in _th:
+                if _h not in sf["hits"]:
+                    sf["hits"].append(_h)
+            for _h in _tsus:
+                if _h not in sf["hits"] and _h not in sf["suspect_hits"]:
+                    sf["suspect_hits"].append(_h)
+            if _th or _tsus:
+                sf["force_review"] = True
+                _tw = f"文字安全预筛（{_ts.get('verdict') or '疑似'}：{_ts.get('why') or '—'}）"
+                sf["why"] = ((sf.get("why") + "；") if sf.get("why") else "") + _tw
+                if "文字安全预筛" not in str(sf.get("layer_text") or ""):
+                    pass
+                log(f"[safety] {group_name} 文字安全预筛 {_ts.get('verdict') or '疑似'}："
+                    f"{_ts.get('why') or '—'}（命中 {'、'.join(_th + _tsus)}，{_ts.get('ms')}ms）")
+            else:
+                log(f"[safety] {group_name} 文字安全预筛 通过（{_ts.get('verdict') or '干净'}，{_ts.get('ms')}ms）")
+        elif _ts.get("error") and not _ts.get("skipped"):
+            log(f"[safety] {group_name} 文字安全预筛跳过：{str(_ts.get('error'))[:60]}")
+        sf["text_safety"] = {k: _ts.get(k) for k in (
+            "ok", "verdict", "conf", "why", "model", "prompt_type", "hits",
+            "suspect_hits", "ms", "skipped", "error", "minor_sexual", "sexual", "gore")}
+
     # 7.5x-pre 图内文字脱敏（0 token）：后面的梗图检索（会把字发给搜索接口）、
     #   本地裁判、云端战报、数据库、面板全是「往外走」的口子，从这里开始只留脱敏版。
     #   本地安全闸门（7.15 敏感词/硬规则、7.34 影视截图、7.34b 商品页、7.35 鉴图）
@@ -16467,6 +16537,13 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
         ev_parts.append("本地VLM低置信疑似：" + "、".join(suspect_hits))
         if "本地VLM安全预筛（低置信疑似）" not in src_parts:
             src_parts.append("本地VLM安全预筛（低置信疑似）")
+    _tsf = sf.get("text_safety") if isinstance(sf.get("text_safety"), dict) else {}
+    if _tsf.get("ok") and (_tsf.get("hits") or _tsf.get("suspect_hits")):
+        _tsw = str(_tsf.get("why") or "").strip()
+        ev_parts.append("文字安全预筛：" + str(_tsf.get("verdict") or "")
+                        + (f"（{_tsw[:40]}）" if _tsw else ""))
+        if "本地VLM文字安全预筛" not in src_parts:
+            src_parts.append("本地VLM文字安全预筛")
     if not src_parts:
         src_parts.append("分类规则")
     _code = d.get("code") or ""
@@ -16550,6 +16627,10 @@ def _verdict(category: str, judged: dict, sf: dict, text: str, ocr_text: str,
             bp.append(f"文本命中{_cl}" + (f"「{_hw}」" if _hw else ""))
     if suspect_hits:
         bp.append("本地安全复核疑似：" + "、".join(suspect_hits))
+    _tsfb = sf.get("text_safety") if isinstance(sf.get("text_safety"), dict) else {}
+    if _tsfb.get("ok") and (_tsfb.get("hits") or _tsfb.get("suspect_hits")):
+        bp.append("文字安全预筛" + str(_tsfb.get("verdict") or "")
+                  + (("：" + str(_tsfb.get("why") or "")[:30]) if _tsfb.get("why") else ""))
     _ev_brief = "；".join(bp)
     if len(_ev_brief) > 150:
         _ev_brief = _ev_brief[:149].rstrip("；，,。") + "…"
@@ -17174,6 +17255,119 @@ def _direct_forward_all(message_id, targets, out_ids: dict | None = None, errs: 
             if errs is not None:
                 errs.append(f"{label}：直转原卡片失败：{str(exc)[:120]}")
     return ok
+
+
+def _row_forward_nodes(row) -> list:
+    """候选行里保存的合并聊天记录节点（没有返回 []）。"""
+    try:
+        v = json.loads(row["forward_nodes"] or "[]")
+        return v if isinstance(v, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _send_forward_card_to(row, fwd_nodes, targets, tag: str = "fwd",
+                          allow_rebuild: bool = True, prefer_source: bool = False):
+    """把「合并聊天记录」按卡片形态发到目标（不拆成逐条消息）。
+
+    2026-12-30：中转群按源群形态直发。prefer_source=True 时先直转原卡
+    （forward_group_single_msg），失败/无源消息号再按 fwd_nodes 重建一张卡
+    （send_forward_msg）；目标群转发时只用重建（中转群里的那张卡走 _direct_forward_all）。
+    返回 (ok_labels, mids_by_label, how, errs)。
+    """
+    ok, mids, errs = [], {}, []
+    if OB is None:
+        return ok, mids, "", ["协议端没连上"]
+    how = ""
+    src = 0
+    if prefer_source:
+        try:
+            src = int(row["source_msg_id"] or 0)
+        except Exception:  # noqa: BLE001
+            src = 0
+    if prefer_source and src:
+        done = _direct_forward_all(src, targets, mids, errs)
+        if done:
+            ok = list(done)
+            how = "直转原卡"
+        elif errs:
+            log(f"[{tag}] 直转原卡失败，改按节点重建：{'；'.join(errs)[:100]}")
+    if not ok and allow_rebuild and fwd_nodes:
+        batch = max(1, int(_cfg.get("forward_batch_nodes", 30)))
+        batches = [fwd_nodes[k:k + batch] for k in range(0, len(fwd_nodes), batch)]
+        for t in targets:
+            label = f"{t.get('kind')}:{t.get('id')}"
+            base = {"group_id": t["id"]} if t.get("kind") == "group" else {"user_id": t["id"]}
+            got = 0
+            for nb in batches:
+                try:
+                    d = OB.call("send_forward_msg", {**base, "messages": nb}, timeout=180) or {}
+                    if isinstance(d, dict) and d.get("message_id"):
+                        mids.setdefault(label, []).append(d["message_id"])
+                    got += 1
+                    time.sleep(0.8)
+                except Exception as exc:  # noqa: BLE001
+                    errs.append(f"{label}：重建卡片失败：{str(exc)[:80]}")
+            if got:
+                ok.append(label)
+        if ok:
+            how = "重建卡片"
+    return ok, mids, how, errs
+
+
+def _staging_publish_forward(row, fwd_nodes, imgs, targets, staged_only: bool = False) -> dict:
+    """合并聊天记录「卡片形态」发布（2026-12-30）。
+
+    中转群：直转原卡优先，失败按节点重建一张卡 → 绝不再把节点拆成一条条消息刷中转群。
+    非只发中转：把中转群那张卡直接直转到目标群（目标群需要卡片时直接发卡片），
+    直转失败再按节点重建到目标群；都失败返回 fallback_node，由调用方走旧链路并记原因。
+    返回 {"result": "staged"|"published"|"fallback_node", "ids": [...], "cards": {label: [mids]},
+          "shape": "card", "why": "..."}。
+    """
+    sg = int(_cfg.get("staging_group") or 0)
+    try:
+        cid = int(row["id"] or 0)
+    except Exception:  # noqa: BLE001
+        cid = 0
+    if not sg or OB is None or not fwd_nodes:
+        return {"result": "fallback_node", "ids": [], "why": "缺少中转群号/协议端/节点"}
+    st_t = [{"kind": "group", "id": sg}]
+    ok, mids, how, errs = _send_forward_card_to(row, fwd_nodes, st_t, tag="staging",
+                                                allow_rebuild=True, prefer_source=True)
+    if not ok:
+        log(f"[fwd] #{cid} 合并记录卡片发中转群失败（{'；'.join(errs)[:80]}）→ 回退旧链路")
+        return {"result": "fallback_node", "ids": [], "why": "卡片发中转群失败"}
+    ids = list(mids.get(f"group:{sg}") or [])
+    log(f"[fwd] #{cid} 合并记录按源群形态发到中转群（{how}，{len(ids)} 张卡，不拆条）")
+    if staged_only:
+        return {"result": "staged", "ids": ids, "shape": "card"}
+    ok_targets: list = []
+    cards: dict = {}
+    d_errs: list = []
+    for t in targets or []:
+        label = f"{t.get('kind')}:{t.get('id')}"
+        _m2: dict = {}
+        for mid in ids:
+            _got = _direct_forward_all(mid, [t], _m2, d_errs)
+            if _got:
+                ok_targets.extend(_got)
+                cards.setdefault(label, []).extend(_m2.get(label) or [])
+    miss = [t for t in (targets or [])
+            if f"{t.get('kind')}:{t.get('id')}" not in ok_targets]
+    if miss:
+        _ok2, _mids2, _how2, _errs2 = _send_forward_card_to(
+            row, fwd_nodes, miss, tag="target", allow_rebuild=True, prefer_source=False)
+        d_errs.extend(_errs2)
+        for _l in _ok2:
+            if _l not in ok_targets:
+                ok_targets.append(_l)
+            cards.setdefault(_l, []).extend(_mids2.get(_l) or [])
+        if _ok2:
+            log(f"[fwd] #{cid} 目标群直转卡片不可用（{len(miss)} 个）→ 按节点重建 {len(_ok2)} 个目标")
+    if ok_targets:
+        return {"result": "published", "ids": ids, "cards": cards, "shape": "card"}
+    log(f"[fwd] #{cid} 卡片直转/重建到目标群都失败（{'；'.join(d_errs)[:80]}）→ 回退旧链路")
+    return {"result": "fallback_node", "ids": ids, "why": "卡片直转/重建失败"}
 
 
 def _text_sig(text: str) -> str:
@@ -18667,9 +18861,16 @@ def publish_one(force: bool = False, dry: bool = False, quiet: bool = False) -> 
             return True
             
         # 核心修复：如果有节点，传空文本，避免卡片内文字和单独文字重复发送
-        if fwd_nodes and forward_mode in ("auto", "rebuild"):
-            pub_res = publish_via_staging([], imgs, pending_targets, nodes=fwd_nodes,
-                                          staged_only=staging_only)
+        if fwd_nodes and forward_mode in ("auto", "rebuild", "direct"):
+            # 2026-12-30：中转群按源群形态直发——合并记录以卡片发到中转群（直转原卡优先/失败重建），
+            # 目标群需要卡片时直接把这/这些卡直转过去；失败才回退旧链路（节点逐条进中转再打包）并记原因。
+            pub_res = _staging_publish_forward(row, fwd_nodes, imgs, pending_targets,
+                                               staged_only=staging_only)
+            if pub_res.get("result") == "fallback_node":
+                log(f"[fwd] #{row['id']} 合并记录卡片形态发布不可用（{pub_res.get('why') or ''}）"
+                    f"→ 回退旧链路（节点逐条发中转再合并转发）")
+                pub_res = publish_via_staging([], imgs, pending_targets, nodes=fwd_nodes,
+                                              staged_only=staging_only)
         else:
             pub_res = publish_via_staging(text_segs, imgs, pending_targets, nodes=None,
                                           staged_only=staging_only, pieces=pieces,

@@ -303,3 +303,107 @@ if __name__ == "__main__":
               f"chars={r['chars']:3d} {text[:26]}")
         print(f"        {r['pts']} {' '.join(r['why'])[:70]}")
     print(f"\n{ok}/{len(cases)} 符合预期")
+
+
+# ---------------------------------------------------------------- 长文清洗（2026-12-30）
+# 用户口径：防长文噪音要做的是「清洗无用内容和模板文字」，不是一刀切砍长度。
+# 长截图/长贴里常夹着界面按钮、时间戳、设备尾巴、刷屏重复；这些不改语义，
+# 只会把模型注意力带偏、白占 prompt 预算。这里按行清掉：
+#   · 纯界面按钮/状态/计数行、时间戳行、设备尾巴、「展开/收起/复制」等模板行；
+#   · 同一行反复刷屏（归一后相同，≥3 次只留一次；连续重复一律只留一次）；
+#   · 超长重复字符（哈哈哈哈…、………… 等压到 6 个）。
+# 清完不足原文 45%（或剩余不足 20 字）时回退原文，宁可不清也不误删。
+_NOISE_LINE = re.compile(
+    r"^(?:"
+    r"展开(?:全文|剩余[^，。]{0,6})?|收起(?:全文)?|查看(?:全部|更多|大图|原图|图片|详情|全文|评论|回复|楼主)?|"
+    r"翻译|复制(?:链接|文本|内容)?|分享(?:到|至)?|打开(?:APP|App|客户端|应用)|"
+    r"点击(?:查看|展开|进入|加载)(?:更多|大图|全文|详情)?|长按(?:识别)?|识别二维码|扫码|"
+    r"广告|赞助|推广|相关推荐|猜你喜欢|热门(?:推荐|评论)?|全部评论|暂无评论|发表评论|写评论|"
+    r"回复\s*@?\S{0,24}[:：]?|转发(?:微博)?|举报|收藏|点赞|在看|留言|进入专题|"
+    r"阅读原文|查看原文|来源[:：].{0,20}|原标题[:：].{0,30}|"
+    r"(?:赞|关注|粉丝|评论|浏览|阅读|转发|收藏)\s*\d+(?:\.\d+)?[万wWkK]?|"
+    r"\d+(?:\.\d+)?[万wWkK]?(?:人)?(?:赞|关注|粉丝|评论|浏览|阅读|次播放|播放|看过|收藏)|"
+    r"编辑于.{0,24}|发布于.{0,24}|IP\s*属地[:：]?.*|"
+    r"来自\s*(?:iPhone|iPad|Android|鸿蒙|HarmonyOS|Harmony|网页版|客户端|小米|华为|三星|OPPO|vivo|荣耀).{0,20}|"
+    r"第\s*\d+\s*页|\d+\s*/\s*\d+\s*页?|"
+    r"(?:打开|下载|前往)[^，。]{0,8}(?:APP|App|客户端|应用)[^，。]{0,6}|"
+    r"[-=_*~—·•.|/\\\s]{3,}"
+    r")$", re.I)
+_NOISE_TIME = re.compile(
+    r"^(?:\d{1,2}:\d{2}(?::\d{2})?|"
+    r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|"
+    r"(?:今天|昨天|前天)?\s*\d{1,2}:\d{2})$")
+_NOISE_SYM = re.compile(r"^[×Xx✕✖▌▍▎●•·—\-_=+❤♥☆★♡…\.。，,、!！?？:：;；'\"“”‘’（）()\[\]【】<>《》\s]+$")
+_REPEAT_CHAR = re.compile(r"([哈啊嘿呵呜嗯草6？?！!。.…~～])\1{9,}")
+_ZW = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+
+
+def clean_noise(text: str) -> tuple:
+    """清洗长文模板/刷屏噪音。返回 (cleaned, dropped_samples)。
+
+    dropped_samples 最多 6 条（给日志/面板看丢了什么）。不改原意、不砍长度；
+    清洗后太短（< 原文 45% 或 < 20 字）且原文不短时回退原文。
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return raw, []
+    s = _ZW.sub("", raw).replace("\r\n", "\n").replace("\r", "\n")
+    quick = (len(s) > 260) or (s.count("\n") >= 6)
+    if not quick:
+        # 短文也可能是一整行「展开全文」之类，但风险小：只在超过 8 字时处理行级模板
+        if len(s.strip()) < 8:
+            return raw, []
+    lines = s.split("\n")
+    seen: dict = {}
+    out: list = []
+    dropped: list = []
+    prev_norm = None
+    prev_rep = 0
+    for ln in lines:
+        t = ln.strip()
+        if not t:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        if _NOISE_LINE.match(t) or _NOISE_TIME.match(t) or _NOISE_SYM.match(t):
+            if t:
+                dropped.append(t[:24])
+            continue
+        _cl = _REPEAT_CHAR.sub(lambda m: m.group(1) * 6, t)
+        if _cl != t:
+            t = _cl
+        norm = re.sub(r"[\s\W_]+", "", t).lower()
+        if not norm:
+            continue
+        if norm == prev_norm:
+            prev_rep += 1
+            if prev_rep >= 1:
+                continue
+        else:
+            prev_norm, prev_rep = norm, 0
+        if len(t) <= 30:
+            n = seen.get(norm, 0) + 1
+            seen[norm] = n
+            if n >= 3:
+                dropped.append(t[:24])
+                continue
+        out.append(t)
+    cleaned = "\n".join(out).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    if len(cleaned) < max(20, int(len(raw.strip()) * 0.45)):
+        return raw, []
+    dropped = list(dict.fromkeys(dropped))[:6]
+    return cleaned, dropped
+
+
+def clip_text(text: str, limit: int) -> str:
+    """按句子边界收尾的保守截断（先清洗，仍超预算才截）。"""
+    t = str(text or "")
+    n = int(limit or 0)
+    if n <= 0 or len(t) <= n:
+        return t
+    cut = t[:n]
+    pos = max(cut.rfind(x) for x in ("\n", "。", "！", "？", "；", ".", "!", "?"))
+    if pos >= int(n * 0.55):
+        return cut[:pos + 1].rstrip()
+    return cut.rstrip()

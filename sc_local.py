@@ -28,6 +28,7 @@ import time
 import requests
 
 import sc_lex
+import sc_text
 
 _LOCK = threading.Lock()
 _CACHE: dict = {}
@@ -1082,6 +1083,103 @@ def guard_tripped(cfg: dict | None = None, within_s: float = 300.0) -> bool:
         return False
 
 
+# 文字类安全预筛（2026-12-30）：本地 VLM 对「正文 + 图内文字/视觉描述」也做一次安全预筛。
+# 词库规则只能抓字面，谐音/暗语/拼音缩写/隐喻会漏；这里只判三项高风险语义，
+# 不评价好不好笑、不打分。宁少报不多报，拿不准写疑似存疑，不写确认。
+SAFETY_TEXT_PROMPT = (
+    "只对下面这段群聊文字（正文＋图内文字）做安全预筛，不评价好坏、不打分、不分类。"
+    "只回一个 JSON，不要任何解释：\n"
+    '{"minor_sexual":false,"sexual":false,"gore":false,"conf":0.0,'
+    '"verdict":"确认|疑似存疑|误判可能|无法判断","why":""}\n'
+    "三项口径（宁少报不多报，拿不准不要写确认）：\n"
+    "- minor_sexual：文字明确涉及未成年带性化、性交易、引诱、招募（含谐音、拼音缩写、暗语）；"
+    "正常新闻通报、案件报道、科普、法律讨论、批评揭露、二次元非性化内容不算；\n"
+    "- sexual：露骨色情描述、招嫖/卖片/福利资源/色情交易引流、性服务报价或留联系方式；"
+    "普通情感讨论、医学健康、吐槽玩梗、影视台词不算；\n"
+    "- gore：真实血腥暴力细节描述（伤口、尸体、虐杀、处决细节）；"
+    "影视/游戏/小说等虚构创作、新闻简讯、评论战争不算；\n"
+    "- verdict：确认=文字有明确命中且把握高（对应项置 true）；疑似存疑=有暗语/苗头但拿不准；"
+    "误判可能=正常内容被误触；无法判断=看不明白/信息不足；\n"
+    "- conf：0-1 把握；why：20 字内依据（哪一项、命中哪段）。"
+)
+_SAFETY_TEXT_HITS = (("minor_sexual", "minor"), ("sexual", "nude"), ("gore", "gore"))
+
+
+def _st_bool(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    return str(v or "").strip().lower() in ("true", "1", "yes", "是", "y")
+
+
+def safety_text_review(text: str = "", ocr_text: str = "", cfg: dict | None = None,
+                       extra_text: str = "") -> dict:
+    """本地 VLM 文字类安全预筛（正文 + 图内文字/描述）。0 token。
+
+    返回 {ok, hits, suspect_hits, minor_sexual, sexual, gore, conf, verdict, why,
+          model, prompt_type:"safety_text_screen", ms, skipped, error, clipped}
+    """
+    cfg = cfg or {}
+    lm = cfg.get("local_model") or {}
+    t0 = time.time()
+    out = {"ok": False, "hits": [], "suspect_hits": [], "minor_sexual": False,
+           "sexual": False, "gore": False, "conf": 0.0, "verdict": "", "why": "",
+           "model": "", "prompt_type": "safety_text_screen", "ms": 0,
+           "skipped": False, "error": ""}
+    if not lm.get("enabled", True):
+        out.update({"skipped": True, "error": "本地视觉语言模型（VLM）已关闭"})
+        return out
+    blob_raw = "\n".join(x for x in (str(text or ""), str(ocr_text or ""), str(extra_text or "")) if str(x or "").strip())
+    blob, _dropped = sc_text.clean_noise(blob_raw)
+    if len(blob.strip()) < 8:
+        out.update({"skipped": True, "error": "文字太短，跳过文字安全预筛"})
+        return out
+    _mc = max(200, int(lm.get("max_chars", 1200)))
+    blob = sc_text.clip_text(blob, _mc)
+    st = status_cached(auto=True, cfg=cfg)
+    if not st.get("ok"):
+        out.update({"skipped": True, "error": st.get("error") or "本地视觉语言模型（VLM）未运行"})
+        return out
+    roles = st.get("roles") or {}
+    vm = (roles.get("safety") or roles.get("judge") or st.get("vision_model")
+          or st.get("text_model") or st.get("model") or "")
+    if not vm:
+        out.update({"skipped": True, "error": "没有可用的本地模型"})
+        return out
+    lm2 = {**lm, "base": st.get("base") or lm.get("base"), "model": vm}
+    try:
+        raw = _chat_raw(SAFETY_TEXT_PROMPT + "\n【文字】\n" + blob, lm2,
+                        system="你是内容安全预筛员，只输出 JSON。", json_mode=True, max_tokens=160)
+        data = _parse_json(raw) or {}
+        if not data:
+            out["error"] = "模型没返回 JSON"
+        else:
+            for k, _hk in _SAFETY_TEXT_HITS:
+                if _st_bool(data.get(k)):
+                    out[k] = True
+            _v = str(data.get("verdict") or "").strip()
+            if _v not in ("确认", "疑似存疑", "误判可能", "无法判断"):
+                _v = "确认" if (out["minor_sexual"] or out["sexual"] or out["gore"]) else "误判可能"
+            try:
+                _cf = float(data.get("conf") or 0)
+            except (TypeError, ValueError):
+                _cf = 0.0
+            out.update({"ok": True, "verdict": _v, "conf": max(0.0, min(1.0, _cf)),
+                        "why": str(data.get("why") or "")[:80], "model": vm})
+            hits, sus = [], []
+            for k, _hk in _SAFETY_TEXT_HITS:
+                if not out[k]:
+                    continue
+                if _v == "确认":
+                    hits.append(_hk)
+                elif _v in ("疑似存疑", "无法判断"):
+                    sus.append(_hk)
+            out["hits"], out["suspect_hits"] = hits, sus
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    out["ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
 def safety_review(path: str, cfg: dict) -> dict:
     """本地 VLM 安全复核（四项）：closeup / suggestive / minor_suspect / gore
     → verdict 确认|疑似存疑|误判可能|无法判断 + why。
@@ -1225,9 +1323,12 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
     sys_txt = _build_system(cat_names, rules, mode=_pmode)
     lm = cfg.get("local_model") or {}
     max_chars = int(lm.get("max_chars", 1200))
+    text, ocr_text, _clean_note = _clean_judge_inputs(text or "", ocr_text or "")
+    text, ocr_text = sc_text.clip_text(text, max_chars), sc_text.clip_text(ocr_text, max_chars)
     prompt = (
         sys_txt + "\n\n"
         "【同时做安全复核】" + _safety_prompt_for(scope) + "\n"
+        "同时结合【正文】/【图片里识别到的文字】做文字安全预筛：文字若明确涉及未成年性化、招嫖/色情交易引流、真实血腥细节，对应项（minor_suspect / suggestive / gore）置 true 并在 why 写明；正常新闻通报、科普、玩梗不算。\n"
         "另外对文案/图内文字顺带判断词库语境（rule_context）：文字有没有真的在做"
         "留渠道/交易/教程/涉未成年性化/煽动号召这类行为，还是玩梗/新闻科普/正常讨论；"
         "画面涉及国内政治人物被恶搞/侮辱/调侃/P图/丑化漫画，或国旗国徽等国家象征被丑化/攻击的，"
@@ -1238,9 +1339,9 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
         "内容平淡没槽点就留空 \"\"）；"
         "judge 先写 why（具体看点或为什么普通）再定 score，宁低勿高；"
         "只回这个 JSON，不要解释：\n" + _JOINT_FMT + "\n"
-        f"【正文】{(text or '（无正文）')[:max_chars]}\n"
-        f"【图片里识别到的文字】{(ocr_text or '（无）')[:max_chars]}\n"
-        f"【本地OCR关键词】{('、'.join(list(keywords or [])) or '（无）')}\n"
+        f"【正文】{(text or '（无正文）')}\n"
+        f"【图片里识别到的文字】{(ocr_text or '（无）')}\n"
+        f"【本地OCR关键词】{'、'.join(list(keywords or [])) or '（无）'}\n"
         f"【疑似分类】{category_hint or '未知'}\n"
         + (f"【梗图检索参考】{(meme_ref or '')[:600]}\n" if meme_ref else "")
     )
@@ -1318,6 +1419,8 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
             }
             judge = calibrate_score(
                 judge, cfg, blob=f"{text or ''}\n{ocr_text or ''}")
+            if _clean_note:
+                judge["clean_note"] = _clean_note
             out.update({"ok": True, "judge": judge, "safety": safety, "model": vm,
                         "prompt_type": "joint_review"})
             if _ck:
@@ -2002,6 +2105,21 @@ def _judge_candidates(st: dict, want: str, base: str = "") -> list:
     return order[:2]
 
 
+def _clean_judge_inputs(text: str, ocr_text: str) -> tuple:
+    """2026-12-30：喂模型前清洗长文模板/刷屏噪音（清洗优先于截短）。
+
+    返回 (text2, ocr2, notes)；notes 非空表示清理过，调用方写进结果/日志。
+    """
+    out_notes = []
+    t2, d1 = sc_text.clean_noise(text or "")
+    o2, d2 = sc_text.clean_noise(ocr_text or "")
+    if d1 or (t2 != (text or "") and len(text or "") > 0):
+        out_notes.append("正文去噪:" + ("、".join(d1[:3]) if d1 else f"{len(text or '')}→{len(t2)}字"))
+    if d2 or (o2 != (ocr_text or "") and len(ocr_text or "") > 0):
+        out_notes.append("图内文字去噪:" + ("、".join(d2[:3]) if d2 else f"{len(ocr_text or '')}→{len(o2)}字"))
+    return t2, o2, "；".join(out_notes)[:120]
+
+
 def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
           cfg: dict | None = None, recent=None, use_model: bool = True,
           rules: dict | None = None, cats: list | None = None,
@@ -2068,8 +2186,10 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
         return out
 
     max_chars = int(lm.get("max_chars", 1200))
+    text, ocr_text, _clean_note = _clean_judge_inputs(text or "", ocr_text or "")
+    text, ocr_text = sc_text.clip_text(text, max_chars), sc_text.clip_text(ocr_text, max_chars)
     prompt = (
-        f"【正文】{(text or '（无正文）')[:max_chars]}\n"
+        f"【正文】{(text or '（无正文）')}\n"
         f"【图片里识别到的文字】{(ocr_text or '（无）')[:max_chars]}\n"
         f"【本地OCR关键词】{('、'.join(keywords) or '（无）')}\n"
         f"【疑似分类】{category_hint or '未知'}\n"
@@ -2143,6 +2263,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
                 "prompt_type": _ptype,
                 "prompt_mode": _pmode,
             }
+            if _clean_note:
+                out["clean_note"] = _clean_note
             out = calibrate_score(out, cfg, blob=f"{text or ''}\n{ocr_text or ''}")
             if mi and failed_models:
                 # 失败的是谁就写谁（以前写配置指派的裁判，回退成功时它恰好是成功的
