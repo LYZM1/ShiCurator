@@ -1224,7 +1224,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
                      if not k.startswith("_") and bool((v or {}).get("enabled", True))]
     sys_txt = _build_system(cat_names, rules, mode=_pmode)
     lm = cfg.get("local_model") or {}
-    max_chars = min(int(lm.get("max_chars", 1200)), 600)  # 4096 ctx 下必须收窄，否则图文+提示词撑爆截断
+    max_chars = int(lm.get("max_chars", 1200))
     prompt = (
         sys_txt + "\n\n"
         "【同时做安全复核】" + _safety_prompt_for(scope) + "\n"
@@ -1264,7 +1264,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
     except Exception:  # noqa: BLE001
         _ck = ""
     try:
-        raw = _vl_post(_img_b64(path, 896), prompt, vm, st, cfg, max_tokens=460, temperature=0.1)
+        raw = _vl_post(_img_b64(path, 896), prompt, vm, st, cfg, max_tokens=560, temperature=0.1)
         data = _parse_json(raw) or {}
         if not data:
             out["error"] = "模型没返回 JSON"
@@ -2067,7 +2067,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
         out["ms"] = int((time.time() - t0) * 1000)
         return out
 
-    max_chars = min(int(lm.get("max_chars", 1200)), 600)  # 4096 ctx 下必须收窄，否则图文+提示词撑爆截断
+    max_chars = int(lm.get("max_chars", 1200))
     prompt = (
         f"【正文】{(text or '（无正文）')[:max_chars]}\n"
         f"【图片里识别到的文字】{(ocr_text or '（无）')[:max_chars]}\n"

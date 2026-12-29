@@ -2937,6 +2937,7 @@ function _syncLogMode() {
    · 只有关键词没选窗口时，默认按「最近 24 小时」搜（避免全文件大海捞针） */
 const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false, loading: false, items: [], r: null, ctx: false };
 let _logLastTop = 0;
+let _logWheelTs = 0;   // 2026-12-29：最近一次滚轮时间，用来区分「滚轮上滑」和「拖动滚动条」
 
 /* 2026-12-29：第二行只保留翻页/匹配条（时段筛选去掉后那行原本只剩个孤零零的「时段」label）；
    没搜索时整行隐藏，免得多出一条空行。 */
@@ -3068,6 +3069,7 @@ async function loadOlderLogs() {
   if (!_logHist.on || _logHist.ctx || _logHist.busy || _logHist.loading) return false;
   if (_logHist.page >= _logHist.pages) return false;
   _logHist.loading = true;
+  const byWheel = (performance.now() - _logWheelTs) < 500;   // 触发瞬间判定：滚轮上滑 vs 拖动滚动条
   try {
     const p = new URLSearchParams();
     if (S.q) p.set("q", S.q);
@@ -3105,8 +3107,11 @@ async function loadOlderLogs() {
     $("log-page-info").textContent = _logHistInfoText();
     $("log-page-prev").disabled = _logHist.page >= _logHist.pages;
     $("log-page-next").disabled = _logHist.page <= 1;
-    // 新内容加在上面，把滚动位置往下垫回同样高度，眼前这屏不跳
-    host.scrollTop = prevTop + (host.scrollHeight - prevH);
+    // 新内容加在上面：
+    // · 滚轮上滑：把滚动位置往下垫回同样高度，眼前这屏不跳，继续滚轮即可看更早的；
+    // · 拖动滚动条：用户是冲着「到顶看更早」来的，垫回去会像什么都没发生（滑块还弹回中段），
+    //   所以直接停在最顶，把刚加载的更早日志露出来。
+    host.scrollTop = byWheel ? (prevTop + (host.scrollHeight - prevH)) : 0;
     _logLastTop = host.scrollTop;
     return true;
   } catch (e) {
@@ -8898,6 +8903,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }, { passive: true });
   // 已在最顶（或不够一屏没滚动条）还继续向上滚轮 → 也加载更早的
   $("log").addEventListener("wheel", (e) => {
+    _logWheelTs = performance.now();
     if (e.deltaY >= 0 || !_logHist.on || _logHist.ctx) return;
     const h = $("log");
     if (h && h.scrollTop <= 2) loadOlderLogs();

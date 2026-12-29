@@ -5958,13 +5958,13 @@ def _review_cmd_lines(cid: int = 0) -> str:
     （未投的不硬发）；/发 1,2… 才是显式指定目标群（可越过策略硬发）。
     """
     return ("引用本条消息回复：/发 [到策略目标群]；/发 1,2… [只发指定群] · "
-            "/撤 [撤回已发，2 分钟内] · /丢 [后台删掉该条] · /依据 [看完整判定依据]")
+            "/撤 [撤回已发，2 分钟内] · /丢 [后台删掉该条]")
 
 
 def _review_card_cmd_lines(cid: int = 0) -> str:
     """模式 2（审核消息 + 合并卡片）卡片内的操作提示：适配卡片版，不照搬直发版。"""
     return ("引用本卡片直接回复：/发 [到策略目标群]；/发 1,2… [只发指定群] · /撤 [撤回已发，2 分钟内] · "
-            "/丢 [后台删掉该条] · /依据 [看完整判定依据]。用 /发 转发到目标群时不会带审核信息。")
+            "/丢 [后台删掉该条]。完整判定依据已在本卡片内；用 /发 转发到目标群时不会带审核信息。")
 
 
 def _review_map_add(msg_id, cid: int, role: str = "review") -> None:
@@ -8620,7 +8620,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
             _first = _first[:120] + "…"
         _pt = (f"【审核提醒】{_first}\n类型：{_rk}" + (f"｜条目 #{cid}" if cid else "")
                + "｜🔔 仅消息提醒：原内容未推送，需去源群查看；本条只作提醒与定位追溯，"
-                 "不提供 /发 /丢 等依赖原内容的指令（引用本条回复 /依据 可看完整判定依据）")
+                 "不提供 /发 /丢 等依赖原内容的指令")
         _sent_ping = False
         _ptargets = ([("send_group_msg", {"group_id": gid}, f"审核群 {gid}")] if want_group else []) + (
             [("send_private_msg", {"user_id": uid}, f"私聊 {uid}")] if want_private else [])
@@ -8712,6 +8712,17 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         _card_review_text = _card_review_text.replace(_std_cmd, _review_card_cmd_lines(cid))
     else:
         _card_review_text = _card_review_text + "\n" + _review_card_cmd_lines(cid)
+    # 2026-12-29：完整判定依据直接并进卡片里的审核节点（/依据 已去掉，不用再单独查）
+    if cid:
+        try:
+            _dent = _REVIEW_DETAIL_CACHE.get(int(cid)) or {}
+            _ddet = str(_dent.get("detail") or "").strip()
+            if not _ddet:
+                _ddet = str(_review_detail_text(int(cid)) or "").strip()
+            if _ddet and "【完整依据】" not in _card_review_text:
+                _card_review_text += "\n\n【完整依据】\n" + _ddet[:1600]
+        except Exception:  # noqa: BLE001
+            pass
     sent_any = False
 
     def _send_card_msg(act: str, base: dict, nds: list, target_desc: str, role: str = "content") -> bool:
@@ -8923,7 +8934,8 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
                 _rv_node = {"type": "node", "data": {
                     "name": "审核", "uin": "0",
                     "content": [{"type": "text", "data": {"text": _card_review_text}}]}}
-                if _send_card_msg("send_group_msg", base, [_rv_node] + content_nodes,
+                # 2026-12-29：先显示原内容，审核消息（含完整依据）放卡片最后
+                if _send_card_msg("send_group_msg", base, content_nodes + [_rv_node],
                                   desc + "（审核+合并卡）", "review"):
                     sent_any = True
                     log(f"[review] #{cid} 审核消息+原内容合并卡片已发审核群（卡片引用即可下指令）")
@@ -9000,7 +9012,7 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
         _bfirst = next((ln.strip() for ln in text.splitlines() if ln.strip()),
                        f"【审核提醒】#{cid}" if cid else "【审核提醒】")
         _pt = (f"【审核提醒】{_bfirst[:120]}\n类型：{_bk}" + (f"｜条目 #{cid}" if cid else "")
-               + "｜🔔 仅消息提醒：原内容未推送，需去源群查看；不提供 /发 /丢（引用本条回复 /依据 可看完整判定依据）")
+               + "｜🔔 仅消息提醒：原内容未推送，需去源群查看；不提供 /发 /丢")
         _sent = False
         for t in targets:
             group = t["kind"] == "group"
@@ -9026,6 +9038,16 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
         _card_text = _card_text.replace(_std, _review_card_cmd_lines(cid))
     else:
         _card_text = _card_text + "\n" + _review_card_cmd_lines(cid)
+    if cid:
+        try:
+            _dent = _REVIEW_DETAIL_CACHE.get(int(cid)) or {}
+            _ddet = str(_dent.get("detail") or "").strip()
+            if not _ddet:
+                _ddet = str(_review_detail_text(int(cid)) or "").strip()
+            if _ddet and "【完整依据】" not in _card_text:
+                _card_text += "\n\n【完整依据】\n" + _ddet[:1600]
+        except Exception:  # noqa: BLE001
+            pass
     sent_any = False
     for t in targets:
         group = t["kind"] == "group"
@@ -9149,9 +9171,9 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
             _content_nodes = list(nodes or [])
             if not _content_nodes and images:
                 _content_nodes = _review_card_nodes([], list(images))
-            if _b_card([_rv_node] + _content_nodes, "review"):
+            if _b_card(_content_nodes + [_rv_node], "review"):
                 sent_any = True
-                log(f"[flood] #{cid} 审核消息+整包合并卡片已发审核群")
+                log(f"[flood] #{cid} 原内容+审核消息合并卡片已发审核群")
             else:
                 log(f"[flood] #{cid} 合并卡片失败 → 退回仅审核消息")
                 if _b_text(text + f"\n\n⚠ 原内容未推送：合并卡片发送失败；需去源群查看"
@@ -18837,19 +18859,19 @@ def find_target_candidate(evt: dict):
 #   （引用推送）回 /撤        ← 撤回这条直发出去的消息（2 分钟内）
 #   （引用推送）回 /丢        ← 后台销毁
 #   （引用推送）回 /看        ← 重发详情
-#   （引用推送）回 /依据      ← 查看完整判定依据（各层明细 / 模型原始理由）
-# 老写法 /发 12、/发 12 1,3、/撤 12、/丢 12、/看 12、/依据 12 继续兼容；
+#   （/依据 已去掉：完整判定依据直接放进审核消息/卡片里，不再单独查询）
+# 老写法 /发 12、/发 12 1,3、/撤 12、/丢 12、/看 12 继续兼容；
 # /发 不带编号且没引用 → 列目标群名单。
 _REVIEW_CMD_RX = re.compile(
-    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|依据|证据|明细|详细|撤回|撤)\s*#?\s*(\d{1,9})([^\r\n]*)",
+    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|撤回|撤)\s*#?\s*(\d{1,9})([^\r\n]*)",
     re.IGNORECASE)
 # 引用推送消息回复时：指令后面可带群序号（/发 1,3），也可什么都不带（/发、/撤、/丢、/看、/依据）
 _REVIEW_QUOTE_RX = re.compile(
-    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|依据|证据|明细|详细|撤回|撤)\s*(.*)$",
+    r"^\s*[/／]?\s*(直发|发|丢|删|看|详情|撤回|撤)\s*(.*)$",
     re.IGNORECASE | re.DOTALL)
 # 没引用、也没写编号，只回了「/撤」「/丢」「/看」「/依据」→ 提醒要引用哪条消息
 _REVIEW_BARE_RX = re.compile(
-    r"^\s*[/／]\s*(直发|发|丢|删|看|详情|依据|证据|明细|详细|撤回|撤)\s*[?？]?\s*$")
+    r"^\s*[/／]\s*(直发|发|丢|删|看|详情|撤回|撤)\s*[?？]?\s*$")
 # 不带序号：/发、/直发、/目标群 … → 回目标群名单 + 用法
 _REVIEW_DIRECT_LIST_RX = re.compile(
     r"^\s*[/／]?\s*(?:直发|目标群|目标列表|发)\s*(?:列表)?\s*[?？]?\s*$")
@@ -18898,7 +18920,6 @@ def _review_direct_help() -> str:
         "· /发 1,2… → 只发指定群（多个用英文逗号/顿号/空格隔开；写「群1」也认；可越过策略硬发）",
         "· /撤 → 撤回已直发出去的消息（QQ 限发出后 2 分钟内）",
         "· /丢 → 后台删掉该条",
-        "· /依据 → 查看这条的完整判定依据（各层明细 / 模型原始理由）",
         "· 审核群只发原内容时：引用原内容回一句 → 调出这条的审核消息；再引用审核消息回上面的指令",
     ]
     return "\n".join(lines)
@@ -19206,20 +19227,16 @@ def _review_cmd_do(gid: int, cmd: str, cid: int, only=None) -> None:
     """真正执行。放后台线程跑：发群、发目标群都是网络操作，不能卡住 WS 心跳。
     only：/直发 指定的目标标签列表（None = 全部目标，老行为）。"""
     try:
-        if cmd not in ("依据", "证据", "明细", "详细"):
-            try:
-                _pcat = _cand_category(cid)
-                if _review_mode(_review_kind_of(_pcat), _pcat) == "ping":
-                    _review_reply(gid, f"#{cid} 是「仅消息提醒」模式：原内容未推送，需去源群查看；只支持 /依据")
-                    log(f"[review] 审核群指令「{cmd} #{cid}」→ 该条为仅提醒模式，拒绝依赖原内容的指令")
-                    return
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            _pcat = _cand_category(cid)
+            if _review_mode(_review_kind_of(_pcat), _pcat) == "ping":
+                _review_reply(gid, f"#{cid} 是「仅消息提醒」模式：原内容未推送，需去源群查看；不提供 /发 /丢 等指令")
+                log(f"[review] 审核群指令「{cmd} #{cid}」→ 该条为仅提醒模式，拒绝依赖原内容的指令")
+                return
+        except Exception:  # noqa: BLE001
+            pass
         if cmd in ("看", "详情"):
             _review_resend(gid, cid)
-            return
-        if cmd in ("依据", "证据", "明细", "详细"):
-            _review_detail_resend(gid, cid)
             return
         if cmd in ("撤", "撤回"):
             _review_recall(gid, cid)
@@ -19415,8 +19432,8 @@ def handle_review_cmd(evt: dict) -> None:
     直接引用回复：
       引用 + /发 → 全部目标群；引用 + /发 1,3 → 只发指定群；
       引用 + /撤 → 撤回；引用 + /丢 → 销毁；引用 + /看 → 重发详情；
-      引用 + /依据 → 查看完整判定依据（各层明细 / 模型原始理由）。
     老写法继续兼容：/发 12、/发 12 1,3、/撤 12、/丢 12、/看 12。
+    （/依据 已去掉：完整判定依据直接放进审核消息/卡片里。）
     /发（不带编号、不引用）→ 列目标群名单。
     其他聊天一律不碰——审核群里也会有人闲聊。
     """
@@ -19435,26 +19452,23 @@ def handle_review_cmd(evt: dict) -> None:
     if qcid:
         _qtxt = (text or "").strip()
         qm = _REVIEW_QUOTE_RX.match(_qtxt)
-        # 2026-12-27：仅提醒模式的条目没有原内容，只支持 /依据；/发 /丢 等一律拒绝并说明。
+        # 2026-12-27：仅提醒模式的条目没有原内容；/发 /丢 等一律拒绝并说明。
         if qrole == "ping":
-            if qm and qm.group(1) in ("依据", "证据", "明细", "详细"):
-                pass
-            elif qm:
+            if qm:
                 _review_reply(gid, f"#{qcid} 是「仅消息提醒」：原内容未推送，需去源群查看；"
-                                   f"只支持引用本条回复 /依据（/发 /丢 等依赖原内容的指令不可用）")
+                                   f"不提供 /发 /丢 等依赖原内容的指令")
                 return
-            else:
-                return
+            return
         # 2026-12-26：引用原内容时，「直接回复指令」必须真是指令——带 /（/发、/丢…）
         # 或完整指令词（发/丢/撤/看 + 可选编号），不能把「看看」「发个图」这种闲聊
         # 误当指令执行；不是指令 → 回该条审核消息。
         _is_direct = bool(qm) and (
             _qtxt[:1] in ("/", "／")
-            or bool(re.fullmatch(r"(?:直发|发|丢|删|看|详情|依据|证据|明细|详细|撤回|撤)\s*[#＃]?\s*\d{0,9}",
+            or bool(re.fullmatch(r"(?:直发|发|丢|删|看|详情|撤回|撤)\s*[#＃]?\s*\d{0,9}",
                                 _qtxt)))
         if qrole == "content" and not _is_direct:
             # 2026-12-26：引用原内容只回一句话（不是指令）→ 回该条审核消息；
-            # 若直接回的是 /发 /丢 /撤 /看 /依据 这类指令 → 不先回【待审】通知，直接执行。
+            # 若直接回的是 /发 /丢 /撤 /看 这类指令 → 不先回【待审】通知，直接执行。
             _now = time.time()
             if _now - float(_REVIEW_SHOW_AT.get(int(qmid)) or 0) < 3.0:
                 return
@@ -19537,7 +19551,7 @@ def handle_review_cmd(evt: dict) -> None:
     # [4] 只回了 /撤、/丢、/看 却既没引用也没写编号 → 教一下怎么用
     if _REVIEW_BARE_RX.match(text or ""):
         _review_reply(gid, "引用机器人推的那条审核消息再回指令就行："
-                           "/发 到策略目标群 · /发 1,2 只发指定群 · /撤 撤回 · /丢 删掉 · /依据 看完整依据"
+                           "/发 到策略目标群 · /发 1,2 只发指定群 · /撤 撤回 · /丢 删掉"
                            "（若你引用的是原内容：会先回这条的审核消息，再引用那条回指令）")
 
 
