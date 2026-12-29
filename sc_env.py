@@ -34,11 +34,57 @@ def _run(cmd: list, timeout: float = 6.0) -> str:
     return ""
 
 
+def _smi_exe() -> str:
+    """定位 nvidia-smi.exe（2026-12-29：pythonw/计划任务里 PATH 常不含 System32 →
+    以前直接 `nvidia-smi` 找不到，gpu() 返回 {} → 空闲显存当 0 → 模型只敢按 4096 上下文载入）。"""
+    import shutil
+    hit = shutil.which("nvidia-smi")
+    if hit:
+        return hit
+    cands = [
+        os.path.join(os.environ.get("SystemRoot", r"C://Windows"), "System32", "nvidia-smi.exe"),
+        r"C://Program Files//NVIDIA Corporation//NVSMI//nvidia-smi.exe",
+    ]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return "nvidia-smi"
+
+
 def gpu() -> dict:
     """nvidia-smi 拿型号和显存。多卡只取第一张（够用且不误导）。"""
-    out = _run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,memory.free",
+    out = _run([_smi_exe(), "--query-gpu=name,memory.total,memory.used,memory.free",
                 "--format=csv,noheader,nounits"])
     if not out.strip():
+        # 2026-12-29：服务进程里 nvidia-smi 子进程经常起不来（PATH/权限/杀软拦截）→
+        # 之前直接返回 {}，空闲显存被当 0，模型只敢按 4096 载入（不是模型带不动 16k）。
+        # 兜底改用进程内 NVML（nvml.dll 随驱动安装，不依赖子进程）。
+        try:
+            _nv = ctypes.WinDLL("nvml.dll")
+            if _nv.nvmlInit_v2() == 0:
+                _h = ctypes.c_void_p()
+                if _nv.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(_h)) == 0:
+                    class _Mem(ctypes.Structure):
+                        _fields_ = [("total", ctypes.c_ulonglong),
+                                    ("free", ctypes.c_ulonglong),
+                                    ("used", ctypes.c_ulonglong)]
+                    _m = _Mem()
+                    if _nv.nvmlDeviceGetMemoryInfo(_h, ctypes.byref(_m)) == 0:
+                        _b = ctypes.create_string_buffer(96)
+                        _nm = ""
+                        try:
+                            if _nv.nvmlDeviceGetName(_h, _b, 96) == 0:
+                                _nm = _b.value.decode("utf-8", "replace")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        _tot = int(_m.total) // 1048576
+                        _fr = int(_m.free) // 1048576
+                        _us = int(_m.used) // 1048576
+                        return {"name": _nm or "NVIDIA GPU", "total_mb": _tot,
+                                "used_mb": _us, "free_mb": _fr,
+                                "free_gb": round(_fr / 1024, 1), "via": "nvml"}
+        except Exception:  # noqa: BLE001
+            pass
         return {}
     line = out.strip().splitlines()[0]
     parts = [p.strip() for p in line.split(",")]

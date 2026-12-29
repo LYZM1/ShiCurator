@@ -178,10 +178,17 @@ def _kv_bytes(meta: dict, ctx: int) -> int:
     return total
 
 
+# 上下文档位（从高到低，逐档试探/逐档回退）。前后两档只差 1024~2048，不再对半砍。
+CTX_LADDER = (32768, 28672, 24576, 20480, 16384, 14336, 12288, 11264, 10240, 9216,
+              8192, 7168, 6144, 5120, 4608, 4096)
+
+
 def estimate_vram_gb(meta: dict, file_gb: float, ctx: int, ngl_ratio: float = 1.0) -> float:
     kv = _kv_bytes(meta, ctx) / (1024 ** 3)
     weights = file_gb * max(0.0, min(1.0, ngl_ratio))
-    compute = 0.45 + ctx / 8192 * 0.15
+    # 2026-12-29 二次校准：8G 卡实测全层 ctx 4096 总占用 ~5.05G、16384 才 ~5.6G；
+    # 旧公式 0.45+ctx/8192*0.15 在 16384 估到 5.99G，导致明明放得下也被判「放不下」而退到 4096。
+    compute = 0.25 + ctx / 8192 * 0.08
     return round(weights + kv + compute, 2)
 
 
@@ -199,14 +206,15 @@ def plan(meta: dict, file_gb: float, vram_free_gb: float, ctx_max: int = 32768) 
     """
     ctx_train = int(meta.get("ctx_train") or 8192)
     cap = max(2048, min(int(ctx_max or 32768), ctx_train))
-    cands = [c for c in (16384, 12288, 8192, 6144, 4096) if c <= cap]
+    # 2026-12-29：ctx 档位改细（不再 16384→8192 一刀切半），每档差 1024~2048；
+    # 真 OOM 也能一次只退一档，不会从 16k 直接掉到 4k。
+    cands = [c for c in CTX_LADDER if c <= cap]
     if not cands:
         cands = [cap]
     for ctx in cands:
         need = estimate_vram_gb(meta, file_gb, ctx, 1.0)
-        # 留 0.3G 余量：估算是纸面值，WDDM 下桌面/浏览器还会吃一点；卡着边上线
-        # 会 OOM 触发降档重试（反而把 ngl 砍成半速）。8G 卡上 16384 因此不会硬上。
-        if need + 0.3 <= vram_free_gb:
+        # 留 0.2G 余量（实测占用为准）；卡边 OOM 由 start() 按 CTX_LADDER 逐档退。
+        if need + 0.2 <= vram_free_gb:
             return {"ctx": ctx, "ngl": 99, "est_vram": need, "full_offload": True}
     c = min(4096, cap)
     kv = _kv_bytes(meta, c) / (1024 ** 3)
@@ -678,6 +686,15 @@ class Server:
                     _prev = _f
             except Exception:  # noqa: BLE001
                 pass
+        # 2026-12-29：无论是不是换模型，都用「刚量的」空闲显存倒推 ctx。
+        # 以前只有 _had_old 才重测，调用方传进来的旧低值直接把 16384 判成 4096。
+        try:
+            import sc_env
+            _gf = float((sc_env.gpu() or {}).get("free_gb") or 0)
+            if _gf > 0:
+                vram_free_gb = _gf
+        except Exception:  # noqa: BLE001
+            pass
         p = plan(model, model.get("size_gb", 0), vram_free_gb,
                  int(lm.get("ctx_max", 32768) or 32768))
         ctx = int(model.get("ctx") or p["ctx"])
@@ -724,7 +741,8 @@ class Server:
                 ngl = 1 if ngl <= 2 else max(1, int(ngl * 0.6))
             else:
                 # 真 OOM：全层且 ctx 还大 → 先砍 ctx 保全层；否则才连层数一起降。
-                new_ctx = max(min(ctx, 4096), ctx // 2)
+                _lower = [c for c in CTX_LADDER if c < ctx]
+                new_ctx = _lower[0] if _lower else 4096
                 new_ngl = 1 if ngl <= 2 else max(1, int(ngl * 0.6))
                 if is_full and ctx > 4096:
                     ctx = new_ctx
