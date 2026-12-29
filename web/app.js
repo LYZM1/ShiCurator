@@ -1870,7 +1870,7 @@ function unitOf(path) {
     "screenshot.min_hits": "条", "screenshot.low_cap": "分",
     "screenshot.no_cloud_min_hits": "条",
     "vision_triage.idle_release_s": "秒", "vision_triage.timeout_s": "秒",
-    "vision.max_images": "张", "vision.token_estimate": "token/图",
+    "vision.max_images": "张",
     "offpeak.defer_max_hours": "小时", "offpeak.defer_batch_per_tick": "条/轮",
     "local_model.timeout": "秒", "local_model.max_chars": "字", "local_model.cache_ttl_minutes": "分钟",
     "score_threshold": "分", "offpeak.peak_api_min_share": "分", "offpeak.offpeak_api_min_share": "分",
@@ -2639,6 +2639,34 @@ async function refreshStats() {
   } catch (e) { /* 静默，别用错误弹窗淹没日志 */ }
 }
 
+/* 2026-12-29：攒批进度卡片（KPI 第四格）+ Token 页同款一栏，共用一份后端快照。 */
+function renderBatchKpi() {
+  const elV = $("k-batch"), elS = $("k-batch-sub");
+  if (!elV || !elS) return;
+  const bp = (S.stats || {}).batch_progress || {};
+  if (!bp.enabled) {
+    elV.innerHTML = `—<small>张</small>`;
+    elS.textContent = bp.why || "未开启攒批";
+    elV.title = "";
+    return;
+  }
+  const imgs = Number(bp.images || 0), items = Number(bp.items || 0);
+  elV.innerHTML = `${fmtInt(imgs)}<small>张</small>`;
+  const cats = (bp.cats_now || []).join("、") || "暂无";
+  elV.title = `攒批中 ${items} 条｜阈值 ${bp.threshold} 张｜最长等待 ${bp.flush_min} 分钟｜` +
+    `攒批分类：${(bp.cats || []).join("、") || "—"}｜当前有货分类：${cats}` +
+    (bp.gate_ok === false ? `｜暂停：${bp.why || "不在可投时段"}` : "");
+  if (items > 0) {
+    const parts = [`距触发还差 ${Number(bp.need || 0)} 张`, `剩余等待 ${Number(bp.remain_min || 0)} 分`];
+    if ((bp.cats_now || []).length) parts.push(`分类：${cats}`);
+    if (bp.gate_ok === false) parts.push("不在可投时段，已暂停");
+    else if (bp.ready) parts.push("已到点，下一轮触发");
+    elS.textContent = parts.join(" · ");
+  } else {
+    elS.textContent = `暂无待攒 · 阈值 ${bp.threshold} 张 / 最长 ${bp.flush_min} 分`;
+  }
+}
+
 function renderKPIs() {
   const st = S.stats || {};
   const today = st.today || {};
@@ -2700,9 +2728,9 @@ function renderKPIs() {
   $("k-cost").innerHTML = `${fmtInt(_todo)}<small>条</small>`;
   $("k-cost-sub").textContent = `隔离 ${fmtInt(st.quarantined)} · 中转待放行 ${fmtInt(st.staged)}`;
   $("k-cost").title = "隔离区里的内容不会自动发出去；中转群里的等你点「发到目标群」。";
-  const saved = Number(today.tokens_saved || 0);
-  $("k-save").innerHTML = `${(saved / 1000).toFixed(1)}<small>k</small>`;
-  $("k-save-sub").textContent = `少送 ${fmtInt(saved)} token · OCR/本地视觉拦截`;
+  // 2026-12-29：这一格原来是「省下的 token」估算（不准确，已去掉）→ 改成攒批进度，
+  // 数据来自后端 batch_progress（和 digest_tick 同口径，刷新/重启不丢）。
+  renderBatchKpi();
   S.spark.push(Number(today.published || 0));
   if (S.spark.length > 30) S.spark.shift();
 }
@@ -2907,7 +2935,21 @@ function _syncLogMode() {
    · 只筛显示结果，不改日志保留策略
    · 关键词 + 分级 tab + 时间窗 + 分页一起生效；第 1 页是最新的
    · 只有关键词没选窗口时，默认按「最近 24 小时」搜（避免全文件大海捞针） */
-const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false, items: [], r: null, ctx: false };
+const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false, loading: false, items: [], r: null, ctx: false };
+let _logLastTop = 0;
+
+/* 2026-12-29：第二行只保留翻页/匹配条（时段筛选去掉后那行原本只剩个孤零零的「时段」label）；
+   没搜索时整行隐藏，免得多出一条空行。 */
+function _setLogNav(on) {
+  const nav = $("log-page-nav");
+  if (nav) nav.hidden = !on;
+  const row = $("log-nav-row");
+  if (row) row.hidden = !on;
+}
+function _logHistInfoText() {
+  const more = _logHist.page < _logHist.pages ? " · 上滑加载更早" : "";
+  return `第 ${_logHist.page}/${_logHist.pages} 页 · ${_logHist.total} 条匹配${more} · 点任意一条看上下文`;
+}
 
 function logWinMode() {
   // 2026-12-28 第 16 条：去掉时间窗口，有搜索词/在历史搜索里就按「日志保存范围内全量」查。
@@ -2981,7 +3023,7 @@ function enterLogLive() {
   _logHist.on = false;
   _logHist.ctx = false;
   _logHist.items = [];
-  $("log-page-nav").hidden = true;
+  _setLogNav(false);
   const cb = $("log-ctx-back");
   if (cb) cb.hidden = true;
   if (_logNav) _logNav.clear();
@@ -3002,20 +3044,76 @@ function renderLogSearch(r) {
   if (!_logHist.items.length) {
     host.innerHTML = `<div class="empty">这个范围里没搜到匹配的日志。试着放宽时间窗或换关键词。</div>`;
   }
-  $("log-page-nav").hidden = false;
+  _setLogNav(true);
   const cb = $("log-ctx-back");
   if (cb) cb.hidden = true;
-  $("log-page-info").textContent = `第 ${r.page}/${r.pages} 页 · ${r.total} 条匹配 · 点任意一条看上下文`;
-  $("log-page-prev").disabled = r.page >= r.pages;
-  $("log-page-next").disabled = r.page <= 1;
+  $("log-page-info").textContent = _logHistInfoText();
+  $("log-page-prev").disabled = _logHist.page >= _logHist.pages;
+  $("log-page-next").disabled = _logHist.page <= 1;
   const notes = [];
   if (r.clamped) notes.push(r.clamped_msg || "时间窗超出日志保存范围，已自动夹取");
   if (r.truncated) notes.push("命中过多，只保留最新 5000 条");
   if (r.truncated_scan) notes.push("日志很长，只扫了最近 20 万行");
   $("log-cnt").textContent = `${r.total} 条匹配${notes.length ? "（" + notes.join("；") + "）" : ""}`;
   if (_logNav) _logNav.clear();
-  host.scrollTop = 0;
+  // 2026-12-29：还有更早的页时先落到最底（最新一条），这样一上来就能向上拖滚动条加载更早的日志
+  host.scrollTop = (_logHist.page < _logHist.pages) ? host.scrollHeight : 0;
+  _logLastTop = host.scrollTop;
   _syncLogMode();
+}
+
+/* 2026-12-29：历史搜索态向上拖滚动条到顶 → 自动加载更早一页并接在上面（无限上滚）。
+   不再需要手动点「‹」；加载时保持当前看到的那条不动，点条目看上下文的 data-hist 下标同步顺移。 */
+async function loadOlderLogs() {
+  if (!_logHist.on || _logHist.ctx || _logHist.busy || _logHist.loading) return false;
+  if (_logHist.page >= _logHist.pages) return false;
+  _logHist.loading = true;
+  try {
+    const p = new URLSearchParams();
+    if (S.q) p.set("q", S.q);
+    if (S.level !== "all") p.set("level", S.level);
+    p.set("page", String(_logHist.page + 1));
+    p.set("window", "all");
+    const r = await api("/api/log_search?" + p.toString());
+    if (!_logHist.on || _logHist.ctx) return false;
+    const older = r.items || [];
+    if (!older.length) {   // 更早的没了：直接把页码拉满，避免滚动时反复请求
+      _logHist.page = _logHist.pages;
+      $("log-page-prev").disabled = true;
+      $("log-page-info").textContent = _logHistInfoText();
+      return false;
+    }
+    const host = $("log");
+    const prevH = host.scrollHeight, prevTop = host.scrollTop;
+    const base = older.length;
+    host.querySelectorAll(".ln[data-hist]").forEach((ln) => {
+      ln.dataset.hist = String(Number(ln.dataset.hist) + base);
+    });
+    const frag = document.createDocumentFragment();
+    older.forEach((it, i) => {
+      const ln = buildLine(it);
+      ln.dataset.hist = String(i);
+      frag.appendChild(ln);
+    });
+    host.insertBefore(frag, host.firstChild);
+    const combined = older.concat(_logHist.items || []);
+    _logHist.items = combined;
+    if (_logHist.r) _logHist.r.items = combined;
+    _logHist.page = r.page;
+    _logHist.pages = r.pages;
+    _logHist.total = r.total;
+    $("log-page-info").textContent = _logHistInfoText();
+    $("log-page-prev").disabled = _logHist.page >= _logHist.pages;
+    $("log-page-next").disabled = _logHist.page <= 1;
+    // 新内容加在上面，把滚动位置往下垫回同样高度，眼前这屏不跳
+    host.scrollTop = prevTop + (host.scrollHeight - prevH);
+    _logLastTop = host.scrollTop;
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    _logHist.loading = false;
+  }
 }
 
 /* 把某条日志滚到日志区中间（不用拖滚动条慢慢找） */
@@ -3076,7 +3174,7 @@ function renderLogContext(r) {
     host.appendChild(ln);
   });
   _logHist.ctx = true;
-  $("log-page-nav").hidden = false;
+  _setLogNav(true);
   const cb = $("log-ctx-back");
   if (cb) cb.hidden = false;
   $("log-page-info").textContent = `上下文 · 上 ${r.before || 0} 行 / 下 ${r.after || 0} 行`;
@@ -4636,21 +4734,6 @@ function _unprettyRulesText(t) {
   return t.replace(rx, "；");
 }
 
-/* 着色预览（只读）：把编辑稿按「可改段落 / 别动格式 / 变量」三色分区。
-   只做展示，不参与保存；颜色沿用 lex-zone 的柔和色，不刺眼。 */
-function _colorizePrompt(t) {
-  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  let out = esc(t);
-  // 可改的成对标记段落（判定口径/分类含义/美图/影视截图/画面安全）→ 绿色块
-  out = out.replace(/(\[\[(?:rules_block|legend|beauty_block|screenshot_block|safety_block)\]\][\s\S]*?\[\[\/\2\]\])/g,
-    '<span class="clz-edit">$1</span>');
-  // 未启用的花括号变量 → 灰色
-  out = out.replace(/(\{[a-z_]+\})/g, '<span class="clz-var">$1</span>');
-  // 固定 JSON 格式 → 锁定灰蓝
-  out = out.replace(/(\{"category"[^}]*\})/g, '<span class="clz-fixed">$1</span>');
-  return out;
-}
-
 function promptCard() {
   const card = el("div", "lexcard prompt-card");
   const cur = LEX.draft === null ? (LEX.prompt || "") : LEX.draft;
@@ -4731,7 +4814,6 @@ function promptCard() {
               <div class="lex-zone-h"><span class="dot"></span>敏感分类只锁「放宽」</div>
               <div class="lex-zone-b">
                 色情 / 暴力 / 血腥 / 政治的分数封顶只能<b>往下调</b>，不能删、不能往上抬。
-                想放宽这类内容，请回上面「你的补充规则」里追加——那里的优先级更高，责任也在你。
               </div>
             </div>
           </div>
@@ -4740,15 +4822,6 @@ function promptCard() {
           </div>
           <textarea class="lex-ta" id="adv-ta" rows="20" spellcheck="false"
             placeholder="这里就是当前生效的整份内置提示词；改完点「保存内置」">${esc(bCur)}</textarea>
-          <details class="prompt-fixed-wrap">
-            <summary>着色预览（只读，看「哪段能改、哪段别动」一目了然）</summary>
-            <pre class="prompt-color" id="adv-color">${_colorizePrompt(bCur)}</pre>
-            <div class="lexhint lex-dim">
-              <span class="clz-edit">绿底</span> = 可改的判定段落（口径/含义/美图/影视截图/画面安全）；
-              <span class="clz-fixed">蓝底</span> = 别动的固定返回格式；
-              <span class="clz-var">灰字</span> = 还没启用的花括号变量（对应开关打开后才有正文）。
-            </div>
-          </details>
           <div class="prompt-bar">
             <span class="cnt" id="adv-cnt">${bCur.length} 字</span>
             <span class="buildstamp" title="后端 .py 文件的构建时间。重启后这里应该是最新时间；如果还是旧的，说明引擎进程没换，面板上看到的一切都是旧代码发的。">${LEX.build ? "引擎 " + esc(LEX.build) : ""}</span>
@@ -4928,8 +5001,6 @@ function promptCard() {
     LEX.builtinDraft = advTa.value;
     advCnt.textContent = `${advTa.value.length} 字`;
     sizeHint();
-    const cv = card.querySelector("#adv-color");
-    if (cv) cv.innerHTML = _colorizePrompt(advTa.value);
     if (advFull) fitAdv();
   };
   if (LEX.advOpen) {
@@ -6650,10 +6721,22 @@ function tokenToday() {
   const t = (S.stats || {}).today || {};
   return {
     tokens: Number(t.tokens || 0),
-    saved: Number(t.tokens_saved || 0),
     calls: Number(t.api_calls || 0),
     off: Number(t.off_calls || 0),
   };
+}
+
+/* 攒批进度一栏（Token 页原「本地省下的 token」占位改用它；数据同 KPI 卡片） */
+function batchKpiHtml() {
+  const bp = (S.stats || {}).batch_progress || {};
+  if (!bp.enabled) {
+    return `<div class="tki"><b>未开启</b><span>攒批进度</span></div>`;
+  }
+  const imgs = Number(bp.images || 0), items = Number(bp.items || 0);
+  const t = items > 0
+    ? `<b>${fmtInt(imgs)} 张</b> · 差 ${fmtInt(bp.need)} 张 · 剩 ${Number(bp.remain_min || 0)} 分`
+    : `<b>暂无待攒</b>`;
+  return `<div class="tki">${t}<span>攒批进度（${esc(Number(bp.items || 0))} 条，${esc(bp.ready ? "已到点" : (bp.gate_ok === false ? "不在可投时段" : "等够图/到点"))}）</span></div>`;
 }
 
 function tokenKpisHtml() {
@@ -6670,7 +6753,7 @@ function tokenKpisHtml() {
     <div class="tki"><b>${fmtInt(t.tokens)}</b><span>今日 token</span></div>
     <div class="tki"><b>${fmtInt(t.calls)}</b><span>云端调用次数</span></div>
     <div class="tki"><b>${fmtInt(avg)}</b><span>平均每次 token</span></div>
-    <div class="tki"><b>${fmtInt(t.saved)}</b><span>本地省下的 token</span></div>
+    ${batchKpiHtml()}
     <div class="tki note"><b>${esc(modeText)}</b><span>当前模式</span></div>`;
 }
 
@@ -6828,7 +6911,7 @@ function maybeWarnCloudOnly() {
     <p>${esc(mode.why || "")}</p>
     <table class="tktab">
       <tr><td>搬史今天用量</td><td>${fmtInt(t.calls)} 次调用 / ${fmtInt(t.tokens)} token</td></tr>
-      <tr><td>当前上云带图</td><td>${img} 张/次（一张按 ${fmtInt(cfg["vision.token_estimate"] || 600)} token 估）</td></tr>
+      <tr><td>当前上云带图</td><td>${img} 张/次</td></tr>
       <tr><td>什么时候送云端</td><td>${cfg["offpeak.cloud_policy"] === "anytime"
         ? "随时（峰时也花钱）" : "只在谷时（峰时先存着）"}</td></tr>
       <tr><td>谁来定稿</td><td>${cfg["local_model.decide"] === "auto" ? "按分数门槛" : "本地模型（拿不准才上云）"}</td></tr>
@@ -8729,7 +8812,8 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-clear").onclick = () => {
     S.logs = [];
     enterLogLive();
-    $("log-window").value = "live";
+    const lw = $("log-window");
+    if (lw) lw.value = "live";
     syncLogLiveBtn();
     $("log").innerHTML = `<div class="empty">清屏了。新日志会继续刷。</div>`;
     $("log-cnt").textContent = "0 行";
@@ -8775,7 +8859,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // 时段选择器（2026-12-27）：日期+时间，范围由日志实际保存时间决定。
   // 点「实时跟随」永远有效：退出历史/上下文视图、取消暂停、滚到最新一条
   const _enterLive = () => {
-    $("log-window").value = "live";
+    const lw = $("log-window");
+    if (lw) lw.value = "live";
     syncLogLiveBtn();
     if (_logHist.on) enterLogLive();
     _setLogPaused(false);
@@ -8784,20 +8869,39 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   const _rangeChanged = () => {
     _logWinDayWarn();
-    if ($("log-ts-start").value && $("log-ts-end").value) {
-      $("log-window").value = "range";
+    const lw = $("log-window"), st = $("log-ts-start"), en = $("log-ts-end");
+    if (lw && st && en && st.value && en.value) {
+      lw.value = "range";
       syncLogLiveBtn();
       runLogSearch(1);
     } else {
       _enterLive();
     }
   };
-  $("log-ts-start").onchange = _rangeChanged;
-  $("log-ts-end").onchange = _rangeChanged;
-  $("log-live-btn").onclick = _enterLive;
-  $("log-page-prev").onclick = () => runLogSearch(_logHist.page + 1);  // 上一页 = 更早
+  if ($("log-ts-start") && $("log-ts-end")) {
+    $("log-ts-start").onchange = _rangeChanged;
+    $("log-ts-end").onchange = _rangeChanged;
+  }
+  if ($("log-live-btn")) $("log-live-btn").onclick = _enterLive;
+  $("log-page-prev").onclick = () => { loadOlderLogs(); };  // 2026-12-29：上翻 = 动态加载更早一页接在上面
   $("log-page-next").onclick = () => runLogSearch(_logHist.page - 1);  // 下一页 = 更新
   $("log-back-live").onclick = _enterLive;
+  // 2026-12-29：历史搜索态向上拖滚动条到顶 → 继续动态加载更早的日志
+  $("log").addEventListener("scroll", () => {
+    const h = $("log");
+    if (!h) return;
+    const top = h.scrollTop;
+    const up = top < _logLastTop;
+    _logLastTop = top;
+    if (!up || !_logHist.on || _logHist.ctx) return;
+    if (top <= 48) loadOlderLogs();
+  }, { passive: true });
+  // 已在最顶（或不够一屏没滚动条）还继续向上滚轮 → 也加载更早的
+  $("log").addEventListener("wheel", (e) => {
+    if (e.deltaY >= 0 || !_logHist.on || _logHist.ctx) return;
+    const h = $("log");
+    if (h && h.scrollTop <= 2) loadOlderLogs();
+  }, { passive: true });
   const _ctxBack = $("log-ctx-back");
   if (_ctxBack) _ctxBack.onclick = () => { if (_logHist.r) renderLogSearch(_logHist.r); };
   // 行数 / 页签上的条数：点一下回到最新实时日志（清筛选、退出历史、恢复跟随、滚到底）

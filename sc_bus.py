@@ -54,7 +54,6 @@ METRICS = {
     "vision_skipped": 0,
     "ocr_ok": 0,
     "ocr_fail": 0,
-    "tokens_saved": 0,
     "last_event": "",
 }
 

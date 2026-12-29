@@ -686,15 +686,17 @@ class Server:
                     _prev = _f
             except Exception:  # noqa: BLE001
                 pass
-        # 2026-12-29：无论是不是换模型，都用「刚量的」空闲显存倒推 ctx。
-        # 以前只有 _had_old 才重测，调用方传进来的旧低值直接把 16384 判成 4096。
-        try:
-            import sc_env
-            _gf = float((sc_env.gpu() or {}).get("free_gb") or 0)
-            if _gf > 0:
-                vram_free_gb = _gf
-        except Exception:  # noqa: BLE001
-            pass
+        # 2026-12-29：没换模型时也只在「调用方没给空闲显存（<=0）」时现量一次；
+        # 调用方明确传进来的值要尊重（测试/面板预留场景靠它）。真正根因是服务进程里
+        # nvidia-smi 跑不起来 → sc_env.gpu() 返回 {}，已用 NVML 兜底修好。
+        if not vram_free_gb or float(vram_free_gb) <= 0:
+            try:
+                import sc_env
+                _gf = float((sc_env.gpu() or {}).get("free_gb") or 0)
+                if _gf > 0:
+                    vram_free_gb = _gf
+            except Exception:  # noqa: BLE001
+                pass
         p = plan(model, model.get("size_gb", 0), vram_free_gb,
                  int(lm.get("ctx_max", 32768) or 32768))
         ctx = int(model.get("ctx") or p["ctx"])

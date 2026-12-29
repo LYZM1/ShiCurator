@@ -7,7 +7,7 @@
 
 数据来源（全部本地 SQL，0 token）：
   · api_logs            每次云端调用的 prompt/completion/cache token、输出字数、是否谷时
-  · candidate_pool      候选路由、token_saved、每日投放/拦截/候选数
+  · candidate_pool      候选路由、每日投放/拦截/候选数
   · raw_messages        当日新消息数、OCR 字数
   · day_counters        表情包/器官/敏感等计数器（可选）
 
@@ -108,7 +108,7 @@ def compute_day(conn, day: str) -> dict:
                "FROM api_logs WHERE date(created_at)=?", (d,))
     # candidates 的列因版本而异：用 try 兜底
     cands = _one(conn,
-                 "SELECT COUNT(*), COALESCE(SUM(COALESCE(token_saved,0)),0), "
+                 "SELECT COUNT(*), "
                  "SUM(CASE WHEN status='published' AND date(published_at)=? THEN 1 ELSE 0 END) "
                  "FROM candidate_pool WHERE date(created_at)=?", (d, d))
     images = 0
@@ -154,8 +154,7 @@ def compute_day(conn, day: str) -> dict:
         "cloud_image_msgs": int(image_msgs),
         "cloud_texts": int(cloud_texts),
         "cloud_text_chars": int(cloud_text_chars),
-        "token_saved": int(cands[1] or 0) if len(cands) > 1 else 0,
-        "published": int(cands[2] or 0) if len(cands) > 2 else 0,
+        "published": int(cands[1] or 0) if len(cands) > 1 else 0,
         "candidates": int(cands[0] or 0) if len(cands) > 0 else 0,
         "raw_new": int(raw[0] or 0) if raw else 0,
         "skipped": int(skip[0] or 0) if skip else 0,
@@ -234,19 +233,19 @@ def weekly_report(cfg: dict | None = None, days: int = 90) -> dict:
             "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
             "cache_hit_tokens": 0, "cache_miss_tokens": 0, "output_chars": 0,
             "cloud_images": 0, "cloud_image_msgs": 0, "cloud_texts": 0,
-            "cloud_text_chars": 0, "token_saved": 0, "published": 0,
+            "cloud_text_chars": 0, "published": 0,
             "candidates": 0, "raw_new": 0, "skipped": 0})
         w["days"] += 1
         for k in ("api_calls", "offpeak_calls", "offpeak_unknown_calls", "prompt_tokens", "completion_tokens",
                   "total_tokens", "cache_hit_tokens", "cache_miss_tokens", "output_chars",
                   "cloud_images", "cloud_image_msgs", "cloud_texts", "cloud_text_chars",
-                  "token_saved", "published", "candidates", "raw_new", "skipped"):
+                  "published", "candidates", "raw_new", "skipped"):
             w[k] += int(r.get(k) or 0)
     wl = [weeks[k] for k in sorted(weeks.keys())]
     tot = {k: sum(int(w.get(k) or 0) for w in wl) for k in (
         "api_calls", "offpeak_calls", "offpeak_unknown_calls", "prompt_tokens", "completion_tokens",
         "total_tokens", "output_chars", "cloud_images", "cloud_texts", "cloud_text_chars",
-        "token_saved", "published", "candidates", "raw_new", "skipped")}
+        "published", "candidates", "raw_new", "skipped")}
     return {"generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "note": "每日/每周 Token 与云端解析用量（聚合数字，不含群号与原文）；"
                     "Token 为 API 返回的 usage，仅供参考；不同模型单价请以官方账单为准。"
@@ -266,7 +265,7 @@ def export_usage(outdir: str = "", days: int = 90, cfg: dict | None = None) -> d
     fields = ["day", "api_calls", "offpeak_calls", "offpeak_unknown_calls", "prompt_tokens", "completion_tokens",
               "total_tokens", "cache_hit_tokens", "cache_miss_tokens", "output_chars",
               "cloud_images", "cloud_image_msgs", "cloud_texts", "cloud_text_chars",
-              "token_saved", "published", "candidates", "raw_new", "skipped"]
+              "published", "candidates", "raw_new", "skipped"]
     csv_path = os.path.join(outdir, "daily_usage.csv")
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
@@ -286,8 +285,8 @@ def export_usage(outdir: str = "", days: int = 90, cfg: dict | None = None) -> d
         "",
         "## 周汇总",
         "",
-        "| 周起始 | 天数 | API调用 | 谷时调用（分时计价接口） | 未识别接口的谷时 | 输入Token | 输出Token | 总Token | 云端解析图片 | 云端解析文字(条/字) | 输出字数 | 本地省下Token | 投放 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 周起始 | 天数 | API调用 | 谷时调用（分时计价接口） | 未识别接口的谷时 | 输入Token | 输出Token | 总Token | 云端解析图片 | 云端解析文字(条/字) | 输出字数 | 投放 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for w in rep["weeks"]:
         lines.append(
@@ -295,7 +294,7 @@ def export_usage(outdir: str = "", days: int = 90, cfg: dict | None = None) -> d
             f"{w.get('offpeak_unknown_calls', 0)} | "
             f"{w['prompt_tokens']:,} | {w['completion_tokens']:,} | {w['total_tokens']:,} | "
             f"{w['cloud_images']} | {w['cloud_texts']} / {w['cloud_text_chars']:,} | "
-            f"{w['output_chars']:,} | {w['token_saved']:,} | {w['published']} |")
+            f"{w['output_chars']:,} | {w['published']} |")
     t = rep["totals"]
     lines += ["", f"**口径**：谷时调用只算命中「峰谷调度 → 只在这些接口上启用峰谷」的分时计价接口（默认只有 DeepSeek）"
                   f"且在谷时窗口的调用；其它接口即使在夜间也不计为谷时。旧日志未记接口，单列为「未识别接口的谷时」。",
@@ -304,7 +303,7 @@ def export_usage(outdir: str = "", days: int = 90, cfg: dict | None = None) -> d
               f"**合计**：API 调用 {t['api_calls']} 次（谷时 {t['offpeak_calls']}，未识别接口的谷时 {t.get('offpeak_unknown_calls', 0)}）· "
                   f"Token {t['total_tokens']:,}（输入 {t['prompt_tokens']:,} / 输出 {t['completion_tokens']:,}）· "
                   f"云端解析图片 {t['cloud_images']} 张 · 云端解析文字 {t['cloud_texts']} 条/{t['cloud_text_chars']:,} 字 · "
-                  f"输出 {t['output_chars']:,} 字 · 本地省下约 {t['token_saved']:,} token", ""]
+                  f"输出 {t['output_chars']:,} 字", ""]
     with open(md_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
     return {"csv": csv_path, "json": json_path, "md": md_path, "days": len(daily)}

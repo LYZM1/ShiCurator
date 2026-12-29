@@ -94,9 +94,9 @@
           <div class="k-sub" id="k-cost-sub">隔离 — · 中转待放行 —</div>
         </div>
         <div class="kpi purple">
-          <div class="k-label">省下的 token</div>
-          <div class="k-value" id="k-save">0<small>k</small></div>
-          <div class="k-sub" id="k-save-sub">本地 OCR / 本地视觉拦截</div>
+          <div class="k-label">攒批进度</div>
+          <div class="k-value" id="k-batch">—<small>张</small></div>
+          <div class="k-sub" id="k-batch-sub">未开启攒批</div>
         </div>
       </div>
 
@@ -202,21 +202,7 @@
             <button class="btn sm ghost" id="btn-clear">清屏</button>
             <span class="cnt" id="log-cnt">0 行</span>
           </div>
-          <div class="logbar-row logbar-row2">
-            <span class="lbl">时段</span>
-            <select id="log-window" hidden style="display:none">
-              <option value="live">实时跟随</option>
-              <option value="range">自定义起止</option>
-            </select>
-            <span class="lrange" id="log-range-wrap" style="display:none">
-              <span class="lr-lab">开始</span>
-              <input type="datetime-local" id="log-ts-start" step="60" title="开始时间（日期+时间）。可选范围以日志文件实际保存时间为准，更早的早已清掉">
-              <span class="lr-sep">—</span>
-              <span class="lr-lab">结束</span>
-              <input type="datetime-local" id="log-ts-end" step="60" title="结束时间（日期+时间）">
-              <button class="btn sm ghost" id="log-live-btn" type="button" title="回到实时跟随：新日志继续往下滚">实时跟随</button>
-              <span class="lr-day-warn" id="log-day-warn" hidden></span>
-            </span>
+          <div class="logbar-row logbar-row2" id="log-nav-row" hidden>
             <span class="pgnav" id="log-page-nav" hidden>
               <button type="button" class="sbtn" id="log-page-prev" title="上一页（更早的匹配）">‹</button>
               <span class="pginfo" id="log-page-info"></span>

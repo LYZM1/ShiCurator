@@ -10744,31 +10744,6 @@ def _apply_vt_floor(local: dict, vt: dict, ocr_text: str, cfg: dict,
     return False
 
 
-def estimate_token_saved(route: str, n_images: int = 0, text_called: bool = False) -> tuple:
-    """估算这一条「没花出去的 token」。返回 (token 数, 明细 dict)。
-
-    口径（2026-12-21 第 4 条重构）：
-      · 只统计本来会发生的调用：route=api/defer 都算「还要上云」，不省；
-      · 不走云端时，图片按 min(张数, max_images 上限或 3) × token_estimate 估算；
-      · 文本一次云端对话按 420 token 估算（与是否带图无关，仅作对比参考）；
-      · 返回的是估算值不是账单；明细里写清算法，面板可解释。
-    """
-    vis = int((_cfg.get("vision") or {}).get("token_estimate", 600) or 600)
-    cap = int((_cfg.get("vision") or {}).get("max_images", 1) or 1)
-    try:
-        cap = max(cap, int((_cfg.get("llm_max_images", 3)) or 3))
-    except Exception:  # noqa: BLE001
-        cap = 3
-    if route in ("api", "defer") or text_called:
-        return 0, {"why": "已安排上云（或随后补判），不算节省"}
-    n_img = max(0, int(n_images or 0))
-    img_saved = min(n_img, cap) * vis if n_img else 0
-    text_saved = 420
-    return img_saved + text_saved, {
-        "images": n_img, "image_tokens": img_saved, "text_tokens": text_saved,
-        "vision_est": vis, "cap": cap,
-        "why": f"未调云端：图 {min(n_img, cap)}×{vis} + 文本 420（估算）"}
-
 
 def save_candidate(raw_id: int, group: int, *, category: str, score: float, reason: str, roast: str,
                    local: dict, keywords: list, ocr_text: str, route: str, engine: str,
@@ -13015,9 +12990,7 @@ def process_source_event(evt: dict) -> None:
     #     defer 只是延后到谷时，后面照样要调云端，不算省；
     #   · 图片省 = 本来会传给云端的张数 × 单图估算 token（传了图就不算省）；
     #   · 文本省 = 一次云端对话估算 420 token，没调云端时计入。
-    saved, saved_note = estimate_token_saved(
-        route=route["route"], n_images=len(images or []),
-        text_called=(route["route"] in ("api", "defer")))
+    saved, saved_note = 0, ""   # 2026-12-29：不再估算「本地省下 token」
 
     # 链接审查（2026-12-21 第 6 条重构）：不再在这里提前跑。
     # 先让内容走完打分/分类/敏感判定，确认它真的过了转发门槛，再查链接；
@@ -13488,8 +13461,6 @@ def process_source_event(evt: dict) -> None:
                          f"这一类本地判不准、本该交云端复核；没配 DeepSeek key，"
                          f"所以这个 {score} 分是本地单方面结论，没有任何一方推翻过它")
                         if _vt_no_key else ""))
-    if saved_note:
-        _ev["saved"] = saved_note
     # 2026-12-21 第 6 条：链接审查放在最终分数/分类/敏感判定之后。
     # 只有「不是敏感拦截/隔离/低质」且「分类开着 + 分数达到有效门槛」的内容才做链接审查；
     # 未过门槛的内容照常落库（低分/待定），不会因为陌生链接被推审核群。
@@ -13579,8 +13550,6 @@ def process_source_event(evt: dict) -> None:
                 f"原图已留，不自动投放，等你在隔离区手动确认（中转/目标群）")
         else:
             log(f"[隔离] {group_name} #{cid} {category} {score}分 → 只留本机，不发任何群")
-    else:
-        sc_bus.bump("tokens_saved", saved)
 
     # 这行就是以前黑窗口里那句「6分 三次元图 coser颜值高，配文小故事有趣」的替代品：
     # 云端理由只在真调云端时才有，图内关键词则永远免费。
@@ -13694,8 +13663,7 @@ def rescore_deferred(row) -> bool:
             log(f"[punch] 谷时 #{row['id']} {ol_punch.get('type') or '未分类'} "
                 f"引用{'✓' if ol_punch.get('ok') else '✗原文里没有'}："
                 f"{(ol_punch.get('quote') or '无')[:40]}")
-        saved = (min(len(images), 3) * int((_cfg.get("vision") or {}).get("token_estimate", 600) or 600)
-                 if not imgs else 0)
+        saved = 0   # 2026-12-29：不再估算「本地省下 token」
         # 谷时补处理后同样要过一遍二维判定，否则攒着的内容会绕过隔离。
         # 名义归属也走同一套规则：主分类够不着就用副标签，跟实时链路保持一致，
         # 不然同一条内容白天被拒、谷时补处理又发得出去，面板上会对不上。
@@ -13745,8 +13713,6 @@ def rescore_deferred(row) -> bool:
                          (sens_status, row["raw_message_id"]))
         if sens_status == "quarantined":
             sc_bus.bump("quarantined")
-        else:
-            sc_bus.bump("tokens_saved", saved)
         if sens_status in ("blocked", "quarantined"):
             # 谷时补处理出来的隔离条目同样要进审核群：这条峰时没发，谷时也没人看着，
             # 不推过去就真的没人知道了。
@@ -19727,8 +19693,6 @@ def daily_report(day: str = "", force: bool = False) -> dict:
                            "AND date(published_at)=?", (day,)).fetchone()["c"]
         usage = conn.execute("SELECT COALESCE(SUM(COALESCE(prompt_tokens,0)+COALESCE(completion_tokens,0)),0) t "
                              "FROM api_logs WHERE date(created_at)=?", (day,)).fetchone()
-        saved = conn.execute("SELECT COALESCE(SUM(token_saved),0) s FROM candidate_pool "
-                             "WHERE date(created_at)=?", (day,)).fetchone()["s"]
         # 最佳源群：按「当天投放条数」最多的源群（史报要的是当天的量，不是历史信用分）
         top = conn.execute("SELECT source_group g, COUNT(*) c FROM candidate_pool "
                            "WHERE status='published' AND date(published_at)=? "
@@ -19748,7 +19712,7 @@ def daily_report(day: str = "", force: bool = False) -> dict:
     # 2026-12-17 第 6 条：屎报→史报 + 用户要的格式（图6）。
     lines = [f"今日史报 {day}",
              f"采集 {raw} / 投放 {pub}",
-             f"token消耗约 {int(usage['t'] or 0):,} ｜ 本地省下约 {int(saved or 0):,}"]
+             f"token消耗约 {int(usage['t'] or 0):,}"]
     if top:
         gname = OB.get_group_name(int(top["g"])) if OB.alive else str(top["g"])
         lines.append(f"最佳源群：{gname}（{top['c']}条）")
@@ -22173,6 +22137,88 @@ def config_doctor() -> dict:
             "refresh": False}
 
 
+def batch_progress() -> dict:
+    """2026-12-29：攒批进度快照（面板卡片 + QQ /状态 用）。
+
+    口径与 digest_tick 完全一致：只算真正会进下一批的待投条目
+    （攒批分类、分类开着、分数过门槛、不是擦线条目、图片还在）。
+    数据直接来自 candidate_pool 的 pending 行，所以刷新页面/重启服务都能恢复。
+    """
+    cats = list(_cfg.get("batch_categories") or [])
+    thr = int(_cfg.get("batch_images_threshold", 10) or 10)
+    flush_min = int(_cfg.get("batch_flush_minutes", 60) or 60)
+    out = {"enabled": False, "active": False, "ready": False, "items": 0, "images": 0,
+           "threshold": thr, "need": thr, "flush_min": flush_min,
+           "waited_min": 0.0, "remain_min": float(flush_min),
+           "cats": cats, "cats_now": [], "items_cats": {}, "since": "",
+           "gate_ok": True, "why": ""}
+    if not cats or not _cfg.get("staging_group"):
+        out["why"] = "未开启攒批（没设攒批分类或中转群）"
+        return out
+    out["enabled"] = True
+    try:
+        _pg = publish_gate()
+        out["gate_ok"] = bool(_pg.get("allowed"))
+        if not out["gate_ok"]:
+            out["why"] = f"不在可投时段（{_pg.get('why') or ''}）"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with db() as conn:
+            cutoff = _stale_cutoff()
+            rows = conn.execute(
+                "SELECT p.*, r.image_paths AS image_paths, r.image_path AS image_path "
+                "FROM candidate_pool p LEFT JOIN raw_messages r ON r.id = p.raw_message_id "
+                "WHERE p.status='pending' AND p.category IN (%s) "
+                "AND COALESCE(r.created_at, p.created_at, '9999') >= ? "
+                "ORDER BY p.id ASC LIMIT 90"
+                % ",".join("?" * len(cats)), tuple(cats) + (cutoff,)).fetchall()
+            kept, per_cat = [], {}
+            for r in rows:
+                if _digest_skip_reason(r):
+                    continue
+                try:
+                    extra = json.loads(r["extra"] or "{}") if ("extra" in r.keys() and r["extra"]) else {}
+                except Exception:  # noqa: BLE001
+                    extra = {}
+                if borderline_block(r["score"], r["category"], str(r["engine"] or ""), extra):
+                    continue
+                try:
+                    paths = [x for x in json.loads(r["image_paths"] or "[]") if x and os.path.exists(x)]
+                except Exception:  # noqa: BLE001
+                    paths = []
+                if not paths and r["image_path"] and os.path.exists(r["image_path"]):
+                    paths = [r["image_path"]]
+                if not paths:
+                    continue
+                kept.append((r, len(paths)))
+                per_cat[r["category"]] = per_cat.get(r["category"], 0) + 1
+            kept = kept[:30]   # digest_tick 也是最多 30 条一批
+            total_imgs = sum(n for _, n in kept)
+            out["items"] = len(kept)
+            out["images"] = total_imgs
+            out["need"] = max(0, thr - total_imgs)
+            out["items_cats"] = per_cat
+            out["cats_now"] = list(per_cat.keys())
+            if kept:
+                oldest = min((r["batch_hold_at"] or r["created_at"]) for r, _ in kept)
+                out["since"] = oldest or ""
+                try:
+                    waited = (datetime.now() - datetime.strptime(oldest, "%Y-%m-%d %H:%M:%S")).total_seconds() / 60
+                except Exception:  # noqa: BLE001
+                    waited = 0.0
+                waited = max(0.0, waited)
+                out["waited_min"] = round(waited, 1)
+                out["remain_min"] = round(max(0.0, flush_min - waited), 1)
+                out["active"] = bool(kept) and out["need"] > 0 and out["remain_min"] > 0
+                out["ready"] = bool(kept) and not (out["need"] > 0 and out["remain_min"] > 0)
+        if not out["items"] and not out["why"]:
+            out["why"] = f"当前没有待攒的图（阈值 {thr} 张 / 最长 {flush_min} 分钟）"
+    except Exception as exc:  # noqa: BLE001
+        out["why"] = f"读取攒批进度失败：{exc}"
+    return out
+
+
 def panel_stats() -> dict:
     """面板要的一切数字，一次查完。"""
     TODAY = "date(created_at)=date('now','localtime')"
@@ -22198,7 +22244,6 @@ def panel_stats() -> dict:
         _off_cond = "billing='offpeak'" if "billing" in _acols else "phase='offpeak'"
         off_calls = int(val(f"SELECT COUNT(*) FROM api_logs WHERE {_off_cond} AND {TODAY}") or 0)
         tokens = int(val(f"SELECT COALESCE(SUM(prompt_tokens+completion_tokens),0) FROM api_logs WHERE {TODAY}") or 0)
-        saved_tokens = int(val(f"SELECT COALESCE(SUM(token_saved),0) FROM candidate_pool WHERE {TODAY}") or 0)
         pending_raw = int(val("SELECT COUNT(*) FROM candidate_pool WHERE status='pending'") or 0)
         # 「待投」必须真的能投：分类开着 + 分数达标 + 源群今天没超额度。
         # 以前直接拿 status='pending' 的行数当待投，于是分类关着、差两分的全算进去，
@@ -22340,7 +22385,7 @@ def panel_stats() -> dict:
             "published": published, "scored": scored,
             "avg_share": round(float(avg_share), 1) if avg_share else None,
             "api_calls": calls, "off_calls": off_calls,
-            "tokens": tokens, "tokens_saved": saved_tokens, "raw": raw_today, "skipped": skipped,
+            "tokens": tokens, "raw": raw_today, "skipped": skipped,
             # 第 5 条：今日投放的图片总数 / 文字类消息总数；云端分析的图片条数 / 文字条数；
             # 云端输出文字总数（api_logs.completion_chars 累加，老记录为 0）
             "pub_images": pub_images, "pub_texts": pub_texts,
@@ -22364,6 +22409,8 @@ def panel_stats() -> dict:
         # 2026-12-23 第 13 条：去重索引条数、库体积、最近查询耗时与状态、最近维护记录
         "index_health": index_health(),
         "phase": sc_pricing.info(_cfg),
+        # 2026-12-29：攒批进度（面板 KPI 卡片用；和 digest_tick 同一套口径，重启不丢）
+        "batch_progress": batch_progress(),
     }
 
 

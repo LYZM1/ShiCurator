@@ -751,7 +751,7 @@ def _enforcement_desc(val: str) -> str:
     table = {
         "quarantine": "quarantine（敏感内容只留本机，一个群都不发）",
         "staging": "staging（敏感内容发中转群，不进目标群）",
-        "allow": "allow（附带内容可直投目标群 ⚠️风险档，建议 quarantine）",
+        "allow": "allow（擦边项可直投目标群 ⚠️风险档，建议保持 quarantine）",
         "review": "review（未判内容推审核群，不直投目标群）",
     }
     return table.get(v, v or "（未设置）")
@@ -787,6 +787,25 @@ def _status_text() -> str:
     cfg = _cfg()
     eng = str((cfg.get("mode") or {}).get("engine") or "搬史模式")
     enf = str((cfg.get("sensitive") or {}).get("enforcement") or "")
+
+    # 2026-12-29：攒批进度（和面板同口径，直接读后端 batch_progress）
+    batch_line = "攒批：未开启"
+    try:
+        _bp = _engine().batch_progress() or {}
+        if _bp.get("enabled"):
+            if _bp.get("items"):
+                batch_line = (f"攒批中：{int(_bp.get('images') or 0)} 张图（{int(_bp.get('items') or 0)} 条）"
+                              f"｜距触发还差 {int(_bp.get('need') or 0)} 张"
+                              f"｜剩余等待时长：{float(_bp.get('remain_min') or 0):g} 分")
+                if _bp.get("gate_ok") is False:
+                    batch_line += f"｜已暂停：{_bp.get('why') or '不在可投时段'}"
+                elif _bp.get("ready"):
+                    batch_line += "｜已到点，下一轮触发"
+            else:
+                batch_line = (f"攒批：暂无待攒（阈值 {int(_bp.get('threshold') or 0)} 张 / "
+                              f"最长 {int(_bp.get('flush_min') or 0)} 分钟）")
+    except Exception:  # noqa: BLE001
+        pass
 
     # 链路状态：每项 = (标题行, [副行...])
     link = []
@@ -879,6 +898,7 @@ def _status_text() -> str:
             f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"今日已发：{today} 条 ｜ 待处理：{pending} 条\n"
             f"隔离区：{quar} 条 ｜ 队列：{q_txt}\n"
+            f"{batch_line}\n"
             f"Token 估算：今日云端约 {tok_txt}（{tok_n} 次调用，按官方用量累计；本地 VLM 0 Token）\n"
             f"搬运模式：{eng}\n"
             f"执法档位：{_enforcement_desc(enf)}\n"
