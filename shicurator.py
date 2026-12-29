@@ -1241,6 +1241,10 @@ class OneBot:
             self.pending.pop(echo, None)
             raise TimeoutError(f"{action} 超时")
         resp = slot["resp"] or {}
+        if not resp:
+            # 2026-12-29 修复：WS 在等回执时断开，_run 会把 slot 唤醒但 resp 为空；
+            # 以前直接返回 None，调用方以为「发成功了」——线上 #2493 转审就这么丢了。
+            raise RuntimeError(f"{action} 未收到回执（WS 连接中断或回包为空）")
         if resp.get("status") == "failed":
             raise RuntimeError(f"{action} 失败: {resp.get('wording') or resp.get('retcode')}")
         _data = resp.get("data")
@@ -1266,6 +1270,48 @@ class OneBot:
 
 
 # ---------------------------------------------------------------- 文本处理
+def _wait_ws_alive(timeout: float = 15.0) -> bool:
+    """等协议端 WS 重连（断线瞬间发送失败时用）。"""
+    t0 = time.time()
+    while time.time() - t0 < max(0.0, float(timeout)):
+        if OB is not None and getattr(OB, "alive", True):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _ob_send(act: str, params: dict, timeout: float = 60.0, tries: int = 3):
+    """带重连等待的发送（仅真实 OneBot；测试里的假 OB 直接透传不重试）。
+
+    2026-12-29：WS 断线/无回执/超时 → 等重连后重试，避免断线瞬间把审核消息悄悄吞掉。
+    """
+    if OB is None:
+        raise RuntimeError("OB 未初始化")
+    if not isinstance(OB, OneBot):
+        return OB.call(act, params, timeout=timeout)
+    last = None
+    for i in range(max(1, int(tries))):
+        try:
+            return OB.call(act, params, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if i + 1 >= tries:
+                raise
+            _m = str(exc)
+            if any(k in _m for k in ("未收到回执", "WS 未连接", "WS 连接中断",
+                                     "超时", "Timeout", "timed out", "timed-out")):
+                _wait_ws_alive(15.0)
+                time.sleep(0.5)
+                continue
+            if "not been confirmed" in _m or "delivery" in _m:
+                time.sleep(1.5)
+                continue
+            raise
+    if last:
+        raise last
+    return None
+
+
 CQ_RE = re.compile(r"\[CQ:[^\]]+\]")
 
 
@@ -8967,7 +9013,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     def _send_card_msg(act: str, base: dict, nds: list, target_desc: str, role: str = "content") -> bool:
         for _attempt in range(2):
             try:
-                _sent = OB.call("send_forward_msg", {**base, "messages": nds}, timeout=180)
+                _sent = _ob_send("send_forward_msg", {**base, "messages": nds}, timeout=180)
                 _review_map_note(_sent, cid, role)
                 return True
             except Exception as exc:  # noqa: BLE001
@@ -8981,7 +9027,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         try:
             with open(p, "rb") as f:
                 b64 = base64.b64encode(f.read()).decode()
-            _sent = OB.call(act, {**base, "message": [
+            _sent = _ob_send(act, {**base, "message": [
                 {"type": "image", "data": {"file": f"base64://{b64}"}}]}, timeout=90)
             _review_map_note(_sent, cid, role)
             return True
@@ -8991,7 +9037,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
 
     def _send_text(act: str, base: dict, txt: str, target_desc: str, role: str = "review") -> bool:
         try:
-            _sent = OB.call(act, {**base, "message": [
+            _sent = _ob_send(act, {**base, "message": [
                 {"type": "text", "data": {"text": str(txt)}}]}, timeout=30)
             _review_map_note(_sent, cid, role)
             return True
@@ -9096,15 +9142,8 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         _failed: list = []
         for gi, msg in enumerate(msgs):
             try:
-                try:
-                    _sent = OB.call(act, {**base, "message": msg}, timeout=120)
-                except Exception as _e1:  # noqa: BLE001
-                    if "not been confirmed" in str(_e1) or "delivery" in str(_e1):
-                        # 协议端偶发「送达未确认」，先等一拍重试一次再判失败（2026-12-28 #2273）
-                        time.sleep(1.5)
-                        _sent = OB.call(act, {**base, "message": msg}, timeout=120)
-                    else:
-                        raise
+                # 2026-12-29：WS 断线/无回执/「送达未确认」统一由 _ob_send 等重连重试
+                _sent = _ob_send(act, {**base, "message": msg}, timeout=120)
                 _review_map_note(_sent, cid, "content")
                 sent_any = True
                 _ok = True
@@ -9118,7 +9157,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         for gi, msg in _failed:
             for item in msg:
                 try:
-                    _s2 = OB.call(act, {**base, "message": [item]}, timeout=90)
+                    _s2 = _ob_send(act, {**base, "message": [item]}, timeout=90)
                     _review_map_note(_s2, cid, "content")
                     sent_any = True
                     _ok = True
@@ -11994,8 +12033,8 @@ def process_source_event(evt: dict) -> None:
             continue
         mine.append({"fp": fp, "known": _known, "ocr": _otxt})
     if _dup_img_n:
-        log(f"[img] {group_name} 同一条消息里有 {_dup_img_n} 张重复图，合并成一张"
-            f"（共 {len(images)} 张，去重后 {len(mine)} 张）")
+        log(f"[img] {group_name} 同一条消息里有重复图，合并成一张"
+            f"（共 {len(images)} 张，重复 {_dup_img_n} 张，去重后 {len(mine)} 张）")
     hit = None
     # 2026-12-29：超图闸门提前算。超阈值的大合并记录/多图消息按设计直接转多图审核群，
     # 不能被「其中某一张图撞了旧哈希」把整条吞掉（12-28 #2700：11 图的合并记录里 1 张
@@ -19397,9 +19436,9 @@ def _review_send_group_card(gid: int, text: str, cid: int = 0, role: str = "revi
     if OB is None:
         return False
     try:
-        sent = OB.call("send_forward_msg", {"group_id": int(gid),
-                                            "messages": _review_card_nodes_pair(text, cid)},
-                       timeout=120)
+        sent = _ob_send("send_forward_msg", {"group_id": int(gid),
+                                             "messages": _review_card_nodes_pair(text, cid)},
+                        timeout=120)
         if cid:
             _review_map_note(sent, cid, role)
         return True
@@ -19464,7 +19503,7 @@ def _review_send_group_text(gid: int, text: str, reply_to: int = 0, role: str = 
         _segs.append({"type": "reply", "data": {"id": str(int(reply_to))}})
     _segs.append({"type": "text", "data": {"text": _txt}})
     try:
-        _sent = OB.call("send_group_msg", {"group_id": int(gid), "message": _segs}, timeout=20)
+        _sent = _ob_send("send_group_msg", {"group_id": int(gid), "message": _segs}, timeout=20)
         if cid:
             _review_map_note(_sent, cid, role)
         return True
@@ -19472,7 +19511,7 @@ def _review_send_group_text(gid: int, text: str, reply_to: int = 0, role: str = 
         if reply_to:
             # 有的协议端不认引用段：退回普通消息再试一次
             try:
-                _sent = OB.call("send_group_msg", {"group_id": int(gid), "message": [
+                _sent = _ob_send("send_group_msg", {"group_id": int(gid), "message": [
                     {"type": "text", "data": {"text": _txt}}]}, timeout=20)
                 if cid:
                     _review_map_note(_sent, cid, role)
