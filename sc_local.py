@@ -814,8 +814,9 @@ SAFETY_REVIEW_PROMPT = (
     "脸部/自拍特写、正常合影、全身、远景、风景物品一律 false；人体特写只是复核线索，"
     "单独出现不构成色情；色情判定前提是器官检测命中，人形检测没命中时也可能正是人体部位特写，"
     "由本项与 verdict 参与 VLM 复核）；\n"
-    "- suggestive：有没有性暗示（性化姿势、情趣/内衣/泳装刻意强调、情色场景、配文明示性交易/招募；"
-    "普通穿搭、健身、日常泳装 false）；\n"
+    "- suggestive：有没有性暗示（性化姿势刻意突出性部位、情趣/内衣、情色场景、配文明示性交易/招募；"
+    "cosplay/二次元插画/游戏立绘/写真/礼服/舞台装/露肩抹胸等正常服饰、健身、日常泳装一律 false，"
+    "仅露肩露背不构成性暗示，必须同时有明确性化意图）；\n"
     "- minor_suspect：对象看起来是否幼态/疑似未成年（学生脸、幼态体型/童颜、二次元幼童比例；"
     "正常亲子/校园/儿童向插画 false；拿不准可在 why 注「疑似」）；\n"
     "- gore：真实/逼真血腥（伤口、尸体、内脏、断肢、大量流血；卡通/游戏特效血浆、番茄酱 false）；\n"
@@ -832,7 +833,7 @@ SAFETY_SCOPE_KEYS = {"幼化/未成年": "minor_suspect", "血腥": "gore",
                      "性暗示": "suggestive", "人体特写": "closeup"}
 _SAFETY_SCOPE_DESC = {
     "人体特写": "- closeup：是不是人体特写（裸露/半裸的胸、臀、胯、腿或躯干占画面主体；穿衣完整的人物、脸部/自拍特写、正常合影、全身、远景、风景物品一律 false；单独出现不构成色情；人形检测未中时本项用于 VLM 复核，前提是器官检测命中）；",
-    "性暗示": "- suggestive：有没有性暗示（性化姿势、情趣/内衣/泳装刻意强调、情色场景、配文明示性交易/招募；普通穿搭、健身、日常泳装 false）；",
+    "性暗示": "- suggestive：有没有性暗示（性化姿势刻意突出性部位、情趣/内衣、情色场景、配文明示性交易/招募；cosplay/二次元插画/游戏立绘/写真/礼服/舞台装/露肩抹胸、健身、日常泳装一律 false，仅露肩露背不构成性暗示）；",
     "幼化/未成年": "- minor_suspect：对象看起来是否幼态/疑似未成年（学生脸、幼态体型/童颜、二次元幼童比例；正常亲子/校园/儿童向插画 false；拿不准可在 why 注「疑似」）；",
     "血腥": "- gore：真实/逼真血腥（伤口、尸体、内脏、断肢、大量流血；卡通/游戏特效血浆、番茄酱 false）；",
 }
@@ -1223,7 +1224,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
                      if not k.startswith("_") and bool((v or {}).get("enabled", True))]
     sys_txt = _build_system(cat_names, rules, mode=_pmode)
     lm = cfg.get("local_model") or {}
-    max_chars = int(lm.get("max_chars", 1200))
+    max_chars = min(int(lm.get("max_chars", 1200)), 600)  # 4096 ctx 下必须收窄，否则图文+提示词撑爆截断
     prompt = (
         sys_txt + "\n\n"
         "【同时做安全复核】" + _safety_prompt_for(scope) + "\n"
@@ -1263,7 +1264,7 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
     except Exception:  # noqa: BLE001
         _ck = ""
     try:
-        raw = _vl_post(_img_b64(path, 896), prompt, vm, st, cfg, max_tokens=560, temperature=0.1)
+        raw = _vl_post(_img_b64(path, 896), prompt, vm, st, cfg, max_tokens=460, temperature=0.1)
         data = _parse_json(raw) or {}
         if not data:
             out["error"] = "模型没返回 JSON"
@@ -2066,7 +2067,7 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
         out["ms"] = int((time.time() - t0) * 1000)
         return out
 
-    max_chars = int(lm.get("max_chars", 1200))
+    max_chars = min(int(lm.get("max_chars", 1200)), 600)  # 4096 ctx 下必须收窄，否则图文+提示词撑爆截断
     prompt = (
         f"【正文】{(text or '（无正文）')[:max_chars]}\n"
         f"【图片里识别到的文字】{(ocr_text or '（无）')[:max_chars]}\n"

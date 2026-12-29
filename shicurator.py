@@ -1782,6 +1782,16 @@ def _img_dup_against(cand_fp: dict, cand_ocr: str, cand_known: bool,
     strict=True（严格分类如二次元图）：文字闸门仍用普通口径，保护「同图换台词」的漫画分镜；
     strict=False：图非常像（dHash≤6）时文字闸门放宽一档，容忍压缩/裁边/色差带来的 OCR 抖动，
     解决「同一张图只差一点色差又发了一遍」（2026-12-28）。"""
+    # 2026-12-29：长文字截图（新闻夜线「00后全部成年」）换个帧/一点色差，16x16 dHash 能差 50 bit，
+    # 但 OCR 文字几乎一模一样 → 按同内容去重。只在两边都有足够长的图内文字时启用（≥60 字），
+    # 短文字梗图/超话标签不参与，保护「同模板改字」「不同图配同一句话」的原有口径。
+    # 严格分类（二次元图等）绝不做「只靠图内文字相似」的去重：同模板换人物/换分镜
+    # 的文字天然高度相似，会误杀创作变体；严格分类必须图片本身也像。
+    if (not strict) and cand_known and stored_known:
+        _ct = _ocr_norm_text(cand_ocr)
+        _st = _ocr_norm_text(stored_ocr)
+        if len(_ct) >= 60 and len(_st) >= 60 and _ocr_similar(_ct, _st):
+            return True
     if not _img_fp_similar(cand_fp, stored_md5 or "", stored_dh16 or "",
                            stored_dh16s_raw, stored_dh8 or ""):
         return False
@@ -6043,7 +6053,14 @@ def _review_map_from_latest(cid: int, role: str = "review") -> bool:
         mid = m.get("message_id") or m.get("msg_id") or m.get("id")
         if not mid:
             continue
-        _review_map_add(int(mid), int(cid), role)
+        _mid_i = int(mid)
+        # 2026-12-29：兜底取「群最新一条」时，必须核对该条正文是不是本条的编号，
+        # 否则会把它绑到别的 cid 上（表现为引用 #2364 却发成另一条）。
+        _pc = _review_cid_from_quote(_mid_i)
+        if _pc and _pc != int(cid):
+            log(f"[review] 最新消息 msg_id={_mid_i} 正文是 #{_pc}，不是 #{cid} → 不补记映射")
+            continue
+        _review_map_add(_mid_i, int(cid), role)
         return True
     return False
 
@@ -6110,6 +6127,14 @@ def _review_quote_lookup(evt: dict):
                     _role = str(row["role"] or "review").strip().lower()
                     if _role not in ("content", "ping"):
                         _role = "review"
+                    # 2026-12-29：映射表可能被后发的消息 id 覆盖（协议端复用 msg_id /
+                    # 连发丢回执时用「群最新一条」兜底）→ 引用 #A 却处理成 #B。
+                    # 引用消息正文里自带「编号 #cid」，以正文为准；对不上就纠正映射。
+                    _vc = _review_cid_from_quote(int(mid))
+                    if _vc and _vc != int(row["cid"] or 0):
+                        log(f"[review] 引用映射不一致（映射 #{row['cid']} / 正文 #{_vc}）"
+                            f"→ 以引用正文为准（msg_id={mid}）")
+                        return _vc, "review", int(mid)
                     return int(row["cid"]), _role, int(mid)
     except Exception as exc:  # noqa: BLE001
         log(f"[review] 查引用映射失败：{exc}")
@@ -7264,6 +7289,7 @@ def _link_gate_apply(links: list, *, body: str = "", ocr_text: str = "", ocr_all
                          fwd_text=(forward_text if fwd_seg else ""),
                          orig_text=(body if (not fwd_seg and images) else ""),
                          orig_segments=(segments if (not fwd_seg and images) else None),
+                         orig_groups=(_bundle_orig_groups(evt) if (not fwd_seg and images) else None),
                          cid=cid):
             log(f"[review] {group_name} #{cid} 链接审查已推送到审核群")
     return {"cid": cid, "action": act, "why": uwhy}
@@ -7822,6 +7848,9 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> d
     """
     lines = []
     bad_ids: set = set()
+    # 2026-12-29：本地 Gemma 上下文只有 4096，8 条证据各带 700 字正文 → 实测 10255 token
+    # 直接被 llama-server 400 拒掉（cid 2362 查到了 8 条结果却判「未核验」）。按总字数预算裁剪证据。
+    _budget, _used = 1900, 0
     for it in evidence:
         _kind = _fact_page_kind(it.get("url") or "")
         if _kind in _FACT_PAGE_KINDS:
@@ -7829,23 +7858,40 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> d
         _knote = (f"   页面类型：{_FACT_PAGE_KINDS[_kind]}（不能当直接证据，不得引用为支持/反驳）\n"
                   if _kind in _FACT_PAGE_KINDS else "")
         _dh = str(it.get("date_hint") or "").strip()
-        lines.append(
-            f"[{it.get('id')}] 子问题：{it.get('goal') or '—'}\n"
-            f"    标题：{it.get('title') or '—'}\n"
-            f"    摘要：{it.get('snippet') or '—'}\n"
+        _body = str(it.get("body") or "").strip()[:240]
+        _line = (
+            f"[{it.get('id')}] 子问题：{str(it.get('goal') or '—')[:60]}\n"
+            f"    标题：{str(it.get('title') or '—')[:60]}\n"
+            f"    摘要：{str(it.get('snippet') or '—')[:110]}\n"
             f"    链接：{it.get('url') or '—'}\n"
             + (f"    日期线索：{_dh}\n" if _dh else "")
             + _knote
-            + (f"    正文节选：{it.get('body')[:700]}" if it.get("body") else ""))
+            + (f"    正文节选：{_body}" if _body else ""))
+        if lines and _used + len(_line) > _budget:
+            break
+        if not lines and len(_line) > _budget:
+            _line = _line[:_budget]
+        lines.append(_line)
+        _used += len(_line)
     goals_txt = "\n".join(f"- {g}" for g in (goals or [])) or "（无）"
     prompt = (f"【今天日期】{_fact_today_str()}\n【核心主张】{claim}\n\n【需要核实的子问题】\n{goals_txt}\n\n"
               f"【检索证据】\n" + ("\n".join(lines) if lines else "（无可用搜索结果）")
               + "\n\n请逐条核对后按 JSON 输出判定；记住：官网首页/列表页/直播页/搜索页不能当证据，"
                 "没有直接相关来源就判无法判断/存疑并写未核验；有时效性的主张必须优先采用最新报道，"
                 "只有旧闻/过期资料时判存疑或无法判断并写明时效不符。")
-    d, via = _fact_model(prompt, _FACT_JUDGE_SYS, max_tokens=1500, timeout=100.0)
+    d, via = _fact_model(prompt, _FACT_JUDGE_SYS, max_tokens=900, timeout=100.0)
+    if not d and _search_caller() != "cloud":
+        # 本地判定模型不可用（没载入 / 上下文超限 400 / 超时）→ 带着同一份检索证据交云端判定接手
+        try:
+            _raw = _link_cloud_chat(prompt, _FACT_JUDGE_SYS, timeout=45.0, max_tokens=900)
+            d = _fact_json(_raw)
+            if d:
+                via = "cloud"
+                log("[fact] 本地判定模型不可用 → 已交云端按同一份检索证据判定")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[fact] 本地判定不可用后交云端也失败：{type(exc).__name__}: {str(exc)[:60]}")
     if not d:
-        return {"verdict": "unavailable", "why": "没有可用的判定模型"}
+        return {"verdict": "unavailable", "why": "检索结果里没有足以判断真假的可靠依据"}
     v = str(d.get("verdict") or "").strip()
     _alias = {"trusted": "真", "doubtful": "假", "uncertain": "存疑",
               "属实": "真", "不实": "假", "虚假": "假", "真实": "真"}
@@ -8154,7 +8200,7 @@ def _fact_gate_run(row) -> dict:
                                 "query_goals": goals, "queries": queries, "per_goal": per_goal,
                                 "results": len(evidence)})
                     return _cf
-            return {"verdict": "unavailable", "why": f"已检索到 {len(evidence)} 条结果，但判定模型没给出结论（{_why}）",
+            return {"verdict": "unavailable", "why": f"已检索到 {len(evidence)} 条参考网页，但{_why}",
                     "claim": claim, "query_goals": goals, "queries": queries,
                     "per_goal": per_goal, "links": [], "results": len(evidence),
                     "mode": _mode_top, "via_name": _vname_top, "silent": False}
@@ -8169,7 +8215,7 @@ def _fact_gate_run(row) -> dict:
                             "results": len(evidence)})
                 return _cf
         return {"verdict": "unavailable",
-                "why": (f"已检索到 {len(evidence)} 条结果，但判定模型不可用（{_why}）"),
+                "why": (f"已检索到 {len(evidence)} 条参考网页，但其中没有足够可靠的依据得出结论"),
                 "claim": claim, "query_goals": goals, "queries": queries,
                 "per_goal": per_goal, "links": [], "results": len(evidence),
                 "mode": _mode_top, "via_name": _vname_top, "silent": False}
@@ -8185,7 +8231,7 @@ def _fact_gate_run(row) -> dict:
                         "results": len(evidence)})
             return _cf
     _mfail = "本机搜索无结果"
-    return {"verdict": "unavailable", "why": f"{_mfail}且没有可用的判定模型",
+    return {"verdict": "unavailable", "why": f"{_mfail}，也没找到可靠的参考依据",
             "claim": claim, "query_goals": goals, "queries": queries, "per_goal": per_goal,
             "links": [], "results": len(evidence), "mode": _mode_top,
             "via_name": _vname_top, "silent": False}
@@ -8212,11 +8258,15 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
     else:
         # 2026-12-27：单条多图不是合并记录卡——不要再硬造卡片节点，否则「只发原内容 + 原消息直发」
         # 模式也会被当成原卡直发一张合并卡（用户截图：设置的是原消息直发却收到聊天记录卡）。
-        # 这里只给原始段 + 图片，交给 notify_review 按当前审核通知模式决定直发还是卡片。
+        # 2026-12-29：连发聚合（源群单条单张发）凑够超图阈值时，审核群必须按原消息逐条直发，
+        # 不能拼成一条图文混排/多图消息；_agg_orig_groups 切出每条源消息，交给 notify_review。
         nodes = []
-        title = "单条多图超图"
-        what = "单条图文混排" if any(isinstance(x, dict) and x.get("type") == "text" for x in (segments or [])) else "单条多图"
-        why = (f"{what}共 1 条消息、{_n_img} 张图片，超过阈值 {_thr} 张 → "
+        _og = _agg_orig_groups(evt)
+        _nmsg = len(_og) or 1
+        title = "连发多图超图" if _nmsg > 1 else "单条多图超图"
+        what = ("连发" if _nmsg > 1 else
+                ("单条图文混排" if any(isinstance(x, dict) and x.get("type") == "text" for x in (segments or [])) else "单条多图"))
+        why = (f"{what}共 {_nmsg} 条消息、{_n_img} 张图片，超过阈值 {_thr} 张 → "
                f"不调云端/本地模型，整条不拆散、{_shown} 张图全部转审核群")
     cat = "多图转审"
     cid = save_candidate(raw_id, group, category=cat, score=0, reason=why, roast="",
@@ -8240,7 +8290,10 @@ def _handle_over_image_review(raw_id: int, evt: dict, group: int, group_name: st
         notify_review(_rv, images, bundle=True, texts=[forward_text or body], cid=cid)
     else:
         # 单条原消息：带上原始段顺序，content/direct 模式按原消息直发，card 模式才合并成卡
-        notify_review(_rv, images, cid=cid, orig_segments=segments)
+        # 连发聚合（多条源消息）时再给 orig_groups，逐条原消息发，不合成一条
+        _og2 = _agg_orig_groups(evt) if _kind != "forward" else []
+        notify_review(_rv, images, cid=cid, orig_segments=segments,
+                      orig_groups=(_og2 if len(_og2) > 1 else None))
     return cid
 
 
@@ -8383,7 +8436,8 @@ def _handle_real_gif_review(raw_id: int, evt: dict, group: int, group_name: str,
             notify_review(_rv, images, bundle=len(images) > 3, texts=[forward_text or body], cid=cid)
     else:
         # 单条消息（三次元动图）：不要硬造卡片节点，按原始段直发；card 模式时 notify_review 自己会合卡
-        notify_review(_rv, images, cid=cid, orig_segments=segments)
+        _gg = _bundle_orig_groups(evt)
+        notify_review(_rv, images, cid=cid, orig_segments=segments, orig_groups=_gg)
     return cid
 
 
@@ -8918,7 +8972,8 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
     return sent_any
 
 
-def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 0) -> bool:
+def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 0,
+                        orig_groups: list | None = None) -> bool:
     """把整包合并卡 + 摘要发到审核群和/或私聊自己（集中搬运闸用；同样遵守五种审核通知模式）。
 
     2026-12-27：与 notify_review 同一套口径（direct/card/content/ping/silent + 发不了退回仅审核消息）。
@@ -9018,8 +9073,51 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
                 log(f"[flood] {_desc} 图片发送失败: {exc}")
                 return False
 
+        def _b_orig_direct(groups: list) -> bool:
+            """2026-12-29：源群单条单张发 → 审核群按原消息逐条直发（一条原消息一条 QQ 消息）。"""
+            msgs, pi = [], 0
+            for gsegs in groups:
+                msg = []
+                for sg in (gsegs or []):
+                    if not isinstance(sg, dict):
+                        continue
+                    if sg.get("type") == "text":
+                        _t = str((sg.get("data") or {}).get("text") or "").strip()
+                        if _t:
+                            msg.append({"type": "text", "data": {"text": _t}})
+                    elif sg.get("type") == "image":
+                        if pi < len(images or []):
+                            _p = images[pi]
+                            pi += 1
+                            try:
+                                with open(_p, "rb") as f:
+                                    _b64 = base64.b64encode(f.read()).decode()
+                                msg.append({"type": "image", "data": {"file": f"base64://{_b64}"}})
+                            except Exception as exc:  # noqa: BLE001
+                                log(f"[flood] {_desc} 读图失败: {exc}")
+                if msg:
+                    msgs.append(msg)
+            if not msgs:
+                return False
+            ok_any = False
+            for gi, msg in enumerate(msgs):
+                try:
+                    _sent = OB.call(act, {**base, "message": msg}, timeout=120)
+                    _review_map_note(_sent, cid, "content")
+                    ok_any = True
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[flood] {_desc} 第{gi + 1}/{len(msgs)}条原消息直发失败：{str(exc)[:60]}")
+                if len(msgs) > 1:
+                    time.sleep(max(0, int(_cfg.get("image_send_delay_ms", 600))) / 1000.0)
+            return ok_any
+
         def _b_content_direct() -> bool:
-            """原内容原本啥样就啥样：有整包节点 → 发卡；没有 → 逐张图。"""
+            """原内容原本啥样就啥样：连发多条源消息 → 按原消息逐条直发；
+            有整包节点 → 发卡；没有 → 逐张图。"""
+            if orig_groups and len(orig_groups) > 1:
+                if _b_orig_direct(orig_groups):
+                    return True
+                log(f"[flood] {_desc} 原消息逐条直发失败 → 退回整包卡/逐张图")
             if nodes:
                 if _b_card(nodes, "content"):
                     return True
@@ -9165,7 +9263,9 @@ def _handle_flood_bundle(evt: dict, agg: dict, group: int, group_name: str, send
     else:
         lines.append("（条目号没写进库，请在面板隔离区处理）")
     summary = "\n".join(lines)
-    pushed = _send_bundle_review(summary, nodes, images, cid=cid)
+    _fl_groups = _agg_orig_groups(evt)
+    pushed = _send_bundle_review(summary, nodes, images, cid=cid,
+                                 orig_groups=(_fl_groups if len(_fl_groups) > 1 else None))
     if not pushed:
         try:
             notify_admin(summary)
@@ -9335,7 +9435,8 @@ def _notify_agg_bundle(text: str, evt: dict, images=None, cid: int = 0) -> bool:
     _m = _review_mode(_review_kind_of(_cat), _cat)
     if _m in ("content", "direct"):
         segs = _agg_orig_segments(evt)
-        groups = _agg_orig_groups(evt)
+        _bsg = [list(x) for x in (evt.get("_bundle_segs") or []) if isinstance(x, list) and x]
+        groups = _bsg if len(_bsg) > 1 else _agg_orig_groups(evt)
         imgs = [p for p in (images or []) if p]
         if not imgs and segs:
             try:
@@ -13000,6 +13101,7 @@ def process_source_event(evt: dict) -> None:
                                fwd_text=(forward_text if fwd_seg else ""),
                                orig_text=(body if (not fwd_seg and _keep_imgs) else ""),
                                orig_segments=(segments if (not fwd_seg and _keep_imgs) else None),
+                               orig_groups=(_bundle_orig_groups(evt) if (not fwd_seg and _keep_imgs) else None),
                                cid=cid):
                 log(f"[review] {group_name} #{cid} 已推送到审核群")
             # 拦截的条目一律连图一起删（含云端高置信纯血腥、三次元性化涉未成年）；
@@ -14034,6 +14136,14 @@ def _target_has_dup_raw(conn, text: str, image_path: str = "", target: str = "",
         if _ImgIndex(rows).hit(fp, ocr, ocr_known, strict=strict_new,
                                strict_when=lambda r: _dedupe_strict_mode(category, _row_val(r, "category") or "")):
             return True
+        # 2026-12-29：长图内文字几乎一致（同一张新闻截图换帧/色差）→ 不管分类都算同内容；
+        # dHash 相距很远进不了候选桶，所以这里单独按图内文字比一遍。
+        _ct = _ocr_norm_text(ocr) if ocr_known else ""
+        if len(_ct) >= 12:
+            for r in rows:
+                _rt = _row_val(r, "ocr_text")
+                if _rt and len(_ocr_norm_text(_rt)) >= 12 and _ocr_similar(_ct, _rt):
+                    return True
         if strict_new:
             return False
         # 非严格分类：图片相似就够（历史行本身是二次元图的不算）
@@ -14340,6 +14450,22 @@ def dedupe_store_hit(conn, text: str = "", image_paths=None, ocr_texts=None,
                     if _img_fp_similar(fp, rr["md5"] or "", rr["dh16"] or "",
                                        rr["dh16s"], rr["dh"] or ""):
                         return f"同款图片{win}发过"
+        # 2026-12-29：长图内文字几乎一致（同一张新闻截图换帧/色差）→ 不管分类都算同款
+        _cct = _ocr_norm_text(cand_ocr) if ocr_known else ""
+        if len(_cct) >= 60:
+            q3 = ("SELECT ocr_text FROM dedupe_store WHERE kind='img' AND ocr_text IS NOT NULL "
+                  "AND length(ocr_text)>=30")
+            a3 = []
+            if days > 0:
+                q3 += " AND created_at>=?"
+                a3.append(since)
+            if target:
+                q3 += " AND target=?"
+                a3.append(target)
+            q3 += " ORDER BY created_at DESC LIMIT 3000"
+            for rr3 in conn.execute(q3, a3).fetchall():
+                if _ocr_similar(_cct, _row_val(rr3, "ocr_text") or ""):
+                    return f"同款图内文字（画面几乎一致）{win}发过"
         if not strict_new:
             # ③ 非严格分类：文字相似也够（图片完全不同也行）
             cand_texts = [t for t in (text, cand_ocr) if len(_ocr_norm_text(t)) >= any_min]

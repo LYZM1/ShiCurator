@@ -5654,7 +5654,7 @@ function renderModels(host) {
     const chips = [];
     if (m.quant) chips.push(`<span class="chip">${esc(m.quant)}</span>`);
     if (sizeGb != null) chips.push(`<span class="chip">${sizeGb.toFixed(1)}G</span>`);
-    if (m.ctx_train) chips.push(`<span class="chip">ctx ${fmtCtx(m.ctx_train)}</span>`);
+    if (m.ctx_train) chips.push(`<span class="chip" title="模型本身支持的最大上下文；实际运行 ctx 由空闲显存倒推">模型上限 ctx ${fmtCtx(m.ctx_train)}</span>`);
     if (m.n_layer) chips.push(`<span class="chip">${m.n_layer} 层</span>`);
     if (m.vision) chips.push(`<span class="chip v">🖼 多模态</span>`);
     if (m.loaded) chips.push(`<span class="chip live" title="已经在显存里，点它就能直接用">已加载</span>`);
