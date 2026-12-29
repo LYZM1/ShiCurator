@@ -2861,8 +2861,15 @@ function appendLog(item) {
   if (host.querySelector(".empty")) host.innerHTML = "";
   const line = buildLine(item);
   host.appendChild(line);
-  while (host.childElementCount > 700) host.firstElementChild.remove();
-  $("log-cnt").textContent = `${S.logs.length} 行`;
+  // 2026-12-29：往上加载过更早日志时，保留那些行，只裁最老的（上限=700+更早行数）
+  const _cap = 700 + (_liveOld.n || 0);
+  while (host.childElementCount > _cap) {
+    const fc = host.firstElementChild;
+    if (!fc) break;
+    if (fc.dataset && fc.dataset.line !== undefined) _liveOld.n = Math.max(0, (_liveOld.n || 0) - 1);
+    fc.remove();
+  }
+  $("log-cnt").textContent = _liveCntText();
   $("log-count").textContent = String(S.logs.length);
   if (S.q) syncLogNav();
   if (!S.logPaused && host.scrollHeight - host.scrollTop - host.clientHeight < 120) {
@@ -2879,6 +2886,7 @@ function buildLine(item, noFilter) {
   text = text.replace(/(#[^\s#|]+)/g, '<span class="tagk">$1</span>');
   ln.innerHTML = `<span class="t">${esc(item.ts || "")}</span><span class="m">${text}</span>`;
   ln.dataset.raw = (item.text || "").toLowerCase();
+  ln.dataset.ts = item.ts || "";
   if (!noFilter && !lineVisible(ln, item)) ln.classList.add("hide");
   // 搜索态下新来的日志也要带上高亮，不然「搜着搜着新条目没标」
   if (S.q && (item.text || "").toLowerCase().includes(S.q)) {
@@ -2910,9 +2918,10 @@ function syncLogNav() {
 
 function applyLogFilter() {
   const marks = [];
-  document.querySelectorAll("#log .ln").forEach((ln, i) => {
-    const item = S.logs[i];
-    if (!item) return;
+  // 2026-12-29：按节点自己的 data-level / data-raw 过滤（往上加载的更早日志不在 S.logs 里，
+  // 以前用 S.logs[i] 取不到就跳过，分级 tab 对更早日志不生效）
+  document.querySelectorAll("#log .ln").forEach((ln) => {
+    const item = { level: ln.dataset.level || "info", text: ln.dataset.raw || "" };
     const show = lineVisible(ln, item);
     ln.classList.toggle("hide", !show);
     const m = ln.querySelector(".m");
@@ -2921,6 +2930,7 @@ function applyLogFilter() {
     if (show && S.q) smMark(m, S.q).forEach((x) => marks.push(x));
   });
   if (_logNav) _logNav.set(marks, !!S.q);
+  _logFilterTs = performance.now();
   _syncLogMode();
 }
 
@@ -2943,6 +2953,15 @@ function _syncLogMode() {
 const _logHist = { on: false, page: 1, pages: 1, total: 0, busy: false, loading: false, items: [], r: null, ctx: false };
 let _logLastTop = 0;
 let _logWheelTs = 0;   // 2026-12-29：最近一次滚轮时间，用来区分「滚轮上滑」和「拖动滚动条」
+let _logFilterTs = 0;
+// 2026-12-29：实时日志也能向上拖到顶继续加载更早的日志（从日志文件补，含 打分/拦截/错误 三个分级 tab）
+const _liveOld = { on: false, cursor: null, more: true, loading: false, n: 0 };
+
+function _liveCntText() {
+  const host = $("log");
+  const n = host ? host.querySelectorAll(".ln").length : S.logs.length;
+  return (_liveOld.n > 0) ? `${n} 行（含更早 ${_liveOld.n} 行）` : `${S.logs.length} 行`;
+}
 
 /* 2026-12-29：第二行只保留翻页/匹配条（时段筛选去掉后那行原本只剩个孤零零的「时段」label）；
    没搜索时整行隐藏，免得多出一条空行。 */
@@ -3011,6 +3030,7 @@ function _fmtLocal(d) {
 function renderLiveLogs() {
   const host = $("log");
   host.innerHTML = "";
+  _liveOld.on = false; _liveOld.cursor = null; _liveOld.more = true; _liveOld.n = 0; _liveOld.loading = false;
   const items = S.logs.slice(-700);
   if (!items.length) {
     host.innerHTML = `<div class="empty">还没有日志。引擎跑起来后，这里会像黑窗口一样刷屏 —— 但好看得多。</div>`;
@@ -3021,7 +3041,63 @@ function renderLiveLogs() {
   $("log-count").textContent = String(S.logs.length);
   if (S.q) { applyLogFilter(); }
   host.scrollTop = host.scrollHeight;
+  _logLastTop = host.scrollTop;
   _syncLogMode();
+}
+
+/* 2026-12-29：实时日志（全部 / 打分 / 拦截 / 错误）向上拖滚动条到顶 → 从日志文件补更早日志接在上面。
+   首次用当前最上面那条的 ts+原文做锚点定位文件行号，之后按游标 before=<行号> 续翻。
+   滚轮上滑保持当前看到的那行不动；拖动滚动条到顶则停在新加载的最顶，让更早的日志露出来。 */
+async function loadOlderLive() {
+  if (_logHist.on || S.q || _liveOld.loading) return false;
+  if (_liveOld.on && !_liveOld.more) return false;
+  const host = $("log");
+  if (!host) return false;
+  _liveOld.loading = true;
+  const byWheel = (performance.now() - _logWheelTs) < 500;
+  try {
+    const p = new URLSearchParams();
+    if (S.level !== "all") p.set("level", S.level);
+    p.set("limit", "200");
+    if (_liveOld.on && _liveOld.cursor != null) {
+      p.set("before", String(_liveOld.cursor));
+    } else {
+      const first = host.querySelector(".ln");
+      if (first) {
+        p.set("anchor_ts", first.dataset.ts || "");
+        p.set("anchor_text", first.dataset.raw || "");
+      }
+    }
+    const r = await api("/api/log_more?" + p.toString());
+    if (_logHist.on) return false;
+    const older = r.items || [];
+    if (!older.length) {
+      _liveOld.on = true; _liveOld.more = false;
+      return false;
+    }
+    const prevH = host.scrollHeight, prevTop = host.scrollTop;
+    const frag = document.createDocumentFragment();
+    older.forEach((it) => {
+      const ln = buildLine(it, true);
+      ln.dataset.line = String(it.line);
+      frag.appendChild(ln);
+    });
+    host.insertBefore(frag, host.firstChild);
+    _liveOld.n += older.length;
+    _liveOld.on = true;
+    _liveOld.cursor = Number(older[0].line);
+    _liveOld.more = !!r.more;
+    if (S.level !== "all") applyLogFilter();
+    $("log-cnt").textContent = _liveCntText();
+    $("log-count").textContent = String(S.logs.length);
+    host.scrollTop = byWheel ? (prevTop + (host.scrollHeight - prevH)) : 0;
+    _logLastTop = host.scrollTop;
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    _liveOld.loading = false;
+  }
 }
 
 function enterLogLive() {
@@ -8909,22 +8985,33 @@ document.addEventListener("DOMContentLoaded", () => {
   $("log-page-prev").onclick = () => { loadOlderLogs(); };  // 2026-12-29：上翻 = 动态加载更早一页接在上面
   $("log-page-next").onclick = () => runLogSearch(_logHist.page - 1);  // 下一页 = 更新
   $("log-back-live").onclick = _enterLive;
-  // 2026-12-29：历史搜索态向上拖滚动条到顶 → 继续动态加载更早的日志
+  // 2026-12-29：历史搜索态 / 实时日志（含 打分·拦截·错误 三个分级）向上拖滚动条到顶 → 动态加载更早的日志
   $("log").addEventListener("scroll", () => {
     const h = $("log");
     if (!h) return;
     const top = h.scrollTop;
     const up = top < _logLastTop;
     _logLastTop = top;
-    if (!up || !_logHist.on || _logHist.ctx) return;
-    if (top <= 48) loadOlderLogs();
+    if (!up || (performance.now() - _logFilterTs) < 250) return;
+    if (_logHist.on) {
+      if (!_logHist.ctx && top <= 48) loadOlderLogs();
+      return;
+    }
+    if (S.q) return;
+    if (top <= 48) loadOlderLive();
   }, { passive: true });
   // 已在最顶（或不够一屏没滚动条）还继续向上滚轮 → 也加载更早的
   $("log").addEventListener("wheel", (e) => {
     _logWheelTs = performance.now();
-    if (e.deltaY >= 0 || !_logHist.on || _logHist.ctx) return;
+    if (e.deltaY >= 0) return;
     const h = $("log");
-    if (h && h.scrollTop <= 2) loadOlderLogs();
+    if (!h) return;
+    if (_logHist.on) {
+      if (!_logHist.ctx && h.scrollTop <= 2) loadOlderLogs();
+      return;
+    }
+    if (S.q) return;
+    if (h.scrollTop <= 2) loadOlderLive();
   }, { passive: true });
   const _ctxBack = $("log-ctx-back");
   if (_ctxBack) _ctxBack.onclick = () => { if (_logHist.r) renderLogSearch(_logHist.r); };

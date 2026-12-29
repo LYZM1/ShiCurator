@@ -2182,6 +2182,9 @@ def _fact_row_info(row) -> dict:
             "mode": str(f.get("mode") or "").strip(),
             "via": str(f.get("via") or "").strip(),
             "claim": str(f.get("claim") or "").strip(),
+            "core_event": str(f.get("core_event") or f.get("claim") or "").strip(),
+            "splittable": f.get("splittable"),
+            "split_note": str(f.get("split_note") or "").strip(),
             "supported_parts": list(f.get("supported_parts") or []) if isinstance(f.get("supported_parts"), list) else [],
             "unsupported_parts": list(f.get("unsupported_parts") or []) if isinstance(f.get("unsupported_parts"), list) else [],
             "supported_links": [str(u) for u in (f.get("supported_links") or []) if str(u).startswith(("http://", "https://"))],
@@ -2223,6 +2226,9 @@ def _fact_entry_from_gate(fgv: dict) -> dict:
                "source": "\n".join(links)[:400],
                "mode": str(fgv.get("mode") or ""), "via": str(fgv.get("via_name") or ""),
                "claim": str(fgv.get("claim") or "")[:120],
+               "core_event": str(fgv.get("core_event") or fgv.get("claim") or "")[:120],
+               "splittable": fgv.get("splittable"),
+               "split_note": str(fgv.get("split_note") or "")[:80],
                "claim_type": str(fgv.get("claim_type") or ""),
                "key_entities": list(fgv.get("key_entities") or [])[:6],
                "query_goals": list(fgv.get("query_goals") or [])[:4],
@@ -2230,6 +2236,9 @@ def _fact_entry_from_gate(fgv: dict) -> dict:
                "supported_parts": list(fgv.get("supported_parts") or [])[:4],
                "unsupported_parts": list(fgv.get("unsupported_parts") or [])[:4],
                "supported_links": sl, "unsupported_links": ul, "links": links,
+               "link_matches": list(fgv.get("link_matches") or [])[:12],
+               "unused_links": [str(u) for u in (fgv.get("unused_links") or [])
+                                if str(u).startswith(("http://", "https://"))][:6],
                "results": int(fgv.get("results") or 0), "silent": False,
                "checked_at": time.time()}
         return ent
@@ -2243,6 +2252,9 @@ def _fact_entry_from_gate(fgv: dict) -> dict:
                 "basis": f"未核验原因：{_why}",
                 "source": "\n".join(links)[:400], "mode": str(fgv.get("mode") or ""),
                 "via": str(fgv.get("via_name") or ""), "claim": str(fgv.get("claim") or "")[:120],
+                "core_event": str(fgv.get("core_event") or fgv.get("claim") or "")[:120],
+                "splittable": fgv.get("splittable"),
+                "split_note": str(fgv.get("split_note") or "")[:80],
                 "links": links, "silent": False}
     return {}
 
@@ -2323,7 +2335,12 @@ def _fact_prepare_row(row, tag: str = "", force: bool = False):
                         _txt_parts.append(_v)
         except Exception:  # noqa: BLE001
             pass
-        d["_fact_text"] = " ".join(_txt_parts)
+        _raw_join = "\n".join(_txt_parts)
+        _clean, _dropped = _fact_clean_text(_raw_join)
+        d["_fact_text"] = _clean
+        if _dropped:
+            log(f"[fact] #{d.get('id')} 文本清洗：去掉 {len(_dropped)} 段 OCR/状态栏/按钮类杂项"
+                f"（如 {'｜'.join(_dropped[:3])}），只拿核心内容去核查")
         if not force:
             try:
                 ex0 = json.loads(d.get("extra") or "{}")
@@ -2334,6 +2351,8 @@ def _fact_prepare_row(row, tag: str = "", force: bool = False):
             except Exception:  # noqa: BLE001
                 pass
         if not str(d.get("_fact_text") or "").strip():
+            if str(_raw_join or "").strip():
+                log(f"[fact] #{d.get('id')} 不查：清洗后没有有效正文/图内文字（全是状态栏/按钮/水印等杂项）")
             return d
         fgv = _fact_gate_run(d)
         if fgv.get("verdict") in ("disabled", "skip"):
@@ -2421,43 +2440,60 @@ def _fact_basis_extra(basis: str, sup, uns) -> str:
 
 
 def _fact_quote_text(fact: dict) -> str:
-    """引用「史消息」时附的那段：AI 判断/辟谣 + 简短要点 + 辅证链接。
+    """引用「史消息」时附的那段：核心事件 + 核查方式 + 结论 + 要点 + 链接。
 
-    2026-12-27 优化（用户反馈太长、复述、还被截断）：
-      · 成立/不实部分只列短语（每条 ≤44 字、最多 3 条），不再每行塞一串辅证链接；
-      · basis 里与成立/不实部分重复的段落不再二次展示，只留「说明」补充；
-      · 链接统一在下面编号列一次（带支持/反驳+匹配度），不再重复；
-      · 不再对最终文本硬切 [:1300]，超长时按优先级整行省略并标「略」，结尾永远完整。
+    2026-12-29 第 2 条重写：
+      · 先亮「核心事件」「核查方式」（未拆分 / 拆分为 N 个子问题），只核核心事件；
+      · 半真半假：成立部分与不实部分各自贴对应链接（支持链接 / 反驳·证伪链接），
+        哪边没有直接相关链接就明写，不互相混贴、不硬凑；
+      · 其他结论：辅证链接统一编号，带（match·level｜part）与
+        「另有 N 条低相关/首页类链接已剔除，未作辅证」；
+      · 不硬切文本，超长按整行省略并标「略」，结尾永远完整。
     """
-    verdict = str((fact or {}).get("verdict") or "无法判断").strip()
-    links = (fact or {}).get("links")
+    fact = fact if isinstance(fact, dict) else {}
+    verdict = str(fact.get("verdict") or "无法判断").strip()
+    core = _fact_short_part(str(fact.get("core_event") or fact.get("claim") or "").strip(), 120)
+    split_note = str(fact.get("split_note") or "").strip()
+    if not split_note:
+        _sp = fact.get("splittable")
+        if _sp is True:
+            split_note = "已拆分为多个子问题（均可回溯核心事件）"
+        elif _sp is False:
+            split_note = "未拆分（按核心事件整体核查）"
+    links = fact.get("links")
     if not links:
-        links = (_fact_links((fact or {}).get("source"))
-                 or _fact_links((fact or {}).get("basis")))
+        links = (_fact_links(fact.get("source"))
+                 or _fact_links(fact.get("basis")))
     links = [str(u) for u in (links or []) if str(u).startswith(("http://", "https://"))]
-    sup_links = [str(u) for u in ((fact or {}).get("supported_links") or [])
+    sup_links = [str(u) for u in (fact.get("supported_links") or [])
                  if str(u).startswith(("http://", "https://"))]
-    uns_links = [str(u) for u in ((fact or {}).get("unsupported_links") or [])
+    uns_links = [str(u) for u in (fact.get("unsupported_links") or [])
                  if str(u).startswith(("http://", "https://"))]
-    basis = str((fact or {}).get("basis") or "").strip()
-    mode = _fact_mode_label((fact or {}).get("mode"))
-    sup = [str(x).strip() for x in ((fact or {}).get("supported_parts") or []) if str(x).strip()]
-    uns = [str(x).strip() for x in ((fact or {}).get("unsupported_parts") or []) if str(x).strip()]
+    basis = str(fact.get("basis") or "").strip()
+    mode = _fact_mode_label(fact.get("mode"))
+    sup = [str(x).strip() for x in (fact.get("supported_parts") or []) if str(x).strip()]
+    uns = [str(x).strip() for x in (fact.get("unsupported_parts") or []) if str(x).strip()]
+
+    lines = []
+    if core:
+        lines.append("核心事件：" + core)
+    if split_note:
+        lines.append("核查方式：" + _fact_short_part(split_note, 80))
     if verdict.startswith("未核验"):
-        lines = ["【查真假未完成】该条未核验，请自行判断"]
+        lines.append("【查真假未完成】该条未核验，请自行判断")
     elif verdict in ("真", "属实", "真实"):
-        lines = ["【AI 判断】属实"]
+        lines.append("【AI 判断】属实")
     elif verdict in ("假", "不实", "虚假"):
-        lines = ["【AI 辟谣】不实"]
+        lines.append("【AI 辟谣】不实")
     elif verdict in ("半真半假",):
-        lines = ["【AI 判断】半真半假（部分属实、部分不实/无依据）"]
+        lines.append("【AI 判断】半真半假（部分属实、部分不实/无依据）")
     elif verdict == "存疑":
         # 2026-12-28：存疑 ≠ 假。存疑只是证据不足、当前无法判断真假（可能真也可能假）
-        lines = ["【AI 判断】存疑（证据不足，暂无法判断真假）"]
+        lines.append("【AI 判断】存疑（证据不足，暂无法判断真假）")
     elif verdict in ("无法判断", "不适用"):
-        lines = ["【AI 判断】无法判断"]
+        lines.append("【AI 判断】无法判断")
     else:
-        lines = [f"【AI 判断】{verdict or '无法判断'}"]
+        lines.append(f"【AI 判断】{verdict or '无法判断'}")
     if sup:
         lines.append("成立部分：" + "；".join(_fact_short_part(x) for x in sup[:3]))
     if uns:
@@ -2470,7 +2506,7 @@ def _fact_quote_text(fact: dict) -> str:
         lines.append(_ul + "；".join(_fact_short_part(x) for x in uns[:3]))
     if sup or uns:
         # 有成立/不实要点时，只展示不重复的补充说明；旧数据从 basis 里剥，新数据读 reason。
-        _raw_extra = str((fact or {}).get("reason") or "").strip() or _fact_basis_extra(basis, sup, uns)
+        _raw_extra = str(fact.get("reason") or "").strip() or _fact_basis_extra(basis, sup, uns)
         # 引用编号（[1]/[3]）对应的是检索证据序号，引用回复里链接已重新编号，带编号的说明只会让人看晕 → 不展示。
         _extra = "" if re.search(r"\[\d+\]", _raw_extra) else _raw_extra
         _joined = "；".join(sup + uns)
@@ -2490,27 +2526,64 @@ def _fact_quote_text(fact: dict) -> str:
     if mode:
         lines.append(f"来源类型：{mode}")
 
-    # 辅证链接：按整行预算拼，宁可不放也不切半截；链接本身完整保留。
+    # 链接段：按整行预算拼，宁可不放也不切半截；链接本身完整保留。
     footer = f"（AI 判断，仅供参考；核查日期 {_fact_today_str()}，时效性内容以最新来源为准）"
     fixed = "\n".join(lines)
     budget = 1000
-    link_lines = []
-    if links:
-        _lm = {}
-        for x in ((fact or {}).get("link_matches") or []):
-            if isinstance(x, dict) and str(x.get("url") or "").strip():
-                _lm[str(x["url"])] = x
-        cand_lines = []
-        for i, u in enumerate(links[:6], 1):
-            x = _lm.get(u) or {}
-            _tag = ""
-            if x:
-                _mk = str(x.get("match") or "").strip()
-                _lv = str(x.get("level") or "").strip()
-                if _mk or _lv:
-                    _tag = f"（{'·'.join(t for t in (_mk, _lv) if t)}）"
-            cand_lines.append(f"{i}. {u}{_tag}")
+    _lm = {}
+    for x in (fact.get("link_matches") or []):
+        if isinstance(x, dict) and str(x.get("url") or "").strip():
+            _lm[str(x["url"]).strip()] = x
+
+    def _tag(u):
+        x = _lm.get(u) or {}
+        _mk = str(x.get("match") or "").strip()
+        _lv = str(x.get("level") or "").strip()
+        _pt = str(x.get("part") or "").strip()
+        if len(_pt) > 24:
+            _pt = _pt[:23] + "…"
+        _base = "·".join(t for t in (_mk, _lv) if t)
+        if _base and _pt:
+            return f"（{_base}｜{_pt}）"
+        if _base:
+            return f"（{_base}）"
+        if _pt:
+            return f"（{_pt}）"
+        return ""
+
+    def _emit_list(header, urls, missing_txt, allow=4):
+        out = [header]
+        if not urls:
+            out.append(missing_txt)
+            return out
+        cand = [f"{i}. {u}{_tag(u)}" for i, u in enumerate(urls[:allow], 1)]
+        used = len(fixed) + len(footer) + len(header) + 2
+        kept = []
+        for i, ln in enumerate(cand):
+            if i >= 2 and used + len(ln) + 1 > budget:
+                break
+            kept.append(ln)
+            used += len(ln) + 1
+        if len(kept) < len(cand):
+            kept.append(f"（另有 {len(cand) - len(kept)} 条链接略）")
+        return out + kept
+
+    _unused_links = [str(u) for u in (fact.get("unused_links") or [])
+                     if str(u).startswith(("http://", "https://"))]
+
+    if verdict in ("半真半假",) and (sup_links or uns_links):
+        # 半真半假：两边链接分开列，各自只贴对应部分，不混填。
+        lines.extend(_emit_list("支持链接：", sup_links,
+                                "未找到直接相关链接（成立部分按存疑/未核验处理）", allow=4))
+        lines.extend(_emit_list("反驳/证伪链接：", uns_links,
+                                "未找到直接相关链接（不实部分按存疑/未核验处理）", allow=4))
+        _unused = [u for u in _unused_links if u not in sup_links and u not in uns_links]
+        if _unused:
+            lines.append(f"（另有 {len(_unused)} 条低相关/首页类链接已剔除，未作辅证）")
+    elif links:
+        cand_lines = [f"{i}. {u}{_tag(u)}" for i, u in enumerate(links[:6], 1)]
         used = len(fixed) + len(footer) + len("\n辅证链接：\n")
+        link_lines = []
         for i, ln in enumerate(cand_lines):
             if i >= 2 and used + len(ln) + 1 > budget:
                 break
@@ -2518,13 +2591,16 @@ def _fact_quote_text(fact: dict) -> str:
             used += len(ln) + 1
         if len(link_lines) < len(cand_lines):
             link_lines.append(f"（另有 {len(cand_lines) - len(link_lines)} 条辅证链接略）")
-        _unused = [u for u in ((fact or {}).get("unused_links") or []) if u not in links]
-        if _unused and used < budget - 30:
-            link_lines.append(f"（另有 {len(_unused)} 条首页/列表/无关链接未采用）")
+        _unused = [u for u in _unused_links if u not in links]
+        if _unused:
+            link_lines.append(f"（另有 {len(_unused)} 条低相关/首页类链接已剔除，未作辅证）")
         lines.append("辅证链接：")
         lines.extend(link_lines)
     else:
         lines.append("辅证链接：未找到可验证链接")
+        _unused = [u for u in _unused_links if u not in links]
+        if _unused:
+            lines.append(f"（另有 {len(_unused)} 条低相关/首页类链接已剔除，未作辅证）")
     lines.append(footer)
     return "\n".join(lines)
 
@@ -3858,6 +3934,10 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
     """
     data = seg.get("data") or {}
     alias = {} if alias is None else alias
+    if not isinstance(ctx, dict):
+        ctx = {}
+    _xml_seen = ctx.setdefault("xml_seen", set())
+    _seen_nodes = ctx.setdefault("seen_nodes", set())
     anon = _priv_on("anonymize_sender")
     fo = _cfg.get("forward") or {}
     max_depth = max(1, int(fo.get("max_depth", 2) or 2))
@@ -3868,6 +3948,19 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
     _xf = _xml_forward_info(seg)
     _probed_nodes = None
     if _xf:
+        # 2026-12-29 修复：嵌套预览卡可能自引用/在多个节点里重复出现；
+        # 每张卡（按资源名/标题）本次只展开一次，避免同一份内容被层层复制成 N 份。
+        _xf_key = (str(_xf.get("m_fileName") or "").strip()
+                   or str(_xf.get("m_resid") or "").strip()
+                   or f"{_xf.get('title')}|{_xf.get('count')}")
+        if _xf_key in _xml_seen:
+            log(f"[fwd] 嵌套聊天记录「{_xf.get('title')}」本次已展开过（重复嵌套/自引用）"
+                f"→ 跳过，不再重复塞同一份内容")
+            if stats is not None:
+                stats["dup_xml"] = int(stats.get("dup_xml") or 0) + 1
+                stats["incomplete"] = True
+            return "", [], [], []
+        _xml_seen.add(_xf_key)
         # 2026-12-26 实验：先探一下协议端有没有扩展能力（getMultiMsg / get_forward_msg 变体）
         # 能把这张 XML 预览卡的内层节点取回来；取不到/协议端不支持 → 自动降级回下面老逻辑。
         if bool(fo.get("nested_probe", True)):
@@ -3967,6 +4060,22 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
             name, uin = alias[uid], "0"
         else:
             name, uin = (sender.get("card") or sender.get("nickname") or "群友"), uid
+        # 2026-12-29 修复：同一节点（同发言人+同内容）在嵌套展开里重复出现时只留一份，
+        # 否则同一张多图消息会被叠成好几条一模一样的节点/几十张重复图再整包发出去。
+        try:
+            _sig_src = segs if isinstance(segs, str) else json.dumps(
+                segs, sort_keys=True, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001
+            _sig_src = str(segs)
+        _nsig = hashlib.sha1(
+            (str(name) + "|" + str(_sig_src)).encode("utf-8", "ignore")).hexdigest()
+        if _nsig in _seen_nodes:
+            log(f"[fwd] 重复节点已跳过（{name}：同一条内容在嵌套展开里重复出现）")
+            if stats is not None:
+                stats["dup_nodes"] = int(stats.get("dup_nodes") or 0) + 1
+                stats["messages"] = max(0, int(stats.get("messages") or 0) - 1)
+            continue
+        _seen_nodes.add(_nsig)
         if isinstance(segs, str):
             _flat = " ".join(x.strip() for x in str(CQ_RE.sub('', segs)).splitlines() if x.strip())
             lines.append(f"{name}：{_flat}")
@@ -4026,7 +4135,8 @@ def compress_forward(seg: dict, depth: int = 0, alias: dict | None = None,
         # 2 = 再往里一层（老版本的行为）。深度每加一层，请求次数就跟着翻。
         for inner in all_forward_segs(segs):
             if depth + 1 >= max_depth:
-                log(f"[fwd] 已经读到第 {depth + 1} 层，更深的转发没读（想读就调大 forward.max_depth）")
+                log(f"[fwd] 已到层数上限（forward.max_depth={max_depth}，当前外层算第 {depth + 1} 层），"
+                    f"更深的转发没读；想读更深就调大 forward.max_depth")
                 if stats is not None:
                     stats["incomplete"] = True
                 break
@@ -4844,25 +4954,14 @@ DEFAULT_SCREENSHOT_BLOCK = """【影视画面本身不是扣分项，副标签�
 
 
 DEFAULT_FACT_BLOCK = (
-    "【查真假】只给达门槛（≥5 分）且带事实属性（事实性主张 + 见闻/知识主分类或副标签，"
-    "如 搞笑+知识、故事+见闻、政治+见闻）的条目填 fact；纯日常、模糊传闻、≤4 分、"
-    "纯玩梗/吐槽/游戏机制数值讲解/拼贴聊天记录/圈内黑话/抽象发言/纯情绪不查。\n"
-    "只查明确的事实性主张：先找事件主体（谁）+发生了什么/说了什么；"
-    "禁止拿普通词查百科/词典（只出现「群」「图」「好家伙」不算主张）。\n"
-    "【铁律·原文不是证据】群消息正文/图片/OCR/截图只是「待核查的说法」，一律先默认为不可信，"
-    "绝不能拿它自身（或它的截图、它说的「可验证」）当依据/来源证明它自己；"
-    "「原文称…」「截图显示…」「消息里写着…」不算证据。判定只能靠独立于原文的依据：你自身可靠的知识"
-    "（注意你本次没有联网检索，知识可能过时）或真实外部来源。找不到独立依据就必须判 无法判断 并在 basis "
-    "写「未核验：无独立来源」，不许复述原文当结论。\n"
-    "verdict 取 真|半真半假|存疑|假|无法判断：属实 真；不实/张冠李戴/夸大造假 假；"
-    "核心成立但关键细节/数字/归因不实 半真半假；证据不足/证据互相矛盾、当前无法判断真假（可能真也可能假） 存疑（存疑不等于假）；"
-    "没有可核查主张、没法判断或只有原文自说自话 → 无法判断。\n"
-    "supported_parts/unsupported_parts 分别列成立/不实或存疑的部分；"
-    "basis 写具体依据（独立的第三方来源/公开通报/时间地点当事方，或矛盾/证伪点），"
-    "不得只写「原文提到」；"
-    "source 只填独立的外部 http(s) 链接，一行一个，没有就留空（程序写明「未找到可验证链接」）——"
-    "严禁编造网址、严禁填原文里出现的链接或把「当地警方通报」这类无链接说法当来源。\n"
-    "fact 只是旁证/辟谣插件：不改 category、score 与发不发；过门槛的事实类照常发，结论随引用回复附出。"
+    "【查真假】只给≥5 分且带事实属性（事实性主张+见闻/知识主分类或副标签）的条目填 fact；纯日常、模糊传闻、≤4 分、纯玩梗/吐槽/游戏数值/拼贴聊天/圈内黑话/抽象/纯情绪不查。"
+    "只查明确事实主张：先找主体+发生了什么/说了什么；禁止拿普通词查百科/词典（「群」「图」「好家伙」不算主张）。OCR/截图杂项（状态栏时间/电量/信号、按钮返回/发送/确定/点赞等、水印、页码、IP 属地、设备尾巴、未读数、编号）不是主张，先剥掉只盯核心事件。"
+    "核查核心事件：能整体查就不拆；多个彼此独立、各自可证伪的硬事实才拆，子问题须可回溯核心事件，锚不上的检索片段按无关处理。"
+    "【铁律·原文不是证据】正文/图片/OCR/截图只是待核查说法，默认不可信，不能拿它自身/截图/「可验证」字样当依据，「原文称…」「截图显示…」不算证据。只靠独立依据：自身可靠知识（未联网，可能过时）或真实外部来源；没有就判 无法判断 且 basis 写「未核验：无独立来源」，不许复述原文。"
+    "verdict 取 真|半真半假|存疑|假|无法判断：属实 真；不实/张冠李戴/夸大 假；核心成立但细节/数字/归因不实 半真半假；证据不足/矛盾 存疑（≠假）；无可核查主张/无法判断→无法判断。"
+    "supported_parts/unsupported_parts 列成立/不实或存疑部分；basis 写依据（第三方来源/公开通报/当事方，或矛盾/证伪点），不得只写「原文提到」；source 只填独立外部 http(s) 链接，一行一个，无则留空（程序标未找到）——严禁编造网址/填原文链接/把无链接说法当来源。"
+    "链接只放直接相关来源；首页、频道、节目单、直播、搜索、导航、聚合页不算证据；半真半假时成立与不实部分各列各自链接，不得混填。"
+    "fact 只是旁证/辟谣插件：不改分类/score/发不发；过门槛照常发，结论随引用附出。"
 )
 
 
@@ -7353,55 +7452,67 @@ def _fact_is_time_sensitive(text: str, claim: str, claim_type: str) -> bool:
 _FACT_EXTRACT_SYS = (
     "你是事实核查编辑。先从群消息里判断有没有「明确、可验证」的事实性主张，并拆出核查计划。"
     "消息可能是纯文字、纯图片的图内文字，或图文结合：只看画面/OCR 文字能得出的事实主张也要核查；"
-    "配文说法与截图/证据指向不一致时（例如把处罚原因、人物身份张冠李戴）要按证据判「假」或「存疑」，不能照抄配文。"
-    '只回 JSON：{"checkable":true|false,"claim":"核心事实主张（一句话，不超过60字）",'
-    '"claim_type":"事件|数据|政策|科学|历史|人物|其他",'
-    '"key_entities":["主体/地点/机构/时间等"],'
-    '"query_goals":["2-4 个需要分别核实的子问题"],'
-    '"queries":[{"goal":"对应子问题","query":"具体搜索词"}]}。\n'
+    "配文说法与截图/证据指向不一致时（例如把处罚原因、人物身份张冠李戴）要按证据判「假」或「存疑」，不能照抄配文。\n"
+    "【先剥杂项，只盯核心事件】图片/截图 OCR 里常混着手机状态栏（时间、电量、信号、VPN）、按钮、菜单、"
+    "水印、页码、无意义编号等，一律无视，绝不当核查对象，也不能因为 OCR 里出现「电量/返回/普通词」就去查它；"
+    "只取这条内容真正想让别人相信的核心事件/核心主张（谁、何时、何地、做了什么/发生了什么）。\n"
+    "【核心事件能整体查就不拆】先判断核心事件是否可拆分：整件事可以作为一个整体去检索核实的，"
+    "一律写 \"splittable\":false——query_goals 只留 1 条（就是核心事件本身），queries 给 2-4 条围绕核心事件的不同检索词；"
+    "只有核心事件本身包含两个以上互相独立的硬事实、并且拆开后每个子问题仍能明确回溯到核心事件、"
+    "各自可被直接证实/证伪时，才写 \"splittable\":true 并给 2-4 个子问题；"
+    "严禁把一句完整的事硬拆成互不相关的碎片，也不许把事件里的某个地点/人物/细节当成独立词去查。\n"
+    '只回 JSON：{"checkable":true|false,"core_event":"核心事件/核心主张（一句话，不超过60字）",'
+    '"claim":"同 core_event","claim_type":"事件|数据|政策|科学|历史|人物|其他",'
+    '"key_entities":["主体/地点/机构/时间等"],"splittable":true|false,'
+    '"query_goals":["需要核实的核心事件或子问题"],"queries":[{"goal":"对应目标","query":"具体搜索词"}]}。\n'
     "checkable=false：玩梗、吐槽、抽象发言、纯情绪表达、拼接聊天记录、圈内黑话/暗号、"
     "游戏机制或数值讲解、纯个人感受、无法验证的段子——这些没有可核查的事实主张，"
-    "claim/query_goals/queries 留空数组或空串。"
+    "claim/core_event/query_goals/queries 留空数组或空串。"
     "个人经历/吐槽日记/美食体验/看病记录/旅游打卡（如「我吃了XX后来住院了」「后记：确诊XX」）"
     "哪怕带医院、地名、日期，也只是个人叙述，不是公共事实，一律 checkable=false。\n"
-    "特别注意（2026-12-26）：主观观点、类比、隐喻、金句/人生感悟、身份/群体概括（如「大多数XX人"
+    "特别注意：主观观点、类比、隐喻、金句/人生感悟、身份/群体概括（如「大多数XX人"
     "都怎样」「XX人天生就…」）、对某种现象的个人解读或归因、没有具体人物/时间/地点/数据支撑的"
     "泛泛论断——这些都只是「观点」不是「可验证事实」，一律 checkable=false。"
     "只有能被具体来源核实的事实（谁、何时、何地、做了什么、数据多少）才算 checkable=true。\n"
-    "claim 必须是这条消息真正要让人相信的事实（谁、何时、何地、做了什么/发生什么），"
-    "不是整段正文缩写，也不是里面的普通词。群消息只是待核查的说法，默认不可信；"
-    "里面自带的「可验证/已证实/截图显示」之类字样不是证据，不要当已核实。\n"
-    "query_goals 围绕 claim 拆 2-4 个可独立核实的小问题；queries 为每个子问题各给 1 条具体"
-    "中文搜索词（带关键实体，别只搜一个普通词/百科词条）。"
+    "claim/core_event 必须是这条消息真正要让人相信的事实，不是整段正文缩写，也不是里面的普通词。"
+    "群消息只是待核查的说法，默认不可信；里面自带的「可验证/已证实/截图显示」之类字样不是证据，不要当已核实。\n"
+    "queries 给具体中文搜索词（带关键实体，别只搜一个普通词/百科词条）；"
+    "split 为 false 时所有 queries 的 goal 都写核心事件本身。"
 )
 _FACT_JUDGE_SYS = (
-    "你是严谨的事实核查员。下面给出【核心主张】和按子问题检索到的网页证据（编号、标题、摘要，"
-    "部分附正文节选、日期线索与页面类型）。逐条核对每个子问题，判断核心主张的真假。只回 JSON，不要解释：\n"
+    "你是严谨的事实核查员。下面给出【核心事件】、核查方式（未拆分 / 已拆分为子问题）与按子问题检索到的网页证据"
+    "（编号、标题、摘要，部分附正文节选、日期线索与页面类型）。逐条核对，判断核心事件的真假。只回 JSON，不要解释：\n"
     '{"verdict":"真|半真半假|存疑|假|无法判断",'
     '"supported_parts":["被直接证据支持的部分"],'
     '"unsupported_parts":["与证据矛盾/无依据的部分（无直接来源的写「未核验」）"],'
     '"reason":"一句话说明依据（不写[1]这类编号，链接对应关系由 link_matches 给）",'
-    '"supported_links":["支持部分的来源编号"],"unsupported_links":["证伪部分的来源编号"],'
-    '"link_matches":[{"id":"1","match":"支持|反驳|无关","level":"高|中|低","part":"对应哪条主张/子问题"}]}\n'
+    '"supported_links":["支持部分的来源编号"],"unsupported_links":["证伪/反驳部分的来源编号"],'
+    '"link_matches":[{"id":"1","match":"支持|反驳|无关","level":"高|中|低","scope":"核心|子事件|无关","part":"对应核心事件的哪一部分"}]}\n'
     "supported_parts/unsupported_parts 每条≤25字、最多3条，写短语不写整句；"
     "reason 一句话说清为什么，不重复罗列成立/不实要点。\n"
-    "【铁律（2026-12-26 用户要求，违反即判无效；2026-12-27 补充第 0 条）】\n"
-    "0. 【核心主张】和群消息原文只是待核查的对象，默认不可信，不是证据。不得用「原文称」「截图显示」"
+    "【铁律（违反即判无效）】\n"
+    "0. 【核心事件】和群消息原文只是待核查的对象，默认不可信，不是证据。不得用「原文称」「截图显示」"
     "「消息里写着」「内容提到」当作支持或反驳的依据；只能使用下面【检索证据】里列出的外部网页。"
     "证据列表为空、或全是无关/低相关/首页列表页时，不能判「真」，只能判「无法判断」或「存疑」。\n"
-    "1. 辅证链接必须与核心主张直接相关：网页本身必须明确写出主张里的关键事实（谁/何时/何地/做了什么），"
-    "才能作为支持或反驳的证据。\n"
+    "A. 只核查【核心事件】本身：标「未拆分」时围绕核心事件整体判断，不要自己另起子事件；标「已拆分」时"
+    "才按子问题核对，且每个子问题都必须能回溯到核心事件——与核心事件锚定不上的子问题结果视为无关，不采用。\n"
+    "1. 辅证链接必须与核心事件（或可回溯的核心子问题）直接相关：网页本身必须明确写出关键事实"
+    "（谁/何时/何地/做了什么），才能作为支持或反驳的证据；每条链接的 part 写清它对应核心事件的哪一部分。\n"
     "2. 官网首页、频道页、节目单/节目列表页、直播页、搜索结果页、导航页、栏目索引页、聚合页，"
-    "即使来自央视/政府/官方站点，也不能当证据——它们只能说明「这个网站/栏目存在」，"
-    "不能证明里面提到过某件事。标为「无关/低」，绝不可以填进 supported_links / unsupported_links。\n"
-    "3. 禁止用「官网存在」「平台上有内容索引」「页面没提但可能有/曾宣传过」「官方账号可能发过」"
+    "即使来自央视/政府/官方站点，也不能当证据——match 标「无关」、scope 标「无关」、level 标「低」，"
+    "绝不可以填进 supported_links / unsupported_links。\n"
+    "3. match=无关 或 level=低 或 scope=无关 的链接会被程序直接剔除，不作为辅证；"
+    "找不到直接相关链接就把对应数组留空，不硬凑、不编造。\n"
+    "4. 禁止用「官网存在」「平台上有内容索引」「页面没提但可能有/曾宣传过」「官方账号可能发过」"
     "这类推测硬推主张成立。没有直接证据就判「无法判断」或「存疑」，并在 reason 写明「未核验」。\n"
-    "4. 判「真」时，supported_parts 的每一部分都必须有至少一条直接相关的明确来源编号；"
-    "做不到就判「无法判断」/「存疑」。半真半假时，成立的部分必须有直接来源；"
-    "没有直接来源的部分只能放进 unsupported_parts 并标注「存疑/未核验」，不能算成立。\n"
-    "5. link_matches 必须为每条证据给出匹配度（高/中/低）和对应主张；低相关/无关的标「无关」或「低」，"
-    "并说明未采用。拿不准就给「无法判断」，不要硬猜。\n"
-    "6. 【时效性（新！）】按消息开头的【今天日期】判断。灾害/天气/事故/时政/政策/价格/赛事/人事等"
+    "5. 判「真」时，supported_parts 的每一部分都必须有至少一条直接相关的明确来源编号；"
+    "做不到就判「无法判断」/「存疑」。\n"
+    "6. 半真半假：成立的部分必须有直接来源，链接填 supported_links；不实/与证据矛盾的部分填 unsupported_links；"
+    "没有直接证据的部分只能放进 unsupported_parts 并标注「存疑/未核验」，不能算成立，也不许硬贴链接。"
+    "可信与不实两部分的链接不得混填。\n"
+    "7. link_matches（链接与核心事件的匹配度）必须为每条证据给出 match/level/scope/part；拿不准就标「无关/低」，"
+    "整条拿不准就给「无法判断」，不要硬猜。\n"
+    "8. 【时效性】按消息开头的【今天日期】判断。灾害/天气/事故/时政/政策/价格/赛事/人事等"
     "有时效性的主张，优先采用最近 7 天内（最迟 30 天内）的报道或官方公告，并核对证据日期（看日期线索、"
     "标题/正文里的年月日或「昨天/今日/日前」）与主张时间是否对得上。只有旧闻（去年/往期同事件）、"
     "无日期旧资料或明显过期页面支持时，不得判「真」，只能判「存疑」或「无法判断」，并在 reason 写明"
@@ -7413,7 +7524,7 @@ _FACT_JUDGE_SYS = (
     "（存疑不等于假，绝不能因为「没找到证据支持」就判假）；"
     "完全没有可用直接证据、只找到首页/列表页或无法核对 → 无法判断（未核验）。\n"
     "supported_links / unsupported_links 只能填证据里给出的来源编号（如 \"1\"、\"3\"），"
-    "不许编造网址；找不到对应直接证据就留空数组。只核核心主张里的具体事实，不扩展无关内容。"
+    "不许编造网址；找不到对应直接证据就留空数组。只核核心事件里的具体事实，不扩展无关内容。"
 )
 
 # 2026-12-26：哪些网页不能当「直接证据」（官网首页/列表页/直播页/搜索页/导航页）。
@@ -7466,6 +7577,79 @@ _FACT_CLAIM_MARKS = (
     "警方", "官方", "政府", "法院", "医院", "学校", "公司", "专家", "机构", "统计", "报告",
     "历史", "记载", "原理", "定义", "是指", "指的是", "位于", "建于", "发明", "首创",
 )
+
+
+# 2026-12-29（第 2 条）：查真假前的 OCR/文本清洗。
+# 截图/手机图里的状态栏（时间、电量、信号、VPN）、按钮/菜单、水印、页码、无意义编号
+# 都会被 OCR 当文字塞进来，直接拿去查会把「电量」「返回」「12:30」当核查目标（查偏）。
+# 这里按通用规则剥掉这些杂项，只留可能承载事实主张的正文行；不针对任何一张具体截图。
+_FACT_NOISE_RXS = [
+    re.compile(r"^\d{1,2}[:：]\d{2}(?:[:：]\d{2})?$"),
+    re.compile(r"^(?:[上下]午\s*)?\d{1,2}[:：]\d{2}$"),
+    re.compile(r"^\d{1,3}\s*%$"),
+    re.compile(r"^(?:电量|电池|信号|网速|亮度|音量)\s*[:：]?\s*\d{0,3}%?$"),
+    re.compile(r"^(?:VPN|WiFi|Wi-Fi|WLAN|5G|4G|3G|LTE|HD|NFC|蓝牙(?:已开启|已关闭)?|静音|免打扰|"
+               r"省电模式|低电量模式|飞行模式|勿扰模式|护眼模式|定位|个人热点|已连接|未连接|无服务|无网络|"
+               r"已开启|已关闭|已锁定|充电中|正在充电)$", re.I),
+    re.compile(r"^\d+(?:\.\d+)?\s*(?:GB|MB|KB|B|K/s|M/s|KB/s|MB/s|Kbps|Mbps)$", re.I),
+    re.compile(r"^(?:返回|发送|取消|确定|完成|关闭|打开|分享|收藏|点赞|评论|关注|已关注|转发|更多|举报|保存|"
+               r"编辑|删除|复制|粘贴|搜索|登录|注册|下载|安装|更新|立即购买|查看详情|进入直播间|写评论|"
+               r"说点什么|添加表情|图片|视频|表情|语音|位置|名片|红包|转账|撤回|收起|展开|展开全文|收起全文|"
+               r"全文|阅读原文|查看大图|下一页|上一页|下一题|上一题|重试|刷新|加载更多|没有更多了|暂无内容|"
+               r"广告|推广|赞助|相关推荐|猜你喜欢|热门推荐|关注了|已发送|发送失败|再次发送|复制链接|"
+               r"打开链接|继续播放|重新播放|全屏播放|观看完整版|立即观看|跳过|我知道了|同意|不同意|允许|拒绝|"
+               r"去设置|去开启|开启|长按识别二维码|扫码|关注公众号|打开APP|打开App|打开app|去APP查看|"
+               r"在APP内打开|刚刚|昨天|今天|星期一|星期二|星期三|星期四|星期五|星期六|星期日)$"),
+    re.compile(r"^(?:IP属地|ip属地|发布于|编辑于|发表于|来自|定位|位置)\s*[：:].*$"),
+    re.compile(r"^来自\s*\S*(?:iPhone|Android|手机|客户端|网页版|网页|iPad|鸿蒙|HarmonyOS)\S*$", re.I),
+    re.compile(r"^(?:第\s*\d+\s*页\s*[/／]?\s*(?:共\s*\d+\s*页)?|\d+\s*[/／]\s*\d+)$"),
+    re.compile(r"^[（(]?\s*\d{1,3}\s*[)）]?$"),
+    re.compile(r"^[·•・.。…\-\s_—]+$"),
+    re.compile(r"^(?=.*\d)[A-Za-z0-9_\-]{10,}$"),
+    re.compile(r"^\d+\s*条?(?:未读|新消息|条消息|人看过|人赞过|次观看|播放|点赞|评论|收藏)$"),
+]
+_FACT_NOISE_TOKEN_RXS = [
+    re.compile(r"^\d{1,2}[:：]\d{2}(?:[:：]\d{2})?$"),
+    re.compile(r"^\d{1,3}\s*%$"),
+    re.compile(r"^(?:VPN|WiFi|Wi-Fi|WLAN|5G|4G|3G|LTE|HD|NFC|K/s|M/s|KB/s|MB/s|KB|MB|GB|B)$", re.I),
+    re.compile(r"^[（(]?\d{1,3}[)）]?$"),
+    re.compile(r"^[·•・.。…\-\s_—|/]+$"),
+]
+
+
+def _fact_clean_text(text: str) -> tuple:
+    """清洗查真假输入：去掉 OCR 状态栏/按钮/水印/无意义编号等杂项行。
+
+    返回 (cleaned_text, dropped_samples)：dropped 只留前 6 条样例给日志看。
+    通用适配：整行都是 UI 杂项 → 丢；整行由若干噪声 token 拼成（如「22:26 VPN 78%」）→ 丢；
+    其余行保留原文（去首尾空白、合并连续空白），重复行去重。
+    """
+    s = str(text or "")
+    if not s.strip():
+        return "", []
+    s = s.replace("\u200b", "").replace("\ufeff", "").replace("\xa0", " ")
+    kept, dropped, seen = [], [], set()
+    for raw in re.split(r"[\r\n]+", s):
+        ln = re.sub(r"[ \t]+", " ", raw).strip()
+        if not ln:
+            continue
+        if len(ln) < 2 or re.fullmatch(r"[\W_]+", ln):
+            continue
+        if any(rx.match(ln) for rx in _FACT_NOISE_RXS):
+            if len(dropped) < 6:
+                dropped.append(ln[:24])
+            continue
+        toks = [t for t in re.split(r"\s+", ln) if t]
+        if len(toks) >= 2 and all(any(rx.match(t) for rx in _FACT_NOISE_TOKEN_RXS) for t in toks):
+            if len(dropped) < 6:
+                dropped.append(ln[:24])
+            continue
+        key = ln.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(ln)
+    return "\n".join(kept).strip(), dropped
 
 
 def _fact_claim(text: str) -> str:
@@ -7738,7 +7922,7 @@ def _fact_extract(text: str, fc: dict) -> dict:
     checkable = d.get("checkable")
     if isinstance(checkable, str):
         checkable = checkable.strip().lower() in ("true", "1", "yes", "是", "有")
-    claim = re.sub(r"\s+", " ", str(d.get("claim") or "")).strip()[:120]
+    claim = re.sub(r"\s+", " ", str(d.get("core_event") or d.get("claim") or "")).strip()[:120]
     if checkable is None and claim:
         checkable = True
     if not checkable:
@@ -7747,18 +7931,21 @@ def _fact_extract(text: str, fc: dict) -> dict:
         _has_plan_key = any(k in d for k in ("checkable", "claim", "query_goals", "queries"))
         if d and (_has_plan_key or checkable is False):
             return {"checkable": False, "claim": claim, "claim_type": "",
-                    "key_entities": [], "query_goals": [], "queries": [], "extract_via": via}
+                    "key_entities": [], "query_goals": [], "queries": [],
+                    "splittable": False, "extract_via": via}
         rule_claim = _fact_claim(t)
         if not rule_claim:
             return {"checkable": False, "claim": "", "claim_type": "",
-                    "key_entities": [], "query_goals": [], "queries": [], "extract_via": ""}
+                    "key_entities": [], "query_goals": [], "queries": [],
+                    "splittable": False, "extract_via": ""}
         claim = rule_claim
         checkable = True   # 规则兜底也要过下面「没有实体不进搜索」的闸门
     if not claim:
         claim = _fact_claim(t)
     if not claim:
         return {"checkable": False, "claim": "", "claim_type": "",
-                "key_entities": [], "query_goals": [], "queries": [], "extract_via": via}
+                "key_entities": [], "query_goals": [], "queries": [],
+                "splittable": False, "extract_via": via}
     ents = [str(x).strip()[:30] for x in (d.get("key_entities") or []) if str(x).strip()][:6]
     goals = [str(x).strip()[:80] for x in (d.get("query_goals") or []) if str(x).strip()][:4]
     qraw = d.get("queries")
@@ -7786,6 +7973,25 @@ def _fact_extract(text: str, fc: dict) -> dict:
         if g not in have_goals:
             queries.append({"goal": g, "query": (claim[:50] + " " + g)[:80]})
     queries = queries[:6]
+    # 2026-12-29（第 2 条）：核心事件不可过度拆分。模型说 splittable=false（或没给但只有 1 个目标）时，
+    # 所有查询统一锚回核心事件本身；只有可拆分时才保留子问题目标。
+    _sp_raw = d.get("splittable")
+    if isinstance(_sp_raw, str):
+        splittable = _sp_raw.strip().lower() in ("true", "1", "yes", "是")
+    elif _sp_raw is None:
+        splittable = len(goals) > 1
+    else:
+        splittable = bool(_sp_raw)
+    if not splittable:
+        goals = [claim]
+        for _q in queries:
+            _q["goal"] = claim
+    else:
+        # 子问题必须能回溯到核心事件：空目标/与核心完全无关的碎片不收
+        goals = [g for g in goals if str(g or "").strip()][:4] or [claim]
+        for _q in queries:
+            if not str(_q.get("goal") or "").strip():
+                _q["goal"] = claim
     # 2026-12-28：时效性主张的搜索词补「当前年月 + 最新」，避免搜到旧闻当新闻。
     _ct = str(d.get("claim_type") or "").strip()[:20]
     if queries and _fact_is_time_sensitive(t, claim, _ct):
@@ -7800,13 +8006,15 @@ def _fact_extract(text: str, fc: dict) -> dict:
     # 实体锚点闸门只针对「模型抽出来的计划」；模型不可用退回规则抽取时没有 key_entities，
     # 不能因此判「不适用」假装内容不用查——让下游搜索/判定走 unavailable（未核验）。
     if checkable and not ents and _model_answered:
-        return {"checkable": False, "claim": claim[:120],
-                "claim_type": str(d.get("claim_type") or "").strip()[:20],
-                "key_entities": [], "query_goals": goals[:4], "queries": queries,
-                "extract_via": via}
+        # 2026-12-29（第 13 条「怎么还有没查的」）：以前没抽到 key_entities 就直接判不适用，
+        # 真实的公共事件因此漏查。现在仍按可核查处理，用核心事件本身当检索词（日志留痕）。
+        log(f"[fact] 抽取未给出 key_entities → 仍按核心事件检索（{claim[:40]}）")
+        if not queries:
+            queries = [{"goal": claim, "query": claim[:60]}]
     return {"checkable": True, "claim": claim[:120],
             "claim_type": str(d.get("claim_type") or "").strip()[:20],
             "key_entities": ents, "query_goals": goals[:4], "queries": queries,
+            "splittable": bool(splittable),
             "extract_via": via}
 
 
@@ -7840,7 +8048,8 @@ def _fact_fetch_body(url: str, timeout: float = 5.0, max_chars: int = 1200) -> s
     return ""
 
 
-def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> dict:
+def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
+                     splittable: bool | None = None) -> dict:
     """把按子问题整理好的证据交给模型判定。
 
     返回 {"verdict": 真|半真半假|存疑|假|无法判断, ...} 或 unavailable。
@@ -7874,7 +8083,12 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> d
         lines.append(_line)
         _used += len(_line)
     goals_txt = "\n".join(f"- {g}" for g in (goals or [])) or "（无）"
-    prompt = (f"【今天日期】{_fact_today_str()}\n【核心主张】{claim}\n\n【需要核实的子问题】\n{goals_txt}\n\n"
+    if splittable is False or (splittable is None and len(goals or []) <= 1):
+        _how = "未拆分（按核心事件整体核查，不要自行另起子事件）"
+    else:
+        _how = "已拆分（按下列子问题分别核对；与核心事件锚定不上的结果视为无关）"
+    prompt = (f"【今天日期】{_fact_today_str()}\n【核心事件】{claim}\n【核查方式】{_how}\n\n"
+              f"【需要核实的子问题】\n{goals_txt}\n\n"
               f"【检索证据】\n" + ("\n".join(lines) if lines else "（无可用搜索结果）")
               + "\n\n请逐条核对后按 JSON 输出判定；记住：官网首页/列表页/直播页/搜索页不能当证据，"
                 "没有直接相关来源就判无法判断/存疑并写未核验；有时效性的主张必须优先采用最新报道，"
@@ -7937,6 +8151,7 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> d
                 _mk, _lv = "无关", "低"
             lm_out.append({"id": _id, "url": str((_by_id.get(_id) or {}).get("url") or "")[:200],
                            "match": _mk or "未判", "level": _lv or "低",
+                           "scope": str(x.get("scope") or "").strip()[:8],
                            "part": str(x.get("part") or x.get("claim") or "")[:80]})
     for i, it in enumerate(evidence):
         _id = str(it.get("id"))
@@ -7947,7 +8162,26 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> d
         _lv = ("低" if _id in bad_ids else ("高" if _id in sup_ids or _id in uns_ids else "低"))
         lm_out.append({"id": _id, "url": str(it.get("url") or "")[:200],
                        "match": _mk, "level": _lv,
+                       "scope": ("核心" if _id in sup_ids or _id in uns_ids else ""),
                        "part": str(it.get("goal") or "")[:80]})
+    # 2026-12-29（第 2 条）：只保留「直接相关」的链接——match=无关/未采用/未判、level=低、
+    # scope=无关 或页面类型不可作证据（bad_ids）的，一律剔除，不进 supported/unsupported。
+    _lm_map = {str(x.get("id")): x for x in lm_out}
+
+    def _direct_ok(_i: str) -> bool:
+        if _i in bad_ids:
+            return False
+        _x = _lm_map.get(str(_i)) or {}
+        if str(_x.get("match") or "") in ("无关", "未采用", "未判"):
+            return False
+        if str(_x.get("level") or "") == "低" or str(_x.get("scope") or "") == "无关":
+            return False
+        return True
+
+    sup_ids = [i for i in sup_ids if _direct_ok(i)]
+    uns_ids = [i for i in uns_ids if _direct_ok(i) and i not in sup_ids]
+    _used_set = set(sup_ids) | set(uns_ids)
+    unused_ids = [str(it.get("id")) for it in evidence if str(it.get("id")) not in _used_set]
     # 硬口径：判「真」却没有任何一条直接相关来源 → 不能硬推成立，降为存疑（未核验）
     _downgraded = ""
     if v == "真" and not sup_ids:
@@ -7971,6 +8205,7 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None) -> d
             "unsupported_ids": uns_ids,
             "link_matches": lm_out,
             "bad_ids": sorted(bad_ids),
+            "unused_ids": unused_ids,
             "judge_via": via}
 
 
@@ -8065,10 +8300,15 @@ def _fact_gate_run(row) -> dict:
     # 2026-12-26：图片类新闻正文在 ocr_text/reason 里，_fact_prepare_row 已拼成 _fact_text；
     # 直接调本函数（如其它入口）时退回 content_text。
     text = str(row.get("_fact_text") or row.get("content_text") or "").strip()
+    # 2026-12-29：直接调本函数（没经过 _fact_prepare_row 清洗）时也先剥 OCR 杂项（幂等）
+    text, _ = _fact_clean_text(text)
     ok_scope, _scope_why = _fact_scope_ok(cat, tags, text, fc)
     if not ok_scope:
+        log(f"[fact] #{row.get('id') or '-'} 不查：分类/标签不具事实属性（分类={cat or '—'}｜"
+            f"标签={','.join(tags) or '—'}）")
         return {"verdict": "disabled"}
     if len(text) < 12:
+        log(f"[fact] #{row.get('id') or '-'} 不查：清洗后正文太短（{len(text)} 字）")
         return {"verdict": "skip", "why": "正文太短没有可核查的说法"}
     # 2026-12-26：观点/类比硬过滤。用句式结构识别「泛化群体主语+倾向谓语 / 类比结构
     # + 无实体 + 无事实动词」的观点段子，命中直接不查（0 token、0 搜索、只记日志），
@@ -8082,6 +8322,7 @@ def _fact_gate_run(row) -> dict:
     ex = _fact_extract(text, fc)
     if not ex.get("checkable"):
         why = "无明确可验证事实主张（玩梗/吐槽/游戏机制数值/聊天拼接/圈内黑话/抽象/纯情绪），不适用查真假"
+        log(f"[fact] #{row.get('id') or '-'} 不查：{why}（抽取={ex.get('extract_via') or '规则'}）")
         return {"verdict": "not_applicable", "checkable": False, "claim": "",
                 "why": why, "mode": "", "via_name": "", "links": [], "results": 0,
                 "query_goals": [], "queries": [], "supported_parts": [],
@@ -8089,9 +8330,12 @@ def _fact_gate_run(row) -> dict:
     claim = str(ex.get("claim") or "")
     goals = list(ex.get("query_goals") or [])
     queries = list(ex.get("queries") or [])
-    log(f"[fact] 核查主张「{claim[:60]}」｜类型：{ex.get('claim_type') or '—'}"
+    _split = bool(ex.get("splittable"))
+    _split_note = (f"拆分为 {len(goals)} 个子问题（均可回溯核心事件）" if _split
+                   else "未拆分（按核心事件整体核查）")
+    log(f"[fact] 核心事件「{claim[:60]}」｜类型：{ex.get('claim_type') or '—'}"
         f"｜实体：{'、'.join(ex.get('key_entities') or []) or '—'}"
-        f"｜子问题 {len(goals)} 个｜查询词 {len(queries)} 条（抽取：{ex.get('extract_via') or '规则'}）")
+        f"｜核查方式：{_split_note}｜查询词 {len(queries)} 条（抽取：{ex.get('extract_via') or '规则'}）")
     evidence: list = []
     per_goal: dict = {}
     modes: list = []
@@ -8145,7 +8389,7 @@ def _fact_gate_run(row) -> dict:
     _vname_top = via_names[0] if via_names else ""
     _all_links = [it["url"] for it in evidence][:6]
     if evidence:
-        jd = _fact_judge_with(claim, evidence, goals)
+        jd = _fact_judge_with(claim, evidence, goals, splittable=_split)
         if jd.get("verdict") not in ("unavailable", "无法判断"):
             by_id = {str(it["id"]): it for it in evidence}
             sup_links = [by_id[i]["url"] for i in (jd.get("supported_ids") or []) if i in by_id]
@@ -8167,8 +8411,11 @@ def _fact_gate_run(row) -> dict:
             if reason:
                 basis_parts.append(reason)
             basis = "｜".join(basis_parts)[:320] or "联网检索交叉比对"
+            _used_ids = set(jd.get("supported_ids") or []) | set(jd.get("unsupported_ids") or [])
+            _unused_links = [it["url"] for it in evidence if str(it["id"]) not in _used_ids][:6]
             return {"verdict": jd["verdict"], "why": reason or basis, "basis": basis,
                     "reason": reason[:200], "claim": claim,
+                    "core_event": claim, "splittable": _split, "split_note": _split_note,
                     "claim_type": ex.get("claim_type") or "",
                     "key_entities": ex.get("key_entities") or [],
                     "query_goals": goals, "queries": queries,
@@ -8176,8 +8423,7 @@ def _fact_gate_run(row) -> dict:
                         {k: it.get(k) for k in ("id", "goal", "title", "url", "snippet", "mode")}
                         for it in evidence],
                     "link_matches": jd.get("link_matches") or [],
-                    "unused_links": [it["url"] for it in evidence
-                                     if str(it["id"]) in set(jd.get("bad_ids") or [])][:6],
+                    "unused_links": _unused_links,
                     "supported_parts": jd.get("supported_parts") or [],
                     "unsupported_parts": jd.get("unsupported_parts") or [],
                     "supported_links": sup_links, "unsupported_links": uns_links,
@@ -8195,13 +8441,14 @@ def _fact_gate_run(row) -> dict:
                 _cf = _fact_cloud_fallback(claim)
                 if _cf:
                     log(f"[fact] 网页证据未给出可靠结论（{_why[:40]}）→ 已退回云端知识复核（未联网）：{_cf['verdict']}")
-                    _cf.update({"claim_type": ex.get("claim_type") or "",
+                    _cf.update({"core_event": claim, "splittable": _split, "split_note": _split_note, "claim_type": ex.get("claim_type") or "",
                                 "key_entities": ex.get("key_entities") or [],
                                 "query_goals": goals, "queries": queries, "per_goal": per_goal,
                                 "results": len(evidence)})
                     return _cf
             return {"verdict": "unavailable", "why": f"已检索到 {len(evidence)} 条参考网页，但{_why}",
-                    "claim": claim, "query_goals": goals, "queries": queries,
+                    "claim": claim, "core_event": claim, "splittable": _split,
+                    "split_note": _split_note, "query_goals": goals, "queries": queries,
                     "per_goal": per_goal, "links": [], "results": len(evidence),
                     "mode": _mode_top, "via_name": _vname_top, "silent": False}
         # 判定模型不可用：有检索结果却没说「无结果」；只有混合模式才退回云端知识复核（不联网）
@@ -8209,14 +8456,15 @@ def _fact_gate_run(row) -> dict:
             _cf = _fact_cloud_fallback(claim)
             if _cf:
                 log(f"[fact] 判定模型不可用 → 已退回云端知识复核（未联网）：{_cf['verdict']}")
-                _cf.update({"claim_type": ex.get("claim_type") or "",
+                _cf.update({"core_event": claim, "splittable": _split, "split_note": _split_note, "claim_type": ex.get("claim_type") or "",
                             "key_entities": ex.get("key_entities") or [],
                             "query_goals": goals, "queries": queries, "per_goal": per_goal,
                             "results": len(evidence)})
                 return _cf
         return {"verdict": "unavailable",
                 "why": (f"已检索到 {len(evidence)} 条参考网页，但其中没有足够可靠的依据得出结论"),
-                "claim": claim, "query_goals": goals, "queries": queries,
+                "claim": claim, "core_event": claim, "splittable": _split,
+                "split_note": _split_note, "query_goals": goals, "queries": queries,
                 "per_goal": per_goal, "links": [], "results": len(evidence),
                 "mode": _mode_top, "via_name": _vname_top, "silent": False}
     # 搜索全挂/没结果：不再回落云端（cloud_fallback 已删），固定标「未核验 + 原因」。
@@ -8225,14 +8473,15 @@ def _fact_gate_run(row) -> dict:
         _cf = _fact_cloud_fallback(claim)
         if _cf:
             log(f"[fact] 本机搜索无结果/判不出 → 已退回云端知识复核（未联网）：{_cf['verdict']}")
-            _cf.update({"claim_type": ex.get("claim_type") or "",
+            _cf.update({"core_event": claim, "splittable": _split, "split_note": _split_note, "claim_type": ex.get("claim_type") or "",
                         "key_entities": ex.get("key_entities") or [],
                         "query_goals": goals, "queries": queries, "per_goal": per_goal,
                         "results": len(evidence)})
             return _cf
     _mfail = "本机搜索无结果"
     return {"verdict": "unavailable", "why": f"{_mfail}，也没找到可靠的参考依据",
-            "claim": claim, "query_goals": goals, "queries": queries, "per_goal": per_goal,
+            "claim": claim, "core_event": claim, "splittable": _split,
+            "split_note": _split_note, "query_goals": goals, "queries": queries, "per_goal": per_goal,
             "links": [], "results": len(evidence), "mode": _mode_top,
             "via_name": _vname_top, "silent": False}
 
@@ -8712,17 +8961,7 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         _card_review_text = _card_review_text.replace(_std_cmd, _review_card_cmd_lines(cid))
     else:
         _card_review_text = _card_review_text + "\n" + _review_card_cmd_lines(cid)
-    # 2026-12-29：完整判定依据直接并进卡片里的审核节点（/依据 已去掉，不用再单独查）
-    if cid:
-        try:
-            _dent = _REVIEW_DETAIL_CACHE.get(int(cid)) or {}
-            _ddet = str(_dent.get("detail") or "").strip()
-            if not _ddet:
-                _ddet = str(_review_detail_text(int(cid)) or "").strip()
-            if _ddet and "【完整依据】" not in _card_review_text:
-                _card_review_text += "\n\n【完整依据】\n" + _ddet[:1600]
-        except Exception:  # noqa: BLE001
-            pass
+    # 2026-12-29：完整判定依据作为卡片里独立的「完整依据」节点（审核消息节点只放审核消息）
     sent_any = False
 
     def _send_card_msg(act: str, base: dict, nds: list, target_desc: str, role: str = "content") -> bool:
@@ -8905,10 +9144,16 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
         return _rv_ok
 
     def _review_only(act: str, base: dict, target_desc: str, note: str) -> bool:
-        """原内容发不了 → 本次退回「仅审核消息」，cid 保留并提示需去源群查看。"""
+        """原内容发不了 → 本次退回「仅审核消息」，cid 保留并提示需去源群查看。
+        2026-12-29：审核群仍用合并卡片（审核消息 + 完整依据）包裹，不裸发长文字。"""
         nonlocal sent_any
         _note = (f"\n\n⚠ 原内容未推送：{note}；需去源群查看"
                  + (f"（条目 #{cid} 保留）" if cid else ""))
+        if act == "send_group_msg":
+            if _review_send_group_card(gid, text + _note, cid=cid, role="review"):
+                sent_any = True
+                return True
+            return False
         if _send_text(act, base, text + _note, target_desc, "review"):
             sent_any = True
             return True
@@ -8934,8 +9179,14 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
                 _rv_node = {"type": "node", "data": {
                     "name": "审核", "uin": "0",
                     "content": [{"type": "text", "data": {"text": _card_review_text}}]}}
-                # 2026-12-29：先显示原内容，审核消息（含完整依据）放卡片最后
-                if _send_card_msg("send_group_msg", base, content_nodes + [_rv_node],
+                _basis_txt = _review_basis_text(cid) if cid else ""
+                _rv_nodes = [_rv_node]
+                if _basis_txt and "【完整依据】" not in _card_review_text:
+                    _rv_nodes.append({"type": "node", "data": {
+                        "name": "完整依据", "uin": "0",
+                        "content": [{"type": "text", "data": {"text": _basis_txt}}]}})
+                # 2026-12-29：先显示原内容，审核消息 + 完整依据（两个节点）放卡片最后
+                if _send_card_msg("send_group_msg", base, content_nodes + _rv_nodes,
                                   desc + "（审核+合并卡）", "review"):
                     sent_any = True
                     log(f"[review] #{cid} 审核消息+原内容合并卡片已发审核群（卡片引用即可下指令）")
@@ -8943,8 +9194,8 @@ def notify_review(text: str, images=None, *, bundle: bool = False, nodes: list |
                     log(f"[review] #{cid} 合并卡片发送/嵌套失败 → 退回仅审核消息")
                     _review_only("send_group_msg", base, desc, "合并卡片发送/嵌套失败")
         elif _rmode == "direct":
-            # 模式 1：审核信息 + 原内容原样直发
-            _rv_ok = _send_text("send_group_msg", base, text, desc + "（审核消息）", "review")
+            # 模式 1：原内容原样直发；审核相关内容统一用合并卡片（审核消息 + 完整依据）
+            _rv_ok = _review_send_group_card(gid, text, cid=cid, role="review")
             if _rv_ok:
                 sent_any = True
             if _orig_block:
@@ -9038,16 +9289,6 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
         _card_text = _card_text.replace(_std, _review_card_cmd_lines(cid))
     else:
         _card_text = _card_text + "\n" + _review_card_cmd_lines(cid)
-    if cid:
-        try:
-            _dent = _REVIEW_DETAIL_CACHE.get(int(cid)) or {}
-            _ddet = str(_dent.get("detail") or "").strip()
-            if not _ddet:
-                _ddet = str(_review_detail_text(int(cid)) or "").strip()
-            if _ddet and "【完整依据】" not in _card_text:
-                _card_text += "\n\n【完整依据】\n" + _ddet[:1600]
-        except Exception:  # noqa: BLE001
-            pass
     sent_any = False
     for t in targets:
         group = t["kind"] == "group"
@@ -9168,10 +9409,16 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
                 continue
             _rv_node = {"type": "node", "data": {
                 "name": "审核", "uin": "0", "content": [{"type": "text", "data": {"text": _card_text}}]}}
+            _rv_nodes = [_rv_node]
+            _basis_txt = _review_basis_text(cid) if cid else ""
+            if _basis_txt and "【完整依据】" not in _card_text:
+                _rv_nodes.append({"type": "node", "data": {
+                    "name": "完整依据", "uin": "0",
+                    "content": [{"type": "text", "data": {"text": _basis_txt}}]}})
             _content_nodes = list(nodes or [])
             if not _content_nodes and images:
                 _content_nodes = _review_card_nodes([], list(images))
-            if _b_card(_content_nodes + [_rv_node], "review"):
+            if _b_card(_content_nodes + _rv_nodes, "review"):
                 sent_any = True
                 log(f"[flood] #{cid} 原内容+审核消息合并卡片已发审核群")
             else:
@@ -9180,7 +9427,13 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
                            + (f"（条目 #{cid} 保留）" if cid else ""), "review"):
                     sent_any = True
         elif _bm == "direct":
-            _rv_ok = _b_text(text, "review")
+            try:
+                _sent_d = OB.call("send_forward_msg", {**base, "messages": _review_card_nodes_pair(text, cid)}, timeout=120)
+                _review_map_note(_sent_d, cid, "review")
+                _rv_ok = True
+            except Exception as exc:  # noqa: BLE001
+                log(f"[flood] {_desc} 审核卡片失败（{str(exc)[:60]}）→ 退回文字")
+                _rv_ok = _b_text(text, "review")
             if _rv_ok:
                 sent_any = True
             if _orig_block or not _has_orig:
@@ -9198,8 +9451,14 @@ def _send_bundle_review(text: str, nodes: list | None, images: list, cid: int = 
             if _orig_block or not _has_orig:
                 _why = _orig_block or "取不到原内容"
                 log(f"[flood] #{cid or '-'} 只发原内容：{_why} → 本次退回仅审核消息")
-                if _b_text(text + f"\n\n⚠ 原内容未推送：{_why}；需去源群查看" + (f"（条目 #{cid} 保留）" if cid else ""), "review"):
+                _fall_txt = text + f"\n\n⚠ 原内容未推送：{_why}；需去源群查看" + (f"（条目 #{cid} 保留）" if cid else "")
+                try:
+                    _sent_f = OB.call("send_forward_msg", {**base, "messages": _review_card_nodes_pair(_fall_txt, cid)}, timeout=120)
+                    _review_map_note(_sent_f, cid, "review")
                     sent_any = True
+                except Exception:  # noqa: BLE001
+                    if _b_text(_fall_txt, "review"):
+                        sent_any = True
             elif _b_content_direct():
                 sent_any = True
                 log(f"[flood] 审核群只发原内容 #{cid}；引用原内容回复可调出审核消息")
@@ -11438,16 +11697,25 @@ def process_source_event(evt: dict) -> None:
         fwd_texts, fwd_img_segs, fwd_vid_segs, fwd_nodes = [], [], [], []
         _fo = _cfg.get("forward") or {}
         fwd_budget = [max(1, int(_fo.get("max_calls", 8) or 8))]
+        _fwd_ctx = {"group": group, "message_id": evt.get("message_id"),
+                    "user_id": evt.get("user_id"), "group_name": group_name,
+                    "xml_seen": set(), "seen_nodes": set()}
         for one in all_forward_segs(segments):
             t_, i_, v_, n_ = compress_forward(
-                one, budget=fwd_budget, stats=fwd_stats,
-                ctx={"group": group, "message_id": evt.get("message_id"),
-                     "user_id": evt.get("user_id"), "group_name": group_name})
+                one, budget=fwd_budget, stats=fwd_stats, ctx=_fwd_ctx)
             if t_:
                 fwd_texts.append(t_)
             fwd_img_segs.extend(i_)
             fwd_vid_segs.extend(v_)
             fwd_nodes.extend(n_)
+        # 2026-12-29：统计以去重后的实际节点/图片为准（避免重复节点把图片数虚增到超阈值）
+        if fwd_nodes:
+            _uniq_img_n = sum(
+                1 for _nd in fwd_nodes
+                for _sg in (((_nd or {}).get("data") or {}).get("content") or [])
+                if isinstance(_sg, dict) and _sg.get("type") == "image")
+            fwd_stats["images"] = _uniq_img_n
+            fwd_stats["messages"] = len(fwd_nodes)
         forward_text = "\n".join(x for x in fwd_texts if x)
         # 嵌套聊天记录是 XML 预览卡（协议端取不回内层）：默认整条转审人工处理，
         # 不能只发第一层还装作完整；配置 preview 时才带标题预览照常走。
@@ -11706,6 +11974,7 @@ def process_source_event(evt: dict) -> None:
     # 2026-12-27：必须放在「多图超阈值转审」之前——之前超阈值直接 return 去审核群，
     # 跳过了这一步，同一组图 18:38 转审过一次、23:13 被群友重发又整组转审一次。
     mine: list = []
+    _dup_img_n = 0
     for img in images:
         fp = image_fingerprints(img)
         if not (fp.get("dh16s") or fp.get("dh8")):
@@ -11721,9 +11990,12 @@ def process_source_event(evt: dict) -> None:
                 _dupsame = True
                 break
         if _dupsame:
-            log(f"[img] {group_name} 同一条消息里有重复图，合并成一张")
+            _dup_img_n += 1
             continue
         mine.append({"fp": fp, "known": _known, "ocr": _otxt})
+    if _dup_img_n:
+        log(f"[img] {group_name} 同一条消息里有 {_dup_img_n} 张重复图，合并成一张"
+            f"（共 {len(images)} 张，去重后 {len(mine)} 张）")
     hit = None
     # 2026-12-29：超图闸门提前算。超阈值的大合并记录/多图消息按设计直接转多图审核群，
     # 不能被「其中某一张图撞了旧哈希」把整条吞掉（12-28 #2700：11 图的合并记录里 1 张
@@ -19088,6 +19360,54 @@ def _review_detail_text(cid: int) -> str:
     return "\n".join(lines)[:1800]
 
 
+def _review_basis_text(cid: int) -> str:
+    """「完整依据」正文：优先推送缓存明细，重启后回退读库拼。"""
+    if not cid:
+        return ""
+    try:
+        ent = _REVIEW_DETAIL_CACHE.get(int(cid)) or {}
+        det = str(ent.get("detail") or "").strip()
+        if not det:
+            det = str(_review_detail_text(int(cid)) or "").strip()
+        return det[:1800]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _review_card_nodes_pair(text: str, cid: int = 0) -> list:
+    """审核卡片两个节点：1 审核消息；2 完整依据（各层明细/模型原始理由/查真假等）。"""
+    rv_txt = str(text or "").strip()
+    if cid:
+        _std = _review_cmd_lines(cid)
+        if _std and _std in rv_txt:
+            rv_txt = rv_txt.replace(_std, _review_card_cmd_lines(cid))
+    nodes = [{"type": "node", "data": {"name": "审核", "uin": "0",
+              "content": [{"type": "text", "data": {"text": rv_txt}}]}}]
+    det = _review_basis_text(cid)
+    if det and "【完整依据】" not in rv_txt:
+        nodes.append({"type": "node", "data": {"name": "完整依据", "uin": "0",
+                      "content": [{"type": "text", "data": {"text": det}}]}})
+    return nodes
+
+
+def _review_send_group_card(gid: int, text: str, cid: int = 0, role: str = "review",
+                            reply_to: int = 0) -> bool:
+    """往审核群发「审核消息 + 完整依据」合并卡片（两节点）。
+    发送失败退回普通文字（保留引用回复），不丢审核消息；成功记 message_id → cid 映射。"""
+    if OB is None:
+        return False
+    try:
+        sent = OB.call("send_forward_msg", {"group_id": int(gid),
+                                            "messages": _review_card_nodes_pair(text, cid)},
+                       timeout=120)
+        if cid:
+            _review_map_note(sent, cid, role)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[review] 审核卡片发送失败（{str(exc)[:60]}）→ 退回文字")
+    return _review_send_group_text(gid, text, reply_to=reply_to, role=role, cid=cid, limit=1800)
+
+
 def _review_detail_resend(gid: int, cid: int) -> None:
     """`/依据 <编号>`：把完整判定依据（各层明细/模型原始理由）发回审核群。"""
     txt = _review_detail_text(cid)
@@ -19216,10 +19536,10 @@ def _review_show_cid(gid: int, cid: int, reply_to: int = 0) -> bool:
     if not txt:
         _review_send_group_text(gid, f"#{ci} 找不到这条的审核消息（可能已被清理）", reply_to)
         return False
-    ok = _review_send_group_text(gid, txt, reply_to=reply_to, role="review",
-                                 cid=ci, limit=1800)
+    # 2026-12-29：审核相关内容统一用合并卡片（审核消息 + 完整依据），不再裸发长文字
+    ok = _review_send_group_card(gid, txt, cid=ci, role="review")
     if ok:
-        log(f"[review] 引用原内容 → 已回 #{ci} 的审核消息（{len(txt)} 字符）")
+        log(f"[review] 引用原内容 → 已回 #{ci} 审核卡片（审核消息+完整依据）")
     return ok
 
 
@@ -19305,7 +19625,7 @@ def _review_resend(gid: int, cid: int) -> None:
     txt = str(_REVIEW_LAST_TEXT.get(ci) or "").strip()
     if not txt:
         txt = _review_rebuild_text(ci)
-    _review_send_group_text(gid, txt, role="review", cid=ci, limit=1800)
+    _review_send_group_card(gid, txt, cid=ci, role="review")
     imgs = [p for p in ([row["ip"]] + _split_json_list(row["ips"])) if p and os.path.exists(p)]
     # 原图按「一条消息多段」发（和原消息一样），不要拆成好几条独立消息
     _seg = []

@@ -489,6 +489,85 @@ def _log_search(qs: dict) -> dict:
             "items": hits[start_i:end_i]}
 
 
+def _log_more(qs: dict) -> dict:
+    """实时日志向上拖到顶 → 从日志文件补更早的日志接在上面（2026-12-29）。
+
+    与 /api/log_search 的区别：这里按「文件行号游标」向更早翻，不按页从最新倒数；
+    首次用 anchor_ts + anchor_text 定位当前最上面那条，之后用 before=<行号> 续翻。
+    支持 level（打分/拦截/错误）与 q 过滤，返回 {items:[{line,ts,level,text}], more, cursor}。
+    """
+    level = str((qs.get("level") or ["all"])[0] or "all")
+    if level not in ("all", "good", "warn", "error"):
+        level = "all"
+    q = str((qs.get("q") or [""])[0] or "").strip().lower()
+    try:
+        limit = max(1, min(500, int((qs.get("limit") or ["200"])[0])))
+    except Exception:  # noqa: BLE001
+        limit = 200
+    before = None
+    try:
+        b = str((qs.get("before") or [""])[0] or "").strip()
+        if b != "":
+            before = int(b)
+    except Exception:  # noqa: BLE001
+        before = None
+    anchor_ts = str((qs.get("anchor_ts") or [""])[0] or "").strip()
+    anchor_text = str((qs.get("anchor_text") or [""])[0] or "").lower()
+    log_file = str((_cfg().get("log_file") or "logs/shicurator.log"))
+    if not os.path.isabs(log_file):
+        log_file = os.path.join(ROOT, log_file)
+    rows: list = []
+    if os.path.exists(log_file):
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                for idx, line in enumerate(f):
+                    rows.append((idx, line.rstrip("\n")))
+        except OSError:
+            rows = []
+    if not rows:
+        return {"ok": True, "items": [], "more": False, "cursor": None}
+    if len(rows) > _LOG_SCAN_MAX:
+        rows = rows[-_LOG_SCAN_MAX:]
+
+    def _match(idx: int, line: str):
+        if len(line) < 15:
+            return None
+        if q and q not in line.lower():
+            return None
+        lv = sc_bus.classify_log(line[15:])
+        if level != "all" and lv != level:
+            return None
+        return {"line": idx, "ts": line[6:14], "level": lv, "text": line[15:]}
+
+    if before is None:
+        if anchor_ts:
+            anchor_idx = None
+            for idx, line in reversed(rows):
+                if len(line) >= 15 and line[6:14] == anchor_ts and line[15:].lower() == anchor_text:
+                    anchor_idx = idx
+                    break
+            if anchor_idx is None:
+                # 文本对不上（行被清洗/截断过）：退而按同一时间戳的最后一行锚定，宁可少看几行也不重复
+                for idx, line in reversed(rows):
+                    if len(line) >= 15 and line[6:14] == anchor_ts:
+                        anchor_idx = idx
+                        break
+            before = anchor_idx if anchor_idx is not None else 0
+        else:
+            before = rows[-1][0] + 1
+    cand = []
+    for idx, line in rows:
+        if idx >= before:
+            break
+        m = _match(idx, line)
+        if m:
+            cand.append(m)
+    more = len(cand) > limit
+    items = cand[-limit:]
+    return {"ok": True, "items": items, "more": more,
+            "cursor": (items[0]["line"] if items else before)}
+
+
 def _log_context(qs: dict) -> dict:
     """（2026-12-27）点搜索结果看上下文：按「HH:MM:SS + 原文」定位日志文件里那一行，
     取前后若干行返回。用于历史搜索时每条结果可点 → 直接看前后文，不用按时间拖滚动条。"""
@@ -1001,6 +1080,9 @@ class Handler(BaseHTTPRequestHandler):
                 # 2026-12-26：日志文件全量搜索（关键词+时间窗+分级+分页），
                 # 只筛显示结果，不动日志保留策略。
                 return _json(self, _log_search(parse_qs(parsed.query)))
+            if path == "/api/log_more":
+                # 2026-12-29：实时日志向上拖到顶 → 继续加载更早的日志（支持 打分/拦截/错误 分级）
+                return _json(self, _log_more(parse_qs(parsed.query)))
             if path == "/api/log_context":
                 # 2026-12-27：点搜索结果看上下文（前后各 40 行）
                 return _json(self, _log_context(parse_qs(parsed.query)))
