@@ -472,6 +472,13 @@ SECTIONS = [
               "放 GGUF 的根目录（例如 D:\\Models）。把模型文件夹整个丢进去就行：程序读 GGUF 头拿量化/层数/训练上下文，"
               "同目录的 mmproj 自动配成视觉模型，不用填任何参数。留空 = 不扫描本地模型库。",
               "子目录最多扫 3 层。扫描结果在「本地模型」页，点「载入」才真正占显存。"),
+            F("local_model.server_path", "llama-server 路径（留空自动查找）", "str", "",
+              "搬史拉起本地模型时用的 llama.cpp 可执行文件：填 llama-server.exe 的完整路径，或它所在目录。\n"
+              "留空 = 自动查找：系统 PATH → 盘符根目录/常见目录下名字以 llama 开头的文件夹（如 D:\\Ai\\llama-bXXXX-…）→ "
+              "项目根/tools/bin/llama 目录 → LM Studio 自带；多个候选时优先 CUDA 版并按版本选新，不会误用纯 CPU 版。\n"
+              "只接管已运行的 llama-server / LM Studio / Ollama 时用不到它（走「本地模型地址」调用 HTTP 接口）。",
+              "一般留空即可；自动找不到、或想固定用某个 CUDA 版时，把解压后的 llama-server.exe 完整路径填这里。",
+              placeholder="D:\\Ai\\llama-b9297-bin-win-cuda-13.1-x64\\llama-server.exe"),
             F("local_model.ctx_max", "上下文上限", "int", 32768,
               "面板按空闲显存倒推 ctx 时，不会超过这个值。调小能省显存、也让模型更快。",
               "8G 显存建议 8192–16384；12G 以上可以 32768。给不出更多显存时程序会自动往下砍。",
@@ -1044,7 +1051,7 @@ SECTIONS = [
         "fields": [
             F("text_only.enabled", "识别文本段子", "bool", False,
               "不开就只按字数：没有图、正文不到 20 字就丢。",
-              "你要捞冷知识/热梗文案的话就开。分发版默认关，避免别人一上来被灌一堆长文字。"),
+              "你要捞冷知识/热梗文案的话就开。默认关，避免一上来被灌一堆长文字。"),
             F("text_only.mode", "放行口径", "select", "copypasta_only",
               "只收文本段子：放行能独立成段的长文字；见字就判：8 字以上带标点的都放进来判。",
               "用「只收文本段子」。「见字就判」会把群里的日常对话也塞进流程，日志会很吵。",

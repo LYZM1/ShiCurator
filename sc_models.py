@@ -328,18 +328,25 @@ def merge_override(models: list, override: dict) -> list:
     return models
 
 
-def find_server() -> str:
+def find_server(explicit: str = "") -> str:
     """找 llama-server，优先 GPU（CUDA）版，避免误用 CPU 版。
 
-    教训（2026-12-26）：LM Studio 的 backends 目录里同时放着 avx2（纯 CPU）、
-    vulkan、nvidia-cuda 好几种 llama-server，字典序第一个是 avx2。按老逻辑
-    「谁先命中用谁」，模型就永远用 CPU 版跑——`-ngl 99`、`-fit off` 全白搭，
-    因为二进制本身没编译 CUDA。这里改成：收集所有候选，按 GPU 能力打分排序。
-
-    优先级：PATH 里显式指定的 > 用户手动解压的 cuda 目录 > 项目自带 >
+    显式配置的本地模型参数 local_model.server_path 最优先（填 exe 完整路径或所在目录）；
+    其余自动查找，优先级：PATH 里显式指定的 > 用户手动解压的 cuda 目录 > 项目自带 >
     LM Studio 里的 CUDA（版本越新越靠前）> Vulkan > avx2（CPU，最后兜底）。
     """
     import re as _re
+
+    # ⓪ 配置里显式指定的路径（用户手动固定某个版本 / 自动找不到时的兜底）
+    _ep = str(explicit or "").strip().strip('"').strip("'")
+    if _ep:
+        if os.path.isdir(_ep):
+            for _n in ("llama-server.exe", "llama-server"):
+                _t = os.path.join(_ep, _n)
+                if os.path.exists(_t):
+                    return _t
+        elif os.path.exists(_ep):
+            return _ep
 
     def _score(path: str) -> tuple:
         """返回 (能力分, 版本分)。能力分越大越优先；版本分用于同类内比新旧。"""
@@ -658,7 +665,10 @@ class Server:
     def start(self, model: dict, vram_free_gb: float = 8.0) -> dict:
         """按显存倒推参数起服务。起不来就降档重试，最多 oom_retry 次。"""
         lm = self.cfg.get("local_model") or {}
-        server = find_server()
+        try:
+            server = find_server(str(lm.get("server_path") or "").strip())
+        except TypeError:          # 兼容测试里 monkeypatch 的无参 find_server
+            server = find_server()
         # 换模型/重载时先把旧进程停掉，等显存真的还回来再量空闲显存。
         # 2026-12-27 实测：旧模型还占着 6G 时量到 free≈5G，plan 倒推出 ctx 2048 +
         # 部分层上 GPU；起来后联合复核请求（实测 2482 tokens）直接 400，

@@ -5895,21 +5895,33 @@ function lexCard(kind) {
 const MODELS_CACHE = { models: [], status: {}, server: {}, env: {}, scan_by: "", scan_root: "",
   estimate: {} };
 let _modelsProbed = false;
+// 正在进行的 /api/models 请求（2026-12-30：初次打开时「预热」和点页签会并发各发一次慢探测，
+// 后回来的那次把整页重建，用户刚滚到模型列表就被弹回顶部 → 复用同一请求 + 同一结果只渲染一次）
+let _modelsReq = null;
+let _modelsSeq = 0;
+let _modelsRenderedSeq = 0;
 
 async function openModelsTab(switchTab = true, forceEnv = false) {
   if (switchTab) switchTabTo("models");
   const host = $("models");
   if (!host) return;
-  if (!MODELS_CACHE.models.length) {
-    host.innerHTML = `<div class="callout">正在读模型库、显卡和服务端口…（第一次要 1~2 秒）</div>`;
-  } else if (forceEnv) {
-    toast("正在体检本机…", "", "敲一下显卡和各路模型端口", 2200);
-  }
   // 第一次打开才真去连服务（要等超时）；之后读缓存，想刷新点「重新体检」
   const probe = forceEnv || (!_modelsProbed && !(MODELS_CACHE.status || {}).checked_at);
+  const reuse = _modelsReq && !forceEnv;
+  if (!reuse && !MODELS_CACHE.models.length) {
+    host.innerHTML = `<div class="callout">正在读模型库、显卡和服务端口…（第一次要 1~2 秒）</div>`;
+  } else if (forceEnv && !_modelsReq) {
+    toast("正在体检本机…", "", "敲一下显卡和各路模型端口", 2200);
+  }
+  let entry = reuse ? _modelsReq : null;
+  if (!entry) {
+    const p = api("/api/models" + (probe ? "?env=1" : ""));
+    entry = { promise: p, probe, seq: ++_modelsSeq };
+    _modelsReq = entry;
+  }
   try {
-    const r = await api("/api/models" + (probe ? "?env=1" : ""));
-    if (probe) _modelsProbed = true;
+    const r = await entry.promise;
+    if (entry.probe) _modelsProbed = true;
     MODELS_CACHE.models = r.models || [];
     MODELS_CACHE.status = r.status || {};
     MODELS_CACHE.server = r.server || {};
@@ -5918,9 +5930,14 @@ async function openModelsTab(switchTab = true, forceEnv = false) {
     MODELS_CACHE.scan_root = r.scan_root || "";
     MODELS_CACHE.estimate = r.estimate || {};
     MODELS_CACHE.vision = r.vision || {};
+    // 同一份响应（预热 + 点页签共用）只渲染一次；被更新的请求顶掉的旧请求也不再回写
+    if (entry.seq !== _modelsSeq || _modelsRenderedSeq === entry.seq) return;
+    _modelsRenderedSeq = entry.seq;
     renderModels(host);
   } catch (e) {
-    host.innerHTML = `<div class="callout">探测失败：${esc(e.message)}</div>`;
+    if (entry.seq === _modelsSeq) host.innerHTML = `<div class="callout">探测失败：${esc(e.message)}</div>`;
+  } finally {
+    if (_modelsReq === entry) _modelsReq = null;
   }
 }
 
@@ -5939,30 +5956,43 @@ function fmtCtx(n) {
   return v >= 1024 ? `${Math.round(v / 1024)}k` : String(v);
 }
 
-/* 2026-12-30：本地模型页「llama.cpp 推荐与调用说明」弹窗（顶部推荐的「完整说明」入口） */
+/* 2026-12-30：本地模型页「llama.cpp 推荐与调用说明」弹窗（体检卡新增的显眼提示条入口） */
 function showLlamaGuide() {
   let m = $("llama-modal");
   if (!m) {
     m = el("div", "modal");
     m.id = "llama-modal";
-    m.innerHTML = `<div class="modal-box" style="width:min(740px,100%)">
-      <div class="modal-head"><h3>推荐本地模型运行工具：llama.cpp</h3><span class="x" id="llama-x" title="关闭">✕</span></div>
+    m.innerHTML = `<div class="modal-box" style="width:min(780px,100%)">
+      <div class="modal-head"><h3>本地推理推荐 llama.cpp：装在哪、搬史怎么调用</h3><span class="x" id="llama-x" title="关闭">✕</span></div>
       <div class="modal-body">
-        <p><b>llama.cpp</b> 是轻量级本地 LLM 推理引擎，纯 C/C++ 实现，支持 CPU / CUDA / Vulkan / Metal 等后端，GGUF 量化模型开箱即用；项目里的 <code>llama-server</code> 就是它的 OpenAI 兼容 HTTP 服务。</p>
+        <p><b>为什么要用它：</b><b>llama.cpp</b> 是轻量级本地 LLM 推理引擎，纯 C/C++ 实现，支持 CPU / CUDA / Vulkan / Metal 等后端，GGUF 量化模型开箱即用；项目里的 <code>llama-server</code> 就是它的 OpenAI 兼容 HTTP 服务。搬史用它做本地 VLM / 裁判 / 安全预筛，不花云端 token、内容不出本机。</p>
+        <h4>下载哪个包</h4>
         <ul>
           <li><b>官网/GitHub</b>：<a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener noreferrer">https://github.com/ggml-org/llama.cpp</a></li>
-          <li><b>Windows 预编译版下载</b>：<a href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer">https://github.com/ggml-org/llama.cpp/releases</a><br>
-            选择 <code>llama-bXXXX-bin-win-cuda-xx-x64.zip</code>，按本机显卡选 CUDA 12.4 或 13.x 版本。</li>
+          <li><b>Windows 预编译版</b>：<a href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer">https://github.com/ggml-org/llama.cpp/releases</a><br>
+            下载 <code>llama-bXXXX-bin-win-cuda-xx.x-x64.zip</code>（NVIDIA 显卡：按显卡驱动支持的 CUDA 版本选 12.4 或 13.x；AMD/核显选 <code>vulkan</code>；没有独显选 <code>cpu</code>）。解压后确认目录里能看到 <code>llama-server.exe</code>。</li>
         </ul>
-        <h4>搬史项目调用 / 接管方式</h4>
+        <h4>要提前告诉搬史存放目录吗？——不用手动填，它会自己找</h4>
         <ul>
-          <li>搬史项目可直接调用 <code>llama-server</code> 提供的 OpenAI 兼容接口（默认示例 <code>http://127.0.0.1:1234/v1</code>），并接管已运行的模型；无需额外适配。</li>
-          <li>推荐将 <code>llama-server</code> 作为本地 VLM / 裁判 / 安全预筛的后端；按项目配置的模型路径、<code>mmproj</code>、context、ngl 启动。</li>
+          <li><b>自动查找顺序</b>（<code>sc_models.find_server()</code>）：
+            ① 系统 PATH 里的 <code>llama-server</code>；
+            ② 盘符根目录及常见收纳目录下名字以 <code>llama</code> 开头的文件夹（如 <code>D:\\Ai\\llama-b9297-bin-win-cuda-13.1-x64\\</code>）；
+            ③ 项目目录根 / <code>tools</code> / <code>bin</code> / <code>llama</code> 下的 <code>llama-server.exe</code>；
+            ④ LM Studio 自带的 <code>llama-server.exe</code>。
+            多个候选时优先 CUDA 版，再按版本号选最新，不会误用纯 CPU 版。</li>
+          <li><b>建议放法</b>：把解压出来的文件夹放到项目下的 <code>llama\\</code> 目录（或任意盘符根目录、<code>D:\\Ai\\llama-…</code>），保证 <code>llama-server.exe</code> 在解压根目录；也可以把该目录加进系统 PATH。</li>
+          <li><b>想固定/自动找不到时</b>：在左栏搜索「llama-server 路径」，或到「本地模型 → 本地模型参数 → llama-server 路径」直接填 <code>llama-server.exe</code> 的完整路径（留空 = 自动找）。</li>
+          <li><b>模型放哪</b>：GGUF 模型和同目录的 <code>mmproj</code>（视觉投影）放在「本地模型 → 模型库目录」里，程序自动扫描、点「载入」即可，不需要手填模型路径。</li>
+        </ul>
+        <h4>搬史怎么调用它（两种方式）</h4>
+        <ul>
+          <li><b>接管已在运行的服务</b>：你自己在 LM Studio 或命令行起好 <code>llama-server</code> 后，搬史通过 OpenAI 兼容接口调用（配置「本地模型地址」，例如 <code>http://127.0.0.1:1234/v1</code> 或 llama.cpp 默认的 8080）；「关闭」时只松手，不杀外部进程。</li>
+          <li><b>由搬史拉起</b>：在「本地模型」页点模型上的「载入」，程序用找到的 <code>llama-server.exe</code> 按配置拼命令行启动：<code>-m 模型.gguf --mmproj 视觉投影 -c 上下文 -ngl 层数 --host 127.0.0.1 --port 端口</code>，再带 <code>-fit off / -fa on / --jinja</code> 及采样、并行、缓存等本地模型参数；启动后同样是调它的 HTTP 接口。</li>
         </ul>
         <h4>资源控制边界</h4>
         <ul>
-          <li>模型参数配置 / 懒加载（用时才载入）、显存看门狗、动态熔断 / 自动释放显存：<b>只对搬史项目自己拉起的模型进程生效</b>。</li>
-          <li>若用 LM Studio / Ollama 手动载入模型，搬史项目只是「接管调用」，<b>不控制其加载/卸载时机</b>；显存与模型生命周期由外部工具管理，看门狗不会去 kill 外部进程。</li>
+          <li>模型参数配置 / 懒加载（用时才载入）、显存看门狗、动态熔断 / 自动释放显存：<b>只对搬史自己拉起的模型进程生效</b>。</li>
+          <li>若用 LM Studio / Ollama 手动载入模型，搬史只是「接管调用」，<b>不控制其加载/卸载时机</b>；显存与模型生命周期由外部工具管理，看门狗不会去 kill 外部进程。</li>
           <li>接管外部模型时仍显示显存预算/警告；显存不足时不会强行拉起第二个模型。</li>
         </ul>
       </div>
@@ -5988,6 +6018,12 @@ function renderModels(host) {
   // 2026-12-26：本地只认一个模型——你手动载入 / 程序识别到的那个，自动兼任
   // 裁判（分类/打分）、安全预筛、图文兜底；不再逐个指派角色。
   const mainMode = String((S.cfg || {})["local_model.decide"] || "local") === "local";
+  // 重新渲染（重新体检/载入模型后刷新）前先记住左右两栏的滚动位置，渲染完还原，
+  // 避免用户正翻到模型列表/参数项时被弹回顶部
+  const prevLeft = host.querySelector(".lm-left");
+  const prevRight = host.querySelector(".lm-right");
+  const keepLeft = prevLeft ? prevLeft.scrollTop : 0;
+  const keepRight = prevRight ? prevRight.scrollTop : 0;
   host.innerHTML = "";
 
   // ① 本机体检（2026-12-30 回撤：恢复原 2×2 紧凑布局，不再左右分栏占高度；
@@ -5997,7 +6033,8 @@ function renderModels(host) {
     <div class="envkv">显卡<b title="${esc(g.name || "")}">${esc(g.name || "未检测到独显")}</b></div>
     <div class="envkv">显存<b>${g.free_gb ?? "—"}G 空闲 / ${g.total_mb ? Math.round(g.total_mb / 1024) + "G" : "—"}</b></div>
     <div class="envkv">处理器<b>${env.cpu_cores || "—"} 核 · 内存 ${env.mem_gb || "—"}G</b></div>
-    <div class="envkv">本地服务<b>${esc(svcText(svc))}</b><span class="envrec-more" id="envrec-more" role="button" tabindex="0" title="查看 llama.cpp 推荐、下载选择与资源控制边界说明">llama.cpp 说明</span></div>`;
+    <div class="envkv">本地服务<b>${esc(svcText(svc))}</b></div>
+    <button class="envrec-more" id="envrec-more" type="button" title="点开查看：为什么推荐 llama.cpp、怎么下载安装、解压到哪、搬史怎么找到并调用它，以及资源控制边界"><span class="ic">ⓘ</span>本地推理推荐 llama.cpp —— 怎么装 / 放哪 / 搬史怎么调用？点此看说明</button>`;
   host.appendChild(card);
   const moreBtn = card.querySelector("#envrec-more");
   if (moreBtn) {
@@ -6316,6 +6353,14 @@ function renderModels(host) {
 
   // ④ 本地模型参数：把「参数配置 → 本地模型」那一整组分节搬到右栏（2/3 宽）
   renderLocalParams(rightCol);
+  if (keepLeft) {
+    leftCol.scrollTop = keepLeft;
+    requestAnimationFrame(() => { if (leftCol.isConnected) leftCol.scrollTop = keepLeft; });
+  }
+  if (keepRight) {
+    rightCol.scrollTop = keepRight;
+    requestAnimationFrame(() => { if (rightCol.isConnected) rightCol.scrollTop = keepRight; });
+  }
 }
 
 /* 本地模型页的参数区块：复用左栏 renderField（含说明/建议/重置/脏标记），
@@ -7464,13 +7509,13 @@ function switchTabTo(name) {
   S.tab = name;
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + name));
-  if (name === "models") openModelsTab(false);
+  if (name === "models") S._tabRenderPromise = openModelsTab(false);
   if (name === "quarantine") loadQuarantine();
   if (name === "lex") loadLex();
   if (name === "token") renderTokenPage();
   if (name === "audit") renderAuditPage();
   if (name === "strategy") renderStrategyPage();
-  if (name === "cp") renderCpPage();
+  if (name === "cp") S._tabRenderPromise = renderCpPage();
 }
 
 /* ------------------------------------------------------------------ 审核配置项汇总页
@@ -9552,13 +9597,27 @@ document.addEventListener("DOMContentLoaded", () => {
       if (row._paramHit) { locateParam(row._paramHit, paramTerms($("search").value)); _prCollapse(); }
     },
   });
-  // 2026-12-30 第二轮修正：搜索结果做成搜索框正下方的浮层下拉——
-  //   点击某一项 → 定位并自动收起（不占参数配置空间）；
-  //   鼠标移回搜索框附近 / 聚焦输入框 → 有关键词且已渲染结果时自动再弹出；
-  //   鼠标移出搜索框（含下拉）区域 / 点页面别处 → 收起；清空关键词 → 清空并消失。
+  // 2026-12-30 第三轮修正：浮层下拉的收起改为「延迟 + 悬停桥接」——
+  //   之前鼠标从搜索框移向结果层的途中（6px 间隙）就触发 mouseleave 立刻收起，根本点不到；
+  //   现在鼠标离开搜索框/结果层后等 420ms 再收，移进搜索框或结果层立刻取消；
+  //   点击结果项才立即收起；清空关键词立即消失。
   const _prHasResults = () => paramTerms($("search").value).length > 0 && (S._prItems || []).length > 0;
-  const _prOpen = () => { const h = $("param-results"); if (h && _prHasResults()) h.hidden = false; };
-  const _prCollapse = () => { const h = $("param-results"); if (h) h.hidden = true; };
+  let _prCloseTimer = 0;
+  const _prCancelClose = () => { if (_prCloseTimer) { clearTimeout(_prCloseTimer); _prCloseTimer = 0; } };
+  const _prOpen = () => {
+    _prCancelClose();
+    const h = $("param-results");
+    if (h && _prHasResults()) h.hidden = false;
+  };
+  const _prCollapse = () => {
+    _prCancelClose();
+    const h = $("param-results");
+    if (h) h.hidden = true;
+  };
+  const _prArmClose = (ms = 420) => {
+    _prCancelClose();
+    _prCloseTimer = setTimeout(() => { _prCloseTimer = 0; _prCollapse(); }, ms);
+  };
 
   const paramTerms = (q) => String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
   // 参数搜索索引：全部字段（含「本地模型」「定制化内容处理策略」「词库与提示词」这些不在左栏但右侧有独立页面的分节）。
@@ -9646,11 +9705,27 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   };
   const _paramFlash = (row) => {
+    // 2026-12-30 第三轮：定位高亮不再 3.4 秒自动摘掉（用户反馈「几秒后又失去定位」）；
+    // 保留直到下一次定位 / 清空搜索，外圈 outline 一直可见。
+    document.querySelectorAll(".field.param-locate").forEach((n) => { if (n !== row) n.classList.remove("param-locate"); });
     row.classList.remove("param-locate");
     void row.offsetWidth;                 // 重启动画
     row.classList.add("param-locate");
-    clearTimeout(row._plTimer);
-    row._plTimer = setTimeout(() => row.classList.remove("param-locate"), 3400);
+  };
+  // 定位后的滚动：页面异步渲染/展开折叠会让内容高度继续变化，滚一次会被顶跑。
+  // 这里滚到位后在 120ms / 420ms 各再校准一次（用户中途自己滚轮/触摸/点击则立刻停手）。
+  const _scrollLocate = (row) => {
+    const go = (behavior) => {
+      if (!row || !document.body.contains(row)) return;
+      try { row.scrollIntoView({ behavior, block: "center" }); } catch (e) { try { row.scrollIntoView(); } catch (e2) {} }
+    };
+    go("smooth");
+    let userMoved = false;
+    const mark = () => { userMoved = true; };
+    ["wheel", "touchstart", "mousedown", "keydown"].forEach((ev) =>
+      window.addEventListener(ev, mark, { passive: true, once: true }));
+    setTimeout(() => { if (!userMoved) go("smooth"); }, 120);
+    setTimeout(() => { if (!userMoved) go("auto"); }, 420);
   };
   const locateParam = async (it, terms) => {
     if (!it) return;
@@ -9658,13 +9733,25 @@ document.addEventListener("DOMContentLoaded", () => {
     document.querySelectorAll("#sections .section").forEach((s) => smClear(s));
     document.querySelectorAll(".field.param-locate").forEach((n) => n.classList.remove("param-locate"));
     if (it.page && it.page !== "left") {
-      // 「本地模型」「定制化内容处理策略」「词库与提示词」：自动打开对应页面再定位
+      // 「本地模型」「定制化内容处理策略」「词库与提示词」：自动打开对应页面再定位。
+      // 2026-12-30 第三轮：先等该页的异步渲染（/api/models 或 cp 列表）真正结束再找行，
+      // 否则会定位到旧 DOM 上，等接口回来重绘后滚动位置归零、高亮消失（「自己跑了」）。
       try { switchTabTo(it.page); } catch (e) {}
+      try {
+        const p = S._tabRenderPromise;
+        if (p && typeof p.then === "function") await p;
+      } catch (e) {}
+      if (it.page === "models") {
+        // 本地模型页参数栏可能处于收起状态：先点开，参数项才会被渲染出来
+        const pane = document.getElementById("pane-models");
+        const lm = pane && pane.querySelector(".lm-params.closed");
+        if (lm) { const fb = lm.querySelector(".lm-fold-btn"); if (fb) { try { fb.click(); } catch (e) {} } }
+      }
       let row = null;
-      for (let i = 0; i < 18; i++) {     // 页面异步渲染时稍等重试
+      for (let i = 0; i < 30; i++) {     // 页面异步渲染时稍等重试（最多约 3 秒）
         row = _paramRowEl(it.path, it.page);
         if (row) break;
-        await new Promise((r) => setTimeout(r, 90));
+        await new Promise((r) => setTimeout(r, 100));
       }
       if (!row) {
         toast("该参数在当前模式下不可见 / 已隐藏", "warn",
@@ -9674,7 +9761,7 @@ document.addEventListener("DOMContentLoaded", () => {
       _paramExpandFolds(row);
       _paramMarkTerms(row, terms);
       _paramFlash(row);
-      try { row.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { row.scrollIntoView(); }
+      _scrollLocate(row);
       toast("已定位到参数", "", `${it.pageName} · ${it.label}（${it.path}）`, 2600);
       return;
     }
@@ -9701,7 +9788,7 @@ document.addEventListener("DOMContentLoaded", () => {
     _paramExpandFolds(row);
     _paramMarkTerms(row, terms);
     _paramFlash(row);
-    try { row.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { row.scrollIntoView(); }
+    _scrollLocate(row);
     if (row.classList.contains("conflict-off")) {
       toast("该参数当前被上游开关限制（当前模式下不可用）", "warn",
         `可在该行点「恢复可用」或打开对应模式；${it.path}`, 4600);
@@ -9750,6 +9837,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       S._prAutoOpened = [];
       document.querySelectorAll("#sections .section").forEach((sec) => smClear(sec));
+      document.querySelectorAll(".field.param-locate").forEach((n) => n.classList.remove("param-locate"));
       if (typeof syncFoldButtons === "function") syncFoldButtons();
       _paramNav.clear();
       return;
@@ -9764,14 +9852,24 @@ document.addEventListener("DOMContentLoaded", () => {
     _paramTimer = setTimeout(runParamSearch, 90);
   };
   const _prWrap = $("search-wrap");
+  const _prHost = $("param-results");
   if (_prWrap) {
     _prWrap.addEventListener("mouseenter", () => { _prOpen(); });
-    _prWrap.addEventListener("mouseleave", () => { _prCollapse(); });
+    _prWrap.addEventListener("mouseleave", () => { _prArmClose(); });
+  }
+  if (_prHost) {
+    // 结果层自身悬停保持打开（鼠标经过 6px 间隙时靠延迟兜住，进来后取消收起计时）
+    _prHost.addEventListener("mouseenter", () => { _prOpen(); });
+    _prHost.addEventListener("mouseleave", () => { _prArmClose(); });
   }
   $("search").addEventListener("focus", () => { _prOpen(); });
   $("search").addEventListener("click", () => { _prOpen(); });
+  $("search").addEventListener("input", () => { if (_prHasResults()) _prOpen(); });
   smBindKeys($("search"), _paramNav);
-  $("search").addEventListener("keydown", (e) => { if (e.key === "Escape") _prCollapse(); });
+  $("search").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") _prCollapse();
+    else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && _prHasResults()) _prOpen();
+  });
   $("search-clr").onclick = () => {
     $("search").value = "";
     $("search-wrap").classList.remove("has");
@@ -9779,7 +9877,6 @@ document.addEventListener("DOMContentLoaded", () => {
     runParamSearch();
   };
   // 搜索结果列表：整行可点击（手型 + 悬浮高亮整行 + 提示「点击定位到完整参数」），键盘 Enter/空格同样定位
-  const _prHost = $("param-results");
   if (_prHost) {
     _prHost.addEventListener("click", (e) => {
       const row = e.target.closest ? e.target.closest(".pr-row") : null;

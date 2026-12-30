@@ -757,6 +757,46 @@ def _enforcement_desc(val: str) -> str:
     return table.get(v, v or "（未设置）")
 
 
+def _pending_breakdown(conn) -> tuple:
+    """把 candidate_pool 里 pending/deferred 拆成 (合计, 达标排队待投, 差门槛/等谷时)。
+
+    光数 status='pending' 会把「差门槛 / 分类关了」永远投不出去的条目也报成待处理，
+    用户看到「待处理 53 条」会以为马上要发。口径与面板 disposition_of 保持一致。
+    """
+    _prows = conn.execute(
+        "SELECT status, category, score, route, defer_reason, engine, extra, policy_delta "
+        "FROM candidate_pool WHERE status IN ('pending','deferred')").fetchall()
+    pending = len(_prows)
+    pending_ready = 0
+    pending_wait = 0
+    try:
+        _engm = _engine()
+        _cfgm = _cfg()
+        for _r in _prows:
+            if _r["status"] == "deferred":
+                pending_wait += 1
+                continue
+            try:
+                _ex = json.loads(_r["extra"] or "{}")
+            except Exception:  # noqa: BLE001
+                _ex = {}
+            _sc = float(_r["score"] or 0)
+            try:
+                _sc += float(_r["policy_delta"] or 0)
+            except Exception:  # noqa: BLE001
+                pass
+            _disp = _engm.disposition_of(
+                _r["status"], _sc, _r["category"] or "", _r["route"] or "",
+                _cfgm, _r["defer_reason"] or "", str(_r["engine"] or ""), _ex)
+            if str(_disp).startswith("达标待投"):
+                pending_ready += 1
+            else:
+                pending_wait += 1
+    except Exception:  # noqa: BLE001
+        pending_ready, pending_wait = 0, pending
+    return pending, pending_ready, pending_wait
+
+
 def _status_text() -> str:
     """QQ 控制台 /状态 的整段文案（2026-12-23 第 11 条：按用户给的模板重排）。
 
@@ -765,9 +805,7 @@ def _status_text() -> str:
     """
     try:
         with _engine().db() as conn:
-            pending = conn.execute(
-                "SELECT COUNT(*) c FROM candidate_pool WHERE status IN ('pending','deferred')"
-            ).fetchone()["c"]
+            pending, pending_ready, pending_wait = _pending_breakdown(conn)
             today = conn.execute(
                 "SELECT COUNT(*) c FROM candidate_pool WHERE status='published' "
                 "AND date(published_at)=date('now','localtime')").fetchone()["c"]
@@ -896,8 +934,9 @@ def _status_text() -> str:
 
     return (f"📊 搬屎状态\n"
             f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"今日已发：{today} 条 ｜ 待处理：{pending} 条\n"
-            f"隔离区：{quar} 条 ｜ 队列：{q_txt}\n"
+            f"今日已发：{today} 条 ｜ 待投（达标排队）：{pending_ready} 条\n"
+            f"差门槛/等谷时：{pending_wait} 条（待处理合计 {pending}）｜ 隔离区：{quar} 条\n"
+            f"队列：{q_txt}\n"
             f"{batch_line}\n"
             f"Token 估算：今日云端约 {tok_txt}（{tok_n} 次调用，按官方用量累计；本地 VLM 0 Token）\n"
             f"搬运模式：{eng}\n"

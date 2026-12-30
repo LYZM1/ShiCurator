@@ -87,8 +87,9 @@ CALIB = (
     "  · 8 分以上必须有一句话能说清的具体看点（硬信息/反转/梗/神级画面/明显离谱），"
     "不要因为「没毛病/完成度正常/看着舒服」给 8 分。\n"
     "  · worth=true 仅当确实值得单独发一条；普通日常、普通好看一律 false。\n"
-    "  · 教程/日常截图的「无看点」是结论不是起点：先看画面里有没有离谱操作、前后矛盾、"
-    "穿戴与动作对不上、表情肢体反常这类具体反差（有就按画面高分享点给分、worth=true；确实没有就正常判低，别硬找、别硬编）。\n"
+    "  · 无看点是结论不是起点：先按「画面高分享点通用判定」看画面本身有没有可独立成立的看点"
+    "（反差/翻车/表情肢体反应/隐藏细节/组合对比递进/离谱造型场景/强情绪戏剧性等），"
+    "有具体看点就按看点给分、worth=true；确实没有就如实判普通/低分，不硬找、不硬编。\n"
 )
 
 
@@ -133,11 +134,11 @@ _BEAUTY_SHELL_RX = re.compile(
 # 云端 DEFAULT_IMAGE_BLOCK 同步同一套口径。
 SCREEN_HOOK = (
     "\n【画面高分享点通用判定（整体版）】\n"
-    "  · ① 先判相关性（多图/图文混排/连发）：时间窗近、同发送者、画面相似(dHash)、文字相似、上下文接得上 = 相关/成套/同一事件/对比递进 → 整体联合看、联合评分；不相关 → 不硬合，各自独立评；严禁把不相关的几张图凑成「前后对比/反差」。单图跳过此步。\n"
-    "  · ② 再找画面本身可独立成立的看点（不靠配文也成立）：反差、翻车（说的和做的不一致 / 前后矛盾 / 穿戴与动作对不上）、表情肢体反应、隐藏细节/彩蛋（角落、文字、手势、道具）、组合对比递进、离谱造型场景、强情绪戏剧性、其他具体细节。示例非穷举；有才指出具体哪里怪/哪里不对，确实没有就如实判普通、不硬找不硬编。\n"
-    "  · ③ 分享度评分：10=看一眼就想转的强反差/翻车/抽象到极致；8-9=明显有梗、值得单发；6-7=有具体看点、顺手带上不亏；4-5=普通日常小怪、不够分享；0-3=无独立画面看点/普通教程/重复画面凑数。\n"
-    "  · ④ 判定顺序：先相关性 → 先看画面本身找看点 → 再对照字幕/配文是否与画面一致（不一致要指出具体哪处）→ 多图相关才整体/对比/递进看、不拆碎，不相关就分开或取最优一张 → 找不到明确独立画面看点才给低分；拿不准就算了，不硬找。\n"
-    "  · ⑤ 联动：有明确画面高分享点（反差/翻车/离谱细节等）→ 按 搞笑/离谱/故事 等给 6-8 分，强反差/翻车可更高，别因为「只是教程/日常截图」就压成低质；普通操作/教程/日常/重复画面 → 低分/worth=false；教程别只看标题就跳过画面：确实有离谱操作、前后矛盾、穿戴与动作对不上等画面反差才按看点给分，看了确实普通就正常判低，不硬找。\n"
+    "  · ① 先做相关性判定（多图/图文混排/连发）：时间窗近、同发送者、画面相似(dHash)、文字相似、上下文接得上 → 相关/成套/同一事件/有对比递进关系 → 作为一个整体联合看、联合评分；不相关 → 不硬合，按各自独立内容处理或取最优一张；不相关图不能为了凑反差/对比强行合并。单图跳过此步。\n"
+    "  · ② 再看画面本身有没有可独立成立的看点（脱离配文单看画面，有没有让人停顿、疑惑、发笑、想转的异常或可聊点；示例非穷举）：反差（画面实际与字幕/配文/常识不一致）；翻车（动作失误、事故、失控、误操作；说的和做的不一致/穿戴与动作对不上）；表情/肢体反应（夸张、社死、懵圈、强互动）；隐藏细节/彩蛋（背景、角落、手部、道具、穿搭）；组合对比/递进（多图前后/左右/连续帧拼出反差或反转）；离谱造型/场景（穿搭、道具、场景本身不合常理）；强情绪/戏剧性（破防、发疯、强冲突、尴尬到极点）；其他（视角/构图误导、文字双关、材质错觉、交互错位等，独立成立即可）。有才指出具体哪里怪；确实没有就如实判普通/低分，不硬找、不硬编。\n"
+    "  · ③ 分享度评分（不是有异常就高分，按分享冲动与独立成立程度）：10=看画面立刻想转，强反差/翻车/抽象到极致；8-9=明显有梗/有料、值得单发；6-7=有具体看点、顺手带上不亏；4-5=普通日常/小怪、不够分享；0-3=无独立画面看点、普通教程、重复画面、凑数。\n"
+    "  · ④ 判定顺序：先做相关性判定决定是否联合看 → 相关后先看画面本身找看点，再对照字幕/配文是否与画面一致（不一致要指出具体哪处）→ 多图相关才按整体/对比/递进看、不拆碎；不相关分开或取最优一张 → 无明确独立画面看点才给低分/worth=false → 拿不准就算了。\n"
+    "  · ⑤ 联动规则：有明确画面高分享点 → 按 搞笑/离谱/故事 等给 6-8 分，强反差/翻车可更高；普通操作/教程/日常/重复画面 → 低分/worth=false；无明确可验证事实主张 → 不触发查真假，有事实主张且见闻/知识标签才查；查真假结论只作旁证，不扣分、不拦发布；敏感/安全仍按全局硬规则优先，不受上述打分覆盖。\n"
 )
 
 
@@ -1157,6 +1158,39 @@ def _st_bool(v) -> bool:
     return str(v or "").strip().lower() in ("true", "1", "yes", "是", "y")
 
 
+def _norm_text_safety(data: dict, model: str = "") -> dict:
+    """把模型返回的文字安全预筛字段（minor_sexual/sexual/gore/conf/verdict/why）
+    归一成 safety_text_review 的返回结构；安全文字预筛与本地裁判顺带产出共用。"""
+    out = {"ok": False, "hits": [], "suspect_hits": [], "minor_sexual": False,
+           "sexual": False, "gore": False, "conf": 0.0, "verdict": "", "why": "",
+           "model": model or "", "prompt_type": "safety_text_screen", "ms": 0,
+           "skipped": False, "error": ""}
+    if not isinstance(data, dict) or not data:
+        return out
+    for k, _hk in _SAFETY_TEXT_HITS:
+        if _st_bool(data.get(k)):
+            out[k] = True
+    _v = str(data.get("verdict") or "").strip()
+    if _v not in ("确认", "疑似存疑", "误判可能", "无法判断"):
+        _v = "确认" if (out["minor_sexual"] or out["sexual"] or out["gore"]) else "误判可能"
+    try:
+        _cf = float(data.get("conf") or 0)
+    except (TypeError, ValueError):
+        _cf = 0.0
+    out.update({"ok": True, "verdict": _v, "conf": max(0.0, min(1.0, _cf)),
+                "why": str(data.get("why") or "")[:80]})
+    hits, sus = [], []
+    for k, _hk in _SAFETY_TEXT_HITS:
+        if not out[k]:
+            continue
+        if _v == "确认":
+            hits.append(_hk)
+        elif _v in ("疑似存疑", "无法判断"):
+            sus.append(_hk)
+    out["hits"], out["suspect_hits"] = hits, sus
+    return out
+
+
 def safety_text_review(text: str = "", ocr_text: str = "", cfg: dict | None = None,
                        extra_text: str = "") -> dict:
     """本地 VLM 文字类安全预筛（正文 + 图内文字/描述）。0 token。
@@ -1199,27 +1233,7 @@ def safety_text_review(text: str = "", ocr_text: str = "", cfg: dict | None = No
         if not data:
             out["error"] = "模型没返回 JSON"
         else:
-            for k, _hk in _SAFETY_TEXT_HITS:
-                if _st_bool(data.get(k)):
-                    out[k] = True
-            _v = str(data.get("verdict") or "").strip()
-            if _v not in ("确认", "疑似存疑", "误判可能", "无法判断"):
-                _v = "确认" if (out["minor_sexual"] or out["sexual"] or out["gore"]) else "误判可能"
-            try:
-                _cf = float(data.get("conf") or 0)
-            except (TypeError, ValueError):
-                _cf = 0.0
-            out.update({"ok": True, "verdict": _v, "conf": max(0.0, min(1.0, _cf)),
-                        "why": str(data.get("why") or "")[:80], "model": vm})
-            hits, sus = [], []
-            for k, _hk in _SAFETY_TEXT_HITS:
-                if not out[k]:
-                    continue
-                if _v == "确认":
-                    hits.append(_hk)
-                elif _v in ("疑似存疑", "无法判断"):
-                    sus.append(_hk)
-            out["hits"], out["suspect_hits"] = hits, sus
+            out.update(_norm_text_safety(data, vm))
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
     out["ms"] = int((time.time() - t0) * 1000)
@@ -2169,7 +2183,7 @@ def _clean_judge_inputs(text: str, ocr_text: str) -> tuple:
 def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
           cfg: dict | None = None, recent=None, use_model: bool = True,
           rules: dict | None = None, cats: list | None = None,
-          meme_ref: str = "", prompt_mode: str = "") -> dict:
+          meme_ref: str = "", prompt_mode: str = "", text_safety: bool = False) -> dict:
     """
     返回 {share, score, score_kind, keywords, comment, category, why, engine, ms}
     share 与 score 同值（0-10），保留 share 这个键是为了不动下游的库表与排序。
@@ -2197,7 +2211,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     # 不带的话，用户改完规则还得等 30 分钟 TTL 才生效，会以为改了没用。
     rule_sig = _sha(json.dumps(rules or {}, sort_keys=True, ensure_ascii=False))[:10]
     _rj2 = str(lm.get("model") or "").strip()
-    cache_key = _sha(text, ocr_text, _rj2, lm.get("base"), rule_sig, meme_ref, _ptype)
+    cache_key = _sha(text, ocr_text, _rj2, lm.get("base"), rule_sig, meme_ref, _ptype,
+                     "tsf" if text_safety else "")
     ttl = float(lm.get("cache_ttl_minutes", 30)) * 60
     with _LOCK:
         hit = _CACHE.get(cache_key)
@@ -2244,6 +2259,15 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
            if _pmode == "full" else
            "只做初步分类和打分（安全判定交给专门环节）。先写 why，最后写 score。")
     )
+    if text_safety:
+        # 2026-12-30 第三轮：纯文字消息的文字安全预筛并入这一次本地裁判调用（同一次 VLM 请求），
+        # 不再先单独调一次 safety_text_review 再调 judge 把同一段文字识别两遍。
+        prompt += ("\n另：在同一个 JSON 里额外给这段文字做安全预筛（正文＋图内文字；谐音/暗语/拼音缩写也算；"
+                   "宁少报不多报，正常新闻通报/科普/法律讨论/玩梗/影视虚构不算；拿不准写疑似存疑、别写确认）："
+                   '\n"text_safety":{"minor_sexual":false,"sexual":false,"gore":false,"conf":0.0,'
+                   '"verdict":"确认|疑似存疑|误判可能|无法判断","why":"20字内"}\n'
+                   "minor_sexual=未成年带性化/性交易/引诱招募；sexual=露骨色情描述/招嫖卖片/福利资源引流；"
+                   "gore=真实血腥暴力细节。")
     # 只把「开着」的分类交给本地模型：关掉的分类给出去了，模型就会按它判、
     # 按它的上限压分，最后落库挂一个投不出去的名义（见 shicurator.prompt_categories）。
     # cats 由上层传入时以它为准：纯文字消息不会拿到「二次元图」这种只属于图的分类。
@@ -2311,6 +2335,12 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
             }
             if _clean_note:
                 out["clean_note"] = _clean_note
+            if text_safety and isinstance(data.get("text_safety"), dict):
+                out["text_safety"] = _norm_text_safety(data.get("text_safety"), model)
+            elif text_safety:
+                out["text_safety"] = {"ok": False, "error": "模型没返回 text_safety 段",
+                                      "skipped": False, "hits": [], "suspect_hits": [],
+                                      "prompt_type": "safety_text_screen", "ms": 0}
             out = calibrate_score(out, cfg, blob=f"{text or ''}\n{ocr_text or ''}")
             if mi and failed_models:
                 # 失败的是谁就写谁（以前写配置指派的裁判，回退成功时它恰好是成功的

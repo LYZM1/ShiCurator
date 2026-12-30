@@ -4415,7 +4415,7 @@ _PRIV_FAKE_NUM = {"13800138000", "12345678901", "10000000000", "13800138001"}
 
 
 def _local_worth_gate(body: str, ocr_text: str = "", keywords=None, category_hint: str = "",
-                      *, where: str = "") -> dict:
+                      *, where: str = "", text_safety: bool = False) -> dict:
     """本地 VLM 已载入时，先让裁判模型判一下「值不值得发」（2026-12-23 第 5 条）。
 
     规则命中（隐私、图内文字敏感词等）不再一律直接隔离推审核群：
@@ -4446,11 +4446,11 @@ def _local_worth_gate(body: str, ocr_text: str = "", keywords=None, category_hin
     try:
         out = sc_local.judge(body or "", ocr_text or "", list(keywords or []),
                              category_hint=category_hint or "", cfg=_cfg,
-                             use_model=True)
+                             use_model=True, text_safety=text_safety)
     except Exception as exc:  # noqa: BLE001
         log(f"[worth] {where} 本地裁判调用失败（忽略，按规则走）：{type(exc).__name__}: {str(exc)[:80]}")
         return {"ok": False, "worth": False, "share": 0.0, "category": "", "why": "",
-                "engine": "", "reason": "调用失败"}
+                "engine": "", "reason": "调用失败", "judge_out": {}}
     if str(out.get("score_kind") or "") != "model":
         return {"ok": False, "worth": False, "share": float(out.get("share") or 0),
                 "category": str(out.get("category") or ""),
@@ -4473,7 +4473,8 @@ def _local_worth_gate(body: str, ocr_text: str = "", keywords=None, category_hin
         f"{'，' + _why[:40] if _why else ''}）→ "
         + ("值得发，规则让路，继续正常打分/投放流程" if worth else "不值得发/拿不准 → 仍按规则处理"))
     return {"ok": True, "worth": worth, "share": share, "category": cat,
-            "why": _why, "engine": str(out.get("engine") or ""), "reason": ""}
+            "why": _why, "engine": str(out.get("engine") or ""), "reason": "",
+            "judge_out": out}
 
 
 def _rm_file(pth: str) -> bool:
@@ -4629,6 +4630,42 @@ def _rule_vlm_review(blob: str, hard_detail: list, group_name: str = "",
     return {"applied": True, "downgrade": downgrade, "verdict": v,
             "context": str(rr.get("context") or ""), "why": str(rr.get("why") or ""),
             "via": str(rr.get("via") or ""), "codes": codes}
+
+
+def _apply_text_safety(sf: dict, _ts: dict, group_name: str = "") -> dict:
+    """把「本地 VLM 文字安全预筛」结果并入 sf（hits / suspect_hits / force_review / why / text_safety）。
+
+    2026-12-30 第三轮：纯文字消息改为由本地裁判（sc_local.judge）在同一次 VLM 调用里
+    顺带产出文字安全预筛，不再单独多调一次 safety_text_review；只有带图但 VLM 复核
+    被跳过（sf.skipped）时才单独调一次。两处结果都走这里，口径完全一致。
+    """
+    sf = sf if isinstance(sf, dict) else {}
+    sf.setdefault("hits", [])
+    sf.setdefault("suspect_hits", [])
+    sf.setdefault("why", "")
+    _ts = _ts if isinstance(_ts, dict) else {}
+    if _ts.get("ok"):
+        _th, _tsus = list(_ts.get("hits") or []), list(_ts.get("suspect_hits") or [])
+        for _h in _th:
+            if _h not in sf["hits"]:
+                sf["hits"].append(_h)
+        for _h in _tsus:
+            if _h not in sf["hits"] and _h not in sf["suspect_hits"]:
+                sf["suspect_hits"].append(_h)
+        if _th or _tsus:
+            sf["force_review"] = True
+            _tw = f"文字安全预筛（{_ts.get('verdict') or '疑似'}：{_ts.get('why') or '—'}）"
+            sf["why"] = ((sf.get("why") + "；") if sf.get("why") else "") + _tw
+            log(f"[safety] {group_name} 文字安全预筛 {_ts.get('verdict') or '疑似'}："
+                f"{_ts.get('why') or '—'}（命中 {'、'.join(_th + _tsus)}，{_ts.get('ms') or 0}ms）")
+        else:
+            log(f"[safety] {group_name} 文字安全预筛 通过（{_ts.get('verdict') or '干净'}，{_ts.get('ms') or 0}ms）")
+    elif _ts.get("error") and not _ts.get("skipped"):
+        log(f"[safety] {group_name} 文字安全预筛跳过：{str(_ts.get('error'))[:60]}")
+    sf["text_safety"] = {k: _ts.get(k) for k in (
+        "ok", "verdict", "conf", "why", "model", "prompt_type", "hits",
+        "suspect_hits", "ms", "skipped", "error", "minor_sexual", "sexual", "gore")}
+    return sf
 
 
 def _privacy_eval(text: str, cfg: dict | None = None) -> dict:
@@ -5087,8 +5124,13 @@ def check_sensitive_rule_relaxation(cat_patch_rule: dict) -> list:
 DEFAULT_IMAGE_BLOCK = """有图时以画面为准：配文是口号/玩梗/标签堆砌/顺口一提时，按画面主体分类，不按配文。
 合并聊天记录/多图当一整条判：节点文字+每张图的字合起来看（铺垫截图+放大复读+最后吐槽）才成立的梗按整体给分，别只按第一张图判，也别把放大复读的同句当重复扣分；多节点多图是一条史的不同部分。
 随手拍和专门构图分开看：吃饭/开箱/买周边/路上随手按、主体没摆过=随手拍（没反差/事故/笑点 ≤4）；摆拍/整活/抽象/抓拍神瞬间/刻意构图按梗和看点打分，别因「像日常照/不够精修」压成随手拍；水印/精致滤镜不自动加分。
-多图先判成不成套：配文有情侣/配对/同款/前后对比，或画面明显对应/对比/递进/互补 → 整套当一条判，reason 写各张作用，别只挑最好看的；不成套按最值得发的一张判，别把「几张放一起」当反差；单看平平、合起来才成立按整体给分；单条消息的多图/图文混排整条判、不拆条；成套不加分，照看有无看点。
-画面高分享点通用判定（先判相关性再看画面本身）：先判相关性（时间窗/发送者/画面/文字/上下文是否对得上）→ 相关/成套/同一事件/对比递进才整体联合看评分，不相关不硬合、各自独立评，别拿不相干的图凑反差对比；再看画面本身可独立成立的看点——反差、翻车（说的和做的不一致/前后矛盾/穿戴与动作对不上）、表情肢体反应、隐藏细节彩蛋、组合对比递进、离谱造型、强情绪戏剧性、其他具体细节（有才指出具体哪里怪，没有别硬找）；再对照字幕/配文与画面是否一致，不一致写明哪处；评分：10=看一眼就想转的强反差/翻车/抽象到极致；8-9=明显有梗值得单发；6-7=有具体看点；4-5=普通小怪不够分享；0-3=无独立画面看点/普通教程/重复凑数。联动：有明确画面高分享点（反差/翻车/离谱细节）→ 按 搞笑/离谱/故事 给 6-8 分，强反差/翻车可更高，别因为「只是教程/日常截图」压成低质；普通操作/教程/日常/重复画面→低分/worth=false；教程别只看标题跳过画面：确有离谱操作/前后矛盾/穿戴与动作对不上等反差才按看点给分，看了确实普通就正常判低/worth=false，不硬找；拿不准就算了。
+多图先判成不成套：配文有情侣/配对/同款/前后对比，或画面明显对应/对比/递进/互补 → 整套当一条判，reason 写各张作用，别只挑最好看的；不成套按最值得发的一张判；单看平平、合起来才成立按整体给分；单条消息的多图/图文混排整条判、不拆条。
+画面高分享点通用判定（整体版；多图/图文混排/连发/单图都按这个顺序看）：
+① 先做相关性判定：时间窗近、同发送者、画面相似、文字相似、上下文接得上 → 相关/成套/同一事件/有对比递进关系 → 作为一个整体联合看、联合评分；不相关 → 不硬合，按各自独立内容处理或取最优一张；不相关图不能为了凑反差/对比强行合并。
+② 再看画面本身有没有可独立成立的看点（脱离配文单看画面，有没有让人停顿、疑惑、发笑、想转的异常或可聊点；示例非穷举）：反差（画面实际与字幕/配文/常识不一致）；翻车（动作失误、事故、失控、误操作）；表情/肢体反应（夸张、社死、懵圈、强互动）；隐藏细节/彩蛋（背景、角落、手部、道具、穿搭）；组合对比/递进（多图前后/左右/连续帧拼出反差或反转）；离谱造型/场景（穿搭、道具、场景本身不合常理）；强情绪/戏剧性（破防、发疯、强冲突、尴尬到极点）；其他（视角/构图误导、文字双关、材质错觉、交互错位等，独立成立即可）。有才指出具体哪里怪；确实没有就如实判普通/低分，不硬找、不硬编。
+③ 分享度评分（不是有异常就高分，按分享冲动与独立成立程度）：10=看画面立刻想转，强反差/翻车/抽象到极致；8-9=明显有梗/有料、值得单发；6-7=有具体看点、顺手带上不亏；4-5=普通日常/小怪、不够分享；0-3=无独立画面看点、普通教程、重复画面、凑数。
+④ 判定顺序：先做相关性判定决定是否联合看 → 相关后先看画面本身找看点，再对照字幕/配文是否与画面一致（不一致要指出具体哪处）→ 多图相关才按整体/对比/递进看、不拆碎；不相关分开或取最优一张 → 无明确独立画面看点才给低分/worth=false → 拿不准就算了。
+⑤ 联动规则：有明确画面高分享点 → 按 搞笑/离谱/故事 等给 6-8 分，强反差/翻车可更高；普通操作/教程/日常/重复画面 → 低分/worth=false；无明确可验证事实主张 → 不触发查真假，有事实主张且见闻/知识标签才查；查真假结论只作旁证，不扣分、不拦发布；敏感/安全仍按全局硬规则优先，不受上述打分覆盖。
 本地战报若有「二次元角色：…」，是本地标签模型（WD14）认出的角色/作品（可信度中等）：对得上就用来归类/判梗，reason 写全名；对不上不采信、照实写看不清，别硬猜。认出角色只是线索不是加分项：认出谁≠值得发，名字只进 reason，不抬分数/worth。
 性别对立不搬：图片/漫画/截图单纯丑化/嘲讽某一性别（男女都算），或贬称开地图炮、挑起性别对立 → 归 争议，score ≤3，reason 写「性别对立」；正常男女照片、双方讨论、两边观点都摆出的新闻不算。"""
 
@@ -7724,7 +7766,8 @@ _FACT_NOISE_RXS = [
                r"打开链接|继续播放|重新播放|全屏播放|观看完整版|立即观看|跳过|我知道了|同意|不同意|允许|拒绝|"
                r"去设置|去开启|开启|长按识别二维码|扫码|关注公众号|打开APP|打开App|打开app|去APP查看|"
                r"在APP内打开|刚刚|昨天|今天|星期一|星期二|星期三|星期四|星期五|星期六|星期日)$"),
-    re.compile(r"^(?:IP属地|ip属地|发布于|编辑于|发表于|来自|定位|位置)\s*[：:].*$"),
+    re.compile(r"^(?:IP属地|ip属地)\s*[:：]?\s*(?:中国)?[\u4e00-\u9fa5]{2,8}$"),
+    re.compile(r"^(?:发布于|编辑于|发表于|定位|位置)\s*[：:].*$"),
     re.compile(r"^来自\s*\S*(?:iPhone|Android|手机|客户端|网页版|网页|iPad|鸿蒙|HarmonyOS)\S*$", re.I),
     re.compile(r"^(?:第\s*\d+\s*页\s*[/／]?\s*(?:共\s*\d+\s*页)?|\d+\s*[/／]\s*\d+)$"),
     re.compile(r"^[（(]?\s*\d{1,3}\s*[)）]?$"),
@@ -7752,12 +7795,18 @@ def _fact_clean_text(text: str) -> tuple:
     if not s.strip():
         return "", []
     s = s.replace("\u200b", "").replace("\ufeff", "").replace("\xa0", " ")
-    # 2026-12-30（第 9 条）：IP 属地 / 发布来源 等平台元信息经常跟正文挤在同一行
-    # （「IP属地：广东」「发布于 2026-12-29」「来自 iPhone客户端」），整行匹配漏掉时会被
-    # 当成核查对象。这里先按通用模式从任意位置剥掉，再走逐行杂项过滤。
-    s = re.sub(r"(?:IP属地|ip属地|属地)\s*[:：]?\s*(?:中国)?[^\s，。;；,|]{1,10}", " ", s)
-    s = re.sub(r"(?:来自|发布于|编辑于|发表于|修改于)\s*(?:[^\s，。;；,|]{0,12}?(?:客户端|网页版|手机|iPhone|Android|iPad|鸿蒙|HarmonyOS))",
-               " ", s, flags=re.I)
+    # 2026-12-30（第 9 条）第三轮修正：IP 属地 / 发布来源 等平台元信息只在「独立成行」或
+    # 「行尾附带」时剥掉（正则要求行首或分隔符开头、一直匹配到行尾）。正文里把 IP 属地
+    # 当信息内容的句子（「该博主IP属地为山东，却自称在广东」「属地：山东的网友…」）
+    # 不会被匹配、原样保留——绝不能一刀切把有用的属地信息抹掉。
+    _meta_tail = re.compile(
+        r"(?:^|[\s·•・|｜/，,;；]+)(?:"
+        r"(?:IP\s*属地|ip\s*属地)\s*(?:[:：]\s*|\s+)(?:中国)?[\u4e00-\u9fa5A-Za-z]{2,10}"
+        r"|(?:来自|发布于|编辑于|发表于|修改于)\s*[^\s，。;；,|]{0,14}?"
+        r"(?:客户端|网页版|手机|iPhone|Android|iPad|鸿蒙|HarmonyOS)"
+        r")[\s·•・|｜/，,;；]*$",
+        re.M | re.I)
+    s = _meta_tail.sub("", s)
     kept, dropped, seen = [], [], set()
     for raw in re.split(r"[\r\n]+", s):
         ln = re.sub(r"[ \t]+", " ", raw).strip()
@@ -12494,6 +12543,7 @@ def process_source_event(evt: dict) -> None:
     # 只对「品类词/交易词」这种软命中询本地裁判；政治红线/人物/符号类层（redline/leader/
     # figure/symbol）一律不询，按原规则拦。
     _txt_worth_ok = False
+    _worth_local = None   # 规则让路时本地裁判的同一次结果：纯文字到第 8 节直接复用，不再调一次 VLM
     if sens_ocr and not hard_ocr and str(sens.get("layer") or "") == "commodity":
         _w = _local_worth_gate(body, ocr_all or ocr_text, keywords, "",
                                where=f"{group_name} 图内文字规则")
@@ -12621,8 +12671,12 @@ def process_source_event(evt: dict) -> None:
         _kinds_txt = "、".join(_prv_eval["kinds"])
         # 2026-12-23 第 5 条：本地 VLM 已载入时先让本地裁判判「值不值得发」；
         # 够发布线且不属敏感分类 → 不隔离、不推审核群，继续正常打分（后面仍会脱敏）。
+        _ts_on = bool(((_cfg.get("local_model") or {}).get("text_safety", True)))
         _pw = _local_worth_gate(body, ocr_all or ocr_text, keywords, "",
-                                where=f"{group_name} 隐私规则（{_kinds_txt}）")
+                                where=f"{group_name} 隐私规则（{_kinds_txt}）",
+                                text_safety=(not images and _ts_on))
+        if (not images) and isinstance(_pw.get("judge_out"), dict) and _pw["judge_out"]:
+            _worth_local = dict(_pw["judge_out"])
         if _pw.get("worth"):
             log(f"[privacy] {group_name} 规则命中个人信息（{_kinds_txt}），但本地裁判 "
                 f"{_pw['share']:.1f} 分（{_pw['category'] or '未分类'}）判值得发 → 不隔离，续走正常流程")
@@ -13123,40 +13177,17 @@ def process_source_event(evt: dict) -> None:
         if vlm_checked == 0:
             sf["skipped"] = True
 
-    # 7.55 本地 VLM 文字类安全预筛（2026-12-30）：正文 + 图内文字（含本地视觉描述）。
-    #   纯文字消息此前只有词库规则，谐音/暗语/缩写能绕；带图消息若已跑过联合双段
-    #   （prompt 已含文字安全口径），这里不重复调模型；图未复核/无图时补一次。
-    sf.setdefault("hits", [])
-    sf.setdefault("suspect_hits", [])
-    sf.setdefault("why", "")
+    # 7.55 本地 VLM 文字类安全预筛（2026-12-30；第三轮去重）：
+    #   纯文字消息 → 不在这里单独调 VLM，改由第 8 节本地裁判同一次调用顺带产出
+    #   （sc_local.judge(text_safety=True)，见下方 _apply_text_safety 合并），同一段文字只识别一次；
+    #   带图消息若已跑联合双段/安全复核（prompt 已含文字安全口径）→ 不重复调；
+    #   只有带图但图未被 VLM 复核（sf.skipped）→ 在这里补一次文字安全预筛。
     _ts_blob = (body or "") + "\n" + (ocr_text or "")
     if (bool(((_cfg.get("local_model") or {}).get("text_safety", True)))
             and len(_ts_blob.strip()) >= 8
-            and ((not images) or bool(sf.get("skipped")))):
+            and images and bool(sf.get("skipped"))):
         _ts = sc_local.safety_text_review(body or "", ocr_text or "", cfg=_cfg)
-        if _ts.get("ok"):
-            _th, _tsus = list(_ts.get("hits") or []), list(_ts.get("suspect_hits") or [])
-            for _h in _th:
-                if _h not in sf["hits"]:
-                    sf["hits"].append(_h)
-            for _h in _tsus:
-                if _h not in sf["hits"] and _h not in sf["suspect_hits"]:
-                    sf["suspect_hits"].append(_h)
-            if _th or _tsus:
-                sf["force_review"] = True
-                _tw = f"文字安全预筛（{_ts.get('verdict') or '疑似'}：{_ts.get('why') or '—'}）"
-                sf["why"] = ((sf.get("why") + "；") if sf.get("why") else "") + _tw
-                if "文字安全预筛" not in str(sf.get("layer_text") or ""):
-                    pass
-                log(f"[safety] {group_name} 文字安全预筛 {_ts.get('verdict') or '疑似'}："
-                    f"{_ts.get('why') or '—'}（命中 {'、'.join(_th + _tsus)}，{_ts.get('ms')}ms）")
-            else:
-                log(f"[safety] {group_name} 文字安全预筛 通过（{_ts.get('verdict') or '干净'}，{_ts.get('ms')}ms）")
-        elif _ts.get("error") and not _ts.get("skipped"):
-            log(f"[safety] {group_name} 文字安全预筛跳过：{str(_ts.get('error'))[:60]}")
-        sf["text_safety"] = {k: _ts.get(k) for k in (
-            "ok", "verdict", "conf", "why", "model", "prompt_type", "hits",
-            "suspect_hits", "ms", "skipped", "error", "minor_sexual", "sexual", "gore")}
+        _apply_text_safety(sf, _ts, group_name)
 
     # 7.5x-pre 图内文字脱敏（0 token）：后面的梗图检索（会把字发给搜索接口）、
     #   本地裁判、云端战报、数据库、面板全是「往外走」的口子，从这里开始只留脱敏版。
@@ -13286,9 +13317,19 @@ def process_source_event(evt: dict) -> None:
             f"{('，把握 ' + format(float(local.get('conf')), '.2f')) if local.get('conf') is not None else ''}"
             f"{('，理由：' + str(local.get('why'))[:40]) if local.get('why') else ''}，"
             f"不重复调用本地模型）")
+    elif _worth_local and not images:
+        # 2026-12-30：规则（隐私）命中后本地裁判已判「值得发」并顺带产出文字安全预筛，
+        # 第 8 节直接复用这一次结果，同一段文字不再调第二遍本地 VLM。
+        local = dict(_worth_local)
+        log(f"[judge] {group_name} 复用规则让路时本地裁判的同一次结果"
+            f"（{local.get('category') or '未分类'} {float(local.get('share') or 0):.1f} 分，不重复调用本地模型）")
     else:
         local = sc_local.judge(body, ocr_text, keywords if kw_judge else [], hint, _cfg, recent_pool,
-                               rules=cat_rules_map(cats_now), cats=cats_now, meme_ref=meme_ref)
+                               rules=cat_rules_map(cats_now), cats=cats_now, meme_ref=meme_ref,
+                               text_safety=(not images and bool(((_cfg.get("local_model") or {}).get("text_safety", True)))))
+    # 2026-12-30 第三轮：纯文字的文字安全预筛结果由本地裁判同一次调用顺带返回，并入 sf
+    if isinstance(local.get("text_safety"), dict) and not sf.get("text_safety"):
+        _apply_text_safety(sf, local["text_safety"], group_name)
     if local.get("prompt_type"):
         log(f"[judge] {group_name} 本地裁判提示词类型={local.get('prompt_type')}"
             f"（本地定稿=judge_full 完整口径 / 云端定稿=judge_lite 初分口径）")
@@ -20587,8 +20628,17 @@ def daily_report(day: str = "", force: bool = False) -> dict:
                                "WHERE status='published' AND date(published_at)=? "
                                "AND category<>'' GROUP BY category ORDER BY c DESC, category ASC LIMIT 3",
                                (day,)).fetchall()
-        dedup = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE date(created_at)=? "
-                             "AND status IN ('dup_target','dup_store','dup_text')", (day,)).fetchone()["c"]
+        # 2026-12-30 修正：去重拦截以前只数 candidate_pool 的 dup_*，漏了占大头的前置
+        # 0-token 去重（raw_messages 里直接标 skipped_dup / skipped_dup_pending /
+        # skipped_handled，压根没落候选），史报才会长期显示 0。两处一起数。
+        dedup = conn.execute(
+            "SELECT COUNT(*) c FROM candidate_pool WHERE date(created_at)=? "
+            "AND status IN ('dup_target','dup_store','dup_text','dup_pending')",
+            (day,)).fetchone()["c"]
+        dedup += conn.execute(
+            "SELECT COUNT(*) c FROM raw_messages WHERE date(created_at)=? "
+            "AND status IN ('skipped_dup','skipped_dup_pending','skipped_handled')",
+            (day,)).fetchone()["c"]
         # 云端拦截 = 云端判拦截/隔离（送隔离区）的条数
         cloud_block = conn.execute("SELECT COUNT(*) c FROM candidate_pool WHERE status='quarantined' "
                                    "AND date(created_at)=? AND lower(COALESCE(route,''))='cloud'",
