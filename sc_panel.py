@@ -1047,6 +1047,9 @@ class Handler(BaseHTTPRequestHandler):
                 return _json(self, {"config": sc_config.flatten_values(cfg),
                                     "categories": cfg.get("categories") or {},
                                     "status": _status_payload()})
+            # 2026-12-30 第 4 条：白名单管理弹窗（内置链接目录 + 自定义链接 + 启停/备注状态）
+            if path == "/api/whitelist":
+                return _json(self, sc_whitelist.catalog(_cfg()))
             if path == "/api/stats":
                 return _json(self, {"stats": _stats(), "metrics": sc_bus.metrics(),
                                     "status": _status_payload(), "cfg_hash": _cfg_hash()})
@@ -1348,9 +1351,6 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     pass
                 return _json(self, r)
-            # 2026-12-30 第 4 条：白名单管理弹窗（内置链接目录 + 自定义链接 + 启停/备注状态）
-            if path == "/api/whitelist":
-                return _json(self, sc_whitelist.catalog(_cfg()))
             if path == "/api/config/export":
                 cfg = _cfg()
                 _ec = export_config_scrubbed(cfg)
