@@ -460,7 +460,7 @@ SECTIONS = [
               "  它只是 VLM 复核线索，单独出现不构成色情；色情判定前提是器官检测命中："
               "人形+器官都命中→隔离/送审；人形未中+器官命中（如人体部位特写）→VLM 复核确认→隔离/送审、"
               "疑似→审核群、误判→放行、无法判断→审核群；器官未命中时 VLM 若报性暗示→隔离待人工，只报人体特写→只记录不判色情",
-              "默认全选最稳。只想让它盯一类就只留那一类，例如只勾「性暗示」——其余类型交给器官检测/文字规则等其他层。",
+              "按本地模型的识别能力自行选择，避免勾太多造成过多误判：某一类模型老判错/误报多就取消勾选，交给器官检测、文字规则等其他层；拿不准先只勾「性暗示」或先跑一阵看日志再调整。",
               options=["幼化/未成年", "血腥", "性暗示", "人体特写"]),
             F("local_model.text_safety", "文字类安全预筛", "bool", True,
               "本地 VLM 也会读正文和图内文字做安全预筛（涉未成年性化、招嫖/色情交易引流、真实血腥细节）："
@@ -515,8 +515,10 @@ SECTIONS = [
               "llama-server 同时开的并行请求槽位。槽位越多，每份都要一份 KV cache，显存/内存压力越大。",
               "8G 卡建议保持 1。多开 slot 只在你同时跑好几路请求时才有意义。", min=1, max=8),
             F("local_model.cache_ram", "提示词缓存上限（MB，0=关）", "int", 0,
-              "llama-server 的 prompt cache 大小。设太大几乎吃光显存，反而让权重上不了 GPU。",
-              "8G 卡建议 0（关闭）。上一版默认给到 8192 曾把权重挤回 CPU。", min=0, max=65536, step=512),
+              "llama-server 的 --cache-ram：提示词状态缓存放**主机内存**（不是显存），0=关闭，-1=不限；"
+              "新版 llama.cpp 默认 8192。缓存命中能让重复长提示词更快，但占的是内存、可能挤压系统和模型映射。",
+              "默认 0（关闭）最稳：本机内存 16G 不够宽裕，且我们的权重靠 -ngl/-fit off 固定放 GPU，不靠它省显存。"
+              "内存 32G 以上可设 1024–2048 换点前缀命中加速；别设 8192 以上。", min=0, max=65536, step=512),
             F("local_model.threads", "CPU 线程数", "int", 0,
               "llama-server 的 -t（CPU 线程）。0 = 自动。纯 GPU 时这个值影响很小。",
               "别设超过物理核数；设 0 让程序自己定最省心。", min=0, max=64),
@@ -1492,9 +1494,11 @@ SECTIONS = [
             F("max_images_publish", "单次投放最多几张", "int", 50,
               "一次合并转发卡片里最多塞多少张。",
               "20–50。超过 50 张手机端会卡。", min=1, max=100),
-            F("image_send_delay_ms", "发图间隔（毫秒）", "int", 600,
-              "每张图之间的停顿，太快会被风控当成刷屏。",
-              "500–1000 毫秒。协议端限流严重时调到 1200。", min=0, max=5000, step=100),
+            F("image_send_delay_minutes", "发图间隔（分钟）", "float", 0.01,
+              "每张图之间的停顿（分钟）。0.01 分钟 = 600 毫秒。\n"
+              "太快会被风控当成刷屏；旧配置里的毫秒值（image_send_delay_ms）读入时自动折算。",
+              "0.01–0.02 分钟（约 600–1200 毫秒）。协议端限流严重时调到 0.05 分钟（3 秒），一般不用超过 0.5。",
+              min=0.0, max=60.0, step=0.01),
             F("batch_categories", "参与攒批的分类", "multiselect", ["二次元美图", "三次元美图"],
               "这些分类不即时发，攒够数量或等满时间再一次性成卡，避免一条一张刷屏。\n"
               "只放纯美图类（二次元美图 / 三次元美图）。梗图、见闻知识图、聊天截图不该进这里。",
@@ -1709,11 +1713,15 @@ SECTIONS = [
               "面板不展示域名、日志和候选理由也不打印域名）；这里只填你自己额外要拦的。\n"
               "后缀边界匹配：evil-example.com 不会误伤 example.com。黑名单先于白名单判断，白名单豁免不了内置项。",
               "填主域就行，子域自动覆盖。"),
-            F("link_policy.whitelist", "链接白名单（追加）", "strlist", [],
-              "常见网站内置了四百多个主域（视频/社交/新闻/电商/游戏/动漫/工具/政务/网盘等）；"
-              "自己常搬运的领域名加这里。\n"
-              "命中后跳过链接目标检查——但 OCR、本地判分、敏感词这些内容判断照常，不是免检金牌。",
-              "只豁免「链接目标检查」。"),
+            F("link_policy.whitelist", "链接白名单（内置 + 自定义）", "wlitems", [],
+              "常见网站内置了四百多个主域（视频/社交/新闻/电商/游戏/动漫/工具/政务/网盘等 14 类）。\n"
+              "点旁边「查看详情」打开白名单管理：分「内置链接」（系统预设，可查看/搜索/启用/停用/隐藏、写备注，不允许删除）"
+              "与「用户自定义链接」（可新增/编辑/删除/启停）两区；每条有 URL、网站名称、说明、来源、启用状态、备注，"
+              "支持按名称/URL/说明搜索、多选批量启用/停用/删除（内置项受保护不可删）。\n"
+              "这里手填一行一个 URL 也能用（等于快速追加自定义链接）。\n"
+              "只有「启用」的条目才会生效：命中后跳过链接目标检查——但 OCR、本地判分、敏感词这些内容判断照常，"
+              "不是免检金牌；停用的内置项/自定义项一律不参与链接审查等逻辑。",
+              "只豁免「链接目标检查」；不常搬的站不用加，拿不准就先放审核群。"),
             F("link_policy.html_max_chars", "喂给模型的正文长度", "int", 4000,
               "网页剥掉标签后截断到这个长度再给模型看，防止长页面撑爆上下文。",
               "4000 字足够看出一个站是什么货色。"),
@@ -1871,6 +1879,9 @@ SECTIONS = [
               "每个「可进审核群」的类型可从五种里单独选一种，没单独选就跟随这里：\n"
               "📋 审核消息 + 原消息直发：审核信息 + 原内容原样直发（原文/原图各发各的，原本是卡就保持卡），不额外包裹；\n"
               "📑 审核消息 + 合并卡片：审核信息 + 原内容合并成一张聊天记录卡（防敏感内容直接突脸/防刷屏）；\n"
+              "    · 位置动态：原消息较短（占屏少）→ 原消息在上、审核消息在下；原消息较长（占屏多）→ 审核消息在上、原消息在下（不用往上翻半天才看到结论）；\n"
+              "    · 原消息本身是合并聊天记录卡时：不会塞进原卡，另建一张审核卡，原合并卡单独发，两张卡用同一个编号（cid）关联，引用任意一张都能下指令；\n"
+              "    · 原内容发不了（已拦截/原图按设定不保存/取不到/发送失败）→ 退回「仅审核消息」；转发出去的卡片不带审核信息；\n"
               "📄 只发原内容 + 原消息直发：默认只发原内容；引用原内容可调出审核消息，再引用审核消息下指令；\n"
               "🔔 仅消息提醒：只发一行提醒，不带原内容、不带 /发 /丢 指令，只支持 /依据，原内容需去源群看；\n"
               "🚫 静默拦截：不发审核群，只留日志/面板记录。\n"
@@ -2943,6 +2954,14 @@ def coerce(field: dict, value):
             return out
         if t == "targetlist":
             return value if isinstance(value, list) else default
+        if t == "wlitems":
+            # 2026-12-30 第 4 条：白名单条目（内置覆盖 + 自定义）结构化存储。
+            # 兼容旧格式（纯 URL 字符串列表），由 sc_whitelist 统一规范化。
+            try:
+                import sc_whitelist as _wl
+                return _wl.coerce_items(value)
+            except Exception:  # noqa: BLE001
+                return copy.deepcopy(default)
         if t == "time":
             # 2026-12-20：全角冒号自动转半角；24:00 按 23:59 收（当天最后一分钟）。
             _sv = str(value or "").translate(str.maketrans({"：": ":", "　": " " })).strip()
@@ -3043,6 +3062,14 @@ def normalize(raw: dict) -> dict:
         for _k in ("review_group", "review_admin"):
             if raw.get(_k) is None and _sens_old.get(_k) is not None:
                 raw[_k] = _sens_old.get(_k)
+    # 2026-12-30 旧键迁移：image_send_delay_ms（毫秒）→ image_send_delay_minutes（分钟）。
+    # 旧配置只有毫秒键时按 /60000 折算成分钟；新键存在时以新键为准。
+    if "image_send_delay_minutes" not in raw and raw.get("image_send_delay_ms") is not None:
+        try:
+            _im = max(0.0, float(raw.get("image_send_delay_ms") or 0))
+            raw["image_send_delay_minutes"] = round(min(60.0, _im / 60000.0), 4)
+        except Exception:
+            pass
     for _, f in all_fields():
         if f["path"] in raw or "." in f["path"]:
             got = get_path(raw, f["path"], None)
@@ -3380,7 +3407,7 @@ def _fmt(value) -> str:
     if isinstance(value, list):
         if not value:
             return "[]"
-        if all(isinstance(x, dict) for x in value):
+        if all(isinstance(x, dict) and (("id" in x) or ("kind" in x)) for x in value):
             items = []
             for x in value:
                 tid = x.get("id")
@@ -3388,6 +3415,13 @@ def _fmt(value) -> str:
                     continue
                 items.append(str(int(tid)) if x.get("kind", "group") == "group" else _q(f"private:{int(tid)}"))
             return "[" + ", ".join(items) + "]"
+        if all(isinstance(x, dict) for x in value):
+            # 结构化条目列表（如白名单 link_policy.whitelist：{url,name,desc,enabled,note,source}）：
+            # 写成 YAML 流式映射列表，每个值各自过 _fmt 保证引号/转义正确。
+            rows = []
+            for x in value:
+                rows.append("{" + ", ".join(f"{k}: {_fmt(v)}" for k, v in x.items()) + "}")
+            return "[" + ", ".join(rows) + "]"
         if all(isinstance(x, (int, float)) for x in value):
             return "[" + ", ".join(str(x) for x in value) + "]"
         return "[" + ", ".join(_q(x) for x in value) + "]"
@@ -3396,7 +3430,7 @@ def _fmt(value) -> str:
     s = str(value)
     if s == "":
         return '""'
-    if re.search(r"[:#\[\]{}&*!|>'\"%@`\\]", s) or s.strip() != s:
+    if re.search(r"[:#\[\]{}&*!|>'\"%@`\\,]", s) or s.strip() != s:
         return _q(s)
     if s.lower() in ("true", "false", "null", "yes", "no", "on", "off") or re.fullmatch(r"[\d.\-+eE]+", s):
         return _q(s)

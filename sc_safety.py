@@ -931,11 +931,15 @@ def badge(kind: str, role: str, status: str, fictional: bool = False, code: str 
     """
     if not kind and not code:
         return ""
+    # 2026-12-30（用户第 7 条）：「放行」两个字太容易被读成「直接投放了」。
+    # pending 的意思是「不按敏感项拦，转入正常打分 → 分类门槛 → 目标群策略流程」，
+    # 后面每一步都可能再把它拦下（分数不够/分类关着/策略没命中），也可能送去云端精修，
+    # 所以角标直接写明转到哪里去了。
     tail = {"blocked": "已拦截", "quarantined": "已隔离", "staged": "仅中转",
-            "pending": "放行", "destroyed": "已销毁"}.get(status, status)
+            "pending": "不拦截·转正常打分/门槛", "destroyed": "已销毁"}.get(status, status)
     mid = ROLE_LABEL.get(norm_role(role), "")
     # 「虚构」只在它真起作用时才写出来（暴力/血腥豁免）。
-    # 色情那条显示「虚构·色情 → 放行」，会让人以为"因为是画的不算数"——
+    # 色情那条若显示「虚构·色情 → …」，会让人以为"因为是画的不算数"——
     # 实际它压根不参与色情的判定，纯粹是个误导标签。
     if fictional and kind in FICTIONAL_EXEMPT_KINDS:
         mid = (mid + "·虚构") if mid else "虚构"

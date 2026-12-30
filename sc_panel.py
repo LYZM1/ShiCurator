@@ -35,6 +35,7 @@ import sc_guard
 import sc_strategy
 import sc_vision
 import sc_vlmapi
+import sc_whitelist
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(ROOT, "web")
@@ -1332,6 +1333,24 @@ class Handler(BaseHTTPRequestHandler):
                                     "interval": HB_INTERVAL})
             if path == "/api/config":
                 return self._save_config()
+            # 2026-12-30 第 4 条：白名单管理弹窗保存（校验 → 写 config.yaml → 热更新 → 记日志）
+            if path == "/api/whitelist":
+                body = _read_json(self)
+                raw_items = body.get("items")
+                if not isinstance(raw_items, list):
+                    return _json(self, {"ok": False, "error": "items 必须是列表"}, 400)
+                items = sc_whitelist.coerce_items(raw_items)
+                old = sc_config.load()
+                new = sc_config.merge_patch(old, {"link_policy.whitelist": items})
+                r = self._apply(new, reason="白名单管理")
+                try:
+                    r["whitelist"] = sc_whitelist.catalog(new)
+                except Exception:  # noqa: BLE001
+                    pass
+                return _json(self, r)
+            # 2026-12-30 第 4 条：白名单管理弹窗（内置链接目录 + 自定义链接 + 启停/备注状态）
+            if path == "/api/whitelist":
+                return _json(self, sc_whitelist.catalog(_cfg()))
             if path == "/api/config/export":
                 cfg = _cfg()
                 _ec = export_config_scrubbed(cfg)

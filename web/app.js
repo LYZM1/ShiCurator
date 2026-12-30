@@ -993,9 +993,16 @@ function applyConflicts(scope) {
   });
 }
 
+/* 2026-12-30 第 10 条：参数定位锚点 id（搜索结果项里保存的「锚点 id」；同一参数在多个页面出现时用 data-anchor 复用） */
+function paramAnchor(path) {
+  return "fld-" + String(path || "").replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase();
+}
+
 function renderField(f) {
   const row = el("div", "field");
   row.dataset.path = f.path;
+  // 2026-12-30 第 10 条：参数搜索定位锚点（搜索索引里保存的锚点 id 就是它）
+  row.dataset.anchor = paramAnchor(f.path);
   // 由面板专门卡片维护的字段不在这里露脸：直接摆一排 channel / minor 代号，
   // 普通用户只会一脸问号。改由「必拦规则」卡片用中文名 + 开关 + 词表来管。
   if (f.hidden) {
@@ -1694,6 +1701,10 @@ function offpeakWindowsEditor(f, val) {
 }
 function buildControl(f) {
   const val = S.cfg[f.path];
+  // 2026-12-30 第 4 条：白名单（内置 + 自定义）用「查看详情」弹窗管理，文本框只做快速追加
+  if (f.path === "link_policy.whitelist") {
+    return whitelistFieldEditor(f, val);
+  }
   // 2026-12-23：时段类参数用卡片行编辑（同目标群策略卡片），不再让人背「一行一段」的格式
   if (f.type === "strlist" && (f.path === "publish.scheduled.windows_text"
       || f.path === "publish.scheduled.quiet_text")) {
@@ -1853,6 +1864,446 @@ function buildControl(f) {
   inp.placeholder = f.placeholder || "";
   inp.oninput = () => setValue(f, inp.value);
   return inp;
+}
+
+/* ============================================================================
+   2026-12-30 第 4 条：白名单管理（「查看详情」弹窗）
+   · 内置链接：系统预设 413 个常见网站主域（带分类/名称/说明），只读不可删，
+     可搜索 / 启用 / 停用 / 隐藏 / 写备注；
+   · 用户自定义链接：可新增 / 编辑 / 删除 / 启停 / 写备注；
+   · 搜索按名称 / URL / 说明 / 分类过滤；多选批量启用 / 停用 / 删除（内置项自动保护跳过）；
+   · 保存 → POST /api/whitelist（写 config.yaml + 热更新 + 记日志）；只有启用条目生效。
+   ============================================================================ */
+let WL = null;
+
+function wlNormHost(s) {
+  let t = String(s || "").trim();
+  if (!t) return "";
+  t = t.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/)[0];
+  const at = t.lastIndexOf("@");
+  if (at >= 0) t = t.slice(at + 1);
+  t = t.replace(/:\d+$/, "").toLowerCase().replace(/\.+$/, "");
+  if (t.startsWith("www.")) t = t.slice(4);
+  if (!t || (t.indexOf(".") < 0 && t !== "localhost")) return "";
+  if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(t)) return "";
+  return t;
+}
+
+function whitelistFieldEditor(f, val) {
+  const box = el("div", "wl-ctl");
+  const items = Array.isArray(val) ? val : [];
+  const customs = items.filter((x) => x && typeof x === "object" && x.source !== "builtin");
+  const ovs = items.filter((x) => x && typeof x === "object" && x.source === "builtin");
+  const ons = customs.filter((x) => x.enabled !== false).length;
+  const head = el("div", "wl-ctl-head");
+  const sum = el("span", "wl-ctl-sum");
+  sum.textContent = `自定义 ${customs.length} 条（启用 ${ons}）`
+    + (ovs.length ? ` · 内置有 ${ovs.length} 项自定义设置（停用/隐藏/备注）` : "")
+    + " · 点「查看详情」管理内置链接与自定义链接";
+  const btn = el("button", "btn sm ghost", "查看详情");
+  btn.type = "button";
+  btn.title = "打开白名单管理：内置链接（可搜索/启用/停用/隐藏/备注，不可删）+ 用户自定义链接（可增删改/启停/备注）";
+  btn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); showWhitelistManager(); };
+  head.appendChild(sum);
+  head.appendChild(btn);
+  box.appendChild(head);
+
+  const ta = el("textarea", "list-ta");
+  ta.rows = Math.min(8, Math.max(3, customs.length + 1));
+  ta.placeholder = "一行一个自定义网址（快速追加，保存后生效）；完整管理点上面「查看详情」";
+  ta.value = customs.map((x) => x.url || "").filter(Boolean).join("\n");
+  ta.oninput = () => {
+    const cur = Array.isArray(S.cfg[f.path]) ? S.cfg[f.path] : [];
+    const keepB = [];
+    const old = new Map();
+    cur.forEach((x) => {
+      if (!x) return;
+      if (typeof x === "string") {
+        const u = wlNormHost(x);
+        if (u) old.set(u, { url: u, source: "custom", name: "", desc: "", enabled: true, note: "" });
+      } else if (x.source === "builtin") {
+        keepB.push(x);
+      } else {
+        const u = wlNormHost(x.url || "");
+        if (u) old.set(u, x);
+      }
+    });
+    const urls = ta.value.split(/\n+/)
+      .flatMap((ln) => ln.split(/[,，、;；]/))
+      .map(wlNormHost).filter(Boolean);
+    const seen = new Set();
+    const out = [];
+    urls.forEach((u) => {
+      if (seen.has(u)) return;
+      seen.add(u);
+      out.push(old.get(u) || { url: u, source: "custom", name: "", desc: "", enabled: true, note: "" });
+    });
+    setValue(f, out.concat(keepB));
+  };
+  box.appendChild(ta);
+  return box;
+}
+
+async function showWhitelistManager() {
+  let cat = null;
+  try {
+    cat = await api("/api/whitelist");
+  } catch (e) {
+    toast("白名单读取失败", "err", e.message || "", 5200);
+    return;
+  }
+  WL = {
+    builtin: (cat.builtin || []).map((x) => Object.assign({}, x)),
+    custom: (cat.custom || []).map((x) => Object.assign({}, x)),
+    q: "", tab: "all", showHidden: false, showAll: false,
+    sel: new Set(), edit: null, dirty: false,
+  };
+  let m = $("wl-modal");
+  if (!m) {
+    m = el("div", "modal");
+    m.id = "wl-modal";
+    m.innerHTML = `<div class="modal-box wl-box">
+      <div class="modal-head"><h3 id="wl-title">白名单管理（内置链接 + 用户自定义链接）</h3><span class="x" id="wl-x" title="关闭">✕</span></div>
+      <div class="modal-body wl-body">
+        <div class="wl-toolbar">
+          <input type="text" id="wl-q" placeholder="按网站名称 / URL / 说明 / 分类搜索…" autocomplete="off">
+          <div class="wl-tabs" id="wl-tabs">
+            <button type="button" class="wl-tab on" data-wl-tab="all">全部</button>
+            <button type="button" class="wl-tab" data-wl-tab="builtin">内置链接</button>
+            <button type="button" class="wl-tab" data-wl-tab="custom">自定义链接</button>
+          </div>
+          <label class="wl-chk"><input type="checkbox" id="wl-showhidden"> 显示已隐藏</label>
+        </div>
+        <div class="wl-callout" id="wl-callout"></div>
+        <div class="wl-batch" id="wl-batch"></div>
+        <div id="wl-edit-host"></div>
+        <div id="wl-list"></div>
+      </div>
+      <div class="modal-foot wl-foot">
+        <span class="wl-stats" id="wl-stats"></span>
+        <button type="button" class="btn ghost" id="wl-cancel">关闭</button>
+        <button type="button" class="btn primary" id="wl-save">保存并生效</button>
+      </div>
+    </div>`;
+    document.body.appendChild(m);
+    $("wl-x").onclick = () => wlClose();
+    $("wl-cancel").onclick = () => wlClose();
+    $("wl-save").onclick = () => wlSave();
+    const q = $("wl-q");
+    q.oninput = () => { if (WL) { WL.q = q.value; WL.showAll = false; renderWlList(); } };
+    $("wl-showhidden").onchange = (e) => { if (WL) { WL.showHidden = !!e.target.checked; renderWlList(); } };
+    m.addEventListener("click", (e) => {
+      const tab = e.target.closest("[data-wl-tab]");
+      if (tab && WL) {
+        WL.tab = tab.dataset.wlTab || "all";
+        m.querySelectorAll("[data-wl-tab]").forEach((b) => b.classList.toggle("on", b === tab));
+        renderWlList();
+        return;
+      }
+      const act = e.target.closest("[data-wl-act]");
+      if (act && WL) { wlAct(act.dataset.wlAct || "", act.dataset.src || "", act.dataset.url || ""); }
+    });
+    m.addEventListener("change", (e) => {
+      if (!WL) return;
+      const cb = e.target.closest("[data-wl-check]");
+      if (cb) {
+        const k = wlKey(cb.dataset.src, cb.dataset.url);
+        if (cb.checked) WL.sel.add(k); else WL.sel.delete(k);
+        const row = cb.closest(".wl-row");
+        if (row) row.classList.toggle("sel", cb.checked);
+        renderWlBatch();
+        return;
+      }
+      const en = e.target.closest("[data-wl-en]");
+      if (en) {
+        const it = wlFind(en.dataset.src, en.dataset.url);
+        if (it) {
+          it.enabled = !!en.checked;
+          WL.dirty = true;
+          const row = en.closest(".wl-row");
+          if (row) row.classList.toggle("off", !it.enabled);
+          renderWlBatch();
+        }
+      }
+    });
+    m.addEventListener("input", (e) => {
+      if (!WL) return;
+      const nt = e.target.closest("[data-wl-note]");
+      if (nt) {
+        const it = wlFind(nt.dataset.src, nt.dataset.url);
+        if (it) { it.note = nt.value; WL.dirty = true; }
+      }
+    });
+  }
+  const q = $("wl-q");
+  if (q) q.value = "";
+  const sh = $("wl-showhidden");
+  if (sh) sh.checked = false;
+  const tabs = m.querySelectorAll("[data-wl-tab]");
+  tabs.forEach((b) => b.classList.toggle("on", b.dataset.wlTab === "all"));
+  $("wl-callout").innerHTML = `只有「启用」的条目才会生效：链接审查命中即豁免目标检查（OCR、本地判分、敏感词等内容判断照常）。`
+    + `<b>停用</b> = 完全不参与链接审查豁免、短链展开复判、查真假辅证来源筛选等逻辑；`
+    + `<b>隐藏</b> = 只是不在默认列表显示（勾「显示已隐藏」可找回），是否生效仍看启用状态。`
+    + `内置链接（系统预设）不可删除；保存后立即热更新并写入日志。`;
+  renderWlEdit();
+  renderWlList();
+  m.classList.add("show");
+}
+
+function wlClose() {
+  const m = $("wl-modal");
+  if (m) m.classList.remove("show");
+  WL = null;
+}
+function wlKey(src, url) { return src + "|" + url; }
+function wlFind(src, url) {
+  if (!WL) return null;
+  const arr = src === "builtin" ? WL.builtin : WL.custom;
+  return arr.find((x) => x.url === url) || null;
+}
+function wlMatch(x, q) {
+  if (!q) return true;
+  const hay = [x.name, x.url, x.desc, x.cat, x.note].join(" ").toLowerCase();
+  return q.toLowerCase().split(/\s+/).filter(Boolean).every((w) => hay.indexOf(w) >= 0);
+}
+function wlCurStats() {
+  if (!WL) return "";
+  const B = WL.builtin, C = WL.custom;
+  const off = B.filter((x) => x.enabled === false).length;
+  const hid = B.filter((x) => x.hidden).length;
+  const con = C.filter((x) => x.enabled !== false).length;
+  return `内置 ${B.length - off}/${B.length} 启用（停用 ${off} · 隐藏 ${hid}） · 自定义 ${con}/${C.length} 启用`;
+}
+function wlRowHtml(x) {
+  const src = x.source === "builtin" ? "builtin" : "custom";
+  const k = wlKey(src, x.url);
+  const checked = WL.sel.has(k) ? " checked" : "";
+  const en = x.enabled !== false;
+  const badge = src === "builtin" ? '<span class="wl-badge b">内置</span>' : '<span class="wl-badge c">自定义</span>';
+  const hid = (src === "builtin" && x.hidden) ? '<span class="wl-badge h">已隐藏</span>' : "";
+  const ops = src === "builtin"
+    ? `<button type="button" class="btn xs ghost" data-wl-act="hide" data-src="${src}" data-url="${esc(x.url)}" title="隐藏/恢复显示（不删除；是否生效看启用状态）">${x.hidden ? "恢复显示" : "隐藏"}</button>`
+    : `<button type="button" class="btn xs ghost" data-wl-act="edit" data-src="${src}" data-url="${esc(x.url)}" title="编辑名称/说明/备注/启用状态">编辑</button>`
+      + `<button type="button" class="btn xs ghost" data-wl-act="del" data-src="${src}" data-url="${esc(x.url)}" title="删除这条自定义链接">删除</button>`;
+  return `<div class="wl-row${en ? "" : " off"}${x.hidden ? " ishid" : ""}${WL.sel.has(k) ? " sel" : ""}" data-src="${src}" data-url="${esc(x.url)}">
+    <input type="checkbox" class="wl-sel" data-wl-check data-src="${src}" data-url="${esc(x.url)}"${checked} title="勾选后可批量启用/停用/删除">
+    <div class="wl-main">
+      <div class="wl-line1"><span class="wl-name">${esc(x.name || x.url)}</span><code class="wl-url">${esc(x.url)}</code>${badge}${hid}<span class="wl-cat">${esc(x.cat || "")}</span></div>
+      <div class="wl-desc">${esc(x.desc || "（未填写说明）")}</div>
+      <div class="wl-notes"><span class="wl-notes-lb">备注</span><input type="text" class="wl-note" data-wl-note data-src="${src}" data-url="${esc(x.url)}" value="${esc(x.note || "")}" placeholder="可编辑备注（仅本地记录，不参与判定）" autocomplete="off"></div>
+    </div>
+    <div class="wl-ops"><label class="wl-en"><input type="checkbox" data-wl-en data-src="${src}" data-url="${esc(x.url)}"${en ? " checked" : ""}> 启用</label>${ops}</div>
+  </div>`;
+}
+function renderWlList() {
+  if (!WL) return;
+  const host = $("wl-list");
+  if (!host) return;
+  const q = WL.q || "";
+  const b = WL.builtin.filter((x) => wlMatch(x, q) && (WL.showHidden || !x.hidden || q));
+  const c = WL.custom.filter((x) => wlMatch(x, q));
+  let html = "";
+  if (WL.tab !== "custom") {
+    const hidAll = WL.builtin.filter((x) => x.hidden).length;
+    html += `<div class="wl-sec"><div class="wl-sec-head"><b>内置链接</b>`
+      + `<span class="wl-sec-sub">系统预设 · 共 ${WL.builtin.length} 条（已隐藏 ${hidAll} 条）· 当前匹配 ${b.length} 条 · 不可删除，只能停用/隐藏</span></div>`;
+    if (!b.length) html += `<div class="wl-empty">没有匹配的内置链接</div>`;
+    const lim = WL.showAll ? b.length : 80;
+    html += `<div class="wl-rows">${b.slice(0, lim).map(wlRowHtml).join("")}</div>`;
+    if (b.length > lim) {
+      html += `<div class="wl-more"><button type="button" class="btn sm ghost" data-wl-act="showall">显示全部匹配（共 ${b.length} 条）</button>`
+        + `<span class="wl-more-tip">继续输入关键字可缩小范围</span></div>`;
+    }
+    html += `</div>`;
+  }
+  if (WL.tab !== "builtin") {
+    const con = WL.custom.filter((x) => x.enabled !== false).length;
+    html += `<div class="wl-sec"><div class="wl-sec-head"><b>用户自定义链接</b>`
+      + `<span class="wl-sec-sub">共 ${WL.custom.length} 条 · 启用 ${con} 条 · 可新增 / 编辑 / 删除 / 启停</span>`
+      + `<button type="button" class="btn sm ghost wl-add" data-wl-act="add">＋ 新增自定义链接</button></div>`;
+    if (!c.length) {
+      html += `<div class="wl-empty">${q ? "没有匹配的自定义链接" : "还没有自定义链接，点右上「＋ 新增自定义链接」添加"}</div>`;
+    }
+    html += `<div class="wl-rows">${c.map(wlRowHtml).join("")}</div></div>`;
+  }
+  host.innerHTML = html;
+  renderWlBatch();
+}
+function renderWlBatch() {
+  if (!WL) return;
+  const box = $("wl-batch");
+  if (box) {
+    const n = WL.sel.size;
+    const dis = n ? "" : " disabled";
+    box.innerHTML = `<span class="wl-batch-n">已选 <b>${n}</b> 项</span>`
+      + `<button type="button" class="btn xs ghost" data-wl-act="ben"${dis}>批量启用</button>`
+      + `<button type="button" class="btn xs ghost" data-wl-act="boff"${dis}>批量停用</button>`
+      + `<button type="button" class="btn xs ghost" data-wl-act="bdel"${dis} title="只删自定义链接；选中的内置链接会自动跳过（内置不可删）">批量删除（内置项自动跳过）</button>`
+      + `<button type="button" class="btn xs ghost" data-wl-act="bclear"${dis}>清空选择</button>`;
+  }
+  const s = $("wl-stats");
+  if (s) s.textContent = wlCurStats();
+}
+function renderWlEdit() {
+  const host = $("wl-edit-host");
+  if (!host) return;
+  const e = WL && WL.edit;
+  if (!e) { host.innerHTML = ""; return; }
+  host.innerHTML = `<div class="wl-editform">
+    <div class="wl-edit-head"><b>${e.isNew ? "新增自定义链接" : "编辑自定义链接"}</b>`
+      + `<span class="wl-sec-sub">URL 填域名或完整网址都行（自动归一成主域）；若域名已在内置链接里，请直接在内置区启用/写备注</span></div>
+    <div class="wl-edit-grid">
+      <label>URL / 域名<input type="text" id="wl-e-url" value="${esc(e.url || "")}" placeholder="例如 example.com 或 https://example.com/page" autocomplete="off"></label>
+      <label>网站名称<input type="text" id="wl-e-name" value="${esc(e.name || "")}" placeholder="例如 我的论坛" autocomplete="off"></label>
+      <label>网站大致内容 / 说明<input type="text" id="wl-e-desc" value="${esc(e.desc || "")}" placeholder="例如 同好交流论坛，平时搬运图文帖用" autocomplete="off"></label>
+      <label>备注<input type="text" id="wl-e-note" value="${esc(e.note || "")}" placeholder="可编辑备注（仅本地记录）" autocomplete="off"></label>
+    </div>
+    <div class="wl-edit-foot">
+      <label class="wl-en"><input type="checkbox" id="wl-e-en"${e.enabled !== false ? " checked" : ""}> 启用（不勾 = 先记下来但不生效）</label>
+      <button type="button" class="btn sm primary" data-wl-act="esave">确定</button>
+      <button type="button" class="btn sm ghost" data-wl-act="ecancel">取消</button>
+    </div></div>`;
+  const bind = (id, key) => {
+    const inp = $(id);
+    if (inp) inp.oninput = () => { if (WL && WL.edit) { WL.edit[key] = inp.value; WL.dirty = true; } };
+  };
+  bind("wl-e-url", "url"); bind("wl-e-name", "name");
+  bind("wl-e-desc", "desc"); bind("wl-e-note", "note");
+  const en = $("wl-e-en");
+  if (en) en.onchange = () => { if (WL && WL.edit) { WL.edit.enabled = en.checked; WL.dirty = true; } };
+  const f0 = $("wl-e-url");
+  if (f0) f0.focus();
+}
+function wlEditSave() {
+  if (!WL || !WL.edit) return;
+  const e = WL.edit;
+  const h = wlNormHost(e.url);
+  if (!h) { toast("URL 不合法", "err", "填域名或完整网址，例如 example.com / https://example.com/x", 4400); return; }
+  if (WL.builtin.some((b) => b.url === h)) {
+    toast("该域名已在内置链接里", "warn", "内置项不能重复添加为自定义；请在「内置链接」区直接启用或写备注", 5200);
+    return;
+  }
+  if (WL.custom.some((c) => c.url === h && c.url !== e.orig)) {
+    toast("自定义链接里已有这个域名", "warn", "直接编辑已有那条即可", 4200);
+    return;
+  }
+  const item = {
+    url: h, source: "custom", name: String(e.name || "").trim(), desc: String(e.desc || "").trim(),
+    enabled: e.enabled !== false, note: String(e.note || "").trim(), hidden: false,
+  };
+  if (e.isNew) WL.custom.push(item);
+  else {
+    const i = WL.custom.findIndex((c) => c.url === e.orig);
+    if (i >= 0) WL.custom[i] = item; else WL.custom.push(item);
+    if (WL.sel.has(wlKey("custom", e.orig))) { WL.sel.delete(wlKey("custom", e.orig)); WL.sel.add(wlKey("custom", h)); }
+  }
+  WL.edit = null;
+  WL.dirty = true;
+  renderWlEdit();
+  renderWlList();
+  toast("已记下修改", "", "点右下「保存并生效」后才会写入配置并热更新", 2800);
+}
+function wlAct(act, src, url) {
+  if (!WL) return;
+  if (act === "add") {
+    WL.edit = { isNew: true, url: "", name: "", desc: "", note: "", enabled: true, orig: null };
+    renderWlEdit();
+    return;
+  }
+  if (act === "ecancel") { WL.edit = null; renderWlEdit(); return; }
+  if (act === "esave") { wlEditSave(); return; }
+  if (act === "showall") { WL.showAll = true; renderWlList(); return; }
+  if (act === "bclear") { WL.sel.clear(); renderWlList(); return; }
+  if (act === "edit") {
+    const it = wlFind(src, url);
+    if (!it) return;
+    WL.edit = {
+      isNew: false, url: it.url, name: it.name || "", desc: it.desc || "",
+      note: it.note || "", enabled: it.enabled !== false, orig: it.url,
+    };
+    renderWlEdit();
+    return;
+  }
+  if (act === "del") {
+    const it = wlFind(src, url);
+    if (!it) return;
+    WL.custom = WL.custom.filter((c) => c.url !== url);
+    WL.sel.delete(wlKey("custom", url));
+    WL.dirty = true;
+    renderWlList();
+    toast("已删除自定义链接", "", "点「保存并生效」后才会真正移除并热更新", 2800);
+    return;
+  }
+  if (act === "hide") {
+    const it = wlFind("builtin", url);
+    if (!it) return;
+    it.hidden = !it.hidden;
+    WL.dirty = true;
+    renderWlList();
+    return;
+  }
+  if (act === "ben" || act === "boff") {
+    const on = act === "ben";
+    let n = 0;
+    WL.builtin.forEach((b) => { if (WL.sel.has(wlKey("builtin", b.url))) { b.enabled = on; n++; } });
+    WL.custom.forEach((c) => { if (WL.sel.has(wlKey("custom", c.url))) { c.enabled = on; n++; } });
+    if (n) { WL.dirty = true; renderWlList(); toast(`已${on ? "启用" : "停用"} ${n} 条`, "", "点「保存并生效」后才会热更新", 2600); }
+    return;
+  }
+  if (act === "bdel") {
+    let del = 0, skip = 0;
+    WL.custom.forEach((c) => { if (WL.sel.has(wlKey("custom", c.url))) del++; });
+    WL.builtin.forEach((b) => { if (WL.sel.has(wlKey("builtin", b.url))) skip++; });
+    if (!del) {
+      toast("没有可删除的自定义链接", "warn",
+        skip ? `选中的 ${skip} 项都是内置链接（内置不可删除，可改为停用/隐藏）` : "先勾选要删除的自定义链接", 4600);
+      return;
+    }
+    if (del > 1 && !window.confirm(`确定删除选中的 ${del} 条自定义链接？（保存并生效后才真正移除）`)) return;
+    WL.custom = WL.custom.filter((c) => !WL.sel.has(wlKey("custom", c.url)));
+    WL.sel.clear();
+    WL.dirty = true;
+    renderWlList();
+    toast(`已删除 ${del} 条自定义链接`, "", skip ? `内置项 ${skip} 条不可删除、已跳过；点「保存并生效」后热更新` : "点「保存并生效」后热更新", 3600);
+  }
+}
+async function wlSave() {
+  if (!WL) return;
+  if (WL.edit) { toast("请先完成或取消正在编辑的自定义链接", "warn", "", 3000); return; }
+  const items = [];
+  WL.builtin.forEach((b) => {
+    const note = String(b.note || "").trim();
+    if (!b.enabled || b.hidden || note) {
+      items.push({ url: b.url, source: "builtin", enabled: b.enabled !== false, hidden: !!b.hidden, note });
+    }
+  });
+  WL.custom.forEach((c) => {
+    items.push({
+      url: c.url, source: "custom", name: String(c.name || "").trim(), desc: String(c.desc || "").trim(),
+      enabled: c.enabled !== false, note: String(c.note || "").trim(),
+    });
+  });
+  const btn = $("wl-save");
+  if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
+  try {
+    const r = await api("/api/whitelist", { method: "POST", body: JSON.stringify({ items }) });
+    if (r.ok === false) { toast("保存失败", "err", r.error || "未知错误", 6000); return; }
+    const saved = (r.config && Array.isArray(r.config["link_policy.whitelist"]))
+      ? r.config["link_policy.whitelist"] : items;
+    S.cfg["link_policy.whitelist"] = saved;
+    if (S.savedCfg) S.savedCfg["link_policy.whitelist"] = saved;
+    delete S.dirty["link_policy.whitelist"];
+    if (r.whitelist) S.wlStats = r.whitelist.stats || null;
+    try { renderSectionsKeepScroll(); } catch (e) {}
+    syncSaveBar();
+    toast("白名单已保存并热更新", "ok",
+      (r.whitelist && r.whitelist.summary) ? r.whitelist.summary : "已写入 config.yaml 并记录日志", 4400);
+    wlClose();
+  } catch (e) {
+    toast("保存失败", "err", e.message || "", 6200);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "保存并生效"; }
+  }
 }
 
 function unitOf(path) {
@@ -5488,6 +5939,43 @@ function fmtCtx(n) {
   return v >= 1024 ? `${Math.round(v / 1024)}k` : String(v);
 }
 
+/* 2026-12-30：本地模型页「llama.cpp 推荐与调用说明」弹窗（顶部推荐的「完整说明」入口） */
+function showLlamaGuide() {
+  let m = $("llama-modal");
+  if (!m) {
+    m = el("div", "modal");
+    m.id = "llama-modal";
+    m.innerHTML = `<div class="modal-box" style="width:min(740px,100%)">
+      <div class="modal-head"><h3>推荐本地模型运行工具：llama.cpp</h3><span class="x" id="llama-x" title="关闭">✕</span></div>
+      <div class="modal-body">
+        <p><b>llama.cpp</b> 是轻量级本地 LLM 推理引擎，纯 C/C++ 实现，支持 CPU / CUDA / Vulkan / Metal 等后端，GGUF 量化模型开箱即用；项目里的 <code>llama-server</code> 就是它的 OpenAI 兼容 HTTP 服务。</p>
+        <ul>
+          <li><b>官网/GitHub</b>：<a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener noreferrer">https://github.com/ggml-org/llama.cpp</a></li>
+          <li><b>Windows 预编译版下载</b>：<a href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer">https://github.com/ggml-org/llama.cpp/releases</a><br>
+            选择 <code>llama-bXXXX-bin-win-cuda-xx-x64.zip</code>，按本机显卡选 CUDA 12.4 或 13.x 版本。</li>
+        </ul>
+        <h4>搬史项目调用 / 接管方式</h4>
+        <ul>
+          <li>搬史项目可直接调用 <code>llama-server</code> 提供的 OpenAI 兼容接口（默认示例 <code>http://127.0.0.1:1234/v1</code>），并接管已运行的模型；无需额外适配。</li>
+          <li>推荐将 <code>llama-server</code> 作为本地 VLM / 裁判 / 安全预筛的后端；按项目配置的模型路径、<code>mmproj</code>、context、ngl 启动。</li>
+        </ul>
+        <h4>资源控制边界</h4>
+        <ul>
+          <li>模型参数配置 / 懒加载（用时才载入）、显存看门狗、动态熔断 / 自动释放显存：<b>只对搬史项目自己拉起的模型进程生效</b>。</li>
+          <li>若用 LM Studio / Ollama 手动载入模型，搬史项目只是「接管调用」，<b>不控制其加载/卸载时机</b>；显存与模型生命周期由外部工具管理，看门狗不会去 kill 外部进程。</li>
+          <li>接管外部模型时仍显示显存预算/警告；显存不足时不会强行拉起第二个模型。</li>
+        </ul>
+      </div>
+      <div class="modal-foot"><span class="scrollhint" style="flex:1">链接在新标签页打开；接管方式与资源控制边界仅针对搬史自身行为</span><button class="btn primary" id="llama-ok">知道了</button></div>
+    </div>`;
+    document.body.appendChild(m);
+    $("llama-x").onclick = () => m.classList.remove("show");
+    $("llama-ok").onclick = () => m.classList.remove("show");
+    m.addEventListener("click", (ev) => { if (ev.target === m) m.classList.remove("show"); });
+  }
+  m.classList.add("show");
+}
+
 function renderModels(host) {
   const st = MODELS_CACHE.status || {};
   const srv = MODELS_CACHE.server || {};
@@ -5502,14 +5990,30 @@ function renderModels(host) {
   const mainMode = String((S.cfg || {})["local_model.decide"] || "local") === "local";
   host.innerHTML = "";
 
-  // ① 本机体检
+  // ① 本机体检（2026-12-30：整体占位不变，左右分栏——左＝原 4 项硬件信息，右＝llama.cpp 推荐与资源边界提示）
   const card = el("div", "envcard");
   card.innerHTML = `
-    <div class="envkv">显卡<b>${esc(g.name || "未检测到独显")}</b></div>
-    <div class="envkv">显存<b>${g.free_gb ?? "—"}G 空闲 / ${g.total_mb ? Math.round(g.total_mb / 1024) + "G" : "—"}</b></div>
-    <div class="envkv">处理器<b>${env.cpu_cores || "—"} 核 · 内存 ${env.mem_gb || "—"}G</b></div>
-    <div class="envkv">本地服务<b>${esc(svcText(svc))}</b></div>`;
+    <div class="envleft">
+      <div class="envkv">显卡<b title="${esc(g.name || "")}">${esc(g.name || "未检测到独显")}</b></div>
+      <div class="envkv">显存<b>${g.free_gb ?? "—"}G 空闲 / ${g.total_mb ? Math.round(g.total_mb / 1024) + "G" : "—"}</b></div>
+      <div class="envkv">处理器<b>${env.cpu_cores || "—"} 核 · 内存 ${env.mem_gb || "—"}G</b></div>
+      <div class="envkv">本地服务<b>${esc(svcText(svc))}</b></div>
+    </div>
+    <div class="envrec">
+      <div class="envrec-h"><b>推荐本地推理引擎：llama.cpp</b>
+        <a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener noreferrer">官网/GitHub</a>
+        <a href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer">Windows 预编译版</a>
+        <span class="envrec-more" id="envrec-more" role="button" tabindex="0" title="查看 llama.cpp 推荐、下载选择与资源控制边界完整说明">完整说明</span>
+      </div>
+      <div class="envrec-b">轻量 C/C++ 推理引擎（CPU/CUDA/Vulkan/Metal），GGUF 开箱即用；<code>llama-server</code> 就是它的 OpenAI 兼容服务。搬史可直接调用/接管已运行的服务（如 <code>http://127.0.0.1:1234/v1</code>），按配置的模型路径、mmproj、ctx、ngl 启动。</div>
+      <div class="envrec-w">懒加载/用时才载入、显存看门狗、动态熔断/自动释放<b>只对搬史自己拉起的模型进程生效</b>；LM Studio / Ollama 手动载入的只「接管调用」，不控加载卸载、不杀外部进程；显存不足不强拉第二个模型。</div>
+    </div>`;
   host.appendChild(card);
+  const moreBtn = card.querySelector("#envrec-more");
+  if (moreBtn) {
+    moreBtn.onclick = () => showLlamaGuide();
+    moreBtn.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); showLlamaGuide(); } };
+  }
 
   // 体检卡下方劈成左右两部分：
   //   左 1/3 = 原本属于本地模型页的内容（状态、模型库、工具条、限量说明…）
@@ -9039,43 +9543,222 @@ document.addEventListener("DOMContentLoaded", () => {
     if (row && row.dataset.path === "publish.scheduled.enabled") syncBatchDim();
   });
 
-  // 左栏参数搜索：高亮 + 计数 + 上下条切换（2026-12-23 统一搜索逻辑）
+  // 左栏参数搜索（2026-12-30 第 10 条）：
+  //   输入关键词 → 左侧顶部显示「搜索结果列表/预览」（简略名称 / 路径 / 所属大类 / 所属页面），
+  //   完整参数页保持原样不替代；点击整行（或回车选中）→ 自动展开对应大类/分组、切到对应页面，
+  //   在完整参数页面滚动到该参数并高亮；支持联合关键字（空格分隔全部命中）与关键字高亮；
+  //   清空搜索 → 关掉搜索结果、恢复完整页面并合上搜索期间自动展开的分节（保留用户原来的展开状态）。
   const _paramNav = makeSmNav({
     root: $("search-nav"), cnt: $("search-hcnt"), prev: $("search-prev"), next: $("search-next"),
+    onJump: (row) => {
+      if (!row) return;
+      const host = $("param-results");
+      if (host && host.scrollTo) {
+        const r = row.getBoundingClientRect(), hr = host.getBoundingClientRect();
+        if (r.top < hr.top + 24 || r.bottom > hr.bottom - 4) {
+          host.scrollTo({ top: Math.max(0, host.scrollTop + (r.top - hr.top) - hr.height / 2), behavior: "smooth" });
+        }
+      }
+      if (row._paramHit) locateParam(row._paramHit, paramTerms($("search").value));
+    },
   });
-  const runParamSearch = () => {
-    const q = ($("search").value || "").trim().toLowerCase();
-    $("search-wrap").classList.toggle("has", !!q);
-    // 需求 14：分节默认懒渲染；开始搜索前把还没建字段的分节现场渲染出来，否则搜不到收起的段
-    const secs = Array.from(document.querySelectorAll("#sections .section"));
-    if (q) {
-      secs.forEach((sec) => { if (typeof sec._fillFields === "function") sec._fillFields(); });
-    }
-    secs.forEach((sec) => smClear(sec));
-    if (!q) {
-      secs.forEach((sec) => {
-        sec.style.display = "";
-        sec.querySelectorAll(".field").forEach((f) => { f.style.display = ""; });
+
+  const paramTerms = (q) => String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  // 参数搜索索引：全部字段（含「本地模型」「定制化内容处理策略」「词库与提示词」这些不在左栏但右侧有独立页面的分节）。
+  // 每项保存：参数路径 / 所属大类 / 所属页面 / 锚点 id（另有名称、说明、分组用于匹配与展示）。
+  const _PARAM_PAGES = {
+    local: { tab: "models", name: "本地模型" },
+    custom_policy: { tab: "cp", name: "定制化内容处理策略" },
+    lex: { tab: "lex", name: "词库与提示词" },
+  };
+  const _paramIndex = () => {
+    if (S._paramIndexCache) return S._paramIndexCache;
+    const out = [];
+    ((S.schema && S.schema.sections) || []).forEach((sec) => {
+      if (sec.hidden && !_PARAM_PAGES[sec.id]) return;   // 纯隐藏且无页面的分节（如 keywords）不参与
+      const pg = _PARAM_PAGES[sec.id] || { tab: "left", name: String(sec.title || "").split("（")[0] };
+      (sec.fields || []).forEach((f) => {
+        if (f.hidden) return;
+        out.push({
+          path: f.path,
+          label: f.label || f.path,
+          hint: f.hint || "",
+          group: f.group || "",
+          secId: sec.id,
+          secTitle: String(sec.title || "").split("（")[0],
+          page: pg.tab,
+          pageName: pg.name,
+          anchor: paramAnchor(f.path),
+        });
       });
+    });
+    S._paramIndexCache = out;
+    return out;
+  };
+  const _paramMatch = (it, terms) => {
+    const hay = [it.label, it.path, it.hint, it.group, it.secTitle, it.pageName].join(" ").toLowerCase();
+    return terms.every((t) => hay.indexOf(t) >= 0);
+  };
+  // 关键字高亮（联合关键字每段都标；先切原文再转义，避免破坏 HTML）
+  const _hlTerms = (text, terms) => {
+    const s = String(text == null ? "" : text);
+    if (!terms || !terms.length) return esc(s);
+    const low = s.toLowerCase();
+    const ranges = [];
+    terms.forEach((t) => {
+      let i = low.indexOf(t);
+      while (i >= 0) { ranges.push([i, i + t.length]); i = low.indexOf(t, i + t.length); }
+    });
+    if (!ranges.length) return esc(s);
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    ranges.forEach((r) => {
+      const last = merged[merged.length - 1];
+      if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else merged.push([r[0], r[1]]);
+    });
+    let out = "", pos = 0;
+    merged.forEach(([a, b]) => {
+      if (a > pos) out += esc(s.slice(pos, a));
+      out += `<mark class="sm-hl">${esc(s.slice(a, b))}</mark>`;
+      pos = b;
+    });
+    out += esc(s.slice(pos));
+    return out;
+  };
+  const _paramRowEl = (path, page) => {
+    const scope = page === "left" ? $("sections") : (document.getElementById("pane-" + page) || document);
+    if (!scope) return null;
+    const rows = Array.from(scope.querySelectorAll(`.field[data-path="${path}"]`));
+    if (!rows.length) return null;
+    return rows.find((r) => r.offsetParent !== null) || rows[0];
+  };
+  const _paramMarkTerms = (row, terms) => {
+    smClear(row);
+    (terms || []).forEach((t) => { try { smMark(row, t, SM_SKIP + ",mark.sm-hl"); } catch (e) {} });
+  };
+  const _paramExpandFolds = (row) => {
+    // 折叠面板自动展开父级：本地模型参数栏（可折叠）、行内说明折叠块
+    const lmWrap = row.closest(".lm-params");
+    if (lmWrap && lmWrap.classList.contains("closed")) {
+      const fb = lmWrap.querySelector(".lm-fold-btn");
+      if (fb) fb.click();
+    }
+    row.querySelectorAll(".note-fold:not(.open)").forEach((nf) => {
+      const b = nf.querySelector(".note-toggle");
+      if (b) { try { b.click(); } catch (e) {} }
+    });
+  };
+  const _paramFlash = (row) => {
+    row.classList.remove("param-locate");
+    void row.offsetWidth;                 // 重启动画
+    row.classList.add("param-locate");
+    clearTimeout(row._plTimer);
+    row._plTimer = setTimeout(() => row.classList.remove("param-locate"), 3400);
+  };
+  const locateParam = async (it, terms) => {
+    if (!it) return;
+    // 只保留当前定位这一个参数上的关键字高亮：先清掉其它分节里的旧 mark
+    document.querySelectorAll("#sections .section").forEach((s) => smClear(s));
+    document.querySelectorAll(".field.param-locate").forEach((n) => n.classList.remove("param-locate"));
+    if (it.page && it.page !== "left") {
+      // 「本地模型」「定制化内容处理策略」「词库与提示词」：自动打开对应页面再定位
+      try { switchTabTo(it.page); } catch (e) {}
+      let row = null;
+      for (let i = 0; i < 18; i++) {     // 页面异步渲染时稍等重试
+        row = _paramRowEl(it.path, it.page);
+        if (row) break;
+        await new Promise((r) => setTimeout(r, 90));
+      }
+      if (!row) {
+        toast("该参数在当前模式下不可见 / 已隐藏", "warn",
+          `${it.pageName} 页找不到该参数的输入项（可能由专门卡片维护或当前设置下隐藏）：${it.path}`, 5200);
+        return;
+      }
+      _paramExpandFolds(row);
+      _paramMarkTerms(row, terms);
+      _paramFlash(row);
+      try { row.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { row.scrollIntoView(); }
+      toast("已定位到参数", "", `${it.pageName} · ${it.label}（${it.path}）`, 2600);
+      return;
+    }
+    const sec = document.querySelector(`#sections .section[data-sec="${it.secId}"]`);
+    if (!sec) {
+      toast("找不到所属大类", "warn", `${it.secTitle}（${it.path}）`, 4200);
+      return;
+    }
+    // 折叠的大类自动展开（记录到「搜索期间自动展开」清单，清空搜索时恢复原状）
+    if (sec.classList.contains("closed")) {
+      S._prAutoOpened = S._prAutoOpened || [];
+      if (!S._prAutoOpened.includes(it.secId)) S._prAutoOpened.push(it.secId);
+      sec.classList.remove("closed");
+      if (typeof sec._fillFields === "function") sec._fillFields();
+      persistClosed(it.secId, false);
+      if (typeof syncFoldButtons === "function") syncFoldButtons();
+    }
+    let row = sec.querySelector(`.field[data-path="${it.path}"]`) || _paramRowEl(it.path, "left");
+    if (!row) {
+      toast("该参数在当前模式下不可见 / 已隐藏", "warn",
+        `由专门卡片维护或当前设置下隐藏：${it.path}`, 4800);
+      return;
+    }
+    _paramExpandFolds(row);
+    _paramMarkTerms(row, terms);
+    _paramFlash(row);
+    try { row.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { row.scrollIntoView(); }
+    if (row.classList.contains("conflict-off")) {
+      toast("该参数当前被上游开关限制（当前模式下不可用）", "warn",
+        `可在该行点「恢复可用」或打开对应模式；${it.path}`, 4600);
+    }
+  };
+  const renderParamResults = (terms) => {
+    const host = $("param-results");
+    if (!host) return [];
+    if (!terms.length) { host.hidden = true; host.innerHTML = ""; S._prItems = []; return []; }
+    const hits = _paramIndex().filter((it) => _paramMatch(it, terms));
+    S._prItems = hits;
+    const CAP = 120;
+    const shown = hits.slice(0, CAP);
+    const rows = shown.map((it) => {
+      const pgTag = it.page === "left" ? "" : `<span class="pr-pg">${esc(it.pageName)}</span>`;
+      return `<div class="pr-row" role="button" tabindex="0" data-pr-path="${esc(it.path)}" data-pr-sec="${esc(it.secTitle)}" data-pr-page="${esc(it.pageName)}" data-pr-anchor="${esc(it.anchor)}" title="点击定位到完整参数">
+        <div class="pr-main">
+          <div class="pr-line1"><span class="pr-label">${_hlTerms(it.label, terms)}</span>${pgTag}</div>
+          <div class="pr-path"><code>${_hlTerms(it.path, terms)}</code><span class="pr-sec">${_hlTerms(it.secTitle + (it.group ? " · " + it.group : ""), terms)}</span></div>
+        </div>
+        <span class="pr-go" title="点击定位到完整参数">定位 ›</span>
+      </div>`;
+    }).join("");
+    host.hidden = false;
+    host.innerHTML = `<div class="pr-head"><b>搜索结果</b><span class="pr-cnt">${hits.length ? `共 ${hits.length} 个匹配参数` : "0 个匹配参数"}</span>`
+      + `<span class="pr-tip">点击整行定位到完整参数（自动展开大类/分组并高亮）${hits.length > CAP ? ` · 仅显示前 ${CAP} 条，继续输入可缩小范围` : ""}</span></div>`
+      + (rows || '<div class="pr-empty">没有匹配的参数；多个关键词用空格分隔（需同时命中）</div>');
+    host.querySelectorAll(".pr-row").forEach((elx, i) => { elx._paramHit = shown[i]; });
+    return Array.from(host.querySelectorAll(".pr-row"));
+  };
+  const runParamSearch = () => {
+    const raw = ($("search").value || "").trim();
+    const terms = paramTerms(raw);
+    $("search-wrap").classList.toggle("has", !!raw);
+    if (!terms.length) {
+      const host = $("param-results");
+      if (host) { host.hidden = true; host.innerHTML = ""; }
+      S._prItems = [];
+      // 清空搜索：恢复完整页面并恢复搜索前的展开状态（只合上搜索期间自动展开过的分节）
+      (S._prAutoOpened || []).forEach((secId) => {
+        const sec = document.querySelector(`#sections .section[data-sec="${secId}"]`);
+        if (sec && !sec.classList.contains("closed")) {
+          sec.classList.add("closed");
+          persistClosed(secId, true);
+        }
+      });
+      S._prAutoOpened = [];
+      document.querySelectorAll("#sections .section").forEach((sec) => smClear(sec));
+      if (typeof syncFoldButtons === "function") syncFoldButtons();
       _paramNav.clear();
       return;
     }
-    const marks = [];
-    secs.forEach((sec) => {
-      let hits = 0;
-      sec.querySelectorAll(".field").forEach((f) => {
-        const txt = f.textContent.toLowerCase();
-        const show = txt.includes(q) || (f.dataset.path || "").toLowerCase().includes(q);
-        f.style.display = show ? "" : "none";
-        if (show) {
-          hits++;
-          smMark(f, q).forEach((m) => marks.push(m));
-        }
-      });
-      sec.style.display = hits ? "" : "none";
-      if (hits) sec.classList.remove("closed");
-    });
-    _paramNav.set(marks, true);
+    const rows = renderParamResults(terms);
+    _paramNav.set(rows, rows.length > 0);
   };
   let _paramTimer = 0;
   $("search").oninput = () => {
@@ -9090,6 +9773,23 @@ document.addEventListener("DOMContentLoaded", () => {
     clearTimeout(_paramTimer);
     runParamSearch();
   };
+  // 搜索结果列表：整行可点击（手型 + 悬浮高亮整行 + 提示「点击定位到完整参数」），键盘 Enter/空格同样定位
+  const _prHost = $("param-results");
+  if (_prHost) {
+    _prHost.addEventListener("click", (e) => {
+      const row = e.target.closest ? e.target.closest(".pr-row") : null;
+      if (!row || !row._paramHit) return;
+      e.preventDefault();
+      locateParam(row._paramHit, paramTerms($("search").value));
+    });
+    _prHost.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const row = e.target.closest ? e.target.closest(".pr-row") : null;
+      if (!row || !row._paramHit) return;
+      e.preventDefault();
+      locateParam(row._paramHit, paramTerms($("search").value));
+    });
+  }
   document.querySelectorAll(".tab").forEach((t) => {
     t.onclick = () => {
       const was = S.tab;
