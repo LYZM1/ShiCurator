@@ -896,7 +896,17 @@ class Server:
                                                           min(1.0, ngl / max(1, int(model.get("n_layer") or ngl)))), 1),
                         "cmd": " ".join(cmd)}
             time.sleep(1.5)
+        # 进程如果是自己退出的，把退出码带上（0xC0000135 缺 DLL / 0xC0000005 访问冲突 /
+        # 负数内存不足 等一眼能分辨；不再只有一句「进程退出」全靠猜）。
+        _rc = None
+        try:
+            if self.proc is not None:
+                _rc = self.proc.poll()
+        except Exception:  # noqa: BLE001
+            _rc = None
         err = "进程退出" if not self.alive() else "健康检查超时"
+        if err == "进程退出" and _rc is not None:
+            err = f"进程退出（退出码 {_rc} / {hex(_rc & 0xFFFFFFFF)}）"
         hint = "多半是显存放不下。关掉别的模型，或换更小的量化。"
         _tail = ""
         try:
@@ -920,7 +930,7 @@ class Server:
                     "换更小量化，或更新 llama.cpp 到最新 release。")
         self.stop()
         return {"ok": False, "error": err, "cmd": " ".join(cmd), "hint": hint,
-                "sched_assert": _sched}
+                "sched_assert": _sched, "rc": _rc}
 
 
 def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool:
