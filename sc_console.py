@@ -758,7 +758,7 @@ def _enforcement_desc(val: str) -> str:
 
 
 def _pending_breakdown(conn) -> tuple:
-    """把 candidate_pool 里 pending/deferred 拆成 (合计, 达标排队待投, 差门槛/等谷时)。
+    """把 candidate_pool 里 pending/deferred 拆成 (合计, 达标排队待投, 差门槛)。
 
     光数 status='pending' 会把「差门槛 / 分类关了」永远投不出去的条目也报成待处理，
     用户看到「待处理 53 条」会以为马上要发。口径与面板 disposition_of 保持一致。
@@ -935,7 +935,7 @@ def _status_text() -> str:
     return (f"📊 搬屎状态\n"
             f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"今日已发：{today} 条 ｜ 待投（达标排队）：{pending_ready} 条\n"
-            f"差门槛/等谷时：{pending_wait} 条（待处理合计 {pending}）｜ 隔离区：{quar} 条\n"
+            f"差门槛：{pending_wait} 条（待处理合计 {pending}）｜ 隔离区：{quar} 条\n"
             f"队列：{q_txt}\n"
             f"{batch_line}\n"
             f"Token 估算：今日云端约 {tok_txt}（{tok_n} 次调用，按官方用量累计；本地 VLM 0 Token）\n"

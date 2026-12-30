@@ -5963,7 +5963,7 @@ function showLlamaGuide() {
     m = el("div", "modal");
     m.id = "llama-modal";
     m.innerHTML = `<div class="modal-box" style="width:min(780px,100%)">
-      <div class="modal-head"><h3>本地推理推荐 llama.cpp：装在哪、搬史怎么调用</h3><span class="x" id="llama-x" title="关闭">✕</span></div>
+      <div class="modal-head"><h3>本地大模型推理工具推荐 llama.cpp：装在哪、搬史怎么调用</h3><span class="x" id="llama-x" title="关闭">✕</span></div>
       <div class="modal-body">
         <p><b>为什么要用它：</b><b>llama.cpp</b> 是轻量级本地 LLM 推理引擎，纯 C/C++ 实现，支持 CPU / CUDA / Vulkan / Metal 等后端，GGUF 量化模型开箱即用；项目里的 <code>llama-server</code> 就是它的 OpenAI 兼容 HTTP 服务。搬史用它做本地 VLM / 裁判 / 安全预筛，不花云端 token、内容不出本机。</p>
         <h4>下载哪个包</h4>
@@ -6026,15 +6026,15 @@ function renderModels(host) {
   const keepRight = prevRight ? prevRight.scrollTop : 0;
   host.innerHTML = "";
 
-  // ① 本机体检（2026-12-30 回撤：恢复原 2×2 紧凑布局，不再左右分栏占高度；
-  //   llama.cpp 推荐、下载与资源边界说明收进「本地服务」行内小链接，点开弹窗看完整版，不挤占下方参数与模型页空间）
+  // ① 本机体检（2026-12-31：恢复两行四格紧凑布局，llama.cpp 说明入口放到体检卡右侧、
+  //   纵向跨两行，不再单独占一行；横向空间充足时不浪费竖向空间）
   const card = el("div", "envcard");
   card.innerHTML = `
     <div class="envkv">显卡<b title="${esc(g.name || "")}">${esc(g.name || "未检测到独显")}</b></div>
     <div class="envkv">显存<b>${g.free_gb ?? "—"}G 空闲 / ${g.total_mb ? Math.round(g.total_mb / 1024) + "G" : "—"}</b></div>
     <div class="envkv">处理器<b>${env.cpu_cores || "—"} 核 · 内存 ${env.mem_gb || "—"}G</b></div>
     <div class="envkv">本地服务<b>${esc(svcText(svc))}</b></div>
-    <button class="envrec-more" id="envrec-more" type="button" title="点开查看：为什么推荐 llama.cpp、怎么下载安装、解压到哪、搬史怎么找到并调用它，以及资源控制边界"><span class="ic">ⓘ</span>本地推理推荐 llama.cpp —— 怎么装 / 放哪 / 搬史怎么调用？点此看说明</button>`;
+    <button class="envrec-more" id="envrec-more" type="button" title="点开查看：为什么推荐 llama.cpp、怎么下载安装、解压到哪、搬史怎么找到并调用它，以及资源控制边界"><span class="ic">ⓘ</span>本地大模型推理工具推荐 llama.cpp —— 怎么装 / 放哪 / 搬史怎么调用？点此看说明</button>`;
   host.appendChild(card);
   const moreBtn = card.querySelector("#envrec-more");
   if (moreBtn) {
