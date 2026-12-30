@@ -1494,11 +1494,9 @@ SECTIONS = [
             F("max_images_publish", "单次投放最多几张", "int", 50,
               "一次合并转发卡片里最多塞多少张。",
               "20–50。超过 50 张手机端会卡。", min=1, max=100),
-            F("image_send_delay_minutes", "发图间隔（分钟）", "float", 0.01,
-              "每张图之间的停顿（分钟）。0.01 分钟 = 600 毫秒。\n"
-              "太快会被风控当成刷屏；旧配置里的毫秒值（image_send_delay_ms）读入时自动折算。",
-              "0.01–0.02 分钟（约 600–1200 毫秒）。协议端限流严重时调到 0.05 分钟（3 秒），一般不用超过 0.5。",
-              min=0.0, max=60.0, step=0.01),
+            F("image_send_delay_ms", "发图间隔（毫秒）", "int", 600,
+              "每张图之间的停顿，太快会被风控当成刷屏。",
+              "500–1000 毫秒。协议端限流严重时调到 1200。", min=0, max=5000, step=100),
             F("batch_categories", "参与攒批的分类", "multiselect", ["二次元美图", "三次元美图"],
               "这些分类不即时发，攒够数量或等满时间再一次性成卡，避免一条一张刷屏。\n"
               "只放纯美图类（二次元美图 / 三次元美图）。梗图、见闻知识图、聊天截图不该进这里。",
@@ -3062,12 +3060,12 @@ def normalize(raw: dict) -> dict:
         for _k in ("review_group", "review_admin"):
             if raw.get(_k) is None and _sens_old.get(_k) is not None:
                 raw[_k] = _sens_old.get(_k)
-    # 2026-12-30 旧键迁移：image_send_delay_ms（毫秒）→ image_send_delay_minutes（分钟）。
-    # 旧配置只有毫秒键时按 /60000 折算成分钟；新键存在时以新键为准。
-    if "image_send_delay_minutes" not in raw and raw.get("image_send_delay_ms") is not None:
+    # 2026-12-30 回撤：发图间隔保持毫秒单位（image_send_delay_ms）。
+    # 曾短暂改成分钟键（image_send_delay_minutes）：读入时自动折算回毫秒，之后不再写分钟键。
+    if "image_send_delay_ms" not in raw and raw.get("image_send_delay_minutes") is not None:
         try:
-            _im = max(0.0, float(raw.get("image_send_delay_ms") or 0))
-            raw["image_send_delay_minutes"] = round(min(60.0, _im / 60000.0), 4)
+            _im = float(raw.get("image_send_delay_minutes") or 0) * 60000.0
+            raw["image_send_delay_ms"] = int(max(0, min(5000, round(_im))))
         except Exception:
             pass
     for _, f in all_fields():

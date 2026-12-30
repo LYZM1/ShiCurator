@@ -5990,24 +5990,14 @@ function renderModels(host) {
   const mainMode = String((S.cfg || {})["local_model.decide"] || "local") === "local";
   host.innerHTML = "";
 
-  // ① 本机体检（2026-12-30：整体占位不变，左右分栏——左＝原 4 项硬件信息，右＝llama.cpp 推荐与资源边界提示）
+  // ① 本机体检（2026-12-30 回撤：恢复原 2×2 紧凑布局，不再左右分栏占高度；
+  //   llama.cpp 推荐、下载与资源边界说明收进「本地服务」行内小链接，点开弹窗看完整版，不挤占下方参数与模型页空间）
   const card = el("div", "envcard");
   card.innerHTML = `
-    <div class="envleft">
-      <div class="envkv">显卡<b title="${esc(g.name || "")}">${esc(g.name || "未检测到独显")}</b></div>
-      <div class="envkv">显存<b>${g.free_gb ?? "—"}G 空闲 / ${g.total_mb ? Math.round(g.total_mb / 1024) + "G" : "—"}</b></div>
-      <div class="envkv">处理器<b>${env.cpu_cores || "—"} 核 · 内存 ${env.mem_gb || "—"}G</b></div>
-      <div class="envkv">本地服务<b>${esc(svcText(svc))}</b></div>
-    </div>
-    <div class="envrec">
-      <div class="envrec-h"><b>推荐本地推理引擎：llama.cpp</b>
-        <a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener noreferrer">官网/GitHub</a>
-        <a href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer">Windows 预编译版</a>
-        <span class="envrec-more" id="envrec-more" role="button" tabindex="0" title="查看 llama.cpp 推荐、下载选择与资源控制边界完整说明">完整说明</span>
-      </div>
-      <div class="envrec-b">轻量 C/C++ 推理引擎（CPU/CUDA/Vulkan/Metal），GGUF 开箱即用；<code>llama-server</code> 就是它的 OpenAI 兼容服务。搬史可直接调用/接管已运行的服务（如 <code>http://127.0.0.1:1234/v1</code>），按配置的模型路径、mmproj、ctx、ngl 启动。</div>
-      <div class="envrec-w">懒加载/用时才载入、显存看门狗、动态熔断/自动释放<b>只对搬史自己拉起的模型进程生效</b>；LM Studio / Ollama 手动载入的只「接管调用」，不控加载卸载、不杀外部进程；显存不足不强拉第二个模型。</div>
-    </div>`;
+    <div class="envkv">显卡<b title="${esc(g.name || "")}">${esc(g.name || "未检测到独显")}</b></div>
+    <div class="envkv">显存<b>${g.free_gb ?? "—"}G 空闲 / ${g.total_mb ? Math.round(g.total_mb / 1024) + "G" : "—"}</b></div>
+    <div class="envkv">处理器<b>${env.cpu_cores || "—"} 核 · 内存 ${env.mem_gb || "—"}G</b></div>
+    <div class="envkv">本地服务<b>${esc(svcText(svc))}</b><span class="envrec-more" id="envrec-more" role="button" tabindex="0" title="查看 llama.cpp 推荐、下载选择与资源控制边界说明">llama.cpp 说明</span></div>`;
   host.appendChild(card);
   const moreBtn = card.querySelector("#envrec-more");
   if (moreBtn) {
@@ -6784,7 +6774,7 @@ function tpApplyDoc(doc) {
   S.targetPolicies = JSON.parse(JSON.stringify(doc || {}));
   S.tpErrors = [];
   setValue(tpFieldObj(), tpStringify(S.tpDoc));
-  toast("目标群策略已更新", "ok", `已配 ${Object.keys(S.tpDoc).length} 个目标的策略；点底部「保存并热更新」才会写盘生效`, 3600);
+  toast("目标群策略已更新", "ok", `已配 ${Object.keys(S.tpDoc).length} 个目标的策略；点底部「保存」或右上角「保存并热更新」才会写盘生效`, 3600);
 }
 function tpTagInput(host, values, placeholder, onChange) {
   const wrap = el("div", "tp-tags");
@@ -7111,7 +7101,7 @@ function reviewModesCard(opts) {
       groupEls.forEach((gEl) => wrap.appendChild(gEl));
     }
     const tip = el("div", "hint rm-tip");
-    tip.innerHTML = `💡 改完点页面底部「保存并热更新」生效；每次修改都会在日志留痕：`
+    tip.innerHTML = `💡 改完点页面底部「保存」或右上角「保存并热更新」生效；每次修改都会在日志留痕：`
       + `「<code>[review] … 修改 审核通知模式·&lt;类型&gt;：旧 → 新</code>」。`
       + ` 敏感细分不复用时可在上方「可进审核群」取消勾选。`;
     wrap.appendChild(tip);
@@ -7184,7 +7174,7 @@ function targetPolicyCard() {
             <li>在下面的目标群里点「添加策略」（已配过的点「查看/修改策略」）。</li>
             <li>填表：数值框直接输数字；分类点选；词语输入后按<b>回车或逗号</b>变成标签；语义规则点「+ 新增语义规则」。</li>
             <li>点表单里的「写入草稿」——注意这时只是<b>存进草稿</b>。</li>
-            <li>点页面底部「保存并热更新」。日志出现「目标群策略已热更新生效：目标 xxx · …」才算真正生效。</li>
+            <li>点页面底部「保存」或右上角「保存并热更新」。日志出现「目标群策略已热更新生效：目标 xxx · …」才算真正生效。</li>
           </ol>
           <p><b>例子：</b>二次元群可以「只投分类 = 二次元图」+「最低分 6.5」+「偏好词：原神、崩铁、明日方舟」；闲聊群把「引战、加微信、代练」写进屏蔽词；影视群给「剧透」加一条「命中 → 不投」的语义规则。第一次用建议只填「最低分 + 只投分类」，观察两天再加词和规则。</p>
           <p><b>出错了怎么办：</b>保存时后端会逐项校验：字段名不认识、分数超出 0–10、规则忘了填文字、YAML 写错行都会直接拒绝保存，并在这里或「高级源码」里指出具体位置；改完再点保存即可。切到「高级源码」能看/改当前完整 YAML，只读预览在卡片最下面。</p>
@@ -7833,7 +7823,7 @@ function showOnboard(miss) {
         <span class="x" id="onboard-x">✕</span></div>
       <div class="modal-body" id="onboard-body"></div>
       <div class="modal-foot">
-        <span class="scrollhint" style="flex:1">填完点右下「保存并热更新」，不用重启</span>
+        <span class="scrollhint" style="flex:1">填完点底部「保存」或右上角「保存并热更新」，不用重启</span>
         <button class="btn ghost" id="onboard-ok">知道了</button>
         <button class="btn primary" id="onboard-go">带我去填</button>
       </div></div>`;
@@ -9559,9 +9549,16 @@ document.addEventListener("DOMContentLoaded", () => {
           host.scrollTo({ top: Math.max(0, host.scrollTop + (r.top - hr.top) - hr.height / 2), behavior: "smooth" });
         }
       }
-      if (row._paramHit) locateParam(row._paramHit, paramTerms($("search").value));
+      if (row._paramHit) { locateParam(row._paramHit, paramTerms($("search").value)); _prCollapse(); }
     },
   });
+  // 2026-12-30 第二轮修正：搜索结果做成搜索框正下方的浮层下拉——
+  //   点击某一项 → 定位并自动收起（不占参数配置空间）；
+  //   鼠标移回搜索框附近 / 聚焦输入框 → 有关键词且已渲染结果时自动再弹出；
+  //   鼠标移出搜索框（含下拉）区域 / 点页面别处 → 收起；清空关键词 → 清空并消失。
+  const _prHasResults = () => paramTerms($("search").value).length > 0 && (S._prItems || []).length > 0;
+  const _prOpen = () => { const h = $("param-results"); if (h && _prHasResults()) h.hidden = false; };
+  const _prCollapse = () => { const h = $("param-results"); if (h) h.hidden = true; };
 
   const paramTerms = (q) => String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
   // 参数搜索索引：全部字段（含「本地模型」「定制化内容处理策略」「词库与提示词」这些不在左栏但右侧有独立页面的分节）。
@@ -9766,7 +9763,15 @@ document.addEventListener("DOMContentLoaded", () => {
     clearTimeout(_paramTimer);
     _paramTimer = setTimeout(runParamSearch, 90);
   };
+  const _prWrap = $("search-wrap");
+  if (_prWrap) {
+    _prWrap.addEventListener("mouseenter", () => { _prOpen(); });
+    _prWrap.addEventListener("mouseleave", () => { _prCollapse(); });
+  }
+  $("search").addEventListener("focus", () => { _prOpen(); });
+  $("search").addEventListener("click", () => { _prOpen(); });
   smBindKeys($("search"), _paramNav);
+  $("search").addEventListener("keydown", (e) => { if (e.key === "Escape") _prCollapse(); });
   $("search-clr").onclick = () => {
     $("search").value = "";
     $("search-wrap").classList.remove("has");
@@ -9781,6 +9786,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!row || !row._paramHit) return;
       e.preventDefault();
       locateParam(row._paramHit, paramTerms($("search").value));
+      _prCollapse();
     });
     _prHost.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " ") return;
@@ -9788,8 +9794,14 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!row || !row._paramHit) return;
       e.preventDefault();
       locateParam(row._paramHit, paramTerms($("search").value));
+      _prCollapse();
     });
   }
+  // 点页面别处（不在搜索框/下拉内）→ 收起下拉
+  document.addEventListener("mousedown", (e) => {
+    const w = $("search-wrap");
+    if (w && !w.contains(e.target)) _prCollapse();
+  });
   document.querySelectorAll(".tab").forEach((t) => {
     t.onclick = () => {
       const was = S.tab;
@@ -9900,7 +9912,7 @@ async function renderCpPage() {
   if (gsec && (gsec.fields || []).length) {
     const gbox = el("div", "cp-global");
     gbox.innerHTML = `<div class="cp-global-head"><b>全局参数</b>
-      <span class="badge-sm">所有策略共用 · 改完点底部「保存并热更新」生效</span>
+      <span class="badge-sm">所有策略共用 · 改完点底部「保存」或右上角「保存并热更新」生效</span>
       <span class="cp-global-tip">降权/加权幅度、置信度下限、缓存时间等阈值都在这里调；单项策略里没单独填幅度时用这里的默认值。</span></div>`;
     const grid = el("div", "cp-global-grid");
     (gsec.fields || []).forEach((f) => { if (!f.hidden) grid.appendChild(renderField(f)); });
