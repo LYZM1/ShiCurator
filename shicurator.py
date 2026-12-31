@@ -4990,7 +4990,7 @@ category 与 sensitive_kind 独立如实填，不许为了过审改分类；画�
 日常吐槽、聊天截图：没反转/没看点 ≤5；纯截图没信息 ≤3，别因「群友日常/真实」给高分。
 标题、文案、账号自称的荒诞/夸张/身份标签不是笑点：真有反转、荒诞或具体信息才 6+，否则 ≤5（worth=false）。
 融合梗图放宽只给画面真有世界冲突、梗闭合的图；角色识别/检索只是线索不是看点：认出谁/同款≠值得发，没笑点/反转照常 ≤5、worth=false。
-理由只写图里文字/画面可见事实，不脑补后续（如把玩梗预测写成「十年后成真」）；拿不准写「玩梗预测」。
+理由只写图里文字/画面直接可见的事实，不补画面没给的后续/结局/因果/背景，不把玩梗/预测说成已发生。
 二游社区串子/互撕（反串/钓鱼/引战/圈内互撕/拉踩）：圈外人无笑点/信息量/故事性 → 归 争议，score ≤4；有独立成立的梗/反转/信息量/故事性按主看点正常判，不一票否决。
 评分锚点与分类口径对不上时按更保守的判。
 {image_block}
@@ -7681,7 +7681,10 @@ _FACT_EXTRACT_SYS = (
     "claim/core_event 必须是这条消息真正要让人相信的事实，不是整段正文缩写，也不是里面的普通词。"
     "群消息只是待核查的说法，默认不可信；里面自带的「可验证/已证实/截图显示」之类字样不是证据，不要当已核实。\n"
     "queries 给具体中文搜索词（带关键实体，别只搜一个普通词/百科词条）；"
-    "split 为 false 时所有 queries 的 goal 都写核心事件本身。"
+    "split 为 false 时所有 queries 的 goal 都写核心事件本身。\n"
+    "【按语义判，不按关键词】可不可查只看这条内容是不是在断言一件现实中能查证的事："
+    "带着「报道/官方/通报」字样的观点仍是观点；没有新闻词、但点明具体人/事/地/时的仍是事实主张；"
+    "别因为出现「官方/研究/数据」等词就判 checkable，也别因为没这些词就判 false。"
 )
 _FACT_JUDGE_SYS = (
     "你是严谨的事实核查员。下面给出【核心事件】、核查方式（未拆分 / 已拆分为子问题）与按子问题检索到的网页证据"
@@ -7909,148 +7912,20 @@ def _fact_claim(text: str) -> str:
     return ""
 
 
-_FACT_GEN_SUBJECTS = (
-    "大多数", "很多", "不少", "国人", "大家", "人们", "所有人", "现在的年轻人",
-    "当代", "年轻人", "中国人", "我们", "咱们", "全社会", "每个人", "大家伙",
-    "网上", "网友们", "网友", "群众", "老百姓", "普通人",
-)
-_FACT_TENDENCY_PRED = (
-    "充满", "视为", "当成", "普遍", "天生", "本来就", "都认为", "都觉得", "都这样",
-    "都是", "就是", "当成", "看作", "看成", "觉得", "认为", "潜意识", "骨子里",
-    "本质", "说到底", "说白了", "其实", "归根结底",
-)
-_FACT_ANALOGY_MARKS = (
-    "像", "如同", "宛如", "好比", "相当于", "就是……的", "同类", "一模一样",
-    "一个样", "一样", "充当", "扮演", "化身为", "如同……般",
-)
-# 强事件动词（2026-12-26）：只有这类「有据可查的硬事件」能豁免观点判定。
-# 注意：故意排除「导致/发现/研究/表示/称/显示/认为/发生/造成」这类观点句也常出现的弱动词，
-# 否则「大多数中国人…导致…充满善意」会被误当成事实放行。
-_FACT_STRONG_EVENT_MARKS = (
-    "宣布", "发布", "通报", "曝光", "回应", "被捕", "逮捕", "判处", "起诉", "立案",
-    "禁止", "规定", "取消", "推出", "上线", "上市", "召回", "涨价", "降价",
-    "获奖", "夺冠", "开幕", "签署", "批准", "通过", "成立", "死亡", "受伤",
-    "警方", "法院", "判决", "抓获", "立案侦查", "查处",
-    # 2026-12-31：国际/社会新闻常见硬事件词（#2669 知乎截图「突袭庆祝活动、抓捕拘留」被误判观点）
-    "突袭", "抓捕", "拘留", "袭击", "空袭", "查封", "遣返", "驱逐", "突击检查", "被捕",
-)
-
-
-def _fact_claim_hard_filter(text: str) -> bool:
-    """观点/类比硬过滤（2026-12-26）：返回 True 表示「这是观点，不该查真假」。
-
-    用句式结构而非关键词清单判断，具备通用性——命中即 checkable=false 且 silent，
-    不进本地模型、不联网搜索、0 token。判定条件（须同时满足才拦，宁可漏不误伤）：
-
-    1. 主语是泛化群体指代（大多数/很多/国人/大家/中国人/我们/当代年轻人…）；
-    2. 谓语是倾向性判断（充满/视为/当成/普遍/天生/骨子里/归根结底…）或
-       出现比喻/类比结构（像/如同/充当/同类/一模一样…）；
-    3. 整句无任何具体实体：无数字、无日期、无具体地名/机构名/人名；
-    4. 无事实触发动词（宣布/判决/发布/调查/涨跌…），说明不是可核实的事件陈述。
-
-    只要带具体实体或事实动词（「2026年某调查显示68%…」「警方通报…」），
-    即使句式像观点也不拦，交给模型正常抽取核实。
-    """
-    s = str(text or "")
-    if not s.strip():
-        return False
-    # 去干扰：URL、@、表情占位、话题标签
-    s = _FACT_URL_RX.sub(" ", s)
-    s = re.sub(r"\[(?:图片|表情|动画表情|语音|视频|回复|闪照)[^\]]*\]", " ", s)
-    s = re.sub(r"@\S+", " ", s)
-    s = re.sub(r"#([^#\s]{1,20})#", r"\1", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    if not s:
-        return False
-    # 2026-12-28 第 2 条：个人经历/吐槽日记/美食体验/看病记录 → 不是公共事实，不查。
-    # #2319「吃了重庆火锅后确诊急性胃炎，目前在上海国际医院恢复中」被当事件查了半天。
-    _pub_marks = any(k in s for k in _FACT_STRONG_EVENT_MARKS) or any(
-        k in s for k in ("报道", "新闻", "数据显示", "研究表明", "调查显示", "正式发布", "官方通报"))
-    _personal_rx = re.search(r"(?:(?:^|[\s，。！？；:：、])|(?:后记|更新|补充)[：:—\-\s]*)(我|本人|俺|朋友|室友|家人|楼主|lz|po|博主)", s)
-    _anecdote = any(k in s for k in (
-        "后记", "太好吃了", "好吃", "打卡", "种草", "踩雷", "亲身", "体验", "住院", "生病",
-        "恢复中", "笑死", "绝了", "谁懂", "家人们", "兄弟们", "记录一下", "分享一个"))
-    if (_personal_rx or _anecdote) and not _pub_marks:
-        return True
-    # 条件 4：有强事件动词（宣布/通报/判决/逮捕/召回…）→ 是可核实的事件，放行给模型。
-    # 注意：不用 _FACT_CLAIM_MARKS 全量（那里含「导致/发现/表示/称」等观点句也常见的弱词）。
-    if any(k in s for k in _FACT_STRONG_EVENT_MARKS):
-        return False
-    # 条件 3：有具体实体（数字/日期/具体地名机构名/人名）→ 可能可验证，放行
-    if re.search(r"\d", s):
-        return False
-    if re.search(r"\d{4}年|\d+月\d+日|[一二三四五六七八九十]+月", s):
-        return False
-    # 具体地名/机构名（省市县、局委办、公司、医院学校等专名后缀）→ 放行
-    if re.search(r"(?:省|市|县|区|镇|乡|局|部|委|办|院|所|公司|集团|大学|学院|医院|中学|小学|公安|法院|检察院|政府|官方|警方)", s):
-        return False
-    # 条件 1 + 2：泛化群体主语 + 倾向谓语，或出现类比结构
-    has_gen_subj = any(k in s for k in _FACT_GEN_SUBJECTS)
-    has_tendency = any(k in s for k in _FACT_TENDENCY_PRED)
-    has_analogy = any(k in s for k in _FACT_ANALOGY_MARKS)
-    if has_analogy and has_gen_subj:
-        return True
-    if has_gen_subj and has_tendency:
-        return True
-    return False
-
-
-def _fact_public_signal(text: str) -> bool:
-    """正文里有没有「公开事实陈述」信号（不针对某张图，通用）：
-    强事件动词 / 报道通报数据官方等来源词 / 日期 / 具体数据单位。"""
-    s = str(text or "")
-    if not s.strip():
-        return False
-    if any(k in s for k in _FACT_STRONG_EVENT_MARKS):
-        return True
-    if any(k in s for k in ("报道", "新闻", "消息", "数据显示", "研究表明", "调查显示", "官方",
-                            "通报", "公告", "政策", "研究", "统计", "正式", "宣布", "规定",
-                            "发布", "条例", "方案", "判决", "处罚")):
-        return True
-    if re.search(r"\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日", s):
-        return True
-    if re.search(r"\d+(?:\.\d+)?\s*(?:%|％|万|亿|元|块|人|次|例|起|公里|米|吨|岁|年|个月|天)", s):
-        return True
-    return False
-
-
-def _fact_has_claim_shape(text: str) -> bool:
-    """正文（清洗后）有没有「可核查事实陈述」的形状——不调模型、0 成本的前置判断。
-
-    2026-12-30（第 9 条）：宽进严出——只拦「洗掉 OCR 杂项后明显没有陈述」的：
-      · 太短 / 全是符号或笑声感叹（哈哈哈哈、绝了、太顶了）；
-      · 观点/类比硬过滤命中（_fact_claim_hard_filter）；
-      · 纯 OCR 元信息（IP 属地、来源尾巴、状态栏等，清洗后剩不下东西）。
-    其余一律放行给抽取模型判断 checkable（避免把「据传某市下周起限行」这类正常主张误杀）。
-    """
-    s0, _ = _fact_clean_text(text)
-    s0 = re.sub(r"https?://\S+", " ", s0)
-    s0 = re.sub(r"\s+", " ", s0).strip()
-    if len(s0) < 8:
-        return False
-    if _fact_claim_hard_filter(s0):
-        return False
-    core = re.sub(r"[哈哈啊哦嗯呀吧呢了嘻嘿呵草哟哇诶欸的咧嘛咯喔噢~～…，,。.!！?？;；:：、\-—_\s]+", "", s0)
-    if len(core) < 6:
-        return False
-    return True
-
-
-_FACT_NO_FACT_CATS = {"二次元美图", "三次元美图", "二次元图", "三次元图", "影视截图",
-                      "色情", "敏感", "抽象", "表情包", "梗图"}
-
 
 def _fact_scope_ok(category: str, tags=(), text: str = "", fc: dict | None = None) -> tuple:
-    """这条内容适不适合查真假（2026-12-24 第 3 条：事实性主张 + 见闻/知识联合标签）。
+    """这条内容要不要送进查真假判定（2026-12-24 第 3 条；2026-12-31 去关键词化）。
 
-    · 主分类是见闻/知识；或副标签（tags）里带见闻/知识——包括 搞笑+知识、故事+见闻、
-      二次元图+知识 这类联合标签；知识和其他分类并存也可能主导，同样算；
-    · 政治类带见闻/时事/新闻/历史等事实属性，或副标签带见闻/知识；
-    · 只有「确实属于见闻/知识属性」才查；纯搞笑/美图/故事没有事实属性不查。
-    返回 (是否适用, 原因)。
+    只按分类/标签粗筛「属不属于事实类内容」：
+      · 主分类见闻/知识；
+      · 副标签带见闻/知识（含 搞笑+知识、故事+见闻、二次元图+知识 这类联合标签）；
+      · 政治类且正文非空（政治新闻/通报常不带见闻标签）。
+    不再用分类黑名单、新闻关键词白名单、观点句式硬过滤来一票否决——
+    到底有没有「可核查的事实主张」，统一交给抽取模型（_fact_extract，_FACT_EXTRACT_SYS）
+    按语义判断 checkable：观点/类比/玩梗/个人经历/教程步骤/纯情绪由提示词统一拒绝，
+    不靠关键词猜（关键词清单换个说法就误伤，2026-12-31 用户指出的 #2669/#2624/#2699 都是这类）。
+    返回 (是否送判定, 原因)。
     """
-    # 2026-12-25：不再靠分类白名单，「查真假适用分类」配置已删；统一按
-    # 「明确可验证事实主张 + 见闻/知识主副标签（含政治带见闻、知识属性主导等）」触发。
     base = {"见闻", "知识"}
     cat = str(category or "").strip()
     if cat in base:
@@ -8058,29 +7933,9 @@ def _fact_scope_ok(category: str, tags=(), text: str = "", fc: dict | None = Non
     tg = [str(t).strip() for t in (tags or []) if str(t).strip()]
     hit = [t for t in tg if t in base]
     if hit:
-        # 2026-12-28 第 2 条 + 2026-12-30（第 9 条通用化）：主分类不是 见闻/知识（也不是 政治）时，
-        # 副标签带 见闻/知识 只说明「有点信息量」，真去查真假前必须看正文有没有公开事实陈述
-        # （报道/通报/数据/官方/研究/政策/日期数字等）；纯教程步骤、个人经历、段子、玩梗、
-        # OCR 杂项（IP 属地/来源尾巴）一律不查。text 为空（只打标/单测）时不做这层收紧。
-        # 2026-12-31：图/梗/截图类主分类（二次元美图+见闻 #2624 布洛妮娅角色页、搞笑+见闻 #2699
-        # 王虎梗图）永远不因副标签触发查真假；搞笑类还要求正文有明确新闻/通报词，不能只看「发布了」。
-        if cat not in base and cat != "政治" and str(text or "").strip():
-            if cat in _FACT_NO_FACT_CATS:
-                return False, f"{cat}类+副标签{('/'.join(hit))}：图/梗/截图类不查真假"
-            if not _fact_public_signal(text):
-                return False, f"{cat}类+仅{('/'.join(hit))}副标签，正文无公开事实陈述（个人经历/教程/段子不查）"
-            if cat == "搞笑" and not any(k in text for k in (
-                    "官方", "通报", "报道", "新闻", "宣布", "判决", "政策", "规定",
-                    "数据显示", "研究表明", "调查显示", "警方", "法院")):
-                return False, "搞笑类+副标签见闻/知识，但正文没有新闻/通报类事实陈述（梗图不查）"
         return True, "副标签含" + "/".join(hit)
-    if cat == "政治":
-        if any(t in ("见闻", "知识", "时事", "新闻", "政策", "民生", "历史", "国际", "社会")
-               for t in tg):
-            return True, "政治带见闻/事实属性"
-        # 政治类文本本身是报道/事实陈述（通报、官方发布…）也算带见闻属性
-        if _fact_claim(text):
-            return True, "政治·事实陈述"
+    if cat == "政治" and str(text or "").strip():
+        return True, "政治类（是否可核查由抽取模型判断）"
     return False, ""
 
 
@@ -8661,24 +8516,10 @@ def _fact_gate_run(row, force: bool = False) -> dict:
     if len(text) < 12 and not force:
         log(f"[fact] #{row.get('id') or '-'} 不查：清洗后正文太短（{len(text)} 字）")
         return {"verdict": "skip", "why": "正文太短没有可核查的说法"}
-    # 2026-12-26：观点/类比硬过滤。用句式结构识别「泛化群体主语+倾向谓语 / 类比结构
-    # + 无实体 + 无事实动词」的观点段子，命中直接不查（0 token、0 搜索、只记日志），
-    # 在调本地模型之前就拦掉，避免小模型把「大多数中国人…」这类观点当可验证事实。
-    if _fact_claim_hard_filter(text) and not force:
-        return {"verdict": "not_applicable", "checkable": False, "claim": "",
-                "why": "观点/类比/主观论断（无具体可验证事实主张），不适用查真假",
-                "mode": "", "via_name": "", "links": [], "results": 0,
-                "query_goals": [], "queries": [], "supported_parts": [],
-                "unsupported_parts": [], "silent": True}
-    # 2026-12-30（第 9 条）：0 成本前置闸门——清洗后连事实陈述的形状都没有
-    # （只剩情绪/步骤/平台元信息如 IP 属地/纯感叹），不叫模型、不搜索，直接不适用。
-    if not _fact_has_claim_shape(text) and not force:
-        log(f"[fact] #{row.get('id') or '-'} 不查：清洗后没有可核查的事实陈述（元信息/情绪/步骤等），不适用查真假")
-        return {"verdict": "not_applicable", "checkable": False, "claim": "",
-                "why": "无明确可验证事实主张（无事实陈述信号），不适用查真假",
-                "mode": "", "via_name": "", "links": [], "results": 0,
-                "query_goals": [], "queries": [], "supported_parts": [],
-                "unsupported_parts": [], "silent": True}
+    # 2026-12-31 去关键词化：原先的「观点/类比硬过滤」「主张形状闸门」是对关键词/句式的
+    # 硬规则（换个说法就误伤：#2669 真事件被当观点、教程被当事实各占一头），已整段撤掉——
+    # 有没有可核查的事实主张，统一由抽取模型按语义判 checkable（_FACT_EXTRACT_SYS 里写明
+    # 观点/类比/玩梗/个人经历/教程/纯情绪/平台元信息都不算可查事实）。
     # 2026-12-31 第 1 条：内容里自带链接先读取一遍（单独记，不作为辅证）。
     content_links = _fact_content_links(text) if _FACT_URL_RX.search(text) or _FACT_BARE_URL_RX.search(text) else []
     if content_links:
@@ -23453,6 +23294,48 @@ def candidates_brief(ids) -> dict:
     return {"items": out}
 
 
+def _policy_overlap_hint() -> str:
+    """「目标群策略」与「定制化内容处理策略」重叠提醒（2026-12-31，只读）。
+
+    两套都能做「某类内容不发给某群 / 送审」：target_policy 的 semantic_rules 与
+    custom_policy 的（仅指定目标群 + 不转/送审）等价，但判定引擎、提示词、命中口径各一套——
+    同一条内容可能一边命中一边不命中（结论不一致），还会各跑一次模型判定（按目标群重复判）。
+    项目口径（分工）：
+      · 内容语义、整条怎么处理（不转/送审/只记录/加权/通知方式）→ 定制化内容处理策略；
+      · 某个群收什么分类/词/最低分/偏好 → 目标群策略。
+    返回提醒文案，空串 = 没重叠。
+    """
+    try:
+        doc = _target_policy_doc() or {}
+    except Exception:  # noqa: BLE001
+        doc = {}
+    sem_targets = []
+    for k, v in (doc.items() if isinstance(doc, dict) else []):
+        if not isinstance(v, dict):
+            continue
+        n = len([r for r in (v.get("semantic_rules") or []) if isinstance(r, dict)])
+        if n:
+            sem_targets.append(str(k))
+    if not sem_targets:
+        return ""
+    if not _cp_enabled():
+        return ""
+    try:
+        import sc_custom_policy as _scp
+        pols = [p for p in _scp.load() if p.get("enabled", True)
+                and str(p.get("action") or "") in ("block", "review")]
+    except Exception:  # noqa: BLE001
+        pols = []
+    if not pols:
+        return ""
+    _incl = sum(1 for p in pols if (p.get("scope") or {}).get("groupMode") == "include")
+    return (f"有 {len(sem_targets)} 个目标群在 target_policy 里配了 semantic_rules（{'、'.join(sem_targets[:4])}），"
+            f"同时定制化策略里有 {len(pols)} 条「不转/送审」规则（其中 {_incl} 条限定目标群）。"
+            "两套语义规则等价但各判各的：同一条内容可能结论不一致，且每个目标群各跑一次模型判定。"
+            "建议二选一：把语义类不转/送审迁到定制化策略（用「仅指定目标群」限定），"
+            "目标群策略只留分类/词/最低分/偏好这类结构化条件。")
+
+
 def config_doctor() -> dict:
     """一键体检（2026-12-21 第 3 条）：逐项检查参数是否真的配置完整、能生效。
 
@@ -23584,6 +23467,16 @@ def config_doctor() -> dict:
             "target_policy 用 YAML/JSON：群号: {categories, deny_categories, min_score, block_words, allow_words}")
     else:
         add("目标群策略", True, "未配置（所有目标群同一套门槛）")
+
+    # 2026-12-31：目标群策略 semantic_rules 与 定制化内容处理策略 的重叠提醒（只读，不改配置）
+    try:
+        _ov = _policy_overlap_hint()
+        if _ov:
+            add("策略重叠", False, _ov, "warn",
+                "语义规则只留一处：内容语义→定制化内容处理策略（可「仅指定目标群」）；"
+                "某群收什么分类/词/最低分/偏好→目标群策略。把重复那一侧的语义规则清掉。")
+    except Exception as exc:  # noqa: BLE001
+        add("策略重叠", False, f"重叠检查失败：{type(exc).__name__}: {exc}", "warn")
 
     # ------------------------------------------------------------------ 全字段体检（2026-12-21 第 1 条）
     # 以前只查 11 组开关组合，很多字段写错/超范围/正则写坏/路径不存在都不报。
