@@ -1402,7 +1402,8 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
         _ck = _sha(path, _st0.st_size, int(_st0.st_mtime), (text or "")[:200],
                    (ocr_text or "")[:200], _pmode, "|".join(cat_names),
                    json.dumps(rules or {}, sort_keys=True, ensure_ascii=False)[:400],
-                   "|".join(scope), vm)
+                   "|".join(scope), vm, "prompt:2026-12-31b",
+                   f"t{_chat_temp(lm)}", f"cap{lm.get('flat_cap')}")
         with _LOCK:
             _hit = _JOINT_CACHE.get(_ck)
             if _hit and time.time() - float(_hit.get("_at") or 0) < _JOINT_CACHE_TTL:
@@ -1415,7 +1416,8 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
     except Exception:  # noqa: BLE001
         _ck = ""
     try:
-        raw = _vl_post(_img_b64(path, 896), prompt, vm, st, cfg, max_tokens=560, temperature=0.1)
+        raw = _vl_post(_img_b64(path, 896), prompt, vm, st, cfg, max_tokens=560,
+                       temperature=_chat_temp(lm))
         data = _parse_json(raw) or {}
         if not data:
             out["error"] = "模型没返回 JSON"
