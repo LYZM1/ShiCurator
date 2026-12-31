@@ -365,8 +365,12 @@ def write_md(report: dict, path: str):
              "（云端定稿：low≤3 / mid=4 / high≥5；隔离区：敏感类型）",
              "- 口径：与线上 `decide=auto` 预筛一致，`joint_review(prompt_mode=\"lite\")` 一次调用产出分类/评分+安全四项；"
              "安全范围按四项全开测。",
-             "- 样本局限：published 条目原图已删，用仍在库里的 rejected_low / pending / expired / quarantined。", "",
-             "## 汇总", "",
+             "- 样本局限：published 条目原图已删，用仍在库里的 rejected_low / pending / expired / quarantined。"]
+    _ns = {nm: len(e.get("rows") or []) for nm, e in models.items() if e.get("rows")}
+    if len(set(_ns.values())) > 1:
+        lines.append("- ⚠️ **各模型样本数不一致**：" + "、".join(f"{k} {v} 条" for k, v in _ns.items())
+                     + "。分母不同，**不可直接横向比较**；要在同一批样本上补跑后再比。")
+    lines += ["", "## 汇总", "",
              "| 模型 | ok/n | 失败 | 均耗时 | p90 | 均分 | 标准差 | ≥8占比 | <4占比 | MAE | 偏差 | Pearson | Spearman | AUROC(≥5) | 低分拦截 | 高分误杀 | 分类一致 | 安全召回 | 正常误报 |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for nm, e in models.items():
