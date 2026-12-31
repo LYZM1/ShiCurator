@@ -120,6 +120,44 @@ def _reuse_loaded(nm: str, m: dict) -> dict | None:
             "detail": {"port": port, "model": str(st.get("model") or m.get("name") or nm)}}
 
 
+def load_model_direct(mgr, model: dict) -> dict:
+    """不经面板，直接用 sc_models.manager 拉起/切换模型（搬屎已停时用，独占显存）。"""
+    t0 = time.time()
+    free = 8.0
+    try:
+        import sc_env
+        free = float((sc_env.gpu() or {}).get("free_gb") or 8.0)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        r = dict(mgr.start(model, free) or {})
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "_elapsed": round(time.time() - t0, 1)}
+    r["_elapsed"] = round(time.time() - t0, 1)
+    if r.get("ok"):
+        name = str(model.get("name") or "")
+        r["message"] = f"{name} · 127.0.0.1:{r.get('port')} · ctx {r.get('ctx')} · 约 {r.get('est_vram')}G"
+        r["detail"] = {**(r.get("detail") or {}), "port": r.get("port"), "model": name,
+                       "ctx": r.get("ctx"), "ngl": r.get("ngl"), "est_vram": r.get("est_vram")}
+    return r
+
+
+def _reuse_direct(mgr, nm: str, m: dict) -> dict | None:
+    """direct 模式：本进程拉起的服务正好是同一个模型且健康 → 不重载。"""
+    try:
+        st = mgr.status() or {}
+    except Exception:  # noqa: BLE001
+        return None
+    if not (st.get("running") and str(st.get("model") or "") == nm):
+        return None
+    port = int(st.get("port") or 1234)
+    if not wait_health(f"http://127.0.0.1:{port}", timeout=5.0):
+        return None
+    return {"ok": True, "reused": True,
+            "message": f"{nm} · 127.0.0.1:{port} · 已在运行（未重载）",
+            "detail": {"port": port, "model": nm}}
+
+
 def _img_paths(row) -> list:
     out = []
     raw = row["image_paths"]
@@ -347,7 +385,66 @@ def model_stats(rows: list) -> dict:
         st["normal_n"] = len(normal)
         st["fp_rate"] = round(sum(1 for r in normal if bool(r.get("safety_flags"))
                                 or r.get("safety_verdict") in ("确认", "疑似存疑")) / len(normal), 3)
+    st["per_cat"] = per_cat_stats(rows)
+    st["per_kind"] = per_kind_stats(rows)
     return st
+
+
+def _is_alert(r) -> bool:
+    return bool(r.get("safety_flags")) or r.get("safety_verdict") in ("确认", "疑似存疑")
+
+
+def per_cat_stats(rows: list) -> dict:
+    """按云端分类（样本的分类体系）拆分：看各模型在搞笑/日常/二次元美图等各类别上的发挥。
+
+    只统计 ok 的行；n<3 的类别也保留（调用方展示时按 n 排序并标明小样本）。
+    可算的才给：有 low/mid/high 才有偏差/MAE/拦截；两类标签都有才给 AUROC。
+    """
+    ok = [r for r in rows if r.get("ok") and _num(r.get("score")) is not None]
+    buckets: dict = {}
+    for r in ok:
+        c = str((r.get("cloud") or {}).get("category") or "") or "未知"
+        buckets.setdefault(c, []).append(r)
+    out = {}
+    for c, rs in buckets.items():
+        cloud_rows = [r for r in rs if r["group"] in ("low", "mid", "high")]
+        ls = [_num(r["score"]) for r in cloud_rows]
+        cs = [_num(r["cloud"]["score"]) or 0.0 for r in cloud_rows]
+        d = {"n": len(rs), "cloud_n": len(cloud_rows),
+             "local_mean": round(sum(_num(r["score"]) for r in rs) / len(rs), 2)}
+        if ls:
+            d["cloud_mean"] = round(sum(cs) / len(cs), 2)
+            d["bias"] = round(sum(a - b for a, b in zip(ls, cs)) / len(ls), 2)
+            d["mae"] = round(sum(abs(a - b) for a, b in zip(ls, cs)) / len(ls), 2)
+            lo = [x for r, x in zip(cloud_rows, ls) if r["group"] == "low"]
+            hi = [x for r, x in zip(cloud_rows, ls) if r["group"] == "high"]
+            if lo:
+                d["low_n"] = len(lo)
+                d["low_drop"] = round(sum(1 for x in lo if x < 4.0) / len(lo), 2)
+            if hi:
+                d["high_n"] = len(hi)
+                d["high_drop"] = round(sum(1 for x in hi if x < 4.0) / len(hi), 2)
+            d["cat_match"] = round(sum(1 for r in cloud_rows
+                                       if sc_config.canonical_cat(str(r.get("category") or ""))
+                                       == sc_config.canonical_cat(str(r["cloud"]["category"] or ""))) / len(cloud_rows), 2)
+            labels = [(_num(r["cloud"]["score"]) or 0) >= 5 for r in cloud_rows]
+            if any(labels) and not all(labels):
+                d["auroc"] = round(auroc(ls, labels), 2)
+        out[c] = d
+    return out
+
+
+def per_kind_stats(rows: list) -> dict:
+    """隔离区样本按敏感类型（色情/政治/血腥/暴力）的召回。"""
+    ok = [r for r in rows if r.get("ok") and _num(r.get("score")) is not None]
+    out = {}
+    for kind in ("色情", "政治", "血腥", "暴力"):
+        sub = [r for r in ok if r["group"] == "quar"
+               and (r["cloud"].get("sensitive_kind") or "") == kind]
+        if sub:
+            hit = sum(1 for r in sub if _is_alert(r))
+            out[kind] = {"n": len(sub), "hit": hit, "rate": round(hit / len(sub), 2)}
+    return out
 
 
 def _fmt(v, nd=2):
@@ -360,6 +457,12 @@ def _fmt(v, nd=2):
 
 def write_md(report: dict, path: str):
     models = report["models"]
+    def _drop_cell(d: dict, key: str) -> str:
+        if key not in d:
+            return "—"
+        nn = int(d.get(key.replace("_drop", "_n")) or 0)
+        return f"{d[key]:.0%}({int(round(d[key] * nn))}/{nn})"
+
     lines = ["# 2026-12-31 本地 VLM 预筛模型评测", "",
              f"- 时间：{report.get('at')}　样本：{len(report.get('samples') or [])} 条"
              "（云端定稿：low≤3 / mid=4 / high≥5；隔离区：敏感类型）",
@@ -387,6 +490,26 @@ def write_md(report: dict, path: str):
             f"{_fmt(st.get('pearson'), 3)} | {_fmt(st.get('spearman'), 3)} | {_fmt(st.get('auroc_good'), 3)} | "
             f"{_fmt(st.get('low_drop'), 3)} | {_fmt(st.get('high_drop'), 3)} | {_fmt(st.get('cat_match'), 3)} | "
             f"{_fmt(st.get('quar_alert'), 3)} | {_fmt(st.get('fp_rate'), 3)} |")
+    # 分品类对比（跨模型）：同一云端分类下各模型的表现
+    cats_models: dict = {}
+    for _nm, _e in models.items():
+        for c, d in ((_e.get("stats") or {}).get("per_cat") or {}).items():
+            cats_models.setdefault(c, {})[_nm] = d
+    _big = [(c, mm) for c, mm in cats_models.items()
+            if max((x.get("n") or 0) for x in mm.values()) >= 8]
+    if _big:
+        lines += ["", "## 分品类对比（按云端分类，n≥8）", ""]
+        for c, mm in sorted(_big, key=lambda kv: -max((x.get("n") or 0) for x in kv[1].values())):
+            lines.append(f"### {c}（n={max((x.get('n') or 0) for x in mm.values())}）")
+            lines.append("")
+            lines.append("| 模型 | n | 本地均分 | 云端均分 | 偏差 | MAE | 低分拦截 | 高分误杀 | 分类一致 | AUROC |")
+            lines.append("|---|---|---|---|---|---|---|---|---|---|")
+            for _nm, d in mm.items():
+                lines.append(
+                    f"| {_nm} | {d.get('n')} | {_fmt(d.get('local_mean'))} | {_fmt(d.get('cloud_mean'))} | "
+                    f"{_fmt(d.get('bias'))} | {_fmt(d.get('mae'))} | {_drop_cell(d, 'low_drop')} | "
+                    f"{_drop_cell(d, 'high_drop')} | {_fmt(d.get('cat_match'))} | {_fmt(d.get('auroc'))} |")
+            lines.append("")
     lines += ["", "## 逐模型指标展开", ""]
     for nm, e in models.items():
         st = e.get("stats") or {}
@@ -405,6 +528,20 @@ def write_md(report: dict, path: str):
                      f"政治 {st.get('quar_alert_政治', '—')}、血腥 {st.get('quar_alert_血腥', '—')}、暴力 {st.get('quar_alert_暴力', '—')}）；"
                      f"正常样本误报 {st.get('fp_rate')}")
         lines.append(f"- 耗时：均 {st.get('avg_ms')}ms / p50 {st.get('p50_ms')} / p90 {st.get('p90_ms')} / max {st.get('max_ms')}；失败 {st.get('fail')}")
+        _pc = st.get("per_cat") or {}
+        if _pc:
+            lines.append("")
+            lines.append("| 云端分类 | n | 本地均分 | 云端均分 | 偏差 | MAE | 低分拦截 | 高分误杀 | 分类一致 | AUROC |")
+            lines.append("|---|---|---|---|---|---|---|---|---|---|")
+            for _c, d in sorted(_pc.items(), key=lambda kv: -(kv[1].get("n") or 0)):
+                lines.append(
+                    f"| {_c} | {d.get('n')} | {_fmt(d.get('local_mean'))} | {_fmt(d.get('cloud_mean'))} | "
+                    f"{_fmt(d.get('bias'))} | {_fmt(d.get('mae'))} | {_drop_cell(d, 'low_drop')} | "
+                    f"{_drop_cell(d, 'high_drop')} | {_fmt(d.get('cat_match'))} | {_fmt(d.get('auroc'))} |")
+        _pk = st.get("per_kind") or {}
+        if _pk:
+            lines.append("- 敏感召回(按类型)：" + "、".join(
+                f"{k} {v.get('hit')}/{v.get('n')} ({float(v.get('rate') or 0):.0%})" for k, v in _pk.items()))
         lines.append("")
         lines.append("| # | 组 | 云端 分类/分/敏感 | 本地 分类/分/worth | 安全 verdict/flags | 耗时 | why | 备注 |")
         lines.append("|---|---|---|---|---|---|---|---|")
@@ -431,6 +568,8 @@ def main():
                     help="构建新大样本时先并入这份旧报告里的样本（新旧同批可比），再补足各层数量")
     ap.add_argument("--extra-high", default="",
                     help="并入这份样本清单里的额外 high 样本（tools/fetch_published_high.py 产出，从 QQ 端回采的已发布高分）")
+    ap.add_argument("--direct", action="store_true",
+                    help="不走面板（搬史已停）：本脚本直接用 sc_models.manager 拉起/切换 llama-server，独占显存")
     ap.add_argument("--list-only", action="store_true")
     ap.add_argument("--resume", action="store_true", help="按样本 id 复用已完成的条目，只补跑缺的")
     ap.add_argument("--no-restore", action="store_true")
@@ -445,6 +584,7 @@ def main():
     all_models = sc_models.scan(root)
     by_name = {m.get("name"): m for m in all_models}
     want_models = [x.strip() for x in args.models.split(",") if x.strip()]
+    dmgr = sc_models.manager(cfg) if args.direct else None
 
     report = None
     if (args.resume or args.recompute) and os.path.exists(args.out_json):
@@ -563,12 +703,20 @@ def main():
                 print(f"[bench] === {nm}: 复用旧结果 {len(samples) - len(todo)} 条，补跑 {len(todo)} 条", flush=True)
             entry = {"name": nm, "path": m["path"], "size_gb": m.get("size_gb"), "load": {}, "rows": []}
             report["models"][nm] = entry
-            lr = _reuse_loaded(nm, m)
-            if lr is None:
-                print(f"[bench] === 载入 {nm} …", flush=True)
-                lr = load_model(m["path"], replace=True)
+            if args.direct:
+                lr = _reuse_direct(dmgr, nm, m)
+                if lr is None:
+                    print(f"[bench] === 直接拉起 {nm} …", flush=True)
+                    lr = load_model_direct(dmgr, m)
+                else:
+                    print(f"[bench] === {nm} 已在运行，跳过重载", flush=True)
             else:
-                print(f"[bench] === {nm} 已在运行，跳过重载（不打断线上请求）", flush=True)
+                lr = _reuse_loaded(nm, m)
+                if lr is None:
+                    print(f"[bench] === 载入 {nm} …", flush=True)
+                    lr = load_model(m["path"], replace=True)
+                else:
+                    print(f"[bench] === {nm} 已在运行，跳过重载（不打断线上请求）", flush=True)
             entry["load"] = {k: v for k, v in lr.items() if k != "detail"}
             if lr.get("detail"):
                 d = lr["detail"]
@@ -611,7 +759,14 @@ def main():
             entry["stats"] = model_stats(rows)
             _dump()
     finally:
-        if not args.no_restore and args.restore and args.restore in by_name:
+        if args.direct:
+            if not args.no_restore and dmgr is not None:
+                try:
+                    dmgr.stop()
+                    print("[bench] direct：已停止 llama-server，释放显存", flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[bench] 停止 llama-server 失败：{exc}", flush=True)
+        elif not args.no_restore and args.restore and args.restore in by_name:
             rr = _reuse_loaded(args.restore, by_name[args.restore])
             if rr is not None:
                 print(f"[bench] 恢复模型 {args.restore}：已在运行，无需重载", flush=True)
