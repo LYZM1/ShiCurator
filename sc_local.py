@@ -195,24 +195,12 @@ def _clean_why_share(v) -> list:
     return out
 
 
-# 2026-12-26：本地 VLM（Gemma-4-E4B 这类小模型）高分通胀的后置校准。
-# 实测本机 12-25 起 55 条本地判定里 8.0 占 69%（38 条）、conf 常 0.9+，
-# 理由几乎都是「画风精致/可爱/构图舒服/氛围感」这类泛泛夸奖——不是真判出了看点，
-# 而是小模型天生当「夸奖型评委」，提示词里只有正向锚点（8-9=值得发）没有负向校准。
-# 提示词端已加 CALIB；这里再兜一道确定性底线：非美图分类里，理由说不出具体看点
-# （全是泛泛夸奖）却给超过 flat_cap（默认 5 分）的，压回 5 分并 worth=false。
-# 二次元美图 / 三次元美图不压：看画质/画风尚属合理，且用户本机指定以本地 VLM 为准。
-_GENERIC_PRAISE_RX = re.compile(
-    r"好看|精致|精美|可爱|治愈|氛围|构图|画面|细腻|质感|颜值|在线|舒服|顺眼|漂亮|帅气|"
-    r"耐看|极佳|不错|优秀|出色|惊艳|画风|光影|表现力|角色设计|萌|有感觉|观赏|欣赏")
-_HOOK_RX = re.compile(
-    r"梗|笑|反转|离谱|荒诞|震惊|翻车|社死|尴尬|整活|恶搞|吐槽|争议|曝光|爆料|宣布|发布|"
-    r"报道|通报|政策|规定|数据|统计|研究|发现|原理|知识|历史|冷知识|剧情|台词|名场面|"
-    r"破防|对比|差距|涨价|降价|免费|教程|技巧|处罚|判刑|获刑|罚款|被捕|死亡|事故|违法|"
-    r"犯罪|套路|骗|维权|回应|教程|召回|\d+(?:\.\d+)?\s*(?:%|％|万|亿|年|月|日|次|个|人|元|块|倍)")
-# 2026-12-26：去掉原来「任意引号短语就算看点」那条（[「“]…）：why 里写一句配文
-# 「配文“你站在哪一边？”」就能绕过校准（#2064 二次元图 8.0 就是这么漏的）。
-# 引号里真有梗的话通常还会撞上 梗/笑/反转 等词，不再单凭引号放行。
+# 2026-12-31：已删除「本地 VLM 高分校准封顶（flat_cap）」。
+# 之前的做法：非美图分类里 why 不带「梗/笑/反转…」关键词且给分超过 flat_cap 就压回 5 分。
+# 用户实测判定没用且一刀切：小模型夸夸其谈/忽视约束是模型能力问题，靠关键词猜
+# 「理由是否笼统」既压不住真夸，又会误压有具体看点的内容，还让本地分脱离模型原判、
+# 不可解释。现在本地分是什么就是什么；选预筛模型只能靠换模型 + 实测对比。
+# 这里只保留「美图套壳归类」（与打分无关）。
 
 
 def beauty_shell_target(cat: str, cfg: dict | None = None) -> str:
@@ -236,50 +224,21 @@ def beauty_shell_target(cat: str, cfg: dict | None = None) -> str:
 
 
 def calibrate_score(out: dict, cfg: dict | None = None, blob: str = "") -> dict:
-    """本地 VLM 分数后置校准（见上方注释）。返回新 dict（不原地改调用方缓存）。
+    """本地 VLM 输出的后置整理（2026-12-31 起不再压分）。
 
-    blob=正文+图内文字：用于美图类的「套壳」归类（套壳界面不归二次元美图/三次元美图，
-    挪到同系「图」类按实际内容判——不扣分、不改 worth、不改理由）。
+    blob=正文+图内文字：只用于美图类的「套壳」归类——套壳界面不归二次元美图/三次元美图，
+    挪到同系「图」类按实际内容判——不扣分、不改 worth、不改理由。
     """
     if not isinstance(out, dict):
         return out
     cat = str(out.get("category") or "")
-    try:
-        sc = float(out.get("score", out.get("share")))
-    except (TypeError, ValueError):
-        return out
-    lm = (cfg or {}).get("local_model") or {}
-    if cat in ("二次元美图", "三次元美图"):
-        # 2026-12-30 用户第 5 条：套壳不是扣分项——只挪分类（美图→同系图类），分数/worth/理由都不动。
-        if blob and beauty_shell_hit(blob):
-            _tgt = beauty_shell_target(cat, cfg)
-            if _tgt != cat:
-                out = dict(out)
-                out["raw_category"] = cat
-                out["category"] = _tgt
-                out["beauty_shell"] = True
-        return out
-    try:
-        cap = float(lm.get("flat_cap", 5.0))
-    except (TypeError, ValueError):
-        cap = 5.0
-    if cap <= 0 or sc <= cap:
-        return out
-    why = str(out.get("why") or "").strip()
-    if why and not _HOOK_RX.search(why):
-        out = dict(out)
-        out["raw_score"] = sc
-        out["score"] = out["share"] = round(cap, 1)
-        out["calibrated"] = True
-        # 2026-12-26：不再强制 worth=False。以前 cap 时顺手把 worth 改成 false，上层
-        # is_low_quality 会再判一次「worth=false 且无实质分享理由 → 低质 5→4」，
-        # 而模型原本 why 还写着「值得分享」，卡片上就成了「低质/无实质理由」与
-        # 「值得分享」自相矛盾（#2061）。压到 cap 已低于常规门槛（≥6），够拦；
-        # worth 保持模型原判，且 why 只引用原判前半句并为「理由笼统、未给出具体看点、
-        # 校准压到 X 分」，不再保留互相打架的判断。
-        _brief = re.split(r"[，。；,;！!]", why.strip())[0][:16]
-        out["why"] = (f"理由笼统（{_brief}），未给出具体看点 → 校准压到 {cap:g} 分")[:60]
-        return out
+    if cat in ("二次元美图", "三次元美图") and blob and beauty_shell_hit(blob):
+        _tgt = beauty_shell_target(cat, cfg)
+        if _tgt != cat:
+            out = dict(out)
+            out["raw_category"] = cat
+            out["category"] = _tgt
+            out["beauty_shell"] = True
     return out
 
 
@@ -1402,8 +1361,8 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
         _ck = _sha(path, _st0.st_size, int(_st0.st_mtime), (text or "")[:200],
                    (ocr_text or "")[:200], _pmode, "|".join(cat_names),
                    json.dumps(rules or {}, sort_keys=True, ensure_ascii=False)[:400],
-                   "|".join(scope), vm, "prompt:2026-12-31b",
-                   f"t{_chat_temp(lm)}", f"cap{lm.get('flat_cap')}")
+                   "|".join(scope), vm, "prompt:2026-12-31c",
+                   f"t{_chat_temp(lm)}")
         with _LOCK:
             _hit = _JOINT_CACHE.get(_ck)
             if _hit and time.time() - float(_hit.get("_at") or 0) < _JOINT_CACHE_TTL:
@@ -2215,8 +2174,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     rule_sig = _sha(json.dumps(rules or {}, sort_keys=True, ensure_ascii=False))[:10]
     _rj2 = str(lm.get("model") or "").strip()
     cache_key = _sha(text, ocr_text, _rj2, lm.get("base"), rule_sig, meme_ref, _ptype,
-                     "tsf" if text_safety else "", "prompt:2026-12-31b",
-                     f"t{_chat_temp(lm)}", f"cap{lm.get('flat_cap')}")
+                     "tsf" if text_safety else "", "prompt:2026-12-31c",
+                     f"t{_chat_temp(lm)}")
     ttl = float(lm.get("cache_ttl_minutes", 30)) * 60
     with _LOCK:
         hit = _CACHE.get(cache_key)

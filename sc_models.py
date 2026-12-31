@@ -614,6 +614,8 @@ class Server:
         self._wd: threading.Thread | None = None
         self._wd_stop = threading.Event()
         self._revive = False       # 看门狗熔断后，等待系统空闲资源恢复再自动拉起
+        self._start_lock = threading.RLock()   # 串行化 start（面板载入 vs 看门狗自动重拉）
+        self._run_gen = 0           # 代际：每次手动载入/停止 +1，旧看门狗/重拉线程立即作废
 
     def alive(self) -> bool:
         if self.external:
@@ -664,8 +666,20 @@ class Server:
                 "message": f"接管已在运行的服务（{self.base}）"}
 
     def start(self, model: dict, vram_free_gb: float = 8.0) -> dict:
-        """按显存倒推参数起服务。起不来就降档重试，最多 oom_retry 次。"""
+        """按显存倒推参数起服务。起不来就降档重试，最多 oom_retry 次。
+
+        2026-12-31：外面包一层 `_start_lock`；并与看门狗/自动重拉线程用 `_run_gen` 代际隔离，
+        避免旧的重拉线程在用户切到别的模型后把旧模型又拉回来（实测会打断载入、503）。
+        """
+        with self._start_lock:
+            return self._start_locked(model, vram_free_gb)
+
+    def _start_locked(self, model: dict, vram_free_gb: float = 8.0) -> dict:
         lm = self.cfg.get("local_model") or {}
+        # 新的载入开始：作废之前排队的自动重拉与旧看门狗（代际 +1）
+        self._run_gen += 1
+        self._revive = False
+        self._wd_stop.set()
         try:
             server = find_server(str(lm.get("server_path") or "").strip())
         except TypeError:          # 兼容测试里 monkeypatch 的无参 find_server
@@ -768,23 +782,25 @@ class Server:
             last["hint"] = (last.get("hint") or "") + f"（已自动调整 {len(retries)} 次）"
         return last
 
-    def _start_revive(self, model: dict, lm: dict, est_gb: float, floor: float) -> None:
+    def _start_revive(self, model: dict, lm: dict, est_gb: float, floor: float,
+                      _interval: float | None = None, _deadline_s: float | None = None) -> None:
         """2026-12-31：看门狗因显存被抢占把本地 VLM 卸载后，等系统空闲资源够了再自动拉起同一个模型。
 
         · 只对搬史自己拉起的模型生效（外部接管的模型 stop() 只是松手，不走这里）；
         · 需要空闲显存 ≥ 模型预估占用 + 保留线（floor）；每 30 秒左右看一次，最多等 30 分钟；
-        · 等待期间用户手动载入/切换了别的模型（alive() 为真）→ 自动放弃，不抢回；
-        · 面板/程序主动 stop() → _wd_stop 置位 → 自动放弃。
+        · 等待期间用户手动载入/切换/停止（`_run_gen` 变了 或 alive() 为真）→ 自动放弃，不抢回。
+          （2026-12-31 修复：以前只看 `_wd_stop`/alive，下一次 `_watch` 会 clear `_wd_stop`，
+           且载入新模型的间隙 alive() 为假 → 旧重拉线程会把旧模型拉回来顶掉新模型。）
         """
         if self._revive:
             return
         if not bool((lm or {}).get("watchdog", True)):
             return
+        gen = self._run_gen
         self._revive = True
-        self._wd_stop.clear()          # 清掉熔断时 stop() 置的位，让用户主动 stop() 还能取消
-        interval = max(15.0, float((lm or {}).get("watchdog_interval_s", 6) or 6) * 5)
+        interval = _interval if _interval is not None else max(15.0, float((lm or {}).get("watchdog_interval_s", 6) or 6) * 5)
         need = max(float(est_gb or 0) + float(floor or 0), float(floor or 0) + 0.5)
-        deadline = time.time() + 30 * 60
+        deadline = time.time() + (30 * 60 if _deadline_s is None else float(_deadline_s))
 
         def _wlog(msg: str) -> None:
             try:
@@ -802,10 +818,10 @@ class Server:
             try:
                 while time.time() < deadline:
                     time.sleep(interval)
-                    if self._wd_stop.is_set():
-                        return
+                    if self._run_gen != gen or not self._revive:
+                        return               # 用户已手动载入/切换/停止，作废
                     if self.alive():
-                        return               # 用户已手动载入/切了别的模型，不抢回
+                        return               # 别的模型已经在跑，不抢回
                     try:
                         import sc_env
                         g = sc_env.gpu() or {}
@@ -813,21 +829,26 @@ class Server:
                         g = {}
                     free = float(g.get("free_gb") or 0)
                     if free >= need:
-                        _wlog(f"空闲显存 {free:g}G ≥ 需要 {need:.1f}G → 自动重新拉起 {model.get('name') or model.get('file') or ''}")
-                        try:
-                            r = self.start(model, vram_free_gb=free)
-                        except Exception as exc:  # noqa: BLE001
-                            r = {"ok": False, "error": str(exc)[:120]}
+                        with self._start_lock:
+                            # 拿到锁后再确认一次：等锁期间可能已被手动载入顶掉
+                            if self._run_gen != gen or not self._revive or self.alive():
+                                return
+                            _wlog(f"空闲显存 {free:g}G ≥ 需要 {need:.1f}G → 自动重新拉起 {model.get('name') or model.get('file') or ''}")
+                            try:
+                                r = self._start_locked(model, vram_free_gb=free)
+                            except Exception as exc:  # noqa: BLE001
+                                r = {"ok": False, "error": str(exc)[:120]}
                         if r.get("ok"):
                             self.stop_reason = ""
                             _wlog(f"已自动重新拉起 {model.get('name') or model.get('file') or ''}（端口 {self.port}）")
                             return
                         _wlog(f"自动重新拉起失败：{str(r.get('error') or '')[:100]}；继续等待下次机会")
-                        if self.alive():
+                        if self._run_gen != gen or self.alive():
                             return
                 _wlog("等待空闲资源超时（30 分钟），放弃自动拉起")
             finally:
-                self._revive = False
+                if self._run_gen == gen:
+                    self._revive = False
 
         threading.Thread(target=loop, name="vram-revive", daemon=True).start()
 
@@ -845,10 +866,11 @@ class Server:
         interval = max(1.0, float(lm.get("watchdog_interval_s", 6) or 6))
         # 预期剩多少：起始空闲 - 模型自己吃掉的；但不会低于用户设的保留线。
         expect = max(floor, free_gb - max(0.0, est_gb))
+        gen = self._run_gen
         self._wd_stop.clear()
 
         def loop():
-            while not self._wd_stop.is_set():
+            while not self._wd_stop.is_set() and self._run_gen == gen:
                 if not self.alive():
                     return
                 try:
@@ -885,6 +907,7 @@ class Server:
         self._wd_stop.set()
         if not kill_only:
             self._revive = False
+            self._run_gen += 1      # 手动停止/释放：作废尚未执行的自动重拉
         if self.external:
             # 接管来的服务不归我们管：LM Studio 里点 Stop Server，或者面板换模型时
             # 由新服务顶掉。这里杀进程等于把用户自己开的东西关了。

@@ -24157,8 +24157,11 @@ def _model_path_match(target: str, cur: str) -> bool:
     c = str(cur or "").lower()
     if not t or not c:
         return False
-    stem = t.split(".")[0]
-    return (t in c) or (os.path.basename(c).split(".")[0] == stem) or (len(stem) >= 12 and stem[:12] in c)
+    # 2026-12-31：原来 split(".")[0] 会把 qwen2.5-vl-7b… 截成 "qwen2"，导致 7B 被误认成
+    # 正在运行的 3B（同族不同尺寸全部命中）→ 面板 model_load 回「已在运行」不换模型。
+    stem = os.path.splitext(t)[0]
+    return ((t in c) or (os.path.splitext(os.path.basename(c))[0] == stem)
+            or (len(stem) >= 12 and stem[:12] in c))
 
 
 def _model_need(model: dict) -> dict:

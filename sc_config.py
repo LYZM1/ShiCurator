@@ -433,12 +433,6 @@ SECTIONS = [
               "列在这里的分类：本地 VLM 已判出分（有图、score_kind=model）就直接本地定稿、不送云端，"
               "分数和理由都听本地 VLM 的。适合「某几类本机 VLM 比云端判得准」时用。",
               "留空 = 全部照旧按「谁来定稿」上云。只放你信任本地 VLM 的分类（如 二次元美图），别整表都填。"),
-            F("local_model.flat_cap", "本地 VLM 高分校准封顶（非美图）", "float", 5.0,
-              "小模型容易当「夸奖型评委」（实测动不动 8.0）：非美图分类里，理由只有泛泛夸奖"
-              "（精致/可爱/氛围感/构图舒服等）、说不出具体看点时，分数最多给到这个值并标 worth=false。"
-              "二次元美图/三次元美图不压。设 0 关闭。",
-              "默认 5.0（正好是「不值得专门转发」的线）。觉得压太狠可以 6.0；想完全听模型的就 0。",
-              min=0.0, max=8.0, step=0.5),
             F("local_model.unsure_conf", "本地拿不准的置信度线", "float", 0.55,
               "本地模型每条会报一个 0–1 的把握值。低于这条线 = 它自己承认没看懂 → 这一条改送云端复核。"
               "0 = 从不因为「没把握」上云（等于纯本地）。",
@@ -2562,7 +2556,7 @@ TOKEN_GROUPS = [
                  "关掉本地模型 = 文本条条按规则初筛后走云端。\n"
                  "本地 OCR / 本地鉴图 / 表情包丢弃 / 影视截图不送云端 / 纯文字闲聊拦截，都是零成本拦截。"),
         "paths": ["local_model.enabled", "local_model.decide", "local_model.unsure_conf",
-                  "local_model.trust_cats", "local_model.flat_cap",
+                  "local_model.trust_cats",
                   "local_model.max_chars", "local_model.cache_ttl_minutes",
                   "ocr.enabled", "ocr.max_images", "ocr.ad_filter",
                   "vision_triage.enabled", "vision_triage.style_enabled",
