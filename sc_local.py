@@ -67,9 +67,9 @@ def _lex(kind: str, cfg: dict | None = None) -> list:
 
 ANCHOR = (
     "评分锚点（按「要不要单独发出去」给分，不给过渡分）：\n"
-    "  10  = 看完立刻想转给别的群，忍不住\n"
-    "  8-9 = 明显有梗或有料，值得专门发一条\n"
-    "  6-7 = 能一句话说清一个具体看点，发出去不亏\n"
+    "  10  = 看完立刻想转给别的群，忍不住（几乎不给）\n"
+    "  8-9 = 极强反转/神级画面/极罕见，别默认给\n"
+    "  6-7 = 有具体细节的梗或信息，值得专门发\n"
     "  4-5 = 只是「还行/见过/信息量一般」，不值得单独发\n"
     "  0-3 = 无聊、重复、纯凑数\n"
     "5 分等于「我不想转」。说不出具体看点就停在 5 以内，不要为了「还行」往门槛上贴。"
@@ -80,12 +80,12 @@ ANCHOR = (
 # 负向锚点与「先 why 后 score」，并把常见泛泛夸奖封顶 5 分。
 CALIB = (
     "\n【严格打分校准】\n"
-    "  · 先写 why 再定 score：说不出具体看点就 ≤5；只有泛泛夸奖"
-    "（画风精致/可爱/治愈/氛围感/构图舒服/画面不错/形象在线/挺顺眼）最多 5 分。\n"
+    "  · 先写 why 再定 score：说不出具体看点就 ≤5；泛泛夸奖"
+    "（精致/可爱/治愈/氛围感/构图舒服/画面不错/抓眼球/有戏剧性/有吸引力）最多 5 分。\n"
     "  · 参考分布：群聊内容大多普通——0-4 无聊/随手拍/日常约一半；5-6 有点意思但不值得专门转发；"
     "7 值得转发；8-9 非常出彩极少；10 几乎不给。\n"
-    "  · 8 分以上必须有一句话能说清的具体看点（硬信息/反转/梗/神级画面/明显离谱），"
-    "别因「没毛病/完成度正常/看着舒服」给 8 分。\n"
+    "  · 8 分以上必须一句话说清具体看点（硬信息/反转/梗/神级画面/明显离谱）；"
+    "「没毛病/完成度正常/看着舒服」不给 8；普通有梗最多 6-7。\n"
     "  · worth=true 仅当确实值得单独发一条；普通日常、普通好看一律 false。\n"
     "  · 无看点不是起点：先按「画面高分享点通用判定」找独立成立的画面看点，"
     "有就按看点给分、worth=true；确实没有才判普通/低分，不硬找、不硬编。\n"
@@ -135,7 +135,7 @@ SCREEN_HOOK = (
     "  · ② 再看画面本身有没有可独立成立的看点（脱离配文单看有无让人停顿/疑惑/发笑/想转的异常；示例非穷举）：反差（与字幕/配文/常识不符）；翻车（失误、事故、失控、误操作、说的和做的不一致）；表情/肢体反应（夸张、社死、懵圈）；隐藏细节/彩蛋（背景、角落、手部、道具、穿搭）；组合对比/递进（前后/左右/连续帧拼出反差或反转）；离谱造型/场景（穿搭、道具、场景不合常理）；强情绪/戏剧性（破防、发疯、强冲突、尴尬到极点）；其他（视角/构图误导、文字双关、材质错觉、交互错位等，独立成立即可）。有才指出哪里怪；确实没有就如实判普通/低分，不硬找、不硬编。\n"
     "  · ③ 分享度评分：按分享冲动与独立成立程度套用评分锚点（强反差/翻车/抽象到极致可到 10；无独立画面看点/普通教程/重复画面 ≤4）。\n"
     "  · ④ 判定顺序：相关性 → 画面看点 → 核对配文（不一致指出哪处）→ 相关多图整体看、不拆碎，不相关取最优 → 无独立画面看点才给低分/worth=false → 拿不准就算了。\n"
-    "  · ⑤ 联动规则：有画面高分享点 → 搞笑/离谱/故事 6-8 分，强反差/翻车可更高；普通操作/教程/日常/重复画面 → 低分/worth=false；无事实主张不查真假，见闻/知识且有主张才查；查真假结论只作旁证，不扣分、不拦发布；敏感/安全仍按全局硬规则优先。\n"
+    "  · ⑤ 联动规则：有画面高分享点 → 搞笑/离谱/故事 5-7 分，强反差/翻车可更高；普通操作/教程/日常/重复画面 → 低分/worth=false；无事实主张不查真假，见闻/知识且有主张才查；查真假结论只作旁证，不扣分、不拦发布；敏感/安全仍按全局硬规则优先。\n"
 )
 
 
@@ -285,9 +285,9 @@ def calibrate_score(out: dict, cfg: dict | None = None, blob: str = "") -> dict:
 
 SYSTEM_PROMPT = (
     "你是中文互联网内容编辑，给一条群聊内容分类并打分，供人工决定是否转发。"
-    "只输出 JSON，不要解释。字段："
+    "只输出 JSON。字段："
     "category=主要看点的分类名；tags=另外确实也像的分类名数组（最多 2 个，没有 []）；"
-    "score=0-10 整数（整条内容作为整体的质量，不是分类适配度）；"
+    "score=0-10 整数（整条内容作为整体的质量，不是分类适配度；普通有梗 6-7，8 分极少）；"
     "worth=true/false（值不值得单独发：有笑点/信息量/荒诞反转/争议/共鸣/猎奇等实质看点才 true；"
     "随手日常、天气、饭菜、无笑点无信息量的图 false）；"
     "why_share=实质分享理由数组，从 笑点/信息量/荒诞/争议/共鸣/猎奇/其他 里选，最多 2 个，没有 []（新鲜不算理由）；"
@@ -330,9 +330,9 @@ SYSTEM_PROMPT = (
 # 不塞完整安全边界/擦边/未成年/性别对立/二游等复杂口径（那些由安全预筛单独负责）。
 SYSTEM_PROMPT_LITE = (
     "你是中文互联网内容编辑，给一条群聊内容做初步分类和打分，供后续复核。"
-    "只输出 JSON，不要解释。字段："
+    "只输出 JSON。字段："
     "category=主要看点的分类名；tags=另外确实也像的分类名数组（最多 2 个，没有就 []）；"
-    "score=0-10 整数（整条内容作为整体的质量，不是分类适配度）；"
+    "score=0-10 整数（整条内容作为整体的质量，不是分类适配度；普通有梗 6-7，8 分极少）；"
     "worth=true/false（值不值得单独发：有笑点/信息量/荒诞/共鸣等实质看点才 true；随手日常、无笑点无信息量就 false）；"
     "why_share=实质分享理由数组，从 笑点/信息量/荒诞/争议/共鸣/猎奇/其他 里选，最多 2 个，没有就 []（新鲜不算理由）；"
     "why=15 字内说清为什么是这个分；conf=0-1 的把握（拿不准就给 0.4 以下，别硬猜）；"
@@ -1756,14 +1756,16 @@ _JSON_SCHEMA = {
             "type": "object",
             "properties": {
                 "category": {"type": "string"},
-                "tags": {"type": "array", "items": {"type": "string"}},
-                "score": {"type": "integer"},
                 "why": {"type": "string"},
+                "worth": {"type": "boolean"},
+                "why_share": {"type": "array", "items": {"type": "string"}},
+                "score": {"type": "integer"},
+                "tags": {"type": "array", "items": {"type": "string"}},
                 "keywords": {"type": "array", "items": {"type": "string"}},
                 "comment": {"type": "string"},
                 "conf": {"type": "number"},
             },
-            "required": ["category", "score"],
+            "required": ["category", "why", "worth", "why_share", "score"],
         },
     },
 }
@@ -1779,6 +1781,15 @@ _JSON_MODE: dict = {}          # base -> "schema" | "object" | "none"
 # 直接吐干净 JSON。这不是模型不行，是我们没告诉它「别想，直接答」。
 # 老服务/老模板不认这个字段会回 400：第一次撞上就记住，之后不再带。
 _NO_THINK: dict = {}
+
+
+def _chat_temp(lm: dict, default: float = 0.3) -> float:
+    """打分/分类请求的采样温度：读 local_model.temp（原来硬编码 0.2，配置里的 temp 被架空）。"""
+    try:
+        t = float((lm or {}).get("temp", default))
+    except (TypeError, ValueError):
+        t = default
+    return max(0.0, min(1.5, t))
 
 
 def _no_think(base: str) -> dict:
@@ -1858,7 +1869,7 @@ def _chat_raw(prompt: str, lm: dict, system: str = SYSTEM_PROMPT,
                     last.raise_for_status()
                 raise RuntimeError("本地模型没有可用的结构化输出方式")
             kind = modes[i]
-            payload = {"model": model, "messages": msgs, "temperature": 0.2,
+            payload = {"model": model, "messages": msgs, "temperature": _chat_temp(lm),
                        "stream": False, "max_tokens": max_tokens, **_no_think(base)}
             rf = _rf(kind)
             if rf:
@@ -1907,7 +1918,7 @@ def _chat_raw(prompt: str, lm: dict, system: str = SYSTEM_PROMPT,
     try:
         payload = {"model": model, "messages": msgs, "stream": False, "format": "json",
                    "think": False,
-                   "options": {"temperature": 0.2, "num_predict": 220}}
+                   "options": {"temperature": _chat_temp(lm), "num_predict": 220}}
         # 用完即焚：Ollama 的 keep_alive 设成 "0"，这一次答完就把模型从显存里卸掉。
         # 默认不传（Ollama 自己 5 分钟），比搬屎自己猜一个值安全。
         ka = str(lm.get("keep_alive") or "").strip()
@@ -1921,7 +1932,7 @@ def _chat_raw(prompt: str, lm: dict, system: str = SYSTEM_PROMPT,
         r.raise_for_status()
         return (r.json().get("message") or {}).get("content", "").strip()
     except Exception:
-        payload = {"model": model, "messages": msgs, "temperature": 0.2, "stream": False}
+        payload = {"model": model, "messages": msgs, "temperature": _chat_temp(lm), "stream": False}
         r = requests.post(f"{base}/v1/chat/completions", json=payload, timeout=timeout)
         r.raise_for_status()
         return (r.json()["choices"][0]["message"]["content"] or "").strip()
@@ -2202,7 +2213,8 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
     rule_sig = _sha(json.dumps(rules or {}, sort_keys=True, ensure_ascii=False))[:10]
     _rj2 = str(lm.get("model") or "").strip()
     cache_key = _sha(text, ocr_text, _rj2, lm.get("base"), rule_sig, meme_ref, _ptype,
-                     "tsf" if text_safety else "")
+                     "tsf" if text_safety else "", "prompt:2026-12-31b",
+                     f"t{_chat_temp(lm)}", f"cap{lm.get('flat_cap')}")
     ttl = float(lm.get("cache_ttl_minutes", 30)) * 60
     with _LOCK:
         hit = _CACHE.get(cache_key)

@@ -11098,6 +11098,13 @@ def _evidence(agg: dict | None, ss: dict | None, tflag: dict | None,
             d["local"]["worth"] = local.get("worth")
         if local.get("why_share") is not None:
             d["local"]["why_share"] = list(local.get("why_share") or [])
+        # 2026-12-31：落库本地理由/校准前原分，便于复盘「为什么本地 8 分云端 3 分」
+        if local.get("why"):
+            d["local"]["why"] = str(local.get("why") or "")[:60]
+        if local.get("raw_score") is not None:
+            d["local"]["raw_score"] = local.get("raw_score")
+        if local.get("calibrated"):
+            d["local"]["calibrated"] = True
     if route_why:
         d["route_why"] = str(route_why)[:160]
     if vt_no_review:
