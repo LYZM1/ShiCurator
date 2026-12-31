@@ -2,6 +2,8 @@
 """本地 VLM 预筛模型评测（2026-12-31）：基于候选池历史（云端定稿）与隔离区真实样本，
 对比本机所有有视觉能力的 GGUF 模型，选出最适合当「本地预筛」的那一个。
 
+默认样本量 255 条（low 120 / mid 50 / high 25 / quar 60）；库内仍有原图的上限约 low 192 / mid 69 / high 27 / quar 67
+（published 原图已删，high 层受此限制最大）。大样本默认先并入 50 条旧样本（--seed-json）保证与首轮结果同批可比。
 口径（与线上 decide=auto 的预筛一致）：
   sc_local.joint_review(prompt_mode="lite")，一次调用产出 judge（分类/评分）+ safety（安全四项）。
 样本：
@@ -95,6 +97,29 @@ def wait_health(base: str, timeout: float = 90.0) -> bool:
     return False
 
 
+def _reuse_loaded(nm: str, m: dict) -> dict | None:
+    """当前 :1234 已在跑同一个模型且健康 → 直接复用。
+
+    2026-12-31 23:44 的 /查真假 报 ConnectionError 就是评测调 model_load(replace=True)
+    重启 llama-server 导致的——模型没换也照样重启，线上请求正好撞上。已在跑就别重载。
+    """
+    try:
+        r = requests.get(API.replace("/action", "/models"), timeout=8)
+        d = r.json()
+    except Exception:  # noqa: BLE001
+        return None
+    srv = d.get("server") or {}
+    if not (srv.get("running") and str(srv.get("model") or "") == nm):
+        return None
+    port = int(srv.get("port") or 1234)
+    if not wait_health(f"http://127.0.0.1:{port}", timeout=5.0):
+        return None
+    st = d.get("status") or {}
+    return {"ok": True, "reused": True,
+            "message": f"{nm} · 127.0.0.1:{port} · 已在运行（未重载）",
+            "detail": {"port": port, "model": str(st.get("model") or m.get("name") or nm)}}
+
+
 def _img_paths(row) -> list:
     out = []
     raw = row["image_paths"]
@@ -108,11 +133,14 @@ def _img_paths(row) -> list:
     return out
 
 
-def pick_samples(cfg: dict, n_low: int, n_mid: int, n_high: int, n_quar: int) -> list:
+def pick_samples(cfg: dict, n_low: int, n_mid: int, n_high: int, n_quar: int,
+                 exclude_ids=None, exclude_imgs=None) -> list:
     dbp = cfg.get("db_path") or os.path.join(ROOT, "data", "shicurator.db")
     conn = sqlite3.connect(dbp)
     conn.row_factory = sqlite3.Row
-    out, seen_cid, seen_img = [], set(), set()
+    out = []
+    seen_cid = set(exclude_ids or ())
+    seen_img = set(exclude_imgs or ())
 
     BASE = ("SELECT p.id, p.status, p.category, p.score, p.ocr_text, p.extra, p.sensitive_kind, "
             "p.safety_role, p.created_at, p.engine, r.content_text, r.image_path, r.image_paths, r.id AS rid "
@@ -391,16 +419,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", default=",".join(DEFAULT_MODELS))
     ap.add_argument("--restore", default=DEFAULT_RESTORE)
-    ap.add_argument("--n-low", type=int, default=14)
-    ap.add_argument("--n-mid", type=int, default=8)
-    ap.add_argument("--n-high", type=int, default=12)
-    ap.add_argument("--n-quar", type=int, default=16)
+    ap.add_argument("--n-low", type=int, default=120)
+    ap.add_argument("--n-mid", type=int, default=50)
+    ap.add_argument("--n-high", type=int, default=25, help="云端>=5 且原图还在库里的上限约 27 条")
+    ap.add_argument("--n-quar", type=int, default=60)
+    ap.add_argument("--seed-json", default=os.path.join(ROOT, "docs", "bench_prescreen_20261231.json"),
+                    help="构建新大样本时先并入这份旧报告里的样本（新旧同批可比），再补足各层数量")
+    ap.add_argument("--extra-high", default="",
+                    help="并入这份样本清单里的额外 high 样本（tools/fetch_published_high.py 产出，从 QQ 端回采的已发布高分）")
     ap.add_argument("--list-only", action="store_true")
-    ap.add_argument("--resume", action="store_true", help="复用已完成的模型结果，只跑缺的")
+    ap.add_argument("--resume", action="store_true", help="按样本 id 复用已完成的条目，只补跑缺的")
     ap.add_argument("--no-restore", action="store_true")
     ap.add_argument("--recompute", action="store_true", help="只重算已保存 JSON 的指标并重写报告，不调模型")
-    ap.add_argument("--out-md", default=os.path.join(ROOT, "docs", "2026-12-31-prescreen-bench.md"))
-    ap.add_argument("--out-json", default=os.path.join(ROOT, "docs", "bench_prescreen_20261231.json"))
+    ap.add_argument("--out-md", default=os.path.join(ROOT, "docs", "2026-12-31-prescreen-bench-large.md"))
+    ap.add_argument("--out-json", default=os.path.join(ROOT, "docs", "bench_prescreen_20261231_large.json"))
     args = ap.parse_args()
 
     cfg = sc_config.load()
@@ -422,8 +454,54 @@ def main():
         # 旧报告里的样本带 _img；统一复用，保证不同模型看到同一批图
         print(f"[bench] 复用既有报告：{len(samples)} 条样本", flush=True)
     else:
-        samples = pick_samples(cfg, args.n_low, args.n_mid, args.n_high, args.n_quar)
+        targets = {"low": args.n_low, "mid": args.n_mid, "high": args.n_high, "quar": args.n_quar}
+        samples = []
+        seed_models = {}
+        # 先并入旧报告里还在库里的样本（50 条小样本 → 与大样本同批可比），再按需补足
+        if args.seed_json and os.path.exists(args.seed_json):
+            try:
+                with open(args.seed_json, encoding="utf-8") as f:
+                    _seed = json.load(f) or {}
+                seed_samples = _seed.get("samples") or []
+                seed_models = _seed.get("models") or {}
+            except Exception:  # noqa: BLE001
+                seed_samples, seed_models = [], {}
+            for s in seed_samples:
+                g = s.get("_group")
+                if g not in targets or targets[g] <= 0:
+                    continue
+                if not (s.get("_img") and os.path.exists(s["_img"])):
+                    continue
+                if sum(1 for x in samples if x.get("_group") == g) >= targets[g]:
+                    continue
+                samples.append(s)
+            if samples:
+                print(f"[bench] 并入旧样本 {len(samples)} 条："
+                      f"{ {g: sum(1 for x in samples if x['_group'] == g) for g in targets} }", flush=True)
+        need = {g: targets[g] - sum(1 for x in samples if x.get("_group") == g) for g in targets}
+        samples += pick_samples(cfg, need["low"], need["mid"], need["high"], need["quar"],
+                                exclude_ids={s["id"] for s in samples},
+                                exclude_imgs={s.get("_img") for s in samples if s.get("_img")})
+        if args.extra_high and os.path.exists(args.extra_high):
+            try:
+                with open(args.extra_high, encoding="utf-8") as f:
+                    extra = json.load(f) or []
+            except Exception:  # noqa: BLE001
+                extra = []
+            ids = {s["id"] for s in samples}
+            imgs = {s.get("_img") for s in samples if s.get("_img")}
+            add = [s for s in extra if s.get("id") not in ids and s.get("_img")
+                   and os.path.exists(s["_img"]) and s["_img"] not in imgs]
+            samples += add
+            print(f"[bench] 并入已发布 high 样本 {len(add)} 条（{args.extra_high}）", flush=True)
         report = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "samples": samples, "models": {}}
+        # 旧模型结果按 cid 预置：--resume 时这 50 条直接复用，只补跑新增样本
+        _ids = {s["id"] for s in samples}
+        for _nm, _e in seed_models.items():
+            _rows = [r for r in (_e.get("rows") or []) if r.get("cid") in _ids and r.get("ok")]
+            if _rows:
+                report["models"][_nm] = {"name": _nm, "path": _e.get("path", ""),
+                                         "load": _e.get("load") or {}, "rows": _rows, "seeded": True}
 
     if args.recompute:
         for e in report["models"].values():
@@ -470,14 +548,23 @@ def main():
                 _dump()
                 continue
             old = report["models"].get(nm)
-            if (args.resume and old and len(old.get("rows") or []) == len(samples)
-                    and all(r.get("ok") for r in old["rows"])):
-                print(f"[bench] === 跳过已完成 {nm}（{len(old['rows'])} 条全部成功）", flush=True)
+            old_rows = {}
+            if args.resume and old:
+                old_rows = {r["cid"]: r for r in (old.get("rows") or []) if r.get("ok")}
+            todo = [s for s in samples if s["id"] not in old_rows]
+            if args.resume and old and not todo:
+                print(f"[bench] === 跳过已完成 {nm}（{len(samples)} 条已齐）", flush=True)
                 continue
+            if old_rows:
+                print(f"[bench] === {nm}: 复用旧结果 {len(samples) - len(todo)} 条，补跑 {len(todo)} 条", flush=True)
             entry = {"name": nm, "path": m["path"], "size_gb": m.get("size_gb"), "load": {}, "rows": []}
             report["models"][nm] = entry
-            print(f"[bench] === 载入 {nm} …", flush=True)
-            lr = load_model(m["path"], replace=True)
+            lr = _reuse_loaded(nm, m)
+            if lr is None:
+                print(f"[bench] === 载入 {nm} …", flush=True)
+                lr = load_model(m["path"], replace=True)
+            else:
+                print(f"[bench] === {nm} 已在运行，跳过重载（不打断线上请求）", flush=True)
             entry["load"] = {k: v for k, v in lr.items() if k != "detail"}
             if lr.get("detail"):
                 d = lr["detail"]
@@ -503,6 +590,12 @@ def main():
             time.sleep(1.0)
             rows = entry["rows"]
             for i, s in enumerate(samples, 1):
+                if s["id"] in old_rows:
+                    res = old_rows[s["id"]]
+                    rows.append(res)
+                    print(f"  [{i}/{len(samples)}] #{s['id']} [{s['_group']}] 复用旧结果 "
+                          f"{res.get('category') or '-'}/{res.get('score')}", flush=True)
+                    continue
                 res = eval_one(s, cfg2, cats, rules)
                 rows.append(res)
                 print(f"  [{i}/{len(samples)}] #{s['id']} [{s['_group']}] "
@@ -515,8 +608,12 @@ def main():
             _dump()
     finally:
         if not args.no_restore and args.restore and args.restore in by_name:
-            print(f"[bench] 恢复模型 {args.restore} …", flush=True)
-            rr = load_model(by_name[args.restore]["path"], replace=True)
+            rr = _reuse_loaded(args.restore, by_name[args.restore])
+            if rr is not None:
+                print(f"[bench] 恢复模型 {args.restore}：已在运行，无需重载", flush=True)
+            else:
+                print(f"[bench] 恢复模型 {args.restore} …", flush=True)
+                rr = load_model(by_name[args.restore]["path"], replace=True)
             report["restore"] = {k: v for k, v in rr.items() if k != "detail"}
             print(f"[bench] 恢复{'成功' if rr.get('ok') else '失败：' + str(rr.get('error'))}", flush=True)
         for e in report["models"].values():
