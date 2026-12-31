@@ -711,7 +711,7 @@ def _status_payload() -> dict:
         "local_model": lm,
         "vision": vt,
         # 启动提醒用：「只有云端能干活」时前端要弹一次窗，把 token 账说清楚。
-        # 云端模型实时状态：文本终审（DeepSeek）+ 看图兜底链（本地VLM → API池）。
+        # 云端模型实时状态：文本终审（DeepSeek）+ 看图兜底链（本地 VLM → API池）。
         # parse() 每次都读当前配置，池子增删改 5 秒内就会反映到这里。
         "cloud": _cloud_payload(cfg, lm),
         "engine": heartbeat,
@@ -1053,6 +1053,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stats":
                 return _json(self, {"stats": _stats(), "metrics": sc_bus.metrics(),
                                     "status": _status_payload(), "cfg_hash": _cfg_hash()})
+            if path == "/api/cand_brief":
+                # 2026-12-31：已加载候选卡的状态轻量刷新（publish 跳过/改状态后不再停在旧徽标）
+                qs = parse_qs(parsed.query)
+                raw_ids = str((qs.get("ids") or [""])[0] or "")
+                ids = [x for x in raw_ids.split(",") if x.strip()]
+                fn = HOOKS.get("cand_brief")
+                if not fn:
+                    return _json(self, {"items": []})
+                return _json(self, fn(ids))
             if path == "/api/candidates":
                 # 2026-12-21 第 16 条：候选队列分页 + 全量关键字搜索（滚动加载旧消息）
                 qs = parse_qs(parsed.query)
@@ -1215,7 +1224,7 @@ class Handler(BaseHTTPRequestHandler):
                                     # 和词库是两回事——词库管「看到这个词」，这里管「做了这件事」。
                                     "hard": {"title": "必拦规则",
                                              "rules": sc_safety.rules_view(_cfg())},
-                                    # 2026-12-26：本地 VLM 当前是否就绪——词库规则的「本地VLM复核」
+                                    # 2026-12-26：本地 VLM 当前是否就绪——词库规则的「本地 VLM复核」
                                     # 开关只有在它就绪时才真正生效；不在/被看门狗卸载时自动退回纯规则。
                                     # 2026-12-26：统一总开关（sensitive.rule_vlm_review）——
                                     # 本地 VLM 不在/未载入/被看门狗卸载时视同关闭，退回纯规则。

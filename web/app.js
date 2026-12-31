@@ -412,8 +412,8 @@ function renderPills() {
   const lmBusy = lm.ok && lm.warm === false;
   const lmOff = String(lm.error || "").includes("卸载");
   setPill("pill-local", !lm.ok ? "warn" : (lmBusy ? "warn" : "ok"),
-    !lm.ok ? (lmOff ? "本地VLM已卸载" : "本地VLM离线")
-      : `本地VLM ${shortModel(lm.text_model || lm.model)}${lmBusy ? "（未答话）" : ""}`);
+    !lm.ok ? (lmOff ? "本地 VLM已卸载" : "本地 VLM离线")
+      : `本地 VLM ${shortModel(lm.text_model || lm.model)}${lmBusy ? "（未答话）" : ""}`);
   if ($("pill-local")) {
     $("pill-local").title = lm.ok
       ? `本地视觉语言模型（Ollama/LM Studio）：${lm.note || (lmBusy ? "服务在线，试跑没答上来（模型可能正忙）" : "服务在线")}。`
@@ -435,7 +435,7 @@ function renderPills() {
 
   // 本地 VLM：单模型兼任裁判 / 安全预筛 / 图文兜底，不再分角色展示
   const lmName = lm.ok ? (lm.text_model || lm.model || "") : (lm.error || "未运行");
-  // 本地VLM预筛：模型名不再截断（shortModel），状态行支持换行显示完整名称，换行后与值列首字对齐。
+  // 本地 VLM预筛：模型名不再截断（shortModel），状态行支持换行显示完整名称，换行后与值列首字对齐。
   $("s-lm").textContent = lm.ok
     ? `${lmName}${lm.latency_ms ? " · " + lm.latency_ms + "ms" : ""}`
     : lmName;
@@ -505,7 +505,7 @@ function renderPills() {
     const dead = items.filter(it => it.ok === false);
     let imgTxt, imgKind;
     if (cloud.local_ok) {
-      imgTxt = `本地VLM` + (items.length ? ` + 池${items.length}条备用` : "");
+      imgTxt = `本地 VLM` + (items.length ? ` + 池${items.length}条备用` : "");
       imgKind = "ok";
     } else if (cloud.pool_enabled && prim.model) {
       // 只报「当前这家」，和上面「云端文本」同一个来源——
@@ -517,7 +517,7 @@ function renderPills() {
       imgTxt = `池${items.length}条 · 未探活`;
       imgKind = "warn";
     } else {
-      imgTxt = cloud.pool_enabled ? "池是空的" : "仅本地VLM";
+      imgTxt = cloud.pool_enabled ? "池是空的" : "仅本地 VLM";
       imgKind = "warn";
     }
     $("s-cloud-img").textContent = imgTxt;
@@ -1791,17 +1791,41 @@ function buildControl(f) {
     // 同样跳过下划线开头的内部键。
     const _pool = Array.from(new Set([...pool, ...(val || []).map(String)]))
       .filter((o) => !String(o).startsWith("_"));
+    // 2026-12-31：安全预筛黄暴范围 —— 没配可用的云端模型 API 时锁定全选、不可取消勾选
+    // （这时本地安全预筛是唯一的 AI 安全兜底）；配好云端 API 后恢复可勾选。
+    const _lockScope = f.path === "local_model.safety_scope" && !cloudApiReady();
+    if (_lockScope) {
+      _pool.forEach((o) => cur.add(o));
+      const full = _pool.slice();
+      if (full.some((o) => !(val || []).map(String).includes(o))) {
+        S.cfg[f.path] = full;
+        S.dirty[f.path] = full;
+      }
+    }
     if (!_pool.length) wrap.appendChild(el("span", "hint", "还没有可选类别"));
     _pool.forEach((o) => {
-      const b = el("button", "pick" + (cur.has(o) ? " on" : ""), esc(o));
+      const b = el("button", "pick" + (cur.has(o) ? " on" : "") + (_lockScope ? " locked" : ""), esc(o));
       b.type = "button";
+      if (_lockScope) {
+        b.disabled = true;
+        b.title = "未配置可用的云端模型 API：本地安全预筛是唯一的 AI 安全兜底，必须全部启用（不可取消勾选）";
+      }
       b.onclick = () => {
+        if (_lockScope) return;
         if (cur.has(o)) cur.delete(o); else cur.add(o);
         b.classList.toggle("on", cur.has(o));
         setValue(f, Array.from(cur));
       };
       wrap.appendChild(b);
     });
+    if (_lockScope) {
+      const lk = el("div", "chips-lock-note",
+        "未配置可用的云端模型 API：本地安全预筛是唯一的 AI 安全兜底，四项已锁定全选（不可取消勾选）。配好云端 API 后可自行调整。");
+      const box = el("div", "chips-lock");
+      box.appendChild(wrap);
+      box.appendChild(lk);
+      return box;
+    }
     return wrap;
   }
   if (f.type === "strlist") {
@@ -2332,6 +2356,14 @@ function unitOf(path) {
     "image_max_side": "px", "forward_batch_nodes": "条/卡",
   };
   return map[path] || "";
+}
+
+/* 2026-12-31：有没有配可用的云端模型 API（API 池开着且有地址+key）。
+   没配时本地安全预筛是唯一 AI 安全兜底 → 安全预筛黄暴范围锁定全选不可取消。 */
+function cloudApiReady() {
+  const st = S.status || {};
+  const c = st.cloud || {};
+  return !!(c.text_key || (c.primary && c.primary.key) || ((st.engine || {}).api_key));
 }
 
 function setValue(f, v, fromReset) {
@@ -3040,6 +3072,7 @@ function renderGauge(c) {
 }
 
 async function refreshStats() {
+  if (document.hidden) return;   // 2026-12-31 第 6 条：后台标签页不轮询
   try {
     const r = await api("/api/stats");
     S.stats = r.stats || {};
@@ -3085,6 +3118,9 @@ async function refreshStats() {
       S.candTotal = Math.max(S.candTotal || 0, S.cands.length);
       renderCands();
     }
+    // 2026-12-31：已加载的候选卡也要跟着真实状态走 —— publish 跳过（改 dup_target 等）后
+    // 以前卡片一直停在旧的「达标待投 · 排队等投放轮次」，看着像跳过了还赖在待投队列里。
+    if (S.tab === "cands" && S.cands.length) refreshCandStatuses();
     updateTokenKpis();
     renderBanner();
     // 云端模型段的探活结果跟着 stats 刷新（只读后端缓存，不额外打接口）
@@ -3298,10 +3334,25 @@ function connect() {
   };
 }
 
+let _logSkipped = false;      // 2026-12-31 第 6 条：不在日志页/页面隐藏时只留内存，不建 DOM
+let _logUnloaded = false;
+let _candsUnloaded = false;
+const _idleTimers = {};
+const _IDLE_UNLOAD_MS = 10 * 60 * 1000;   // 离开页签 10 分钟没用 → 卸载 DOM 与缓存，回来再按需加载
+
 function appendLog(item) {
   if (item && item._k == null) item._k = ++_logSeq;
   S.logs.push(item);
   if (S.logs.length > 900) S.logs.shift();
+  // 2026-12-31 第 6 条：用户不在日志页或标签页在后台时，不往隐藏的 #log 里堆 DOM 节点；
+  // 只保留最近 200 行在内存，回到日志页时再一次性补画。
+  if (S.tab !== "log" || document.hidden) {
+    if (S.logs.length > 200) S.logs = S.logs.slice(-200);
+    _logSkipped = true;
+    const _lc = $("log-cnt");
+    if (_lc) _lc.textContent = `${S.logs.length} 行（后台）`;
+    return;
+  }
   // 历史搜索/时间窗模式下不往页面追加：搜索结果是某一页的快照，
   // 实时流继续刷会顶乱页码。缓存照常暖着，回「实时跟随」能接上。
   if (_logHist.on) {
@@ -3936,6 +3987,32 @@ S.candSel = new Set();
 let _candSig = "";
 let _candNav = null;
 
+let _candBriefAt = 0;
+async function refreshCandStatuses(force = false) {
+  if (!S.cands.length || S.tab !== "cands") return;
+  const now = Date.now();
+  if (!force && now - _candBriefAt < 4000) return;
+  _candBriefAt = now;
+  try {
+    const ids = S.cands.slice(0, 300).map((c) => c.id).join(",");
+    const r = await api(`/api/cand_brief?ids=${encodeURIComponent(ids)}`);
+    const m = new Map((r.items || []).map((x) => [String(x.id), x]));
+    let changed = false;
+    S.cands.forEach((c, i) => {
+      const u = m.get(String(c.id));
+      if (!u) return;
+      if (u.status !== c.status || u.disposition !== c.disposition
+          || String(u.score) !== String(c.score) || u.category !== c.category) {
+        S.cands[i] = Object.assign({}, c, {
+          status: u.status, disposition: u.disposition, score: u.score, category: u.category,
+        });
+        changed = true;
+      }
+    });
+    if (changed && S.tab === "cands") renderCands();
+  } catch (e) { /* 静默；下轮再试 */ }
+}
+
 async function loadCands(reset = false) {
   if (reset) {
     S.candDone = false;
@@ -4259,10 +4336,11 @@ function candCard(c) {
     : "";
   // 预览图：候选卡和隔离区一样要看得到画面，不然「这条值不值得发」只能靠 reason 猜
   const imgs = c.images || [];
+  // 2026-12-31 第 5 条：原内容有多少图就能预览多少张——先显示前 3 张，其余点「+N」展开
   const thumbs = imgs.length
-    ? `<div class="cthumbs">${imgs.slice(0, 3).map((m) =>
-        `<img class="cthumb" src="/api/img?rid=${m.rid}&i=${m.i}&w=320" data-full="/api/img?rid=${m.rid}&i=${m.i}" loading="lazy" alt="图 ${m.i + 1}">`).join("")}${
-        imgs.length > 3 ? `<span class="qmore">+${imgs.length - 3}</span>` : ""}</div>`
+    ? `<div class="cthumbs">${imgs.map((m, _idx) =>
+        `<img class="cthumb${_idx >= 3 ? " extra" : ""}" src="/api/img?rid=${m.rid}&i=${m.i}&w=320" data-full="/api/img?rid=${m.rid}&i=${m.i}" loading="lazy" alt="图 ${m.i + 1}">`).join("")}${
+        imgs.length > 3 ? `<button type="button" class="qmore cmore" title="还有 ${imgs.length - 3} 张，点开展开全部">+${imgs.length - 3}</button>` : ""}</div>`
     : "";
   // 本地模型离线时，这条的分类和分数都是规则粗估：模型根本没看过图，
   // 分类只是 guess_category 的兜底值。不标出来，用户会以为是模型判错。
@@ -4324,6 +4402,12 @@ function candCard(c) {
           ? `<button class="btn xs ghost rel" data-cid="${esc(c.id)}" title="跳过中转确认，直接发到目标群（多图/多条会合成一张合并转发卡）">发到目标群</button>` : ""}
       </div>
     </div>`;
+  const _cmore = card.querySelector(".cthumbs .cmore");
+  if (_cmore) _cmore.onclick = (e) => {
+    e.stopPropagation();
+    card.querySelectorAll(".cthumb.extra").forEach((x) => x.classList.remove("extra"));
+    _cmore.remove();
+  };
   card.querySelectorAll(".cthumb").forEach((im) => {
     im.onclick = (e) => {
       e.stopPropagation();
@@ -4565,7 +4649,7 @@ function hardCard() {
     <div class="lexhint prompt-why">
       按「行为 / 词表条件」直接判，不调模型、不花 Token。规则右侧勾选 = 命中后直接拦截（需打开「命中规则时拦截内容」总开关）：
       拦截后删原图 / 文字不收录 / 不进审核群，只在审核群留一条拦截提醒；未勾选 = 仍检测，命中保留原内容转审核群。
-      「本地VLM复核」打开时，命中先交本地 VLM 看语境：判误判可能 → 降级隔离待人工；确认 / 无法判断 → 按原处置；
+      「本地 VLM复核」打开时，命中先交本地 VLM 看语境：判误判可能 → 降级隔离待人工；确认 / 无法判断 → 按原处置；
       本地模型不可用时视同关闭，自动退回纯规则（0 Token）。<br>
       改词或改开关后先记草稿，点底部「保存」或右上角「保存并热更新」统一生效。
     </div>`;
@@ -4630,7 +4714,7 @@ function hardCard() {
           ? `开 = 命中后先交本地 VLM 复核语境（${esc(V.model || "本地 VLM")}）：判误判可能（玩梗/科普/正常讨论）→ 不直接一刀切（必拦规则降级隔离待人工）；确认/无法判断 → 维持规则处置`
           : `开 = 需本地 VLM 就绪才生效：当前未就绪${V.why ? "（" + esc(V.why) + "）" : ""}，此刻视同关闭、命中仍直接按规则处理；载入后自动生效`)
       : "关 = 命中后直接按规则处置（纯规则 0 Token 兜底）";
-    actRow.innerHTML = `<b>本地VLM复核（开/关）</b><span class="lexhint">${why}</span>`;
+    actRow.innerHTML = `<b>本地 VLM复核（开/关）</b><span class="lexhint">${why}</span>`;
     const sw = el("label", "switch");
     const inp = el("input");
     inp.type = "checkbox";
@@ -6265,7 +6349,7 @@ function renderModels(host) {
     const s = gd.last || {};
     const evs = (gd.events || []).slice(-3).reverse();
     const tm = (t) => t ? new Date(t * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "";
-    box3.innerHTML = `<b>资源看门狗</b>　<span style="color:var(--muted)">${gd.started ? "在跑" : "未启动"}`
+    box3.innerHTML = `<b>资源看门狗</b> <span class="badge-sm" title="只对搬史项目自己拉起的模型生效；外部接管的模型不会被看门狗卸载">仅自拉起模型</span>　<span style="color:var(--muted)">${gd.started ? "在跑" : "未启动"}`
       + `，每 ${Number(gd.interval_s || 5)} 秒采样</span>`
       + (s.at ? `<div style="margin-top:6px">可用内存 <b>${fmtInt(s.mem_free_mb)}MB</b> / ${fmtInt(s.mem_total_mb)}MB`
           + `（保留线 ${fmtInt(s.mem_floor_mb)}MB）　空闲显存 <b>${fmtInt(s.vram_free_mb)}MB</b>`
@@ -6338,8 +6422,7 @@ function renderModels(host) {
   // ③ 底线说明：判断链是 本地/规则 → 云端 → 人眼，本地模型只是省钱的中间层
   // 云端 key 现在存在「视觉语言 API 池」里（status.cloud.text_key），旧 engine.api_key 已不再填。
   const _cloudSt = (S.status || {}).cloud || {};
-  const hasCloud = !!(_cloudSt.text_key || (_cloudSt.primary && _cloudSt.primary.key)
-    || ((S.status || {}).engine || {}).api_key);
+  const hasCloud = cloudApiReady();
   const note = el("div", "callout warn-note");
   note.innerHTML = `<b>本地模型不是必需，但云端是另一回事。</b><br>
     判断顺序是：<b>本地/规则估分</b> → <b>够格的送云端定稿</b> → <b>你只看隔离区</b>。<br>
@@ -6385,21 +6468,43 @@ function renderLocalParams(host) {
   head.appendChild(foldBtn);
 
   const desc = el("div", "section-desc",
-    (localSec.desc || "").replace(/\n/g, "<br>"));
+    (localSec.desc || "").replace(/\n/g, "<br>")
+    + '<br><b>适用范围：</b>「模型参数」小区域与懒加载 / 资源看门狗只对<b>搬史项目自己拉起的模型</b>生效；从外部接管的模型只读其现有服务，不改它的启动参数。');
   const grid = el("div", "lm-param-grid");
+  // 2026-12-31 第 9 条：这些是「搬史自己拉起模型」时的启动/采样参数（外部接管的模型不套用）
+  const _OWN_PATHS = new Set([
+    "local_model.server_path", "local_model.ctx_max", "local_model.ngl", "local_model.port",
+    "local_model.startup_timeout_s", "local_model.flash_attn", "local_model.jinja",
+    "local_model.parallel", "local_model.cache_ram", "local_model.threads",
+    "local_model.temp", "local_model.top_p", "local_model.top_k", "local_model.repeat_penalty",
+    "local_model.override_file",
+  ]);
+  const ownFields = fields.filter((f) => _OWN_PATHS.has(f.path));
+  const otherFields = fields.filter((f) => !_OWN_PATHS.has(f.path));
 
   const fill = () => {
     if (grid.dataset.filled === "1") return;
     grid.dataset.filled = "1";
-    fields.forEach((f) => {
+    const _addField = (g, f) => {
       // 说明/建议特别长、或本身就是多选/文本块的字段，跨满整行更易读
       const longText = (f.hint || "").length + (f.advice || "").length > 160
         || f.type === "multiselect" || f.type === "text" || f.type === "strlist"
         || f.path === "local_model.safety_scope" || f.path === "local_model.decide";
       const row = renderField(f);
       if (longText) row.classList.add("wide");
-      grid.appendChild(row);
-    });
+      g.appendChild(row);
+    };
+    otherFields.forEach((f) => _addField(grid, f));
+    if (ownFields.length) {
+      const sub = el("div", "lm-own-block");
+      const shead = el("div", "lm-own-head");
+      shead.innerHTML = `<b>模型参数</b><span>以下参数只针对<b>搬史项目自己拉起</b>的模型（llama-server）：上下文、GPU 层数、端口、并行、采样（temp/top_p/top_k/repeat_penalty）等；从外部接管的模型（Ollama / LM Studio / 已在运行的 llama.cpp 服务）不会套用这些参数。</span>`;
+      const g2 = el("div", "lm-param-grid");
+      ownFields.forEach((f) => _addField(g2, f));
+      sub.appendChild(shead);
+      sub.appendChild(g2);
+      wrap.appendChild(sub);
+    }
   };
 
   const syncTip = () => {
@@ -7506,6 +7611,7 @@ function closeTkModal() {
 
 /* ------------------------------------------------------------------ Tab */
 function switchTabTo(name) {
+  const _prev = S.tab;
   S.tab = name;
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + name));
@@ -7516,6 +7622,47 @@ function switchTabTo(name) {
   if (name === "audit") renderAuditPage();
   if (name === "strategy") renderStrategyPage();
   if (name === "cp") S._tabRenderPromise = renderCpPage();
+  // ---- 2026-12-31 第 6 条：页签数据按需加载 / 闲置卸载 ----
+  try {
+    if (_prev && _prev !== name && _idleTimers[_prev]) { clearTimeout(_idleTimers[_prev]); _idleTimers[_prev] = 0; }
+    if (_idleTimers[name]) { clearTimeout(_idleTimers[name]); _idleTimers[name] = 0; }
+    if (name === "cands") {
+      if (_candsUnloaded) { _candsUnloaded = false; loadCands(true); }
+      else refreshCandStatuses(true);
+    } else if (_prev && _prev !== name && _prev === "cands") {
+      _idleTimers["cands"] = setTimeout(() => {
+        if (S.tab === "cands") return;
+        S.cands = []; S.candDone = false; S.candPaged = false; _candSig = ""; _candsUnloaded = true;
+        const h = $("cands"); if (h) h.innerHTML = "";
+      }, _IDLE_UNLOAD_MS);
+    }
+    if (name === "log") {
+      if (_logSkipped || _logUnloaded) {
+        _logSkipped = false; _logUnloaded = false;
+        const h = $("log");
+        if (h) {
+          h.innerHTML = "";
+          (S.logs || []).slice(-300).forEach((it) => h.appendChild(buildLine(it)));
+          h.scrollTop = h.scrollHeight;
+        }
+      }
+    } else if (_prev && _prev !== name && _prev === "log") {
+      _idleTimers["log"] = setTimeout(() => {
+        if (S.tab === "log") return;
+        const h = $("log"); if (h) h.innerHTML = "";
+        S.logs = (S.logs || []).slice(-100);   // 内存也收一收，回来按需重画
+        _logSkipped = true; _logUnloaded = true;
+      }, _IDLE_UNLOAD_MS);
+    }
+    if (name === "quarantine") {
+      // 隔离区每次进入都重新拉（数据量小），离开 10 分钟后清空 DOM 释放内存
+    } else if (_prev && _prev !== name && _prev === "quarantine") {
+      _idleTimers["quarantine"] = setTimeout(() => {
+        if (S.tab === "quarantine") return;
+        const h = $("q-list"); if (h) h.innerHTML = "";
+      }, _IDLE_UNLOAD_MS);
+    }
+  } catch (e) { /* 优化逻辑失败不影响切页 */ }
 }
 
 /* ------------------------------------------------------------------ 审核配置项汇总页
@@ -7613,11 +7760,12 @@ function qCard(it) {
 
   // 图片：最多挂 3 张缩略图，多的用 +N 收起来。点开是大图，不用再回源群翻。
   const imgs = it.images || [];
-  const shown = imgs.slice(0, 3);
-  const thumbs = shown.length
-    ? `<div class="qthumbs">${shown.map((m) =>
-        `<img class="qthumb" src="/api/img?rid=${m.rid}&i=${m.i}&w=360" data-full="/api/img?rid=${m.rid}&i=${m.i}" loading="lazy" alt="图 ${m.i + 1}">`).join("")}${
-        imgs.length > shown.length ? `<span class="qmore" title="还有 ${imgs.length - shown.length} 张">+${imgs.length - shown.length}</span>` : ""}</div>`
+  // 2026-12-31 第 5 条：原内容有多少图就能预览多少张——先显示前 3 张，其余点「+N」展开
+  const shown = imgs;
+  const thumbs = imgs.length
+    ? `<div class="qthumbs">${imgs.map((m, _idx) =>
+        `<img class="qthumb${_idx >= 3 ? " extra" : ""}" src="/api/img?rid=${m.rid}&i=${m.i}&w=360" data-full="/api/img?rid=${m.rid}&i=${m.i}" loading="lazy" alt="图 ${m.i + 1}">`).join("")}${
+        imgs.length > 3 ? `<button type="button" class="qmore qmore-exp" title="还有 ${imgs.length - 3} 张，点开展开全部">+${imgs.length - 3}</button>` : ""}</div>`
     : "";
 
   // 定位消息源：群（群号）· 昵称（QQ）· 消息 ID · 完整时间。
@@ -7680,6 +7828,12 @@ function qCard(it) {
   if (shownText.length > 26) textEl.classList.add("clamp");
   textEl.onclick = () => textEl.classList.toggle("clamp");
 
+  const _qmore = row.querySelector(".qthumbs .qmore-exp");
+  if (_qmore) _qmore.onclick = (e) => {
+    e.stopPropagation();
+    row.querySelectorAll(".qthumb.extra").forEach((x) => x.classList.remove("extra"));
+    _qmore.remove();
+  };
   row.querySelectorAll(".qthumb").forEach((im) => {
     im.onclick = (e) => {
       e.stopPropagation();
@@ -9106,7 +9260,7 @@ function stratSandbox(cfg) {
   const tok = t >= 65 ? { label: "烧 · 给赛博女友刷火箭", cls: "bad" }
     : t >= 38 ? { label: "中 · 细水长流", cls: "warn" }
     : { label: "省 · 铁公鸡转世", cls: "ok" };
-  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 最低送云 ${n(cfg["offpeak.api_floor"], 4.5)} 分 · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("fact_check.enabled") ? ({free: "仅免费搜索", api: "仅API搜索", hybrid: "混合搜索"}[cfg["search.mode"]] || "混合搜索") + " · 复核执行" + (cfg["search.caller"] === "cloud" ? "云端（花Token）" : "本地VLM（0元）") : "关"}`;
+  tok.desc = `云端：${anytime ? "随时可送" : "只在谷时"} · 最低送云 ${n(cfg["offpeak.api_floor"], 4.5)} 分 · 峰/谷门槛 ${n(cfg["offpeak.peak_api_min_share"], 7.5)}/${n(cfg["offpeak.offpeak_api_min_share"], 5)} 分 · 每次带图 ${n(cfg["vision.max_images"], 1)} 张 · 吐槽${on("llm.roast_enabled") ? "开" : "关"} / 查真假${on("fact_check.enabled") ? ({free: "仅免费搜索", api: "仅API搜索", hybrid: "混合搜索"}[cfg["search.mode"]] || "混合搜索") + " · 复核执行" + (cfg["search.caller"] === "cloud" ? "云端（花Token）" : "本地 VLM（0元）") : "关"}`;
 
   const enf = cfg["sensitive.enforcement"] || "quarantine";
   const ENF = { quarantine: "隔离（一个群都不发）", staging: "发中转群", allow: "擦边项可直投目标群", review: "全部发审核群（原不判定）" };

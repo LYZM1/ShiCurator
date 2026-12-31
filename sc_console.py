@@ -344,6 +344,24 @@ def _reply(ob, evt: dict, text: str) -> None:
                 timeout=20)
 
 
+def _reply_card(ob, evt: dict, text: str, name: str = "状态") -> None:
+    """2026-12-31 第 8 条：状态指令的回复也用合并卡片包起来，避免刷屏。失败退回纯文字。"""
+    if ob is None:
+        return
+    _t = str(text or "")[:3000]
+    if evt.get("message_type") == "group":
+        try:
+            node = {"type": "node", "data": {
+                "name": name, "uin": "0",
+                "content": [{"type": "text", "data": {"text": _t}}]}}
+            ob.call("send_forward_msg", {"group_id": int(evt.get("group_id") or 0),
+                                         "messages": [node]}, timeout=60)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    _reply(ob, evt, _t)
+
+
 def _key(evt: dict) -> tuple:
     return (int(evt.get("user_id") or 0),
             int(evt.get("group_id") or 0) if evt.get("message_type") == "group" else 0)
@@ -1000,7 +1018,7 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
                    "（/急停 /恢复 /重启 为避免误触，请到管理员私聊或中转群发送；源群/目标群不执行）")
             return True
         if text.startswith("/状态"):
-            _reply(ob, evt, _status_text())
+            _reply_card(ob, evt, _status_text())
             return True
         if low.startswith(("/急停", "/紧急停止", "/停止", "/stop", "/emergency",
                            "/恢复", "/继续", "/resume", "/重启", "/restart")):
@@ -1112,7 +1130,7 @@ def handle(evt: dict, cfg: dict | None = None, ob=None, apply_cb=None, scope: st
             _reply(ob, evt, f"⚠ 重启执行失败：{exc}")
         return True
     if text.startswith("/状态"):
-        _reply(ob, evt, _status_text())
+        _reply_card(ob, evt, _status_text())
         return True
     m_find = re.match(r"^/(?:查找|找)\s*(.*)$", text, re.S)
     if m_find:

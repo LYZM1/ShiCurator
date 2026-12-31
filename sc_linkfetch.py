@@ -817,7 +817,7 @@ def search_web(query: str, timeout: float = 5.0,
       hybrid = 先免费（chain）→ 没结果/失败 → 再走 API（配了才走）→ 都没有返回 []（调用方再走云端兜底）
 
     注：旧的 cloud（仅云端/不搜）已删除——云端普通对话接口不能联网，它不是搜索方式；
-    「谁去判定」改由 search.caller（本地VLM/云端）单独配。
+    「谁去判定」改由 search.caller（本地 VLM/云端）单独配。
 
     返回 [{"title","snippet","url","via","via_name","mode"}, ...] 最多 max_results 条。
     每条结果自带来源类型：

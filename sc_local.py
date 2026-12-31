@@ -450,7 +450,7 @@ def detect(cfg: dict, force: bool = False, warm_timeout: float | None = None) ->
     if force and _DETACHED.get("on"):
         _DETACHED.update({"on": False, "base": ""})     # 主动体检/载入 = 重新接上
     # 2026-12-27：检测到本机有服务 ≠ 已接管。以前 detect 会自动连上任何在 1234/8080 答话
-    # 的服务（哪怕不是这次搬屎起的），结果面板链路/胶囊自动显示「本地VLM可用」、
+    # 的服务（哪怕不是这次搬屎起的），结果面板链路/胶囊自动显示「本地 VLM可用」、
     # 安全预核也去调它——和「发现已有服务只提示、不自动接管」的设计相反。
     # 现在只有「面板载入（我们起的）」或「手动点接管」之后才真正连。
     try:
@@ -865,8 +865,24 @@ _SAFETY_SCOPE_DESC = {
 }
 
 
+def cloud_api_ready(cfg: dict | None = None) -> bool:
+    """是否配置了可用的云端模型 API（API 池开着，且当前那家至少填了地址和 key）。"""
+    try:
+        import sc_vlmapi
+        p = sc_vlmapi.primary(cfg or {}) or {}
+        return bool(str(p.get("base") or "").strip()) and bool(str(p.get("key") or "").strip())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def safety_scope(cfg: dict | None = None) -> list:
-    """读配置里的安全预筛范围；没配（缺字段）默认全选，空列表 = 一个都不查。"""
+    """读配置里的安全预筛黄暴范围；没配（缺字段）默认全选，空列表 = 一个都不查。
+
+    2026-12-31：没有配置可用的云端模型 API 时强制全选（不可取消勾选）——
+    此时本地安全预筛是唯一的 AI 安全兜底，面板也同步锁定四项。
+    """
+    if not cloud_api_ready(cfg):
+        return list(SAFETY_SCOPE_OPTIONS)
     lm = ((cfg or {}).get("local_model") or {})
     raw = lm.get("safety_scope", None)
     if raw is None:
