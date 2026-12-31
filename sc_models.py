@@ -77,7 +77,11 @@ def read_gguf_meta(path: str, max_kv: int = 4096) -> dict:
                     etype = struct.unpack("<I", f.read(4))[0]
                     cnt = struct.unpack("<Q", f.read(8))[0]
                     step = _GGUF_SCALAR.get(etype)
-                    if step and key.endswith("sliding_window_pattern") and int(cnt) <= 512:
+                    if step and key.endswith("head_count_kv") and int(cnt) <= 512:
+                        # 逐层 KV 头数（Qwen3.5 等混合注意力架构会存成数组）：读出数值，后面取最大当保守估计
+                        fmt, sz = step
+                        val = [struct.unpack(fmt, f.read(sz))[0] for _ in range(int(cnt))]
+                    elif step and key.endswith("sliding_window_pattern") and int(cnt) <= 512:
                         # 逐层 SWA 开关（True=滑动窗口层）。只读 bool 型短数组，别的照旧跳过。
                         fmt, sz = step
                         val = [bool(struct.unpack(fmt, f.read(sz))[0]) for _ in range(int(cnt))]
@@ -256,6 +260,23 @@ def scan(models_root: str, max_depth: int = 3) -> list:
         main_path = os.path.join(dirpath, main)
         file_gb = os.path.getsize(main_path) / (1024 ** 3)
         meta = read_gguf_meta(main_path)
+
+        def _mi(v):
+            if isinstance(v, bool):
+                return int(v)
+            if isinstance(v, (int, float)):
+                return int(v)
+            if isinstance(v, (list, tuple)) and v:
+                try:
+                    return max(int(x) for x in v)
+                except Exception:  # noqa: BLE001
+                    return 0
+            return 0
+
+        meta = {k: (_mi(v) if k in ("ctx_train", "n_layer", "n_head", "n_head_kv", "emb_dim",
+                                    "key_len", "val_len", "swa", "key_len_swa", "val_len_swa",
+                                    "shared_kv", "n_expert") else v)
+                for k, v in meta.items()}
         out.append({
             "name": os.path.basename(dirpath) or main,
             "dir": dirpath,
@@ -550,46 +571,190 @@ def pick_port(lo: int = 1234, hi: int = 1300) -> int:
     return lo
 
 
+# 2027-01-01：不同 llama.cpp 版本会改名/删除可选开关（例如 -fit 是 12 月底才加的，
+# --cache-ram / --jinja / -fa 的写法也变过）。用户随手解压一个新版（或旧的 LM Studio
+# 自带版），拼进去一个它不认识的开关，llama-server 会直接解析失败退出 → 面板只看到
+# 「进程退出（退出码 1）」。做法：启动前先跑一次 `--help` 把该版本认识的开关列出来，
+# build_cmd 只拼它认识的；运行时若仍撞上未知开关，从日志里揪出这个开关丢掉重试一次。
+# 缓存按 (路径, 修改时间, 大小) 存，每个 exe 一个进程生命周期只探测一次。
+_HELP_CACHE: dict = {}
+
+
+def _run_help(server: str) -> tuple[set, str] | tuple[None, str]:
+    """跑 `server --help` 并解析出它认识的开关集合。探测失败返回 (None, "")。"""
+    if not server or not os.path.exists(server):
+        return None, ""
+    try:
+        st = os.stat(server)
+        key = (int(st.st_mtime), int(st.st_size))
+    except OSError:
+        return None, ""
+    hit = _HELP_CACHE.get(server)
+    if hit and hit[0] == key:
+        return hit[1], hit[2]
+    txt = ""
+    try:
+        kw = {}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        p = subprocess.run([server, "--help"], capture_output=True, timeout=25, **kw)
+        txt = ((p.stdout or b"") + b"\n" + (p.stderr or b"")).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return None, ""
+    # 开关 token：前面不是单词字符/连字符，后面紧跟空白、逗号、[、=、| 或结尾
+    toks = set(re.findall(r"(?<![\w-])(--?[A-Za-z][A-Za-z0-9-]*)(?=[\s,\[=|]|$)", txt))
+    # 解析成功的底线：能看到 -m/--model 或 --port（解析失败就别当真，否则会把
+    # mmproj 之类必需的开关也当成「不支持」丢掉）
+    if "-m" not in toks and "--model" not in toks and "--port" not in toks:
+        return None, ""
+    _HELP_CACHE[server] = (key, toks, txt)
+    return toks, txt
+
+
+def probe_server_flags(server: str) -> set | None:
+    """该版本 llama-server 认识的开关名集合；探测不到返回 None（按「都支持」处理）。"""
+    toks, _ = _run_help(server)
+    return toks
+
+
+def _fa_supports_value(server: str) -> bool:
+    """-fa / --flash-attn 是否要带值（新版本要 `-fa on`，老版本只认裸 `-fa`）。"""
+    toks, txt = _run_help(server)
+    if toks is None:
+        return True
+    if "-fa" not in toks and "--flash-attn" not in toks:
+        return True
+    return bool(re.search(r"--flash-attn\s*\[", txt))
+
+
+def _compat_action(tail: str, supported: set | None, skip: set, fa_bare: bool):
+    """从启动失败日志里判断该放弃哪个开关 / 该不该改用裸 -fa。
+
+    返回 ("drop", flag) / ("fa_bare", "") / None（不是开关兼容问题，原样报错）。
+    """
+    if not tail:
+        return None
+    # 新版 -fa 收值、老版本只认裸 -fa：老版本会报 `unknown value for --flash-attn` /
+    # 把 on 当非法参数，或裸 -fa 把紧接着的 --jinja 当成值吃掉 → 一律改用裸 -fa 重试
+    if not fa_bare and re.search(
+            r"unknown value for --flash-attn|error while handling argument \"-fa\"", tail, re.I):
+        return ("fa_bare", "")
+    if not fa_bare and re.search(
+            r"(?:invalid|unknown|unexpected|unrecognized)[^\n]{0,40}(?:argument|option|value|arg)[^\n]{0,20}['\"`]?(?:on|off|auto)\b",
+            tail, re.I):
+        return ("fa_bare", "")
+    m = None
+    for pat in (
+        r"error[^\n]{0,100}?(?:unknown|invalid|unrecognized|not recognized|unexpected)[^\n]{0,40}?"
+        r"(?:argument|option|arg|flag|parameter)[^\n]{0,20}?['\"`]?(--?[A-Za-z][A-Za-z0-9-]*)",
+        r"error[^\n]{0,100}?(?:argument|option|arg|flag|parameter)[^\n]{0,20}?['\"`]?(--?[A-Za-z][A-Za-z0-9-]*)"
+        r"['\"`]?[^\n]{0,40}?(?:unknown|invalid|unrecognized|not recognized|unexpected)",
+        r"(?:unknown|invalid|unrecognized) (?:argument|option|arg|flag)[: ]+['\"`]?(--?[A-Za-z][A-Za-z0-9-]*)",
+    ):
+        m = re.search(pat, tail, re.I)
+        if m:
+            break
+    if not m:
+        return None
+    flag = m.group(1)
+    # 报错的开关其实在 --help 里，且日志里正是 -fa/--flash-attn：说明是 -fa 把后面
+    # 的开关名当成值吃了（老版本裸 -fa）→ 改用裸 -fa 重试
+    if supported and flag in supported and not fa_bare \
+            and flag not in ("-fa", "--flash-attn") \
+            and ("-fa" in tail or "--flash-attn" in tail):
+        return ("fa_bare", "")
+    if flag in skip:
+        return None
+    return ("drop", flag)
+
+
 def build_cmd(server: str, model: dict, ctx: int, ngl: int, port: int,
               host: str = "127.0.0.1", flash_attn: bool = True, jinja: bool = True,
-              lm: dict | None = None) -> list:
-    cmd = [server, "-m", model["path"], "-c", str(ctx), "-ngl", str(ngl),
-           "--host", host, "--port", str(port)]
+              lm: dict | None = None, supported: set | None = None,
+              skip: set | None = None, fa_bare: bool = False) -> list:
+    """拼 llama-server 启动命令。
+
+    supported=None（默认，探测不到/老调用方）→ 行为和以前完全一致，全量拼上；
+    supported=该版本 --help 解析出的开关集合 → 只拼它认识的（不认识的可选开关丢掉）；
+    skip=运行期从报错日志里揪出来的未知开关，不再拼。
+    """
+    skip = set(skip or ())
+
+    def _pick(*names: str) -> str:
+        """在候选名里挑第一个该版本支持的，并尊重 skip；没有返回空串。"""
+        if any(n in skip for n in names):
+            return ""
+        if supported is None:
+            return names[0]
+        for n in names:
+            if n in supported:
+                return n
+        return ""
+
+    cmd = [server, "-m", model["path"]]
+    _c = _pick("-c", "--ctx-size")
+    if _c:
+        cmd += [_c, str(ctx)]
+    _ngl = _pick("-ngl", "--n-gpu-layers")
+    if _ngl:
+        cmd += [_ngl, str(ngl)]
+    _host = _pick("--host")
+    if _host:
+        cmd += [_host, host]
+    _port = _pick("--port")
+    if _port:
+        cmd += [_port, str(port)]
     if model.get("mmproj"):
-        cmd += ["--mmproj", model["mmproj"]]
+        _mm = _pick("--mmproj")
+        if _mm:
+            cmd += [_mm, model["mmproj"]]
     # 关键：新版 llama.cpp 默认 `-fit on` 会按显存自动拆分张量，在 MoE 架构
     # （如 Gemma-4-E4B）上会触发 GGML_ASSERT(n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS)
     # 崩溃；关掉自动 split、严格按 -ngl 执行后，显存才能全量上 GPU（推理时
     # GPU 利用率实测 94-95%）。默认 `-fit off`，模型自带 default_settings 或
-    # local_model 配置可显式 `fit: true` 覆盖回 on。
+    # local_model 配置可显式 `fit: true` 覆盖回 on。老版本没有 -fit → 自动跳过。
     fit_on = bool((model.get("default_settings") or {}).get("fit")) \
         or bool((lm or {}).get("fit"))
     if not fit_on:
-        cmd += ["-fit", "off"]
+        _fit = _pick("-fit", "--fit")
+        if _fit:
+            cmd += [_fit, "off"]
     # 参数优先级：模型自带 default_settings > local_model 配置 > 缺省
     ds = dict(model.get("default_settings") or {})
     lm = lm or {}
     for key in ("temp", "top_p", "top_k", "repeat_penalty", "threads"):
         if ds.get(key) is None and lm.get(key) is not None:
             ds[key] = lm[key]
-    for flag, key in (("--temp", "temp"), ("--top-p", "top_p"),
-                      ("--top-k", "top_k"), ("--repeat-penalty", "repeat_penalty")):
+    for names, key in ((("--temp", "--temperature"), "temp"), (("--top-p",), "top_p"),
+                       (("--top-k",), "top_k"), (("--repeat-penalty",), "repeat_penalty")):
         if ds.get(key) is not None:
-            cmd += [flag, str(ds[key])]
+            f = _pick(*names)
+            if f:
+                cmd += [f, str(ds[key])]
     if ds.get("threads"):
-        cmd += ["-t", str(int(ds["threads"]))]
+        _t = _pick("-t", "--threads")
+        if _t:
+            cmd += [_t, str(int(ds["threads"]))]
     if lm.get("parallel") is not None:
-        cmd += ["--parallel", str(int(lm["parallel"]))]
+        _np = _pick("--parallel", "-np")
+        if _np:
+            cmd += [_np, str(int(lm["parallel"]))]
     if lm.get("cache_ram") is not None:
-        cmd += ["--cache-ram", str(int(lm["cache_ram"]))]
-    if flash_attn:
-        # 新版 llama.cpp 的 -fa 必须带值（on/off/auto）；以前只写 "-fa" 会把
-        # 紧随其后的 "--jinja" 当成它的值 → 进程 3 秒内直接退出（解析失败）。
-        cmd += ["-fa", "on"]
-    else:
-        cmd += ["-fa", "off"]
+        _cr = _pick("--cache-ram", "-cram")
+        if _cr:
+            cmd += [_cr, str(int(lm["cache_ram"]))]
+    _fa = _pick("-fa", "--flash-attn")
+    if _fa:
+        if flash_attn:
+            # 新版 llama.cpp 的 -fa 必须带值（on/off/auto）；老版本只认裸 -fa，
+            # 带值会被当成下一个参数解析失败 → fa_bare=True 时只写 -fa。
+            cmd += [_fa] if fa_bare else [_fa, "on"]
+        elif not fa_bare:
+            cmd += [_fa, "off"]
     if jinja:
-        cmd.append("--jinja")
+        _j = _pick("--jinja")
+        if _j:
+            cmd.append(_j)
     return cmd
 
 
@@ -681,7 +846,10 @@ class Server:
         self._revive = False
         self._wd_stop.set()
         try:
-            server = find_server(str(lm.get("server_path") or "").strip())
+            # 逐模型覆盖：个别模型在新版 llama 上有 bug（如 Qwen2.5-VL-3B + b13866 的 grammar
+            # "Unexpected empty grammar stack"），可以指定用旧版 server 跑。
+            _sp = str(model.get("server_path") or lm.get("server_path") or "").strip()
+            server = find_server(_sp)
         except TypeError:          # 兼容测试里 monkeypatch 的无参 find_server
             server = find_server()
         # 换模型/重载时先把旧进程停掉，等显存真的还回来再量空闲显存。
@@ -866,6 +1034,17 @@ class Server:
         interval = max(1.0, float(lm.get("watchdog_interval_s", 6) or 6))
         # 预期剩多少：起始空闲 - 模型自己吃掉的；但不会低于用户设的保留线。
         expect = max(floor, free_gb - max(0.0, est_gb))
+        # 2027-01-01：模型刚起来时实测一次空闲显存，把预期压到实测值（不低于保留线）。
+        # 新 llama.cpp 构建（b13866 + CUDA 13.5）或偏大的 ctx 下，实际占用常大于 est_gb
+        # （实测 Qwen2.5-VL-3B：预估 3.0G、实际吃掉 4.3G），不修正的话看门狗会把
+        # 「模型自己占的」当成被别的程序抢走 → 刚载入就卸载 → 自动重拉 → 满屏 503 死循环。
+        try:
+            import sc_env
+            _free_after = float((sc_env.gpu() or {}).get("free_gb") or 0)
+        except Exception:  # noqa: BLE001
+            _free_after = 0.0
+        if _free_after > 0:
+            expect = min(expect, max(floor, _free_after - 0.2))
         gen = self._run_gen
         self._wd_stop.clear()
 
@@ -942,14 +1121,65 @@ class Server:
 
     def _launch(self, server: str, model: dict, ctx: int, ngl: int, port: int,
                 lm: dict) -> dict:
-        cmd = build_cmd(server or "llama-server", model, ctx, ngl, port,
-                        host=str(lm.get("host", "127.0.0.1")),
-                        flash_attn=bool(lm.get("flash_attn", True)),
-                        jinja=bool(lm.get("jinja", True)), lm=lm)
+        """起 llama-server；开关不兼容（新版本改名/删了某个 flag）时自动丢掉重试。
+
+        2027-01-01 加：先按 `--help` 过滤掉这个 exe 不认识的开关；万一 `--help`
+        没拦住（例如老版本 -fa 不收值），再从退出日志里揪出报错的开关丢掉重试，
+        最多 5 轮。这样用户随手换哪个版本的 llama.cpp 都能起来，而不是直接报
+        「进程退出」。
+        """
         if not server:
+            cmd = build_cmd("llama-server", model, ctx, ngl, port,
+                            host=str(lm.get("host", "127.0.0.1")),
+                            flash_attn=bool(lm.get("flash_attn", True)),
+                            jinja=bool(lm.get("jinja", True)), lm=lm)
             return {"ok": False, "error": "没找到 llama-server", "cmd": " ".join(cmd),
                     "hint": "装一个 llama.cpp 并把它加进 PATH，或在 LM Studio 里手动加载这个模型"
                             "（Developer → Start Server），面板会自动发现"}
+
+        supported = probe_server_flags(server)
+        skip: set = set()
+        fa_bare = not _fa_supports_value(server)
+        compat_dropped: list = []
+        last: dict = {}
+        for _attempt in range(5):
+            r = self._launch_once(server, model, ctx, ngl, port, lm,
+                                  supported=supported, skip=skip, fa_bare=fa_bare)
+            if r.get("ok"):
+                if compat_dropped:
+                    r["compat_dropped"] = compat_dropped
+                if fa_bare and supported is not None:
+                    r["fa_bare"] = True
+                return r
+            last = r
+            if not r.get("_early_exit"):
+                break
+            act = _compat_action(r.get("_tail") or "", supported, skip, fa_bare)
+            if act is None:
+                break
+            kind, val = act
+            if kind == "drop":
+                skip.add(val)
+                compat_dropped.append(val)
+            else:
+                fa_bare = True
+        last.pop("_early_exit", None)
+        last.pop("_tail", None)
+        if compat_dropped:
+            last["compat_dropped"] = compat_dropped
+            last["error"] = str(last.get("error") or "") + f"（已尝试忽略不支持的开关：{' '.join(compat_dropped)}）"
+        if fa_bare and supported is not None:
+            last["fa_bare"] = True
+        return last
+
+    def _launch_once(self, server: str, model: dict, ctx: int, ngl: int, port: int,
+                     lm: dict, supported: set | None = None, skip: set | None = None,
+                     fa_bare: bool = False) -> dict:
+        cmd = build_cmd(server, model, ctx, ngl, port,
+                        host=str(lm.get("host", "127.0.0.1")),
+                        flash_attn=bool(lm.get("flash_attn", True)),
+                        jinja=bool(lm.get("jinja", True)), lm=lm,
+                        supported=supported, skip=skip, fa_bare=fa_bare)
 
         os.makedirs(os.path.join(_ROOT, "logs"), exist_ok=True)
         self.log_path = os.path.join(_ROOT, "logs", f"llama-server-{port}.log")
@@ -978,7 +1208,8 @@ class Server:
                 _write_pid(self.proc.pid, port, str(lm.get("host", "127.0.0.1")))
                 _atexit_register()
             except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "error": f"启动失败: {exc}", "cmd": " ".join(cmd)}
+                return {"ok": False, "error": f"启动失败: {exc}", "cmd": " ".join(cmd),
+                        "_early_exit": False, "_tail": ""}
             self.port, self.model_name = port, model.get("name", "")
 
         deadline = time.time() + float(lm.get("startup_timeout_s", 120) or 120)
@@ -1025,7 +1256,8 @@ class Server:
                     "换更小量化，或更新 llama.cpp 到最新 release。")
         self.stop()
         return {"ok": False, "error": err, "cmd": " ".join(cmd), "hint": hint,
-                "sched_assert": _sched, "rc": _rc}
+                "sched_assert": _sched, "rc": _rc,
+                "_early_exit": err == "进程退出", "_tail": _tail}
 
 
 def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool:

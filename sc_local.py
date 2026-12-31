@@ -922,6 +922,22 @@ def _vl_post(b64: str, prompt: str, model: str, st: dict, cfg: dict,
                        {"type": "text", "text": prompt},
                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
                    ]}], **_no_think(base)}
+    if lm.get("no_prompt_cache"):
+        # 2027-01-01 实测：评测连打多张图时，llama.cpp 槽位提示词缓存（LCP 复用）会被
+        # 污染，模型中途退化成 "/" 连发 → 判「模型没返回 JSON」。评测场景禁用缓存换稳定。
+        payload["cache_prompt"] = False
+    if lm.get("dump_payload"):
+        try:
+            _dn = int(lm.get("_dump_n") or 0)
+            if _dn < 3:
+                _dp = dict(payload)
+                _dp["_base"] = base
+                with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                       "data", f"_dbg_payload_{_dn}.json"), "w", encoding="utf-8") as _f:
+                    json.dump(_dp, _f, ensure_ascii=False)
+                lm["_dump_n"] = _dn + 1
+        except Exception:  # noqa: BLE001
+            pass
     r = requests.post(f"{base}/v1/chat/completions", json=payload, timeout=timeout)
     if r.status_code == 400 and "chat_template_kwargs" in payload:
         _NO_THINK[base] = True

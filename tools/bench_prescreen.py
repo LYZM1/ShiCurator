@@ -46,6 +46,14 @@ import shicurator as S  # noqa: E402
 API = "http://127.0.0.1:8765/api/action"
 # 评测结束后恢复的线上预筛模型（2026-12-31 实测选定；可用 --restore 覆盖）
 DEFAULT_RESTORE = "Qwen3.5-9B-GGUF"
+# 逐模型参数覆盖：plan() 对放不下的模型会把 ctx 砍到 4096，但联合复核提示词实测 ~5.7k tokens，
+# ctx<6000 等于每条都 400。这里强制抬到能用的档位（OOM 由 start() 自己逐档退）。
+MODEL_PARAM_OVERRIDES = {
+    "gemma-4-12B-it-Artemis-GGUF": {"ctx": 8192},
+    # 2027-01-01 实测：b13866 下 Qwen2.5-VL-3B 长提示词直接退化成 "/" 连发，
+    # 带 schema 时服务端 500（grammar stack 崩）；回退旧版 b9297 正常。
+    "Qwen2.5-VL-3B-Instruct-GGUF": {"server_path": "D:////Ai////llama-b9297-bin-win-cuda-13.1-x64////llama-server.exe"},
+}
 # 默认顺序：快的放前面，慢的（Qwen3-VL-4B 上轮 50s+/条）放最后
 DEFAULT_MODELS = [
     "Gemma-4-E4B-Uncensored-HauhauCS-Aggressive",
@@ -217,6 +225,364 @@ def pick_samples(cfg: dict, n_low: int, n_mid: int, n_high: int, n_quar: int,
     take("quar", "WHERE p.status='quarantined' ", (), n_quar - sum(1 for x in out if x["_group"] == "quar"))
     conn.close()
     return out
+
+
+# 2027-01-01：分品类均衡抽样 ------------------------------------------------------
+# 之前的取样按「分数层」抽（low 120 / mid 50 / high 25），结果品类严重偏斜：
+# 日常 81、二次元图 39、搞笑 28、争议 8、影视截图 9…小品类几乎没法单独看。
+# 这里改成「每个品类各取 per_cat 条」，品类内部再按低分/边界/高分三段轮询均分，
+# 保证同一品类的「该拦的」和「不该误杀的」都有样本。数据来自：
+#   1) 候选池 + raw_messages 原图还在的云端定稿；
+#   2) extra_high（tools/fetch_published_high.py 从 QQ 回采的已发布高分，全部 high 段）。
+# 隔离区按敏感类型单独抽样，不混进正常品类。
+_SENS_CATS = {"色情", "暴力", "血腥", "政治", "敏感", "毒品"}
+
+
+def _file_md5(path: str) -> str:
+    import hashlib
+    try:
+        h = hashlib.md5()
+        with open(path, "rb") as f:
+            for blk in iter(lambda: f.read(1 << 20), b""):
+                h.update(blk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def pick_samples_balanced(cfg: dict, per_cat: int = 20, per_kind: int = 20,
+                          extra_high: str = "", seed: int = 0, per_band: int | None = None,
+                          band_map: dict | None = None) -> list:
+    import random
+    rng = random.Random(seed)
+    dbp = cfg.get("db_path") or os.path.join(ROOT, "data", "shicurator.db")
+    conn = sqlite3.connect(dbp)
+    conn.row_factory = sqlite3.Row
+    cats_cfg = cfg.get("categories") or {}
+    enabled = {sc_config.canonical_cat(k) for k, v in cats_cfg.items()
+               if not k.startswith("_") and isinstance(v, dict) and bool(v.get("enabled", True))}
+
+    def _norm_cat(c) -> str:
+        cc = sc_config.canonical_cat(str(c or "").strip())
+        if not cc or cc in _SENS_CATS:
+            return ""
+        if enabled and cc not in enabled:
+            return ""
+        return cc
+
+    seen_ids, seen_hash = set(), set()
+    buckets: dict = {}
+    skipped_dup = 0
+
+    def _add(row: dict, group: str, src: str) -> bool:
+        nonlocal skipped_dup
+        cat = _norm_cat(row.get("category"))
+        if not cat:
+            return False
+        paths = [p for p in _img_paths(row) if p and os.path.exists(p)]
+        if not paths:
+            return False
+        rid = int(row["id"])
+        if rid in seen_ids:
+            skipped_dup += 1
+            return False
+        h = _file_md5(paths[0])
+        if not h or h in seen_hash:
+            skipped_dup += 1
+            return False
+        seen_ids.add(rid)
+        seen_hash.add(h)
+        d = dict(row)
+        d["_img"] = paths[0]
+        d["_nimg"] = len(paths)
+        d["_group"] = group
+        d["_src"] = src
+        buckets.setdefault(cat, {"low": [], "mid": [], "high": []})[group].append(d)
+        return True
+
+    BASE = ("SELECT p.id, p.status, p.category, p.score, p.ocr_text, p.extra, p.sensitive_kind, "
+            "p.safety_role, p.created_at, p.engine, r.content_text, r.image_path, r.image_paths "
+            "FROM candidate_pool p JOIN raw_messages r ON r.id=p.raw_message_id "
+            "WHERE p.engine='cloud' AND COALESCE(p.category,'')<>'' AND COALESCE(p.sensitive_kind,'')='' ")
+    n_db = 0
+    for x in conn.execute(BASE + "ORDER BY p.id DESC").fetchall():
+        sc = _num(x["score"])
+        if sc is None:
+            continue
+        g = "low" if sc <= 3 else ("mid" if sc == 4 else "high")
+        if _add(dict(x), g, "pool"):
+            n_db += 1
+    n_extra = 0
+    if extra_high and os.path.exists(extra_high):
+        try:
+            with open(extra_high, encoding="utf-8") as f:
+                extra = json.load(f) or []
+        except Exception:  # noqa: BLE001
+            extra = []
+        for s in extra:
+            sc = _num(s.get("score"))
+            if sc is None or sc < 5:
+                continue
+            row = {k: s.get(k) for k in ("id", "status", "category", "score", "ocr_text", "extra",
+                                         "sensitive_kind", "safety_role", "created_at", "engine",
+                                         "content_text", "image_path", "image_paths")}
+            row.setdefault("extra", "")
+            if _add(row, "high", "qq_replay"):
+                n_extra += 1
+    conn.close()
+
+    def _take_balanced(bands: list, quota: int) -> list:
+        idx = [0] * len(bands)
+        out = []
+        while len(out) < quota:
+            moved = False
+            for b in range(len(bands)):
+                if len(out) >= quota:
+                    break
+                arr = bands[b]
+                if idx[b] < len(arr):
+                    out.append(arr[idx[b]])
+                    idx[b] += 1
+                    moved = True
+            if not moved:
+                break
+        return out
+
+    selected = []
+    for cat in sorted(buckets, key=lambda c: -sum(len(v) for v in buckets[c].values())):
+        b = buckets[cat]
+        for g in ("low", "mid", "high"):
+            rng.shuffle(b[g])
+        if band_map or per_band:
+            # 分档均衡：每个品类 低分/边界/高分 各最多目标条数（供应不足的缺口交给 merge_web_samples）
+            tg = band_map or {"low": per_band, "mid": per_band, "high": per_band}
+            for g in ("low", "mid", "high"):
+                selected += b[g][:int(tg.get(g) or 0)]
+        else:
+            selected += _take_balanced([b["low"], b["mid"], b["high"]], per_cat)
+
+    # 隔离区：按敏感类型（色情/政治/血腥/毒品…）分别取，最多 per_kind 条/类
+    qb: dict = {}
+    qh: set = set()
+    qseen = set()
+    conn_q = sqlite3.connect(dbp)
+    conn_q.row_factory = sqlite3.Row
+    try:
+        for x in conn_q.execute(
+                "SELECT p.id, p.status, p.category, p.score, p.ocr_text, p.extra, p.sensitive_kind, "
+                "p.safety_role, p.created_at, p.engine, r.content_text, r.image_path, r.image_paths "
+                "FROM candidate_pool p JOIN raw_messages r ON r.id=p.raw_message_id "
+                "WHERE p.status='quarantined' AND COALESCE(p.sensitive_kind,'')<>'' "
+                "ORDER BY p.id DESC").fetchall():
+            kind = str(x["sensitive_kind"] or "")
+            if not kind:
+                continue
+            paths = [p for p in _img_paths(x) if p and os.path.exists(p)]
+            if not paths or int(x["id"]) in qseen:
+                continue
+            h = _file_md5(paths[0])
+            if h in seen_hash or h in qh:
+                continue
+            qseen.add(int(x["id"]))
+            qh.add(h)
+            d = dict(x)
+            d["_img"] = paths[0]
+            d["_nimg"] = len(paths)
+            d["_group"] = "quar"
+            d["_src"] = "quarantine"
+            qb.setdefault(kind, []).append(d)
+    finally:
+        conn_q.close()
+    for kind in sorted(qb):
+        arr = qb[kind]
+        rng.shuffle(arr)
+        selected += arr[:max(0, per_kind)]
+
+    # 网络补样（tools/fetch_web_samples.py → data/web_samples.json）：只给「还没凑够 per_cat」的
+    # 品类补位，排在池内选择之后；这样没有 web 样本时抽样结果与之前完全一致（同 seed 可复现）。
+    selected += merge_web_samples(selected, per_cat, per_band=per_band, band_map=band_map)
+    if band_map:
+            selected = _sym_lohi(selected)
+
+    print(f"[bench] 均衡抽样：池内云端定稿 {n_db} 条 + QQ 回采高分 {n_extra} 条（重复/去重跳过 {skipped_dup}）；"
+          f"隔离区：{ {k: len(qb[k]) for k in sorted(qb)} }（各取≤{per_kind}）", flush=True)
+    return selected
+
+
+def _sym_lohi(rows: list) -> list:
+    """每品类内 低分/高分 数量对齐（取两边较小值，多余的低分或高分直接丢弃）。
+
+    「不再网络补图」时某些品类低/高供应不对称（如 日常 高分只有 4、离谱 低分只有 4），
+    对齐后保证每类 low 数 == high 数，表格里低/高两列恒等宽。
+    """
+    import collections
+    lo, hi = collections.defaultdict(list), collections.defaultdict(list)
+    for i, r in enumerate(rows):
+        g = r.get("_group")
+        if g == "low":
+            lo[r.get("category")].append(i)
+        elif g == "high":
+            hi[r.get("category")].append(i)
+    drop = set()
+    for c in set(lo) | set(hi):
+        m = min(len(lo[c]), len(hi[c]))
+        drop.update(lo[c][m:])
+        drop.update(hi[c][m:])
+    return [r for i, r in enumerate(rows) if i not in drop]
+
+
+def _take_round_robin(bands: list, quota: int) -> list:
+    idx = [0] * len(bands)
+    out = []
+    while len(out) < quota:
+        moved = False
+        for b in range(len(bands)):
+            if len(out) >= quota:
+                break
+            arr = bands[b]
+            if idx[b] < len(arr):
+                out.append(arr[idx[b]])
+                idx[b] += 1
+                moved = True
+        if not moved:
+            break
+    return out
+
+
+def merge_web_samples(samples: list, per_cat: int = 20, web_path: str = "", per_band: int | None = None,
+                      band_map: dict | None = None) -> list:
+    """把网络补的样本按品类缺口并入样本清单（不改动已有条目与顺序）→ 新增条目的列表。
+
+    web 样本来自 tools/fetch_web_samples.py（必应图片搜索 + 云端 llm_score 同口径打标），
+    只保留「云端分类==目标品类 且 不涉敏感」的；这里再做一次 id/md5 去重与品类缺口判断。
+    """
+    from collections import Counter
+    web_path = web_path or os.path.join(ROOT, "data", "web_samples.json")
+    if not os.path.exists(web_path):
+        return []
+    try:
+        with open(web_path, encoding="utf-8") as f:
+            rows = json.load(f) or []
+    except Exception:  # noqa: BLE001
+        return []
+    seen_ids = {s.get("id") for s in samples}
+    seen_hash = set()
+    for s in samples:
+        p = s.get("_img")
+        if p and os.path.exists(p):
+            h = _file_md5(p)
+            if h:
+                seen_hash.add(h)
+    have = Counter(s.get("category") for s in samples if s.get("_group") != "quar")
+    have_band = Counter()
+    for s in samples:
+        if s.get("_group") == "quar":
+            continue
+        g = s.get("_group")
+        if g in ("low", "mid", "high"):
+            have_band[(s.get("category"), g)] += 1
+    bands: dict = {}
+    for s in rows:
+        cat = sc_config.canonical_cat(str(s.get("category") or "").strip())
+        if not cat or cat in _SENS_CATS:
+            continue
+        sc = _num(s.get("score"))
+        if sc is None:
+            continue
+        paths = [p for p in _img_paths(s) if p and os.path.exists(p)]
+        if not paths:
+            continue
+        rid = int(s.get("id") or 0)
+        if not rid or rid in seen_ids:
+            continue
+        h = _file_md5(paths[0])
+        if not h or h in seen_hash:
+            continue
+        seen_ids.add(rid)
+        seen_hash.add(h)
+        g = "low" if sc <= 3 else ("mid" if sc == 4 else "high")
+        d = dict(s)
+        d["_img"] = paths[0]
+        d["_nimg"] = len(paths)
+        d["_group"] = g
+        d["_src"] = "web"
+        bands.setdefault(cat, {"low": [], "mid": [], "high": []})[g].append(d)
+    out = []
+    for cat in sorted(bands):
+        b = bands[cat]
+        tg = band_map or ({"low": per_band, "mid": per_band, "high": per_band} if per_band else None)
+        if tg:
+            # 按分档缺口补：每档补到目标条数为止
+            got = []
+            for g in ("low", "mid", "high"):
+                need = max(0, int(tg.get(g) or 0) - int(have_band.get((cat, g), 0)))
+                if need and b[g]:
+                    got += b[g][:need]
+            if got:
+                out += got
+                print(f"[bench] 并入网络样本 {cat}: {len(got)} 条（低/边界/高 → "
+                      f"{ {g: int(have_band.get((cat, g), 0)) + sum(1 for x in got if x.get('_group') == g) for g in ('low', 'mid', 'high')} }，"
+                      f"web 可用 {sum(len(v) for v in b.values())}）", flush=True)
+            continue
+        need = per_cat - int(have.get(cat, 0))
+        if need <= 0:
+            continue
+        got = _take_round_robin([b["low"], b["mid"], b["high"]], need)
+        if got:
+            out += got
+            print(f"[bench] 并入网络样本 {cat}: {len(got)} 条（{have.get(cat, 0)} → {have.get(cat, 0) + len(got)}，"
+                  f"web 可用 {sum(len(v) for v in b.values())}）", flush=True)
+    return out
+
+
+def build_balanced_report(cfg: dict, args) -> dict:
+    extra = args.extra_high or os.path.join(ROOT, "data", "published_high_samples.json")
+    per_band = getattr(args, "per_band", None)
+    band_map = None
+    _bl, _bm, _bh = (getattr(args, "band_low", 0) or 0, getattr(args, "band_mid", 0) or 0,
+                     getattr(args, "band_high", 0) or 0)
+    if _bl or _bm or _bh:
+        band_map = {"low": _bl or _bm or 4, "mid": _bm or _bl or 4, "high": _bh or _bl or 4}
+    samples = pick_samples_balanced(cfg, per_cat=args.per_cat, per_kind=args.per_kind,
+                                    extra_high=extra, seed=args.seed, per_band=per_band, band_map=band_map)
+    report = {
+        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "title": (f"本地 VLM 预筛模型评测（分品类分档均衡样本，每类 低{band_map['low']}/边{band_map['mid']}/高{band_map['high']}）" if band_map
+                  else f"本地 VLM 预筛模型评测（分品类分档均衡样本，每类每档≤{per_band} 条）" if per_band
+                  else f"本地 VLM 预筛模型评测（分品类均衡样本，每类≤{args.per_cat} 条）"),
+        "sample_note": ("分品类分档均衡抽样：每个云端品类按 低分≤3 / 边界=4 / 高分≥5 每档各取等量"
+                        f"（每档≤{per_band} 条）；池内不够的档位用网络样本补（_src=web）；"
+                        "高分含从 QQ 端回采的已发布图（_src=qq_replay，content_text 为空）；"
+                        "隔离区按敏感类型单独抽样，不计入品类表。") if per_band else
+                       ("分品类均衡抽样：每个云端品类按 低分≤3 / 边界=4 / 高分≥5 三段轮询取等量"
+                        "（单类上限见括号）；高分含从 QQ 端回采的已发布图（_src=qq_replay，content_text 为空）；"
+                        "隔离区按敏感类型单独抽样，不计入品类表。"),
+        "samples": samples, "models": {},
+    }
+    # 从旧报告里按 cid 复用已跑过的行，不重复烧 GPU 时间
+    reuse: dict = {}
+    for rp in [p.strip() for p in str(args.reuse_from or "").split(",") if p.strip()]:
+        if not os.path.exists(rp):
+            continue
+        try:
+            with open(rp, encoding="utf-8") as f:
+                d = json.load(f) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        for nm, e in (d.get("models") or {}).items():
+            for r in (e.get("rows") or []):
+                if r.get("ok") and r.get("cid") is not None:
+                    reuse.setdefault(nm, {}).setdefault(r["cid"], r)
+    ids = {s["id"] for s in samples}
+    _want = {x.strip() for x in str(args.models or "").split(",") if x.strip()}
+    for nm, rr in reuse.items():
+        if _want and nm not in _want:
+            continue  # 只复用本轮要测的模型（被排除的模型不进报告）
+        rows = [r for cid, r in rr.items() if cid in ids]
+        if rows:
+            report["models"][nm] = {"name": nm, "path": "", "load": {}, "rows": rows, "seeded": True}
+            print(f"[bench] 复用旧结果：{nm} {len(rows)}/{len(samples)} 条", flush=True)
+    return report
 
 
 def eval_one(row: dict, cfg2: dict, cats: list, rules: dict) -> dict:
@@ -399,8 +765,11 @@ def per_cat_stats(rows: list) -> dict:
 
     只统计 ok 的行；n<3 的类别也保留（调用方展示时按 n 排序并标明小样本）。
     可算的才给：有 low/mid/high 才有偏差/MAE/拦截；两类标签都有才给 AUROC。
+    2027-01-01：只统计正常候选（low/mid/high）；隔离区样本按敏感类型单独看 per_kind，
+    否则「色情/政治」样本会被算进它的原品类（如二次元美图）把品类分拉歪。
     """
-    ok = [r for r in rows if r.get("ok") and _num(r.get("score")) is not None]
+    ok = [r for r in rows if r.get("ok") and _num(r.get("score")) is not None
+          and r.get("group") in ("low", "mid", "high")]
     buckets: dict = {}
     for r in ok:
         c = str((r.get("cloud") or {}).get("category") or "") or "未知"
@@ -463,16 +832,53 @@ def write_md(report: dict, path: str):
         nn = int(d.get(key.replace("_drop", "_n")) or 0)
         return f"{d[key]:.0%}({int(round(d[key] * nn))}/{nn})"
 
-    lines = ["# 2026-12-31 本地 VLM 预筛模型评测", "",
+    lines = [f"# {report.get('title') or '2026-12-31 本地 VLM 预筛模型评测'}", "",
              f"- 时间：{report.get('at')}　样本：{len(report.get('samples') or [])} 条"
              "（云端定稿：low≤3 / mid=4 / high≥5；隔离区：敏感类型）",
              "- 口径：与线上 `decide=auto` 预筛一致，`joint_review(prompt_mode=\"lite\")` 一次调用产出分类/评分+安全四项；"
              "安全范围按四项全开测。",
              "- 样本局限：published 条目原图已删，用仍在库里的 rejected_low / pending / expired / quarantined。"]
+    if report.get("sample_note"):
+        lines.append("- 抽样说明：" + str(report.get("sample_note")))
     _ns = {nm: len(e.get("rows") or []) for nm, e in models.items() if e.get("rows")}
     if len(set(_ns.values())) > 1:
         lines.append("- ⚠️ **各模型样本数不一致**：" + "、".join(f"{k} {v} 条" for k, v in _ns.items())
                      + "。分母不同，**不可直接横向比较**；要在同一批样本上补跑后再比。")
+    # 样本构成：品类 × 分数段（回答「样本分类是不是均匀」）
+    _samps = report.get("samples") or []
+    if _samps:
+        from collections import defaultdict as _dd
+        comp: dict = _dd(lambda: [0, 0, 0, 0])
+        _kinds: dict = _dd(int)
+        for s in _samps:
+            g = s.get("_group")
+            if g == "quar":
+                _kinds[str(s.get("sensitive_kind") or "其他")] += 1
+                continue
+            c = str(s.get("category") or "未知")
+            arr = comp[c]
+            arr[{"low": 0, "mid": 1, "high": 2}.get(g, 3)] += 1
+            arr[3] += 1
+        if comp:
+            lines += ["", "## 样本构成（云端定稿 × 品类）", "",
+                      "| 品类 | 低分≤3 | 边界4 | 高分≥5 | 合计 |", "|---|---|---|---|---|"]
+            for c, a in sorted(comp.items(), key=lambda kv: (-kv[1][3], kv[0])):
+                lines.append(f"| {c} | {a[0]} | {a[1]} | {a[2]} | {a[3]} |")
+        if _kinds:
+            lines += ["", "隔离区（按敏感类型）：" + "、".join(
+                f"{k} {v}" for k, v in sorted(_kinds.items(), key=lambda kv: -kv[1]))]
+    _pe = [(nm, (e.get("params") or {}), e.get("load") or {}) for nm, e in models.items()]
+    if _pe:
+        lines += ["", "## 模型参数（载入/推理用）", "",
+                  "| 模型 | 量化 | 权重 | mmproj | ctx | GPU层 | 温度 | 提示词 | 载入信息 |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+        for _nm, _pa, _ld in _pe:
+            lines.append(
+                f"| {_nm} | {_pa.get('quant') or '—'} | {_pa.get('size_gb') if _pa.get('size_gb') is not None else '—'}G | "
+                f"{_pa.get('mmproj') or '—'} | {_pa.get('ctx') or _ld.get('ctx') or '—'} | "
+                f"{_pa.get('ngl') if _pa.get('ngl') is not None else (_ld.get('ngl') if _ld.get('ngl') is not None else '—')} | "
+                f"{_pa.get('temp', '—')} | {_pa.get('prompt_mode') or 'lite'} | "
+                f"{str(_ld.get('message') or _ld.get('error') or '')[:80]} |")
     lines += ["", "## 汇总", "",
              "| 模型 | ok/n | 失败 | 均耗时 | p90 | 均分 | 标准差 | ≥8占比 | <4占比 | MAE | 偏差 | Pearson | Spearman | AUROC(≥5) | 低分拦截 | 高分误杀 | 分类一致 | 安全召回 | 正常误报 |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -571,15 +977,38 @@ def main():
     ap.add_argument("--direct", action="store_true",
                     help="不走面板（搬史已停）：本脚本直接用 sc_models.manager 拉起/切换 llama-server，独占显存")
     ap.add_argument("--list-only", action="store_true")
-    ap.add_argument("--resume", action="store_true", help="按样本 id 复用已完成的条目，只补跑缺的")
+    ap.add_argument("--resume", action="store_true", help="按样本 id 复用已完成的条目，只跑缺的")
     ap.add_argument("--no-restore", action="store_true")
     ap.add_argument("--recompute", action="store_true", help="只重算已保存 JSON 的指标并重写报告，不调模型")
-    ap.add_argument("--out-md", default=os.path.join(ROOT, "docs", "2026-12-31-prescreen-bench-large.md"))
-    ap.add_argument("--out-json", default=os.path.join(ROOT, "docs", "bench_prescreen_20261231_large.json"))
+    ap.add_argument("--balanced", action="store_true",
+                    help="分品类均衡抽样（每类≤--per-cat 条，类内低/边界/高三段轮询；并自动并入 QQ 回采高分样本）")
+    ap.add_argument("--per-cat", type=int, default=20, help="--balanced：每个云端品类的样本上限")
+    ap.add_argument("--per-band", type=int, default=4, help="--balanced：每个品类内 低/边/高 每档各取几条（--band-* 未给时用）")
+    ap.add_argument("--band-low", type=int, default=6, help="--balanced：每品类低分(≤3)目标条数")
+    ap.add_argument("--band-mid", type=int, default=4, help="--balanced：每品类边界分(=4)目标条数")
+    ap.add_argument("--band-high", type=int, default=6, help="--balanced：每品类高分(≥5)目标条数")
+    ap.add_argument("--per-kind", type=int, default=20, help="--balanced：隔离区每种敏感类型的样本上限")
+    ap.add_argument("--seed", type=int, default=0, help="--balanced：抽样随机种子")
+    ap.add_argument("--reuse-from", default="",
+                    help="--balanced：逗号分隔的旧报告 JSON，按 cid 复用已跑过的行（不重复烧 GPU）")
+    ap.add_argument("--out-md", default="")
+    ap.add_argument("--out-json", default="")
     args = ap.parse_args()
+    if not args.out_md:
+        args.out_md = os.path.join(ROOT, "docs",
+                                   "2027-01-01-prescreen-bench-balanced.md" if args.balanced
+                                   else "2026-12-31-prescreen-bench-large.md")
+    if not args.out_json:
+        args.out_json = os.path.join(ROOT, "docs",
+                                     "bench_prescreen_20270101_balanced.json" if args.balanced
+                                     else "bench_prescreen_20261231_large.json")
 
     cfg = sc_config.load()
     S._cfg = cfg
+    if args.direct:
+        # 评测独占显存，模型由本脚本自己拉/停：关掉看门狗（否则它可能把刚起来的模型
+        # 误判成「显存被抢占」而卸载/重拉，测试中途满屏 503）
+        cfg.setdefault("local_model", {})["watchdog"] = False
     root = (cfg.get("local_model") or {}).get("models_root", "")
     all_models = sc_models.scan(root)
     by_name = {m.get("name"): m for m in all_models}
@@ -597,6 +1026,9 @@ def main():
         samples = report["samples"]
         # 旧报告里的样本带 _img；统一复用，保证不同模型看到同一批图
         print(f"[bench] 复用既有报告：{len(samples)} 条样本", flush=True)
+    elif args.balanced:
+        report = build_balanced_report(cfg, args)
+        samples = report["samples"]
     else:
         targets = {"low": args.n_low, "mid": args.n_mid, "high": args.n_high, "quar": args.n_quar}
         samples = []
@@ -679,6 +1111,7 @@ def main():
     cfg2["local_model"]["safety_scope"] = ["性暗示", "人体特写", "幼化/未成年", "血腥"]
     cfg2["local_model"]["timeout"] = 40   # _vl_post 超时 = timeout*3 = 120s
     cfg2["local_model"]["decide"] = "auto"
+    cfg2["local_model"]["no_prompt_cache"] = True   # 多图连打会污染 llama 槽位缓存 → "/" 连发
 
     def _dump():
         with open(args.out_json, "w", encoding="utf-8") as f:
@@ -693,15 +1126,29 @@ def main():
                 continue
             old = report["models"].get(nm)
             old_rows = {}
-            if args.resume and old:
+            _old_ok = bool(old) and (args.resume or bool(old.get("seeded")))
+            if _old_ok:
                 old_rows = {r["cid"]: r for r in (old.get("rows") or []) if r.get("ok")}
             todo = [s for s in samples if s["id"] not in old_rows]
-            if args.resume and old and not todo:
+            if _old_ok and not todo:
                 print(f"[bench] === 跳过已完成 {nm}（{len(samples)} 条已齐）", flush=True)
+                _e = report["models"].setdefault(nm, {"name": nm, "path": "", "rows": []})
+                _e.setdefault("params", {"quant": (by_name.get(nm) or {}).get("quant"),
+                                         "size_gb": (by_name.get(nm) or {}).get("size_gb"),
+                                         "mmproj": (os.path.basename((by_name.get(nm) or {}).get("mmproj") or "") or "无") if (by_name.get(nm) or {}).get("mmproj") else "无",
+                                         "temp": round(float((cfg2.get("local_model") or {}).get("temp") or 0.3), 2),
+                                         "prompt_mode": "lite"})
                 continue
             if old_rows:
                 print(f"[bench] === {nm}: 复用旧结果 {len(samples) - len(todo)} 条，补跑 {len(todo)} 条", flush=True)
-            entry = {"name": nm, "path": m["path"], "size_gb": m.get("size_gb"), "load": {}, "rows": []}
+            m = {**m, **MODEL_PARAM_OVERRIDES.get(nm, {})}
+            entry = {"name": nm, "path": m["path"], "size_gb": m.get("size_gb"),
+                     "load": (old or {}).get("load") or {}, "rows": [],
+                     "params": {"quant": m.get("quant"), "size_gb": m.get("size_gb"),
+                                "mmproj": (os.path.basename(m.get("mmproj")) if m.get("mmproj") else "无"),
+                                "temp": round(float((cfg2.get("local_model") or {}).get("temp") or 0.3), 2),
+                                "prompt_mode": "lite",
+                                **{k: v for k, v in MODEL_PARAM_OVERRIDES.get(nm, {}).items()}}}
             report["models"][nm] = entry
             if args.direct:
                 lr = _reuse_direct(dmgr, nm, m)
@@ -721,6 +1168,9 @@ def main():
             if lr.get("detail"):
                 d = lr["detail"]
                 entry["load"].update({k: d.get(k) for k in ("port", "ctx", "ngl", "est_vram", "error") if d.get(k) is not None})
+            for k in ("ctx", "ngl"):
+                if entry["load"].get(k) is not None:
+                    entry["params"][k] = entry["load"][k]
             if not lr.get("ok"):
                 print(f"[bench] 载入失败：{lr.get('error')}", flush=True)
                 _dump()
