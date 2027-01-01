@@ -10557,19 +10557,39 @@ def _fact_cmd_manual(evt: dict, uid: int) -> None:
     extra_txt = []
     _img_urls = _fact_msg_image_urls(data)
     _img_dl_fail = 0
+    _tmp_keep = []
     for u in _img_urls[:4]:
         pth = _fact_dl_temp(u)
         if not pth:
             _img_dl_fail += 1
             continue
+        _tmp_keep.append(pth)
         try:
             ocr, _known = _ocr_for_image(pth)
             if ocr:
                 extra_txt.append(str(ocr))
         except Exception:  # noqa: BLE001
             pass
-        finally:
-            _rm_file(pth)
+    # 2027-01-01：OCR 读不出东西或太薄（梗图截图常只捞到「True」这种一两个词）时，
+    # 让本地 VLM 看图补一段画面描述（0 元，跟主流程「图文兜底」同一套）；
+    # 本地没接上就试云端池免费视觉模型。识图内容直接进主张，模型才能真正核查图片内容。
+    if sum(len(str(t).strip()) for t in extra_txt) < 12:
+        for pth in _tmp_keep[:2]:
+            vl = sc_local.describe_image(pth, _cfg)
+            if vl.get("ok") and str(vl.get("text") or "").strip():
+                extra_txt.append("[画面] " + str(vl["text"]).strip()[:300])
+                log(f"[fact] 引用配图 OCR 太薄 → 本地 VLM 补画面描述（{vl.get('ms')}ms）")
+                break
+            av = sc_vlmapi.describe_image(pth, _cfg)
+            if av.get("ok") and str(av.get("text") or "").strip():
+                extra_txt.append("[画面] " + str(av["text"]).strip()[:300])
+                log(f"[fact] 本地 VLM 不可用 → API 池「{av.get('api')}」补画面描述（{av.get('model')}）")
+                break
+            elif av.get("error"):
+                log(f"[fact] 引用配图识图失败：本地={vl.get('error') or '未尝试'}｜"
+                    f"API={av.get('error')}")
+    for pth in _tmp_keep:
+        _rm_file(pth)
     text = (qtxt + "\n" + "\n".join(extra_txt)).strip()
     text, _ = _fact_clean_text(text)
     if len(text) < 4:
@@ -10578,7 +10598,8 @@ def _fact_cmd_manual(evt: dict, uid: int) -> None:
     # 2027-01-01：引用的是纯配图、图又没读出来（链接失效/下载失败）时，
     # 剩下的只是消息元数据（图片链接之类）——拿去核查只会让模型编出「核实配图内容」这种空主张。
     # 剥掉链接后没有实质文字 → 如实回复读不了，不硬查。
-    if _img_urls and not extra_txt:
+    # 2027-01-01 补：按「图内/画面有效文字总量」算，OCR 只捞到一两个词也算没读出来。
+    if _img_urls and sum(len(str(t).strip()) for t in extra_txt) < 12:
         _core_txt = re.sub(_FACT_URL_RX, "", text)
         _core_txt = re.sub(_FACT_BARE_URL_RX, "", _core_txt)
         if len(_core_txt.strip()) < 12:
