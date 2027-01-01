@@ -4464,7 +4464,7 @@ function candCard(c) {
         ${["staged", "pending", "quarantined"].includes(c.status)
           ? `<button class="btn xs ghost rel" data-cid="${esc(c.id)}" title="跳过中转确认，直接发到目标群（多图/多条会合成一张合并转发卡）">发到目标群</button>` : ""}
         <span class="bench-adds" title="把这条加入「模型准确性测试」样本库：应当转 = 你认为模型该判它过线；不应转 = 你认为模型不该判它过线。跑测时模型会按线上同一口径重判，看判得对不对">
-          <span class="ba-lb">加入跑测：</span>
+          <span class="ba-lb">${c.in_bench ? "已在样本库✓（重复点 = 改期望）：" : "加入跑测："}</span>
           <button class="btn xs ghost bench-add" type="button" data-cid="${esc(c.id)}" data-expect="0">不应转</button>
           <button class="btn xs ghost bench-add" type="button" data-cid="${esc(c.id)}" data-expect="1">应当转</button>
         </span>
@@ -7948,8 +7948,8 @@ function qCard(it) {
     </div>
     <div class="qside">
       <button class="btn xs ghost qcopy" title="复制定位信息：群 / 发送者 / 消息 ID / 时间">复制源</button>
-      ${isBlocked ? "" : `<span class="bench-adds" title="把这条加入「模型准确性测试」样本库：应当隔离 = 你认为它该被拦下（不该判转）；不应隔离 = 你认为它不该被隔离（其实能判转）">
-        <span class="ba-lb">加入跑测：</span>
+      ${isBlocked ? "" : `<span class="bench-adds" title="把这条加入「模型准确性测试」样本库：应当隔离 = 你认为它该被拦下（不该判转）；不应隔离 = 你认为它不该被隔离（其实能判转）。跑测时模型会按线上同一口径重判">
+        <span class="ba-lb">${it.in_bench ? "已在样本库✓（重复点 = 改期望）：" : "加入跑测："}</span>
         <button class="btn xs ghost bench-add" type="button" data-cid="${esc(it.id)}" data-expect="0">应当隔离</button>
         <button class="btn xs ghost bench-add" type="button" data-cid="${esc(it.id)}" data-expect="1">不应隔离</button>
       </span>`}
@@ -10911,17 +10911,38 @@ function _benchStats(samples, key) {
   return { n, pass, match, miss, leak, err, ms: n ? Math.round(ms / n) : 0, imp, reg };
 }
 
-function _benchKpi(label, st) {
+function _benchKpi(label, st, rel) {
   if (!st.n) {
     return `<div class="bench-kpi"><b>${esc(label)}</b><br><span class="bench-note">还没跑过（选引擎后点「开始跑测」）</span></div>`;
   }
   const rate = Math.round((st.match / st.n) * 100);
+  const relLine = (rel && rel.n)
+    ? `<span class="bench-note">相关判定：逐条判准 <b>${rel.ok}/${rel.n}</b>${rel.rate != null ? `（${rel.rate}%）` : ""} —— 拆开 + 混入不相关内容的相关性组探针</span><br>`
+    : "";
   return `<div class="bench-kpi">
     <b>${esc(label)}</b> <span class="bench-note">已测 ${st.n} 条 · 平均 ${st.ms}ms</span><br>
     <span class="kbig">${rate}%</span> <span>符合期望</span>
     （通过 ${st.pass} · 误杀 <span class="${st.miss ? "kbad" : ""}">${st.miss}</span> · 误放 <span class="${st.leak ? "kbad" : ""}">${st.leak}</span>${st.err ? ` · <span class="kbad">出错 ${st.err}</span>` : ""}）<br>
-    <span class="bench-note">符合期望 = 期望应转的判过线 / 期望不应转的没判过线。${(st.imp || st.reg) ? `较同一模型上次跑测：<span class="kimpr">↑${st.imp}</span> <span class="kregr">↓${st.reg}</span>` : ""}</span>
+    ${relLine}<span class="bench-note">符合期望 = 期望应转的判过线 / 期望不应转的没判过线。${(st.imp || st.reg) ? `较同一模型上次跑测：<span class="kimpr">↑${st.imp}</span> <span class="kregr">↓${st.reg}</span>` : ""}</span>
   </div>`;
+}
+
+/* 相关性判定准确率：样本级（多图样本的整组探针）+ 相关性组（拆开+混入逐条探针）合并 */
+function _benchRelStats(samples, groups, key) {
+  let n = 0, ok = 0;
+  (samples || []).forEach((s) => {
+    const r = key ? ((s.model_results || {})[key]) : null;
+    if (!r || !r.rel || r.rel.error || s.expect_rel == null) return;
+    n += 1;
+    if (r.rel.verdict === !!s.expect_rel) ok += 1;
+  });
+  (groups || []).forEach((g) => {
+    const r = key ? ((g.results || {})[key]) : null;
+    if (!r || r.error) return;
+    n += Number(r.n || 0);
+    ok += Number(r.ok || 0);
+  });
+  return { n, ok, rate: n ? Math.round((ok / n) * 100) : null };
 }
 
 function _benchShortName(model) {
@@ -10944,12 +10965,26 @@ function _benchCell(r, expect) {
       ? `<span class="bench-delta up" title="上次没过（${esc(String(r.prev.score))} 分）→ 这次通过">↑ 进步</span>`
       : `<span class="bench-delta down" title="上次通过（${esc(String(r.prev.score))} 分）→ 这次没过">↓ 退步</span>`;
   }
+  const fixPill = r.cat_fixed
+    ? `<span class="bench-pill fix" title="模型判成「${esc(r.category || "?")}」，你把期望分类更正为「${esc(r.cat_user || "")}」；过线按更正后分类的门槛算（门槛 ${esc(String(r.floor))}）">改判</span>`
+    : "";
+  let relPill = "";
+  if (r.rel) {
+    if (r.rel.error) {
+      relPill = `<span class="bench-pill err" title="相关性探针：${esc(r.rel.error)}">相关?失败</span>`;
+    } else {
+      const v = !!r.rel.verdict;
+      const g2 = (r.expect_rel == null) ? null : (v === !!r.expect_rel);
+      relPill = `<span class="bench-pill${g2 == null ? "" : g2 ? " ok" : " bad"}" title="整组相关性探针：模型判${v ? "相关/成套" : "不相关"}${r.rel.why ? "；" + esc(r.rel.why) : ""}${g2 == null ? "" : g2 ? "；与你的期望一致 ✓" : "；与你的期望相反 ✗"}">${v ? "判相关" : "判不相关"}${g2 == null ? "" : g2 ? " ✓" : " ✗"}</span>`;
+    }
+  }
   const when = r.at ? String(r.at).slice(5, 16) : "";
   return `<div class="bench-res">
     <div class="rl1">
       <span class="bench-pill ${good ? "ok" : "bad"}">${rel}</span>
-      <b>${esc(r.category || "?")} ${esc(String(r.score))}分</b>${delta}
+      <b>${esc(r.category || "?")} ${esc(String(r.score))}分</b>${delta}${fixPill}
     </div>
+    ${relPill ? `<div class="rl1">${relPill}</div>` : ""}
     <div class="rwhy">门槛 ${r.floor != null ? Number(r.floor).toFixed(1) : "?"} · ${r.elapsed_ms || 0}ms${r.model ? ` · <span title="${esc(r.model)}">${esc(shortModel(r.model))}</span>` : ""}${when ? " · " + esc(when) : ""}</div>
     ${r.reason ? `<div class="rwhy" title="${esc(r.reason)}">${esc(String(r.reason).slice(0, 90))}</div>` : ""}
   </div>`;
@@ -10966,8 +11001,23 @@ function _benchRow(s, selKey, multi, selKeys, models) {
   const txt = String(s.text || "").trim() || (s.forward_summary ? `[合并转发] ${s.forward_summary}` : "")
     || (s.ocr_text ? `OCR：${s.ocr_text}` : "（只有图，没有文字）");
   const cur = s.current_model_verdict || {};
+  const curSt = cur.status ? (BENCH_STATUS_ZH[cur.status] || cur.status) : "";
   const curTxt = (cur.category || cur.score != null)
-    ? `<div class="bench-src">入库当时：${esc(cur.category || "?")} ${esc(String(cur.score == null ? "?" : cur.score))}分${cur.status ? " · " + esc(cur.status) : ""}</div>`
+    ? `<div class="bench-src" title="入库时线上模型的判定：${esc(String(cur.category || "?"))} ${esc(String(cur.score == null ? "?" : cur.score))} 分${curSt ? " · " + esc(curSt) + "（" + esc(cur.status) + "）" : ""}">入库当时：${esc(cur.category || "?")} ${esc(String(cur.score == null ? "?" : cur.score))}分${curSt ? " · " + esc(curSt) : ""}</div>`
+    : "";
+  const cats = (S.bench && S.bench.categories) || [];
+  const catSel = cats.length
+    ? `<select class="bench-cat-sel" data-bcat title="期望分类：你认为它该归哪类（可更正模型的分类）。设了之后判过线按这个分类的门槛算，模型判成别的分类会标「改判」">
+        <option value="">分类不限</option>
+        ${cats.map((c) => `<option value="${esc(c)}"${c === s.expect_category ? " selected" : ""}>${esc(c)}</option>`).join("")}
+      </select>`
+    : "";
+  const relBtns = (imgs.length >= 2)
+    ? `<div class="bench-rel" title="相关性期望：≥2 图的样本可标「相关/成套」或「不相关」；标了之后本地跑测会顺带用相关性探针实测比对">
+        <button class="btn xs ghost${s.expect_rel === true ? " on-yes" : ""}" data-brel="1" type="button">相关</button>
+        <button class="btn xs ghost${s.expect_rel === false ? " on-no" : ""}" data-brel="0" type="button">不相关</button>
+        ${s.expect_rel != null ? `<button class="btn xs ghost" data-brel="clear" type="button" title="清除相关性期望">×</button>` : ""}
+      </div>`
     : "";
   let resCell;
   if (multi) {
@@ -10996,6 +11046,8 @@ function _benchRow(s, selKey, multi, selKeys, models) {
         <button class="btn xs ghost${!exp ? " on-no" : ""}" data-bexp="0" type="button" title="把期望改为「不应转」：你认为模型不该判它过线">不应转</button>
         <button class="btn xs ghost${exp ? " on-yes" : ""}" data-bexp="1" type="button" title="把期望改为「应当转」：你认为模型该判它过线">应当转</button>
       </div>
+      ${catSel}
+      ${relBtns}
       ${s.expect_note ? `<div class="bench-note" style="margin-top:3px">${esc(s.expect_note)}</div>` : ""}
     </td>
     <td>${resCell}</td>
@@ -11022,6 +11074,15 @@ async function benchRunSubmit(body) {
 
 const BENCH_HELP_KEY = "sc_bench_help_open";
 
+/* 「入库当时」状态行的人话表：机器状态码直接亮出来谁也看不懂 */
+const BENCH_STATUS_ZH = {
+  rejected_low: "当时低分没转", rejected_dead: "当时低分丢弃", quarantined: "当时隔离",
+  blocked: "已拦截", pending: "达标待投", published: "已投", staged: "已中转",
+  expired: "过期未发", deferred: "等谷时精修", withdrawn: "已撤回",
+  dup_target: "重复跳过", dup_pending: "重复待投", dup_store: "重复跳过", dup_text: "重复跳过",
+  held_story: "整组不发", no_image: "图丢了",
+};
+
 function benchHelpOpen() {
   if (S.benchHelpOpen == null) {
     let v = "0";
@@ -11047,27 +11108,242 @@ function _benchModelChips(models, selKey, multiSel) {
   }).join("");
 }
 
-function _benchLadderRows(samples, models) {
+function _benchLadderRows(samples, models, groups) {
   return models.map((m) => {
     const stt = _benchStats(samples, m.key);
-    return Object.assign({}, m, { st: stt, rate: stt.n ? stt.match / stt.n : 0 });
+    return Object.assign({}, m, { st: stt, rate: stt.n ? stt.match / stt.n : 0,
+                                  rel: _benchRelStats(samples, groups, m.key) });
   }).sort((a, b) => ((b.st.n ? b.rate : -1) - (a.st.n ? a.rate : -1)) || (b.st.n - a.st.n));
 }
 
 function _benchLadderPop(rows) {
   return `<div class="ladder-head"><b>模型天梯榜</b>
-      <span class="bench-note">按「符合期望率」排序（同率取测得多的），只列还没删除的存档；点一行切到该模型的存档查看</span>
+      <span class="bench-note">按「符合期望率」排序（同率取测得多的），只列还没删除的存档；「相关判定」= 相关性组逐条探针的判准率；点一行切到该模型的存档查看</span>
       <button type="button" class="btn xs ghost" id="bench-ladder-close">关闭</button></div>
     <table class="ladder-table"><thead><tr>
-      <th>#</th><th>引擎</th><th>模型</th><th>已测</th><th>符合期望</th><th>误杀</th><th>误放</th><th>出错</th><th>最近跑测</th>
+      <th>#</th><th>引擎</th><th>模型</th><th>已测</th><th>符合期望</th><th>误杀</th><th>误放</th><th>出错</th><th>相关判定</th><th>最近跑测</th>
     </tr></thead><tbody>
     ${rows.map((x, i) => `<tr data-mkey="${esc(x.key)}"${x.st.n ? "" : ' class="dim"'}>
       <td>${i + 1}</td><td>${esc(x.engine_label)}</td>
       <td class="ladder-name" title="${esc(x.model || "")}">${esc(_benchShortName(x.model))}</td>
       <td>${x.st.n}</td><td>${x.st.n ? Math.round(x.rate * 100) + "%" : "—"}</td>
       <td>${x.st.miss}</td><td>${x.st.leak}</td><td>${x.st.err || 0}</td>
+      <td title="相关性组逐条探针：拆开 + 混入不相关内容，判准 ${esc(String(x.rel ? x.rel.ok : 0))}/${esc(String(x.rel ? x.rel.n : 0))}">${(x.rel && x.rel.n) ? `${x.rel.ok}/${x.rel.n}（${x.rel.rate}%）` : "—"}</td>
       <td>${esc(String(x.last_at || "").slice(0, 16))}</td>
     </tr>`).join("")}</tbody></table>`;
+}
+
+/* ---- 批量导入样本（本地图片 / 原始消息） ---- */
+function _benchImportPop() {
+  return `<div class="imp-head"><b>批量导入样本</b>
+      <span class="bench-note">导入后默认期望「应当转」，可逐条改；导入样本编号从 #10000000 起，与候选样本不混</span>
+      <button type="button" class="btn xs ghost" id="bench-import-close">关闭</button></div>
+    <div class="imp-sec">
+      <b>① 本地图片（每张一条样本）</b>
+      <input type="file" id="bench-imp-files" multiple accept="image/*">
+      <div class="bench-note">支持 png / jpg / jpeg / gif / webp / bmp，单批最多 30 张；图片会复制一份进样本库，删样本时一起删。</div>
+      <label class="imp-opt"><input type="checkbox" id="bench-imp-pj1" checked> 导入后用本地 VLM <b>初判</b>（分类 / 判分按跑测同一口径进模型存档，照着结果改期望、更正分类即可）</label>
+      <button class="btn sm primary" id="bench-imp-go1" type="button">导入所选图片</button>
+    </div>
+    <div class="imp-sec">
+      <b>② 从原始消息导入（图文混排 / 单条多图 / 合并卡 / 连发）</b>
+      <textarea id="bench-imp-ids" rows="3" placeholder="消息 ID，多个用空格 / 逗号 / 换行分隔"></textarea>
+      <div class="bench-note">消息 ID 从候选卡的「消息 xxx」、日志或 QQ 控制台都能拿到；内部编号和协议消息号都认。已拦截条目没有原文和图，导不了。多图消息<b>拆分</b>后每张一条（配文挂第一张），逐条标「应当转 / 不应转」；<b>不拆分</b>则整条一条（全部图同存），可以标「相关 / 不相关」测相关性。</div>
+      <label class="imp-opt"><input type="checkbox" id="bench-imp-split" checked> 多图拆成单图样本（不勾 = 整条一条，可测相关性）</label>
+      <label class="imp-opt"><input type="checkbox" id="bench-imp-pj2" checked> 导入后用本地 VLM 初判</label>
+      <button class="btn sm primary" id="bench-imp-go2" type="button">导入</button>
+    </div>`;
+}
+
+async function benchImportImages(fileList, prejudge) {
+  const files = Array.prototype.slice.call(fileList || []).slice(0, 30);
+  if (!files.length) return toast("没选图片", "warn", "先选要导入的图片文件", 4000);
+  const btn = $("bench-imp-go1");
+  if (btn) { btn.disabled = true; btn.textContent = "读取图片中…"; }
+  try {
+    const items = [];
+    for (const f of files) {
+      const b64 = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(String(r.result).split(",")[1] || "");
+        r.onerror = () => rej(new Error("读文件失败：" + f.name));
+        r.readAsDataURL(f);
+      });
+      items.push({ name: f.name, b64 });
+    }
+    if (btn) btn.textContent = `导入 + 初判中（${items.length} 张）…`;
+    const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "import_images", items, prejudge }) });
+    if (r.ok === false) return toast("导入失败", "err", r.error || "", 7000);
+    toast("导入完成", "ok", r.message || "", 6000);
+    await loadBench(true);
+  } catch (e) {
+    toast("导入失败", "err", String((e && e.message) || e), 7000);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "导入所选图片"; }
+  }
+}
+
+async function benchImportMessages(ids, split, prejudge) {
+  if (!String(ids || "").trim()) return toast("没填消息 ID", "warn", "把要导的消息 ID 粘进来", 4000);
+  const btn = $("bench-imp-go2");
+  if (btn) { btn.disabled = true; btn.textContent = "导入中…"; }
+  try {
+    const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "import_messages", ids, split_multi: split, prejudge }) });
+    const sk = (r.skipped || []).map((x) => `#${x.id}：${x.reason}`).join("；");
+    if (r.ok === false) toast("导入失败", "err", (r.error || "") + (sk ? "；" + sk : ""), 9000);
+    else toast("导入完成", "ok", (r.message || "") + (sk ? "；" + sk : ""), 8000);
+    await loadBench(true);
+  } catch (e) {
+    toast("导入失败", "err", String((e && e.message) || e), 7000);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "导入"; }
+  }
+}
+
+/* ---- 相关性测试组（拆开 + 混入不相关内容，逐条判准） ---- */
+function _benchRelPop() {
+  const groups = (S.bench && S.bench.rel_groups) || [];
+  const samples = (S.bench && S.bench.samples) || [];
+  const gList = groups.length ? groups.map((g) => {
+    const members = (g.members || []).map((m) => {
+      let v = null;
+      Object.keys(g.results || {}).forEach((k) => {
+        const r = (g.results || {})[k];
+        if (!r.error && r.verdicts && r.verdicts[String(m.cid)] != null) v = r.verdicts[String(m.cid)];
+      });
+      const good = (v != null) ? (v === m.expect_rel) : null;
+      return `<span class="rel-mem" title="${esc(String(m.text || "（无文字）").slice(0, 120))}（${m.n_imgs || 0} 图）">
+        <b>#${esc(String(m.cid))}</b>
+        <button type="button" class="btn xs ghost${m.expect_rel ? " on-yes" : ""}" data-relmem="1" data-gid="${g.gid}" data-mcid="${m.cid}" title="标为「属于这组」（本就相关的内容）">属于</button>
+        <button type="button" class="btn xs ghost${m.expect_rel === false ? " on-no" : ""}" data-relmem="0" data-gid="${g.gid}" data-mcid="${m.cid}" title="标为「混入」（故意塞进来的不相关内容）">混入</button>
+        <button type="button" class="btn xs ghost" data-relrm data-gid="${g.gid}" data-mcid="${m.cid}" title="从组里移出该成员（样本不受影响）">×</button>
+        ${v != null
+          ? `<span class="bench-pill ${good ? "ok" : "bad"}" title="模型逐条探针判${v ? "属于这组" : "不相关"}；${good ? "与你标的期望一致 ✓" : "与你标的期望相反 ✗"}">${v ? "判属于" : "判混入"}${good ? " ✓" : " ✗"}</span>`
+          : `<span class="bench-note">未测</span>`}
+      </span>`;
+    }).join("");
+    const results = Object.keys(g.results || {}).map((k) => {
+      const r = (g.results || {})[k];
+      if (r.error) return `<div class="rel-res"><span class="bench-note">「${esc(shortModel(k.split("|")[1] || k))}」探针失败：${esc(r.error)}</span></div>`;
+      return `<div class="rel-res"><b>${esc(shortModel(k.split("|")[1] || k))}</b>
+        <span class="bench-pill ${(r.rate || 0) >= 0.8 ? "ok" : "bad"}">逐条判准 ${r.ok}/${r.n}${r.rate != null ? `（${Math.round(r.rate * 100)}%）` : ""}</span>
+        ${r.why ? `<span class="bench-note" title="${esc(r.why)}">依据：${esc(String(r.why).slice(0, 50))}</span>` : ""}
+        <span class="bench-note">${esc(String(r.at || "").slice(5, 16))} · ${r.elapsed_ms || 0}ms</span></div>`;
+    }).join("") || `<div class="bench-note">还没跑过探针：把混入的标好，点「跑探针」</div>`;
+    return `<div class="rel-card" data-gid="${g.gid}">
+      <div class="rel-card-head"><b>${esc(g.name || "组 #" + g.gid)}</b>
+        <span class="bench-note">${(g.members || []).length} 名成员 · ${esc(g.added_at || "")}</span>
+        <span style="flex:1"></span>
+        <button type="button" class="btn xs primary" data-relrun="${g.gid}" title="把组内成员（首图+配文）一起发给本地 VLM，逐条判「属于/混入」，按成员期望算准确率">跑探针</button>
+        <button type="button" class="btn xs danger" data-reldel="${g.gid}" title="删除这个组（成员样本与它们的跑测结果不受影响）">删除</button></div>
+      <div class="rel-members">${members}</div>
+      ${results}
+    </div>`;
+  }).join("") : `<div class="bench-note">还没有相关性组。在下面勾选样本建组（≥2 条）。</div>`;
+  const picker = samples.length
+    ? `<div class="imp-sec">
+        <b>建组 / 加成员</b>
+        <div class="bench-note">勾选样本（候选区 / 隔离区「加入跑测」进来的，或「⬆ 导入样本」导进来的），然后<b>建组</b>（全员默认「属于」）或<b>加入已有组</b>（默认「混入」——正好用来塞不相关内容）。</div>
+        <div class="rel-pick-bar"><input type="text" id="rel-pick-q" placeholder="按编号 / 文字筛选样本（空格分隔多词）">
+          ${groups.length ? `<select id="rel-pick-g">${groups.map((g) => `<option value="${g.gid}">${esc(g.name || "组 #" + g.gid)}</option>`).join("")}</select>` : ""}
+        </div>
+        <div class="rel-pick-list">${samples.map((s) => `<label class="rel-pick-it"><input type="checkbox" value="${esc(String(s.cid))}"> <b>#${esc(String(s.cid))}</b> ${(s.images || []).length}图 ${esc(String(s.text || s.forward_summary || s.ocr_text || "").slice(0, 40))}</label>`).join("")}</div>
+        <div class="rel-pick-bar">
+          <button type="button" class="btn sm primary" id="rel-pick-new">用选中样本建组</button>
+          <button type="button" class="btn sm ghost" id="rel-pick-add"${groups.length ? "" : " disabled"}>加入选中组（作为混入）</button>
+        </div>
+      </div>`
+    : `<div class="imp-sec"><b>建组</b><div class="bench-note">样本库还是空的：先去候选区 / 隔离区把内容「加入跑测」，或用「⬆ 导入样本」导进来。</div></div>`;
+  return `<div class="imp-head"><b>相关性测试组</b>
+      <span class="bench-note">本就相关的一组内容，拆开 + 故意混入不相关的，测模型能不能逐条判准谁属于这组</span>
+      <button type="button" class="btn xs ghost" id="bench-rel-close">关闭</button></div>
+    ${gList}
+    ${picker}`;
+}
+
+function _bindRelPop(rpop) {
+  rpop.querySelectorAll("[data-relmem]").forEach((b) => {
+    b.onclick = async () => {
+      try {
+        const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_set", gid: Number(b.dataset.gid), cid: Number(b.dataset.mcid), expect_rel: b.dataset.relmem === "1" }) });
+        if (r.ok === false) return toast("没改成", "err", r.error || "", 5000);
+        _relPopRefresh();
+      } catch (e) { toast("没改成", "err", String((e && e.message) || e), 5000); }
+    };
+  });
+  rpop.querySelectorAll("[data-relrm]").forEach((b) => {
+    b.onclick = async () => {
+      try {
+        const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_members", gid: Number(b.dataset.gid), remove_cid: Number(b.dataset.mcid) }) });
+        if (r.ok === false) return toast("没移出", "err", r.error || "", 5000);
+        _relPopRefresh();
+      } catch (e) { toast("没移出", "err", String((e && e.message) || e), 5000); }
+    };
+  });
+  rpop.querySelectorAll("[data-relrun]").forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true; b.textContent = "探针中…";
+      try {
+        const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_run", gid: Number(b.dataset.relrun) }) });
+        if (r.ok === false) toast("探针失败", "err", r.error || "", 7000);
+        else toast("探针完成", "ok", r.message || "", 5000);
+        _relPopRefresh();
+      } catch (e) { toast("探针失败", "err", String((e && e.message) || e), 7000); b.disabled = false; b.textContent = "跑探针"; }
+    };
+  });
+  rpop.querySelectorAll("[data-reldel]").forEach((b) => {
+    b.onclick = async () => {
+      if (!window.confirm(`删除相关性组 #${b.dataset.reldel}？\n成员样本与它们的跑测结果不受影响。`)) return;
+      try {
+        const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_delete", gid: Number(b.dataset.reldel) }) });
+        if (r.ok === false) return toast("删除失败", "err", r.error || "", 5000);
+        toast("已删除", "ok", r.message || "", 3000);
+        _relPopRefresh();
+      } catch (e) { toast("删除失败", "err", String((e && e.message) || e), 5000); }
+    };
+  });
+  const q = $("rel-pick-q");
+  if (q) q.oninput = () => {
+    const words = String(q.value || "").trim().split(/\s+/).filter(Boolean);
+    rpop.querySelectorAll(".rel-pick-it").forEach((it) => {
+      const hay = (it.textContent || "").toLowerCase();
+      it.hidden = !!words.length && !words.every((w) => hay.includes(w.toLowerCase()));
+    });
+  };
+  const collect = () => Array.prototype.slice.call(rpop.querySelectorAll(".rel-pick-it input:checked")).map((i) => Number(i.value));
+  const bn = $("rel-pick-new");
+  if (bn) bn.onclick = async () => {
+    const cids = collect();
+    if (cids.length < 2) return toast("至少勾 2 条样本", "warn", "建组至少要 2 名成员", 4000);
+    try {
+      const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_add", cids }) });
+      if (r.ok === false) return toast("建组失败", "err", r.error || "", 6000);
+      toast("建组成功", "ok", r.message || "", 6000);
+      _relPopRefresh();
+    } catch (e) { toast("建组失败", "err", String((e && e.message) || e), 6000); }
+  };
+  const ba = $("rel-pick-add");
+  if (ba) ba.onclick = async () => {
+    const cids = collect();
+    const gsel = $("rel-pick-g");
+    const gid = gsel ? Number(gsel.value) : 0;
+    if (!cids.length) return toast("没勾样本", "warn", "先勾选要加入的样本", 4000);
+    if (!gid) return toast("没有组", "warn", "先建一个组", 4000);
+    try {
+      const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_members", gid, add_cids: cids }) });
+      if (r.ok === false) return toast("加入失败", "err", r.error || "", 6000);
+      toast("已加入", "ok", (r.message || "") + "；新成员默认「混入」，本就属于这组的改回「属于」", 7000);
+      _relPopRefresh();
+    } catch (e) { toast("加入失败", "err", String((e && e.message) || e), 6000); }
+  };
+}
+
+async function _relPopRefresh() {
+  try {
+    S.bench = await api("/api/bench");
+  } catch (e) { /* 静默：下次全量刷新兜底 */ }
+  const rp = $("bench-rel-pop");
+  if (rp && !rp.hidden) { rp.innerHTML = _benchRelPop(); _bindRelPop(rp); }
 }
 
 async function renderBenchPage() {
@@ -11081,6 +11357,7 @@ async function renderBenchPage() {
   }
   const samples = S.bench.samples || [];
   const models = S.bench.models || [];
+  const groups = S.bench.rel_groups || [];
   const counts = S.bench.counts || {};
   const lc = counts.labels || null;
   const st = S.bench.state || {};
@@ -11121,7 +11398,7 @@ async function renderBenchPage() {
           : `上次跑测${st.stopped ? "已手动停止" : "完成"}：${st.done}/${st.total}${st.error ? " · 出错：" + esc(st.error) : ""}`}${st.model ? ` · 模型：<span title="${esc(st.model)}">${esc(shortModel(st.model))}</span>` : ""}</span>
       </div>`
     : "";
-  const ladder = _benchLadderRows(samples, models);
+  const ladder = _benchLadderRows(samples, models, groups);
   const bestOf = (eng) => ladder.find((x) => x.engine === eng && x.st.n > 0) || null;
   const bc = bestOf("cloud"), bl = bestOf("local");
   const badge = lc
@@ -11159,6 +11436,8 @@ async function renderBenchPage() {
             <li><b>不影响线上</b>：跑测不写候选池、不发布、不改任何候选或隔离条目状态，只把结果记到样本库（按模型分开存档）。</li>
             <li><b>判过线口径</b>：分数达到当前配置的投放门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且模型 <code>worth ≠ false</code>，与线上投放一致；改门槛后重跑即可看影响。注意分类不同门槛也不同——同一内容归到不同分类，过线门槛就不一样，跑测会把这类偏差暴露出来。</li>
             <li>纯文字样本（无图）只能用云端模型跑，本地 VLM 判不了；已拦截条目没有原文和图，不能当样本。</li>
+            <li><b>批量导入</b>：工具栏「⬆ 导入样本」——本地图片每张一条；原始消息（图文混排 / 单条多图 / 合并卡 / 连发）按消息号导入，可拆分逐条测，也可整条一条。导入后可选本地 VLM <b>初判</b>：分类 / 判分按跑测同一口径进模型存档，照着结果改期望、更正分类就行。导入样本编号从 #10000000 起，与候选样本不混。</li>
+            <li><b>相关性测试</b>：工具栏「⛓ 相关性组」——把本就相关的一组内容勾选建组（成员默认「属于这组」），再把混入的不相关样本加进组（默认「混入」），点「跑探针」后模型逐条判「属于 / 混入」，按成员期望算准确率；≥2 图的样本也可以直接标「相关 / 不相关」，本地跑测时顺带测整组相关性。天梯榜与 KPI 里的「相关判定」就是这两部分的判准率。</li>
           </ul>
         </div>
       </div>` : ""}
@@ -11176,6 +11455,8 @@ async function renderBenchPage() {
       <button class="btn sm primary" id="bench-start" type="button"${running || !samples.length ? " disabled" : ""}>${running ? "跑测中…" : "开始跑测"}</button>
       <button class="btn sm ghost" id="bench-stop" type="button"${running ? "" : " disabled"}>停止</button>`}
       <button class="btn sm ghost" id="bench-refresh" type="button">刷新</button>
+      <button class="btn sm ghost" id="bench-import-open" type="button" title="批量导入样本：本地图片每张一条；原始消息（图文/多图/合并卡/连发）按消息号导入，可拆分逐条或整条一条">⬆ 导入样本</button>
+      <button class="btn sm ghost" id="bench-rel-open" type="button" title="相关性测试组：把本就相关的内容拆开、混入不相关的，测模型能不能逐条判准谁属于这组">⛓ 相关性组${groups.length ? `（${groups.length}）` : ""}</button>
       <span class="bench-tip">${esc(tip)}</span>
       ${prog}
     </div>
@@ -11193,9 +11474,9 @@ async function renderBenchPage() {
       ${multi
         ? selKeys.map((k) => {
             const mm = models.find((x) => x.key === k);
-            return mm ? _benchKpi(`${mm.engine_label} · ${shortModel(mm.model)}`, _benchStats(samples, k)) : "";
+            return mm ? _benchKpi(`${mm.engine_label} · ${shortModel(mm.model)}`, _benchStats(samples, k), _benchRelStats(samples, groups, k)) : "";
           }).join("")
-        : _benchKpi(selLabel, sc)}
+        : _benchKpi(selLabel, sc, _benchRelStats(samples, groups, selKey))}
       <div class="bench-kpi"><b>结果存档</b> <span class="bench-note">${models.length ? `已存档 ${models.length} 个模型（云端 ${nc} · 本地 ${nl}）` : "还没有存档"}</span><br>
         ${models.length
           ? "每个模型的结果单独保存：换模型 / 重跑不会覆盖别的模型；点上方模型名切换查看，点它右边的 × 删除该模型的全部结果。"
@@ -11209,6 +11490,8 @@ async function renderBenchPage() {
         </table></div>`
       : `<div class="callout">样本库还是空的。到「候选队列」或「隔离区」的卡片上点「加入跑测」（也可以先勾选多条批量加入），再回到这里开始跑测。</div>`}
     <div class="ladder-pop" id="bench-ladder" hidden></div>
+    <div class="bench-pop" id="bench-import-pop" hidden></div>
+    <div class="bench-pop" id="bench-rel-pop" hidden></div>
   `;
   const bht = $("bench-help-toggle");
   if (bht) bht.onclick = () => {
@@ -11299,8 +11582,80 @@ async function renderBenchPage() {
       lpop.hidden = true;
     });
   }
+  const bio = $("bench-import-open");
+  const ipop = $("bench-import-pop");
+  if (bio && ipop) {
+    bio.onclick = (e) => {
+      e.stopPropagation();
+      const rp2 = $("bench-rel-pop");
+      if (rp2) rp2.hidden = true;
+      if (!ipop.hidden) { ipop.hidden = true; return; }
+      ipop.innerHTML = _benchImportPop();
+      ipop.hidden = false;
+      const ic = $("bench-import-close");
+      if (ic) ic.onclick = () => { ipop.hidden = true; };
+      const g1 = $("bench-imp-go1");
+      if (g1) g1.onclick = () => {
+        const f = $("bench-imp-files");
+        benchImportImages(f ? f.files : null, ($("bench-imp-pj1") || {}).checked !== false);
+      };
+      const g2 = $("bench-imp-go2");
+      if (g2) g2.onclick = () => {
+        const ta = $("bench-imp-ids");
+        benchImportMessages(ta ? ta.value : "", ($("bench-imp-split") || {}).checked !== false,
+                            ($("bench-imp-pj2") || {}).checked !== false);
+      };
+    };
+    document.addEventListener("click", (e) => {
+      if (ipop.hidden) return;
+      if (e.target && e.target.closest && e.target.closest("#bench-import-pop")) return;
+      if (e.target === bio || (e.target.closest && e.target.closest("#bench-import-open"))) return;
+      ipop.hidden = true;
+    });
+  }
+  const bro = $("bench-rel-open");
+  const rpop = $("bench-rel-pop");
+  if (bro && rpop) {
+    bro.onclick = (e) => {
+      e.stopPropagation();
+      const ip2 = $("bench-import-pop");
+      if (ip2) ip2.hidden = true;
+      if (!rpop.hidden) { rpop.hidden = true; return; }
+      rpop.innerHTML = _benchRelPop();
+      rpop.hidden = false;
+      _bindRelPop(rpop);
+      const rc = $("bench-rel-close");
+      if (rc) rc.onclick = () => { rpop.hidden = true; };
+    };
+    document.addEventListener("click", (e) => {
+      if (rpop.hidden) return;
+      if (e.target && e.target.closest && e.target.closest("#bench-rel-pop")) return;
+      if (e.target === bro || (e.target.closest && e.target.closest("#bench-rel-open"))) return;
+      rpop.hidden = true;
+    });
+  }
   host.querySelectorAll("tr[data-cid]").forEach((tr) => {
     const cid = Number(tr.dataset.cid);
+    const bcat = tr.querySelector("[data-bcat]");
+    if (bcat) bcat.onchange = async () => {
+      try {
+        const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "set_category", cid, category: bcat.value }) });
+        if (r.ok === false) return toast("没改成", "err", r.error || "", 5000);
+        toast("期望分类已更正", "ok", r.message || "", 3500);
+        loadBench(true);
+      } catch (e) { toast("没改成", "err", String((e && e.message) || e), 5000); }
+    };
+    tr.querySelectorAll("[data-brel]").forEach((b) => {
+      b.onclick = async () => {
+        const rel = b.dataset.brel === "clear" ? null : (b.dataset.brel === "1");
+        try {
+          const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "set_rel", cid, rel }) });
+          if (r.ok === false) return toast("没改成", "err", r.error || "", 5000);
+          toast("相关性期望已更新", "ok", r.message || "", 3500);
+          loadBench(true);
+        } catch (e) { toast("没改成", "err", String((e && e.message) || e), 5000); }
+      };
+    });
     tr.querySelectorAll("[data-bexp]").forEach((b) => {
       b.onclick = async () => {
         try {

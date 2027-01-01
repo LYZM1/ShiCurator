@@ -12,6 +12,7 @@ CLI 入口：tests/model_bench/run_bench.py（本模块的薄封装，结果与�
 """
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -443,6 +444,10 @@ def _execute(engine: str, run_cids: list, labels: dict = None, cfg: dict = None,
                     res = _run_cloud(S, s, cfg, labels.get("cloud") or "")
                 else:
                     res = _run_local(S, s, cfg, cats, rules, labels.get("local") or "")
+                # 整条多图样本且用户标了期望相关/不相关 → 顺手跑一次整组相关性探针
+                _res_rel = None
+                if e == "local" and _rel_of(s) is not None and len(s.get("images") or []) >= 2:
+                    _res_rel = _rel_probe_local(s, cfg)
             finally:
                 if muted:
                     muted(False)
@@ -453,6 +458,17 @@ def _execute(engine: str, run_cids: list, labels: dict = None, cfg: dict = None,
                     continue
                 exp = _expect_of(cs)
                 out = _norm_result(res, e, cfg, labels.get(e) or res.get("model") or "")
+                # 用户更正过期望分类 → 过线按更正后分类的门槛重算，并给结果标「改判」，
+                # 让「模型把它归进高门槛分类逃过线」这种偏差直接暴露在结果里。
+                _exp_cat = str((cs.get("expect") or {}).get("category") or "") \
+                    if isinstance(cs.get("expect"), dict) else ""
+                if _exp_cat and not out.get("error"):
+                    out["cat_user"] = _exp_cat
+                    if str(out.get("category") or "") != _exp_cat:
+                        out["cat_fixed"] = True
+                    out["floor"] = round(gate_of(cfg, _exp_cat), 2)
+                    out["passed"] = is_pass({"category": _exp_cat, "score": out.get("score"),
+                                             "worth": out.get("worth")}, cfg)
                 # 按「引擎|模型名」存档：换模型跑不会覆盖别的模型；同模型重跑才覆盖并留 prev
                 mr = cs.get("model_results")
                 if not isinstance(mr, dict):
@@ -464,6 +480,8 @@ def _execute(engine: str, run_cids: list, labels: dict = None, cfg: dict = None,
                     out["prev"] = {"passed": prev.get("passed"), "score": prev.get("score"),
                                    "at": prev.get("at") or "", "error": prev.get("error") or ""}
                 mr[mk] = out
+                if _res_rel is not None:
+                    out["rel"] = _res_rel
                 lr = cs.setdefault("last_results", {})
                 lr[e] = out
                 _save(cur)
@@ -547,7 +565,12 @@ def _view(s: dict) -> dict:
         en = str(s["expect"].get("note") or "")
     return {
         "cid": s.get("cid"), "expect": bool(exp), "note": s.get("note") or "",
-        "expect_note": en, "added_at": s.get("added_at") or "",
+        "expect_note": en,
+        "expect_category": str((s.get("expect") or {}).get("category") or "")
+        if isinstance(s.get("expect"), dict) else "",
+        "expect_rel": _rel_of(s),
+        "src": s.get("src") or {},
+        "added_at": s.get("added_at") or "",
         "text": s.get("text") or "", "forward_summary": s.get("forward_summary") or "",
         "ocr_text": s.get("ocr_text") or "",
         "images": [{"i": i, "name": n} for i, n in enumerate(s.get("images") or [])],
@@ -590,6 +613,13 @@ def payload() -> dict:
         if lab in lc:
             lc[lab] += 1
     hist = _history_lines()[-20:]
+    cats = []
+    try:
+        _ps, _pcfg = _current_cfg()
+        if _ps is not None:
+            cats = list(_ps.prompt_categories(cfg=_pcfg, has_images=True) or [])
+    except Exception:  # noqa: BLE001
+        cats = []
     last_by_engine = {}
     for h in reversed(hist):
         e = str(h.get("engine") or "")
@@ -598,6 +628,8 @@ def payload() -> dict:
     return {
         "samples": views,
         "models": _models_index(samples),
+        "rel_groups": rel_groups_view(),
+        "categories": cats,
         "counts": {"total": len(views), "yes": yes, "no": len(views) - yes,
                    "labels": lc,
                    "cloud": sum(1 for v in views if "cloud" in v["last_results"]),
@@ -858,3 +890,711 @@ def image_path(cid, idx) -> str:
         return ""
     p = os.path.join(_img_dir(), os.path.basename(str(imgs[idx])))
     return p if os.path.isfile(p) else ""
+
+
+# ------------------------------------------------------------------ 期望分类 / 相关性期望
+def set_category(cid, cat: str) -> dict:
+    """更正样本的期望分类：已有结果与新跑测都按更正后分类的门槛判过线，
+    模型判成别的分类会在结果上标「改判」（把「归进高门槛分类逃过线」暴露出来）。"""
+    try:
+        cid = int(cid)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "cid 无效"}
+    cat = str(cat or "").strip()[:30]
+    S, cfg = _current_cfg()
+    if cat:
+        try:
+            cats = S.prompt_categories(cfg=cfg, has_images=True) if S else []
+        except Exception:  # noqa: BLE001
+            cats = []
+        if cats and cat not in cats:
+            return {"ok": False, "error": f"「{cat}」不在分类枚举里（当前共 {len(cats)} 个分类）"}
+    if cfg is None:
+        try:
+            import sc_config
+            cfg = sc_config.load()
+        except Exception:  # noqa: BLE001
+            cfg = {}
+    with _LOCK:
+        samples = _load()
+        for s in samples:
+            if int(s.get("cid") or 0) == cid:
+                e = s.get("expect") if isinstance(s.get("expect"), dict) else {"shareable": _expect_of(s)}
+                e["category"] = cat
+                s["expect"] = e
+                # 已有结果按新分类门槛重算过线（分数没变，不用重跑模型）
+                n = 0
+                mr = s.get("model_results")
+                if not isinstance(mr, dict):
+                    mr = _model_results(s)
+                    s["model_results"] = mr
+                for _k, r0 in mr.items():
+                    if isinstance(r0, dict) and not r0.get("error") and r0.get("score") is not None:
+                        c0 = cat or str(r0.get("category") or "")
+                        r0["cat_user"] = cat
+                        r0["cat_fixed"] = bool(cat) and str(r0.get("category") or "") != cat
+                        r0["floor"] = round(gate_of(cfg, c0), 2)
+                        r0["passed"] = is_pass({"category": c0, "score": r0.get("score"),
+                                                "worth": r0.get("worth")}, cfg)
+                        n += 1
+                _save(samples)
+                return {"ok": True, "reevaluated": n,
+                        "message": f"#{cid} 期望分类已{'清空' if not cat else '设为「' + cat + '」'}"
+                                   f"（已有结果重算过线 {n} 条）"}
+    return {"ok": False, "error": f"样本库里没有 #{cid}"}
+
+
+def set_rel(cid, rel) -> dict:
+    """标注样本的期望相关性：True=应当判相关/成套，False=应当判不相关，None/清除=不测。
+    只对 ≥2 张图的样本有意义；跑测时（本地引擎）会用相关性探针实测并比对。"""
+    try:
+        cid = int(cid)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "cid 无效"}
+    if rel is None or str(rel).strip().lower() in ("", "none", "null", "清除", "clear"):
+        val = None
+    elif rel is True or str(rel).strip() in ("true", "1", "True", "相关", "应当相关", "成套"):
+        val = True
+    elif rel is False or str(rel).strip() in ("false", "0", "False", "不相关", "应当不相关"):
+        val = False
+    else:
+        return {"ok": False, "error": "rel 取值：相关 / 不相关 / 清除"}
+    with _LOCK:
+        samples = _load()
+        for s in samples:
+            if int(s.get("cid") or 0) == cid:
+                if val is not None and len(s.get("images") or []) < 2:
+                    return {"ok": False, "error": "相关性期望只对 ≥2 张图的样本有意义（单图没有可判的相关性）"}
+                e = s.get("expect") if isinstance(s.get("expect"), dict) else {"shareable": _expect_of(s)}
+                if val is None:
+                    e.pop("rel", None)
+                else:
+                    e["rel"] = val
+                s["expect"] = e
+                _save(samples)
+                return {"ok": True,
+                        "message": f"#{cid} 相关性期望已{'清除' if val is None else ('设为「相关/成套」' if val else '设为「不相关」')}；跑测时用本地 VLM 相关性探针实测"}
+    return {"ok": False, "error": f"样本库里没有 #{cid}"}
+
+
+def _rel_of(s: dict):
+    """样本的期望相关性：True/False/None（没标）。"""
+    e = s.get("expect")
+    if isinstance(e, dict) and isinstance(e.get("rel"), bool):
+        return e["rel"]
+    return None
+
+
+# ------------------------------------------------------------------ 相关性探针（跑测专用）
+_REL_PROMPT = ("下面按顺序给你 {n} 张图{txt}。判断它们是否「相关」：相关 = 成套/同一事件/"
+               "同一主题的连续内容/对比递进；不相关 = 各自独立、硬凑不到一起"
+               "（不要因为都是表情包或都是二次元就算相关）。"
+               "只回一个 JSON：{{\"related\": true 或 false, \"why\": \"一句话依据\"}}")
+
+
+def _rel_probe_local(s: dict, cfg: dict) -> dict:
+    """跑测专用相关性探针：把样本的多张图放进同一次请求发给本地 VLM，问「是否相关/成套」。
+
+    线上没有独立的相关性判定输出（它藏在打分提示词的方法论里），所以用同一个模型、
+    同一个端口单独测它的相关性判断力；结果存进该模型存档的 rel 字段，
+    与 expect.rel 比对出「误合 / 误拆」。只支持 OpenAI 兼容后端（llama-server）。
+    """
+    import requests as _rq
+    import sc_local
+    files = [os.path.join(_img_dir(), str(f)) for f in (s.get("images") or [])]
+    files = [p for p in files if os.path.isfile(p)][:4]
+    rec = {"verdict": None, "why": "", "error": "", "n_imgs": len(files),
+           "at": time.strftime("%Y-%m-%d %H:%M:%S"), "elapsed_ms": 0}
+    if len(files) < 2:
+        rec["error"] = "可用图不足 2 张，没法测相关性"
+        return rec
+    t0 = time.time()
+    try:
+        st = sc_local.status_cached(auto=True, cfg=cfg)
+        if not st.get("ok"):
+            rec["error"] = st.get("error") or "本地 VLM 未运行"
+            return rec
+        if st.get("backend") == "ollama":
+            rec["error"] = "ollama 后端不支持多图请求，相关性探针只在 llama-server / OpenAI 兼容端口可用"
+            return rec
+        vm = (st.get("roles") or {}).get("judge") \
+            or (st.get("roles") or {}).get("ocr_fallback") or st.get("vision_model") or ""
+        if not vm:
+            rec["error"] = "没有可用的本地视觉模型（没指派裁判/图文兜底角色）"
+            return rec
+        _txt = str(s.get("text") or "").strip()
+        prompt = _REL_PROMPT.format(n=len(files), txt=("；配文：" + _txt[:200]) if _txt else "")
+        content = [{"type": "text", "text": prompt}]
+        for p in files:
+            content.append({"type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{sc_local._img_b64(p, 896)}"}})
+        lm = cfg.get("local_model") or {}
+        base = str(st.get("base") or "").rstrip("/")
+        payload = {"model": vm, "temperature": 0.3, "max_tokens": 220,
+                   "messages": [{"role": "user", "content": content}], **sc_local._no_think(base)}
+        if lm.get("no_prompt_cache"):
+            payload["cache_prompt"] = False
+        r = _rq.post(f"{base}/v1/chat/completions", json=payload,
+                     timeout=float(lm.get("timeout", 25)) * 4)
+        r.raise_for_status()
+        raw = sc_local._msg_of(r.json())[0]
+        m = re.search(r'"related"\s*[:：]\s*(true|false)', str(raw), re.IGNORECASE)
+        if not m:
+            rec["error"] = f"模型没回相关性的 JSON：{str(raw)[:80]}"
+            return rec
+        rec["verdict"] = m.group(1).lower() == "true"
+        m2 = re.search(r'"why"\s*[:：]\s*"([^"]{0,200})"', str(raw))
+        rec["why"] = (m2.group(1) if m2 else str(raw).strip()[:120])
+    except Exception as exc:  # noqa: BLE001
+        rec["error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+    rec["elapsed_ms"] = int((time.time() - t0) * 1000)
+    return rec
+
+
+# ------------------------------------------------------------------ 批量导入
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+IMPORT_ID_BASE = 10_000_000     # 导入样本的合成编号从 1000 万起，不与候选池自增 id 相撞
+IMPORT_MAX_FILES = 30
+IMPORT_MAX_MSGS = 50
+
+
+def _next_import_id(samples) -> int:
+    top = IMPORT_ID_BASE - 1
+    for s in samples:
+        try:
+            v = int(s.get("cid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if v >= IMPORT_ID_BASE and v > top:
+            top = v
+    return top + 1
+
+
+def _import_sample(sid, images_saved, text, fwd, ocr, note, src, verdict) -> dict:
+    return {
+        "cid": sid, "added_at": time.strftime("%Y-%m-%d"),
+        "images": images_saved, "text": text, "forward_summary": fwd, "ocr_text": ocr,
+        "expect": {"shareable": True, "label": "应当转", "note": note or "批量导入，默认应当转（可逐条改）"},
+        "note": note or "", "src": src, "current_model_verdict": verdict,
+        "last_results": {}, "model_results": {},
+    }
+
+
+def _copy_bench_img(src_path: str, sid: int) -> str:
+    base = os.path.basename(src_path)
+    dst = os.path.join(_img_dir(), f"{sid}_{base}")
+    shutil.copy2(src_path, dst)
+    return f"{sid}_{base}"
+
+
+def _prejudge(samples_new: list) -> dict:
+    """导入后用本地 VLM 初跑一遍（分类/判分，与跑测同一口径）：结果进「本地 VLM」模型存档，
+    用户照着结果改期望 / 更正分类即可。不写候选池、不计用量。"""
+    if not samples_new:
+        return {"ok": True, "done": 0, "failed": 0}
+    S, cfg = _current_cfg()
+    if S is None:
+        return {"ok": False, "error": "引擎模块没就绪，没法初判", "skipped": len(samples_new)}
+    model = ""
+    try:
+        import sc_models
+        pr = sc_models.probe_running(cfg) or {}
+        if pr.get("ok"):
+            model = os.path.basename(str(pr.get("model") or ""))
+            try:
+                sc_models.manager(cfg).attach(pr)   # 独立进程里先接管现役 llama-server
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        model = ""
+    if not model:
+        return {"ok": False, "error": "本地 VLM 没在跑，跳过初判（样本已入库，稍后手动重跑即可）",
+                "skipped": len(samples_new)}
+    try:
+        cats = S.prompt_categories(cfg=cfg, has_images=True)
+        rules = S.cat_rules_map(cats, cfg=cfg)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"分类枚举拿不到：{exc}", "skipped": len(samples_new)}
+    muted = getattr(S, "usage_muted", None)
+    done = failed = 0
+    for s in samples_new:
+        if muted:
+            muted(True)
+        try:
+            res = _run_local(S, s, cfg, cats, rules, model)
+        finally:
+            if muted:
+                muted(False)
+        out = _norm_result(res, "local", cfg, model)
+        with _LOCK:
+            cur = _load()
+            cs = next((x for x in cur if int(x.get("cid") or 0) == int(s.get("cid") or 0)), None)
+            if cs is not None:
+                mr = cs.get("model_results")
+                if not isinstance(mr, dict):
+                    mr = _model_results(cs)
+                    cs["model_results"] = mr
+                mk = _mkey("local", out.get("model") or model)
+                mr[mk] = out
+                cs.setdefault("last_results", {})["local"] = out
+                _save(cur)
+        if out.get("error"):
+            failed += 1
+        else:
+            done += 1
+    return {"ok": True, "model": model, "done": done, "failed": failed}
+
+
+def import_images(paths, prejudge: bool = True, note: str = "") -> dict:
+    """批量导入本地图片当样本：每张一条（编号从 1000 万起的合成编号）。
+    prejudge=True 时导入后立刻用本地 VLM 初判一遍（分类/判分进模型存档）。"""
+    if isinstance(paths, str):
+        paths = [paths]
+    files = []
+    for p in (paths or []):
+        p = str(p or "")
+        if not p or not os.path.isfile(p):
+            continue
+        if os.path.splitext(p)[1].lower() not in IMG_EXTS:
+            continue
+        try:
+            if os.path.getsize(p) <= 0:
+                continue
+        except OSError:
+            continue
+        files.append(p)
+    files = files[:IMPORT_MAX_FILES]
+    if not files:
+        return {"ok": False,
+                "error": "没有可导入的图片（支持 png/jpg/jpeg/gif/webp/bmp，单批最多 30 张）"}
+    added = []
+    with _LOCK:
+        samples = _load()
+        os.makedirs(_img_dir(), exist_ok=True)
+        for p in files:
+            sid = _next_import_id(samples)
+            try:
+                saved = [_copy_bench_img(p, sid)]
+            except OSError:
+                continue
+            samples.append(_import_sample(sid, saved, "", "", "", note,
+                                          {"kind": "image", "origin": os.path.basename(p)}, {}))
+            added.append(sid)
+        if added:
+            _save(samples)
+    if not added:
+        return {"ok": False, "error": "图片都没能复制进样本库（磁盘或权限问题）"}
+    msg = f"导入 {len(added)} 张图片样本（{'#'+str(added[0])+'~#'+str(added[-1]) if len(added) > 1 else '#'+str(added[0])}）"
+    r = {"ok": True, "added": added, "message": msg}
+    if prejudge:
+        with _LOCK:
+            cur = _load()
+            new = [x for x in cur if int(x.get("cid") or 0) in set(added)]
+        pj = _prejudge(new)
+        r["prejudge"] = pj
+        r["message"] = msg + (f"，本地 VLM 初判完成 {pj.get('done', 0)} 条（失败 {pj.get('failed', 0)}）"
+                              if pj.get("ok") else f"；初判没跑成：{pj.get('error') or '未知原因'}")
+    return r
+
+
+def import_messages(id_text, split_multi: bool = True, prejudge: bool = True, note: str = "") -> dict:
+    """从原始消息批量导入样本：按消息号（raw_messages.id 或协议 source_msg_id）取原文原图。
+
+    · 合并转发卡 → 整卡一条样本；单条多图在 split_multi=True 时每张图拆一条（配文挂第一张，
+      便于逐条测「应当转」），False 时整条一条（多图同存，可标相关/不相关测相关性探针）。
+    · 纯文字消息也能导（本地 VLM 判不了纯文字，只能用云端模型测）。
+    · 每个拆分单元带 src 记录来源，重复导入同一消息同一单元会跳过。
+    """
+    import re as _re
+    ids = []
+    for t in _re.findall(r"\d+", str(id_text or "")):
+        v = int(t)
+        if v not in ids:
+            ids.append(v)
+    ids = ids[:IMPORT_MAX_MSGS]
+    if not ids:
+        return {"ok": False, "error": "没解析到消息号（把消息 ID 粘进来，多个用空格/逗号/换行分隔）"}
+    if not os.path.exists(DB_FILE):
+        return {"ok": False, "error": f"未找到数据库：{DB_FILE}（先启动过搬屎再导）"}
+    con = sqlite3.connect(DB_FILE)
+    con.row_factory = sqlite3.Row
+    added, skipped, missing = [], [], []
+    try:
+        with _LOCK:
+            samples = _load()
+            by_src = set()
+            for s in samples:
+                src = s.get("src") or {}
+                if src.get("kind") == "raw":
+                    by_src.add((int(src.get("raw_id") or -1), int(src.get("unit") or 0)))
+            os.makedirs(_img_dir(), exist_ok=True)
+            for v in ids:
+                row = con.execute("select * from raw_messages where id=?", (v,)).fetchone()
+                if row is None:
+                    row = con.execute("select * from raw_messages where source_msg_id=? "
+                                      "order by id desc limit 1", (v,)).fetchone()
+                if row is None:
+                    missing.append(v)
+                    continue
+                if str(row["status"] or "") == "blocked":
+                    skipped.append({"id": v, "reason": "已拦截条目只留脱敏记录，没有原文和图，不能当样本"})
+                    continue
+                imgs = _split_imgs(row)
+                text = str(row["content_text"] or "")
+                fwd = str(row["forward_summary"] or "")
+                if not imgs and not text.strip() and not fwd.strip():
+                    skipped.append({"id": v, "reason": "这条既没有图也没有文字（图可能已被清理）"})
+                    continue
+                cand = con.execute("select * from candidate_pool where raw_message_id=? "
+                                   "order by id desc limit 1", (int(row["id"]),)).fetchone()
+                if fwd.strip():
+                    units = [(imgs, text, fwd)]
+                elif len(imgs) > 1 and split_multi:
+                    units = [([imgs[0]], text, "")] + [([p], "", "") for p in imgs[1:]]
+                else:
+                    units = [(imgs, text, "")]
+                new_units = 0
+                for ui, (uimgs, utext, ufwd) in enumerate(units):
+                    if (int(row["id"]), ui) in by_src:
+                        continue
+                    sid = _next_import_id(samples)
+                    saved = []
+                    for p in uimgs:
+                        if not os.path.isfile(p):
+                            continue
+                        try:
+                            saved.append(_copy_bench_img(p, sid))
+                        except OSError:
+                            pass
+                    if not saved and not utext.strip():
+                        continue
+                    verdict = {}
+                    if cand is not None:
+                        verdict = {"category": cand["category"], "score": cand["score"],
+                                   "reason": cand["reason"], "engine": cand["engine"],
+                                   "route": "", "status": cand["status"],
+                                   "judged_at": cand["created_at"]}
+                    samples.append(_import_sample(
+                        sid, saved, utext, ufwd,
+                        ((cand["ocr_text"] if cand is not None else "") or "")[:400],
+                        note, {"kind": "raw", "raw_id": int(row["id"]), "unit": ui,
+                               "source_msg_id": int(row["source_msg_id"] or 0)}, verdict))
+                    added.append(sid)
+                    new_units += 1
+                if not new_units:
+                    skipped.append({"id": v, "reason": "这条（或它的全部拆分单元）之前已经导入过，跳过"})
+            if added:
+                _save(samples)
+    finally:
+        con.close()
+    msg = f"导入 {len(added)} 条样本"
+    if skipped:
+        msg += f"，跳过 {len(skipped)} 条"
+    if missing:
+        msg += f"，{len(missing)} 个消息号没找到"
+    r = {"ok": bool(added), "added": added, "skipped": skipped, "missing": missing, "message": msg}
+    if not added:
+        r["error"] = msg
+    elif prejudge:
+        with _LOCK:
+            cur = _load()
+            new = [x for x in cur if int(x.get("cid") or 0) in set(added)]
+        pj = _prejudge(new)
+        r["prejudge"] = pj
+        r["message"] = msg + (f"，本地 VLM 初判完成 {pj.get('done', 0)} 条（失败 {pj.get('failed', 0)}）"
+                              if pj.get("ok") else f"；初判没跑成：{pj.get('error') or '未知原因'}")
+    return r
+
+
+# ------------------------------------------------------------------ 相关性组（拆开 + 混入不相关内容，逐条判准）
+REL_GROUP_MAX_MEMBERS = 8
+
+_REL_GROUP_PROMPT = (
+    "下面是同一个人连发的 {n} 条内容（按顺序编号 1~{n}），其中可能混入了不属于这组的不相关内容。"
+    "逐条判断：该条与这组其它内容是否相关（成套/同一事件/同一主题连续/对比递进）；"
+    "不相关 = 独立的另一回事、硬凑不到一起（不要因为都是表情包或都是二次元就算相关）。"
+    "只回一个 JSON：{{\"verdicts\": {{\"1\": true 或 false, \"2\": …}}, \"why\": \"一句话依据\"}}，"
+    "verdicts 必须包含全部 {n} 条的判断。"
+)
+
+
+def _groups_path() -> str:
+    return os.path.join(BENCH_DIR, "rel_groups.json")
+
+
+def _groups_load() -> list:
+    p = _groups_path()
+    if not os.path.isfile(p):
+        return []
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        gs = d.get("groups") if isinstance(d, dict) else d
+        return gs if isinstance(gs, list) else []
+    except (ValueError, TypeError, OSError):
+        return []
+
+
+def _groups_save(groups: list) -> None:
+    os.makedirs(BENCH_DIR, exist_ok=True)
+    p = _groups_path()
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"_说明": "相关性测试组：members 逐条标 expect_rel（True=属于这组 / False=混入的不相关内容），"
+                            "results 按「引擎|模型名」存探针判定（verdicts 按成员 cid）。",
+                   "groups": groups}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+
+
+def _sample_brief(s: dict) -> dict:
+    imgs = s.get("images") or []
+    return {"cid": s.get("cid"), "n_imgs": len(imgs),
+            "text": (str(s.get("text") or "") or str(s.get("forward_summary") or "")
+                     or ("OCR：" + str(s.get("ocr_text") or "") if s.get("ocr_text") else "")).strip()[:80]}
+
+
+def rel_group_add(cids, name: str = "", note: str = "") -> dict:
+    """把几条样本建成一个相关性测试组：全部成员默认「属于这组」，之后逐条改标「混入」。"""
+    ids = []
+    for x in (cids or []):
+        try:
+            v = int(x)
+        except (TypeError, ValueError):
+            continue
+        if v not in ids:
+            ids.append(v)
+    ids = ids[:REL_GROUP_MAX_MEMBERS]
+    if len(ids) < 2:
+        return {"ok": False, "error": f"至少要 2 条样本才能建组（单组最多 {REL_GROUP_MAX_MEMBERS} 条）"}
+    with _LOCK:
+        samples = _load()
+        known = {int(s.get("cid") or 0) for s in samples}
+        members = [c for c in ids if c in known]
+        if len(members) < 2:
+            return {"ok": False, "error": "选中的编号里在样本库找不到 2 条以上（先加入跑测样本库）"}
+        groups = _groups_load()
+        gid = max([int(g.get("gid") or 0) for g in groups] or [0]) + 1
+        groups.append({"gid": gid, "name": str(name or "").strip()[:40] or f"相关性组 #{gid}",
+                       "note": str(note or "").strip()[:200],
+                       "added_at": time.strftime("%Y-%m-%d %H:%M"),
+                       "members": [{"cid": c, "expect_rel": True} for c in members],
+                       "results": {}})
+        _groups_save(groups)
+    return {"ok": True, "gid": gid, "members": members,
+            "message": f"已建「组 #{gid}」：{len(members)} 名成员全部默认「属于这组」，把混入的改标「混入」后再跑探针"}
+
+
+def rel_group_set(gid, cid, expect_rel) -> dict:
+    """改组内某个成员的期望：True=属于这组 / False=混入的不相关内容。"""
+    try:
+        gid, cid = int(gid), int(cid)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "gid/cid 无效"}
+    val = True if expect_rel in (True, "true", "1", "属于", "相关", "成套") else \
+        False if expect_rel in (False, "false", "0", "混入", "不相关") else None
+    if val is None:
+        return {"ok": False, "error": "expect_rel 取值：属于 / 混入"}
+    with _LOCK:
+        groups = _groups_load()
+        for g in groups:
+            if int(g.get("gid") or 0) == gid:
+                for m in g.get("members") or []:
+                    if int(m.get("cid") or 0) == cid:
+                        m["expect_rel"] = val
+                        _groups_save(groups)
+                        return {"ok": True, "message": f"组 #{gid} 成员 #{cid} 已标「{'属于这组' if val else '混入'}」"}
+                return {"ok": False, "error": f"组 #{gid} 里没有成员 #{cid}"}
+    return {"ok": False, "error": f"没有相关性组 #{gid}"}
+
+
+def rel_group_members(gid, add_cids=None, remove_cid=None) -> dict:
+    """往组里加成员（混入样本/补充成员）或移除成员；后加进来的默认「混入」。"""
+    try:
+        gid = int(gid)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "gid 无效"}
+    with _LOCK:
+        groups = _groups_load()
+        g = next((x for x in groups if int(x.get("gid") or 0) == gid), None)
+        if g is None:
+            return {"ok": False, "error": f"没有相关性组 #{gid}"}
+        samples = _load()
+        known = {int(s.get("cid") or 0) for s in samples}
+        members = g.setdefault("members", [])
+        if add_cids is not None:
+            for x in (add_cids or []):
+                try:
+                    c = int(x)
+                except (TypeError, ValueError):
+                    continue
+                if c not in known:
+                    continue
+                if any(int(m.get("cid") or 0) == c for m in members):
+                    continue
+                if len(members) >= REL_GROUP_MAX_MEMBERS:
+                    return {"ok": False, "error": f"一组最多 {REL_GROUP_MAX_MEMBERS} 名成员"}
+                members.append({"cid": c, "expect_rel": False})   # 后加进来的默认「混入」
+        if remove_cid is not None:
+            try:
+                rc = int(remove_cid)
+                members[:] = [m for m in members if int(m.get("cid") or 0) != rc]
+            except (TypeError, ValueError):
+                pass
+        _groups_save(groups)
+        return {"ok": True, "message": f"组 #{gid} 现有 {len(members)} 名成员"}
+
+
+def rel_group_delete(gid) -> dict:
+    try:
+        gid = int(gid)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "gid 无效"}
+    with _LOCK:
+        groups = _groups_load()
+        n = len(groups)
+        groups = [g for g in groups if int(g.get("gid") or 0) != gid]
+        if len(groups) == n:
+            return {"ok": False, "error": f"没有相关性组 #{gid}"}
+        _groups_save(groups)
+    return {"ok": True, "message": f"已删除相关性组 #{gid}（成员样本不受影响）"}
+
+
+def rel_group_run(gid) -> dict:
+    """跑一次相关性探针：把组内成员一起发给本地 VLM，逐条判「属于/混入」，按成员期望算准确率。"""
+    try:
+        gid = int(gid)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "gid 无效"}
+    _, cfg = _current_cfg()
+    if cfg is None:
+        try:
+            import sc_config
+            cfg = sc_config.load()
+        except Exception:  # noqa: BLE001
+            cfg = {}
+    with _LOCK:
+        groups = _groups_load()
+        g = next((x for x in groups if int(x.get("gid") or 0) == gid), None)
+    if g is None:
+        return {"ok": False, "error": f"没有相关性组 #{gid}"}
+    members = [m for m in (g.get("members") or [])][:REL_GROUP_MAX_MEMBERS]
+    if len(members) < 2:
+        return {"ok": False, "error": "组内成员不足 2 条"}
+    rec = _rel_group_probe(g, members, cfg)
+    key = _mkey("local", rec.pop("model", "") or "未记录模型")
+    with _LOCK:
+        groups = _groups_load()
+        g = next((x for x in groups if int(x.get("gid") or 0) == gid), None)
+        if g is not None:
+            g.setdefault("results", {})[key] = rec
+            g["last_rel_at"] = rec.get("at") or ""
+            _groups_save(groups)
+    if rec.get("error"):
+        return {"ok": False, "error": rec["error"], "gid": gid}
+    okn = sum(1 for m in members
+              if rec.get("verdicts", {}).get(str(m.get("cid"))) is bool(m.get("expect_rel")))
+    return {"ok": True, "gid": gid, "key": key, "rec": rec, "members": members,
+            "message": f"组 #{gid} 相关性探针完成：逐条判准 {okn}/{len(members)}"}
+
+
+def _rel_group_probe(group: dict, members: list, cfg: dict) -> dict:
+    """把组内成员（各取首图 + 配文）放进同一次请求，让模型逐条判「属于这组 / 不相关」。
+
+    与线上口径的关系：线上连发聚合的相关性藏在打分提示词的方法论里、没有独立输出，
+    这个探针用同一个模型单独压测它的逐条相关性判断力（拆开 + 混入场景）。
+    """
+    import requests as _rq
+    import sc_local
+    rec = {"verdicts": {}, "why": "", "error": "", "n_members": len(members),
+           "at": time.strftime("%Y-%m-%d %H:%M:%S"), "elapsed_ms": 0, "model": ""}
+    files = []
+    for m in members:
+        s = next((x for x in _load() if int(x.get("cid") or 0) == int(m.get("cid") or 0)), None)
+        if s is None:
+            rec["error"] = f"成员 #{m.get('cid')} 不在样本库里（可能已删）"
+            return rec
+        p = ""
+        for f in (s.get("images") or []):
+            fp = os.path.join(_img_dir(), os.path.basename(str(f)))
+            if os.path.isfile(fp):
+                p = fp
+                break
+        files.append((m, s, p))
+    t0 = time.time()
+    try:
+        st = sc_local.status_cached(auto=True, cfg=cfg)
+        if not st.get("ok"):
+            rec["error"] = st.get("error") or "本地 VLM 未运行"
+            return rec
+        if st.get("backend") == "ollama":
+            rec["error"] = "ollama 后端不支持多图请求，相关性探针只在 llama-server / OpenAI 兼容端口可用"
+            return rec
+        vm = (st.get("roles") or {}).get("judge") \
+            or (st.get("roles") or {}).get("ocr_fallback") or st.get("vision_model") or ""
+        if not vm:
+            rec["error"] = "没有可用的本地视觉模型（没指派裁判/图文兜底角色）"
+            return rec
+        rec["model"] = vm
+        content = [{"type": "text", "text": _REL_GROUP_PROMPT.format(n=len(files))}]
+        for i, (m, s, p) in enumerate(files, 1):
+            t = (str(s.get("text") or "") or str(s.get("forward_summary") or "")
+                 or str(s.get("ocr_text") or "")).strip()[:120]
+            content.append({"type": "text",
+                            "text": f"【第 {i} 条】（样本 #{m.get('cid')}）{('配文：' + t) if t else '（无配文）'}"})
+            if p:
+                content.append({"type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{sc_local._img_b64(p, 896)}"}})
+        lm = cfg.get("local_model") or {}
+        base = str(st.get("base") or "").rstrip("/")
+        payload = {"model": vm, "temperature": 0.3, "max_tokens": 400,
+                   "messages": [{"role": "user", "content": content}], **sc_local._no_think(base)}
+        if lm.get("no_prompt_cache"):
+            payload["cache_prompt"] = False
+        r = _rq.post(f"{base}/v1/chat/completions", json=payload,
+                     timeout=float(lm.get("timeout", 25)) * 6)
+        r.raise_for_status()
+        raw = str(sc_local._msg_of(r.json())[0] or "")
+        n_ok = 0
+        for i, (m, _s, _p) in enumerate(files, 1):
+            mm = re.search(f'"{i}"\\s*[:：]\\s*(true|false)', raw, re.IGNORECASE)
+            if mm:
+                rec["verdicts"][str(m.get("cid"))] = mm.group(1).lower() == "true"
+                n_ok += 1
+        if n_ok < len(files):
+            rec["error"] = f"模型只回了 {n_ok}/{len(files)} 条判断（原文：{raw[:120]}）"
+        m2 = re.search(r'"why"\s*[:：]\s*"([^"]{0,200})"', raw)
+        rec["why"] = m2.group(1) if m2 else ""
+    except Exception as exc:  # noqa: BLE001
+        rec["error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+    rec["elapsed_ms"] = int((time.time() - t0) * 1000)
+    return rec
+
+
+def rel_groups_view() -> list:
+    """面板展示用：组列表 + 成员简况 + 各模型探针结果与准确率。"""
+    samples = {int(s.get("cid") or 0): s for s in _load()}
+    out = []
+    for g in _groups_load():
+        members = []
+        for m in (g.get("members") or []):
+            c = int(m.get("cid") or 0)
+            b = _sample_brief(samples.get(c) or {})
+            members.append({"cid": c, "expect_rel": bool(m.get("expect_rel")),
+                            "n_imgs": b.get("n_imgs", 0), "text": b.get("text", "")})
+        results = {}
+        for k, r in (g.get("results") or {}).items():
+            if not isinstance(r, dict):
+                continue
+            vd = r.get("verdicts") or {}
+            n = sum(1 for m in members if str(m["cid"]) in vd)
+            ok = sum(1 for m in members
+                     if vd.get(str(m["cid"])) is not None
+                     and vd.get(str(m["cid"])) is bool(m.get("expect_rel")))
+            results[k] = {"verdicts": vd, "why": r.get("why") or "", "error": r.get("error") or "",
+                          "at": r.get("at") or "", "elapsed_ms": r.get("elapsed_ms") or 0,
+                          "n": n, "ok": ok,
+                          "rate": round(ok / n, 3) if n else None}
+        out.append({"gid": g.get("gid"), "name": g.get("name") or "", "note": g.get("note") or "",
+                    "added_at": g.get("added_at") or "", "members": members, "results": results,
+                    "last_rel_at": g.get("last_rel_at") or ""})
+    return out

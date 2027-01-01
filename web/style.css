@@ -2401,14 +2401,21 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .bench-page .bench-wrap { flex: none; overflow: hidden; }   /* 不再被压成表内纵向滚动条 */
 .bench-table { table-layout: fixed; }
 .bench-table th:nth-child(1) { width: 86px; }
-.bench-table th:nth-child(3) { width: 92px; }
+.bench-table th:nth-child(2) { width: 30%; }   /* 样本列定比，别让结果列独吞剩余空间 */
+.bench-table th:nth-child(3) { width: 160px; } /* 期望列加宽：按钮横排 + 分类下拉 + 相关性期望 */
 .bench-table th:nth-child(5) { width: 96px; }
 .bench-table th, .bench-table td { word-break: break-word; }
-/* 期望两个按钮竖排（横排 109px 超过 92px 列宽，会压到结果列上） */
-.bench-exp { flex-direction: column; align-items: flex-start; }
-.bench-exp .btn { margin: 1px 0; display: inline-block; }
+/* 期望列 160px：两个按钮横排放得下，不再竖排硬挤 */
+.bench-exp { white-space: nowrap; display: flex; gap: 4px; }
+.bench-exp .btn { display: inline-block; }
+.bench-cat-sel {
+  width: 100%; margin-top: 4px; font-size: 11px; padding: 2px 4px; color: var(--text-1);
+  background: var(--bg-2, #141b26); border: 1px solid var(--line); border-radius: 6px;
+}
+.bench-rel { margin-top: 4px; display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
 /* 结果 pill 允许换行：nowrap 会在窄列里溢出压到相邻列 */
 .bench-pill { white-space: normal; display: inline-block; max-width: 100%; line-height: 1.5; }
+.bench-pill.fix { color: #7fb2ff; border-color: rgba(127,178,255,.45); background: rgba(127,178,255,.08); }
 /* 操作按钮竖排本来就够宽，min-width:92px 反而把 96px 列撑爆被裁 */
 .bench-ops { min-width: 0; }
 /* 模型条：短名 + 恢复宽度上限；.bench-models 已 flex-wrap，多了自动换行不会横向炸 */
@@ -2419,15 +2426,42 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .bench-best { border-color: var(--accent-line); }
 .bench-best .bm-name { color: var(--accent); }
 .bench-best > div { margin: 2px 0; }
-/* 天梯榜弹层 */
+/* 天梯榜弹层：视觉居中（translate 随内容增长自动保持居中） */
 .ladder-pop {
-  position: fixed; right: 20px; top: 72px; z-index: 300;
-  width: min(880px, calc(100vw - 40px)); max-height: calc(100vh - 120px); overflow: auto;
+  position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 300;
+  width: min(920px, calc(100vw - 40px)); max-height: calc(100vh - 100px); overflow: auto;
   background: #0e141d; border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, .5); padding: 10px 12px; text-align: left;
 }
 .ladder-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .ladder-head .bench-note { flex: 1; }
+/* ---- D-039f 导入样本 / 相关性组弹层（视觉居中） ---- */
+.bench-pop {
+  position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 310;
+  width: min(680px, calc(100vw - 40px)); max-height: calc(100vh - 100px); overflow: auto;
+  background: #0e141d; border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .5); padding: 12px 14px; text-align: left;
+}
+.imp-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.imp-head .bench-note { flex: 1; }
+.imp-sec { border: 1px dashed var(--line-soft, rgba(255,255,255,.08)); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+.imp-sec b { display: block; margin-bottom: 4px; }
+.imp-sec input[type="file"] { margin: 4px 0; max-width: 100%; font-size: 11px; }
+.imp-sec textarea { width: 100%; box-sizing: border-box; font-size: 12px; background: var(--bg-2, #141b26); color: var(--text-1); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+.imp-opt { display: flex; align-items: center; gap: 6px; margin: 5px 0; font-size: 11.5px; color: var(--text-2); }
+.imp-opt input { accent-color: var(--accent); }
+.imp-sec .btn.primary { margin-top: 6px; }
+.rel-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+.rel-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rel-members { display: flex; flex-wrap: wrap; gap: 4px 8px; margin: 6px 0; }
+.rel-mem { display: inline-flex; align-items: center; gap: 3px; border: 1px dashed var(--line-soft, rgba(255,255,255,.08)); border-radius: 999px; padding: 1px 6px; font-size: 11px; }
+.rel-res { margin-top: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; }
+.rel-pick-bar { display: flex; gap: 6px; margin: 6px 0; align-items: center; }
+.rel-pick-bar input[type="text"], .rel-pick-bar select { font-size: 12px; background: var(--bg-2, #141b26); color: var(--text-1); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+.rel-pick-bar input[type="text"] { flex: 1; }
+.rel-pick-list { max-height: 200px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; margin: 4px 0; }
+.rel-pick-it { display: block; font-size: 11.5px; color: var(--text-2); padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rel-pick-it input { accent-color: var(--accent); }
 .ladder-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .ladder-table th, .ladder-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line-soft); }
 .ladder-table tbody tr { cursor: pointer; }

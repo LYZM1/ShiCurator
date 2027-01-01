@@ -24433,6 +24433,15 @@ def _cand_pass_filters(it: dict, flt: dict, r=None) -> bool:
     return True
 
 
+def _bench_cid_set() -> set:
+    """跑测样本库已有的样本编号集合（候选/隔离卡标「已在样本库」用，避免用户重复选择）。"""
+    try:
+        import sc_bench
+        return {int(s.get("cid") or 0) for s in sc_bench._load()}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 def candidates_page(offset: int = 0, limit: int = 20, q: str = "", filters: dict = None) -> dict:
     """候选队列分页/搜索/筛选（2026-12-21 第 16 条）：滚动加载旧消息 + 关键字搜全部候选。
 
@@ -24490,6 +24499,13 @@ def candidates_page(offset: int = 0, limit: int = 20, q: str = "", filters: dict
             rows = conn.execute(sel + "ORDER BY p.id DESC LIMIT ? OFFSET ?",
                                 (limit, offset)).fetchall()
             items = [_cand_item(r, kw_panel)[0] for r in rows]
+    if items:
+        _bs = _bench_cid_set()
+        for _it in items:
+            try:
+                _it["in_bench"] = int(_it.get("id") or 0) in _bs
+            except Exception:  # noqa: BLE001
+                _it["in_bench"] = False
     return {"items": items, "total": total, "offset": offset, "limit": limit, "q": q,
             "filters": (flt if flt_on else {}), "facets": facets}
 
@@ -25641,6 +25657,10 @@ def panel_action(name: str, payload: dict) -> dict:
                 "blocked": r["status"] == "blocked",
                 "sent": (r["defer_reason"] or "").startswith("已发中转"),
             })
+        if items:
+            _bs = _bench_cid_set()
+            for _it in items:
+                _it["in_bench"] = int(_it.get("id") or 0) in _bs
         blocked_n = sum(1 for it in items if it["blocked"])
         return {"ok": True, "items": items, "count": len(items),
                 "counts": {"total": len(items), "blocked": blocked_n,

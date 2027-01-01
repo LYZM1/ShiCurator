@@ -1526,6 +1526,73 @@ class Handler(BaseHTTPRequestHandler):
                     return _json(self, sc_bench.delete_samples(cids or []))
                 if act == "delete_model":
                     return _json(self, sc_bench.delete_model(str(body.get("key") or "")))
+                if act == "set_category":
+                    return _json(self, sc_bench.set_category(body.get("cid"), str(body.get("category") or "")))
+                if act == "set_rel":
+                    rel = body.get("rel")
+                    if isinstance(rel, str) and rel.strip().lower() in ("", "none", "null", "清除"):
+                        rel = None
+                    return _json(self, sc_bench.set_rel(body.get("cid"), rel))
+                if act == "import_images":
+                    items = body.get("items") or []
+                    if not isinstance(items, list) or not items:
+                        return _json(self, {"ok": False, "error": "没有收到图片"})
+                    if len(items) > sc_bench.IMPORT_MAX_FILES:
+                        return _json(self, {"ok": False,
+                                            "error": f"单批最多 {sc_bench.IMPORT_MAX_FILES} 张，分几次导入"})
+                    import base64 as _b64
+                    import uuid as _uuid
+                    img_dir = sc_bench._img_dir()
+                    os.makedirs(img_dir, exist_ok=True)
+                    tmp_paths = []
+                    try:
+                        for it in items:
+                            name = os.path.basename(str((it or {}).get("name") or "img.png"))[:80]
+                            try:
+                                raw = _b64.b64decode(str((it or {}).get("b64") or ""), validate=False)
+                            except Exception:  # noqa: BLE001
+                                continue
+                            if not raw or len(raw) > 12 * 1024 * 1024:
+                                continue
+                            ext = os.path.splitext(name)[1].lower()
+                            if ext not in sc_bench.IMG_EXTS:
+                                ext = ".png"
+                            p = os.path.join(img_dir, f"up_{_uuid.uuid4().hex[:8]}_{name}")
+                            if not p.lower().endswith(ext):
+                                p += ext
+                            with open(p, "wb") as f:
+                                f.write(raw)
+                            tmp_paths.append(p)
+                        r = sc_bench.import_images(tmp_paths, prejudge=bool(body.get("prejudge", True)),
+                                                   note=str(body.get("note") or ""))
+                    finally:
+                        for p in tmp_paths:
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+                    return _json(self, r)
+                if act == "import_messages":
+                    return _json(self, sc_bench.import_messages(
+                        str(body.get("ids") or ""),
+                        split_multi=bool(body.get("split_multi", True)),
+                        prejudge=bool(body.get("prejudge", True)),
+                        note=str(body.get("note") or "")))
+                if act == "rel_group_add":
+                    return _json(self, sc_bench.rel_group_add(body.get("cids") or [],
+                                                              name=str(body.get("name") or ""),
+                                                              note=str(body.get("note") or "")))
+                if act == "rel_group_set":
+                    return _json(self, sc_bench.rel_group_set(body.get("gid"), body.get("cid"),
+                                                              body.get("expect_rel")))
+                if act == "rel_group_members":
+                    return _json(self, sc_bench.rel_group_members(body.get("gid"),
+                                                                  add_cids=body.get("add_cids"),
+                                                                  remove_cid=body.get("remove_cid")))
+                if act == "rel_group_delete":
+                    return _json(self, sc_bench.rel_group_delete(body.get("gid")))
+                if act == "rel_group_run":
+                    return _json(self, sc_bench.rel_group_run(body.get("gid")))
                 return _json(self, {"ok": False, "error": f"未知操作：{act}"})
             if path == "/api/read_config":
                 cfg = sc_config.load()
