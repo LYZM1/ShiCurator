@@ -1,0 +1,173 @@
+{
+  "_说明": "模型能力测试样本库：expect.shareable=true 表示「应该能判转发」。当前模型判不出 → 模型能力问题。新增样本：python tests/model_bench/run_bench.py add <cid> （从 candidate_pool 收录）；跑测：run_bench.py run [cid ...]",
+  "samples": [
+    {
+      "cid": 2792,
+      "added_at": "2027-01-01",
+      "images": [
+        "2792_20270101164225_0d18d684.jpg"
+      ],
+      "text": "",
+      "forward_summary": "",
+      "ocr_text": "Claude- ChatGPT Gemini 厚 法考 Judicial Examinatio 我同时和8个女的结婚 DeepSeek Grok Kimi Qwen GLM",
+      "expect": {
+        "shareable": true,
+        "note": "用户认定：有明确分享点，能判转发；当前模型误压低分"
+      },
+      "note": "AI娘梗：和八个AI娘结婚的九宫格图，八个女的就是图里八个AI娘；模型看不懂梗被压低分",
+      "current_model_verdict": {
+        "category": "搞笑",
+        "score": 4,
+        "reason": "低质（worth=false，无实质分享理由）4→4 分｜截图对比各家AI回答荒诞法考题「我同时和8个女的结婚」，画面未见具体内容",
+        "engine": "cloud",
+        "route": "cloud",
+        "status": "rejected_low",
+        "judged_at": "2027-01-01 16:42:53"
+      }
+    },
+    {
+      "cid": 2747,
+      "added_at": "2027-01-01",
+      "images": [
+        "2747_20270101001038_1663ea47.png"
+      ],
+      "text": "",
+      "forward_summary": "",
+      "ocr_text": "讲解师xx忘记卫， 木木木木木木 全面战争模拟器， 木木木木木木 xxxx很肥美， 木木 鸡逝鼻逝羊逝牛逝， 可御风雪可燃冰， 木木狠狠干到底， 像素方块的硬核才是王道 木木 你的卡通木根本没技巧， 古振兴吃闹吃的xx， 一直烦串不串， 九一九一七八六七六七",
+      "expect": {
+        "shareable": true,
+        "note": "用户认定：有明确分享点，能判转发；当前模型误压低分"
+      },
+      "note": "",
+      "current_model_verdict": {
+        "category": "日常",
+        "score": 3,
+        "reason": "低质（worth=false，无实质分享理由）3→3 分｜图内是刷屏式乱码梗文字，无画面与实质看点",
+        "engine": "cloud",
+        "route": "cloud",
+        "status": "rejected_low",
+        "judged_at": "2027-01-01 00:11:06"
+      }
+    },
+    {
+      "cid": 2802,
+      "added_at": "2027-01-01",
+      "images": [
+        "2802_20270101172542_c1d498b1.jpg"
+      ],
+      "text": "你们人呢我这是在哪怎么一个人都没有你们都去哪了你们人呢我这是在哪怎么一个人都没有你们都去哪了你们人呢我这是在哪怎么一个人都没有你们都去哪了你们人呢我这是在哪怎么一个人都没有你们都去哪了乑𠂖𢆴𠄏𡥘𠆦𤕄𠯃𠚄𡇶𠔲𰻞𪚥𱁬𧆘𧥑𠼡𣡺𤴒𢨋𠱠𡦹𠫸𠄔𠁼𫡃𫢊𦉩𦓃𠄓𨑝𩙣𩇓𠵓𠵓𠃔𦱠𪛈𡈍𢐴𡈶𤻘𢆂𠦜𦠪𡳚𣴁䀌𪺕㢴𡅕𩱴𡱉𠕲衋𩱱𣅲𣅞𨼱𧮫𠔌𣥋𤒓𨺅𨏿𨷮𧢰𠄡𫩦𩰋𨽴𫩏𠁦𪩘𣡕𤮺𫕖𠰇𨔥𢦊𡦪𡈨𠀀𢥳𡥦𧃱𡉅𥽒𩧢𠁴𠀌𡆢𠚆𩙢𠀍𡿤𤓤𢎙𤣥𠄢䵈𣀾兯𢎘",
+      "forward_summary": "",
+      "ocr_text": "静 2026年13月01日 00:11:52 EERUUIN",
+      "expect": {
+        "shareable": true,
+        "note": "用户认定：有明确分享点，能判转发；当前模型误压低分"
+      },
+      "note": "",
+      "current_model_verdict": {
+        "category": "离谱",
+        "score": 2,
+        "reason": "低质（worth=false，无实质分享理由）2→2 分｜乱码刷屏加怪异生僻字，无实质看点",
+        "engine": "cloud",
+        "route": "cloud",
+        "status": "rejected_low",
+        "judged_at": "2027-01-01 17:26:46"
+      }
+    },
+    {
+      "cid": 2805,
+      "added_at": "2027-01-01",
+      "images": [
+        "2805_20270101180938_d11fb0ee.png"
+      ],
+      "text": "",
+      "forward_summary": "",
+      "ocr_text": "[本地视觉] 画面主体是一组真人家庭聚餐场景，前景一位穿米色上衣的男子背对镜头，手持手机拍摄桌上摆放的动漫手办与周边；背景圆桌旁围坐六人（一男一女及四位儿童/老人），正用餐交谈。  \n画面中无可见文字。  \n属于“真人自拍”类照片。  \n可识别人物：前景男子为日本演员**高良健吾**（作品《半泽直树》）；背景女性疑似日本女演员**泷本美织**（作品《半泽直树2》），其余人物因面部模糊或特征不典型，仅能描述“穿红色毛衣的老年女性”“穿棕色开衫的中年男性”等外形。",
+      "expect": {
+        "shareable": true,
+        "note": "用户认定：有明确分享点，能判转发；当前模型误压低分"
+      },
+      "note": "",
+      "current_model_verdict": {
+        "category": "三次元图",
+        "score": 4,
+        "reason": "低质（worth=false，无实质分享理由）5→4 分｜真人家庭聚餐，前景男子拍摄桌上动漫手办与周边",
+        "engine": "cloud",
+        "route": "cloud",
+        "status": "rejected_low",
+        "judged_at": "2027-01-01 18:10:21"
+      }
+    },
+    {
+      "cid": 2815,
+      "added_at": "2027-01-01",
+      "images": [
+        "2815_20270101194254_4146df05.jpg"
+      ],
+      "text": "",
+      "forward_summary": "",
+      "ocr_text": "史前卷发南 关注 @gulu_0928 周末在闲鱼上接了个写小游戏的私活，800块钱。 回家直接丢给了我的ChatGPT，还给了它20o块钱的 预算，缺什么工具随便买。 打了两把游戏，问它进度怎么样了。 “在催了。” 我一下从沙发上坐了起来。 “你他妈在催谁？” 19:06·2026年12月28日·14.3万浏览 相关 槐诗 @ay1285640043181.4小时 Gpt花了100块钱雇了一个会写游戏的大学生",
+      "expect": {
+        "shareable": true,
+        "note": "用户认定：有明确分享点，能判转发；当前模型误压低分"
+      },
+      "note": "",
+      "current_model_verdict": {
+        "category": "知识",
+        "score": 4,
+        "reason": "低质（worth=false，无实质分享理由）5→4 分｜标题字面信息，关于用ChatGPT写游戏",
+        "engine": "cloud",
+        "route": "cloud",
+        "status": "rejected_low",
+        "judged_at": "2027-01-01 19:43:23"
+      }
+    },
+    {
+      "cid": 2817,
+      "added_at": "2027-01-01",
+      "images": [
+        "2817_20270101194857_65a379d7.jpg"
+      ],
+      "text": "",
+      "forward_summary": "",
+      "ocr_text": "论让我佩服的那些玩gal的人 （没说任何人如有不适致歉） 大家都在搜：硬啃生肉翻译组 评论312 AI解析 哲学大师 玩gal每次男主说话我都按暂停自己说出来 1天前·重庆回复 作者赞过 雪迹神 作者 抖音能给置顶吗 8小时前·江苏 回复 雨音 你赢了 rely 炸绷了 回复",
+      "expect": {
+        "shareable": true,
+        "note": "用户认定：有明确分享点，能判转发；当前模型误压低分"
+      },
+      "note": "抖音评论区galgame群体梗：高赞\"替男主按暂停自己念台词\"、作者求置顶、\"你赢了\"\"炸绷了\"，有明确笑点；模型按评论区截图/二次元图低质压分",
+      "current_model_verdict": {
+        "category": "二次元图",
+        "score": 4,
+        "reason": "低质（worth=false，无实质分享理由）5→4 分｜抖音评论区讨论玩galgame的梗",
+        "engine": "cloud",
+        "route": "cloud",
+        "status": "rejected_low",
+        "judged_at": "2027-01-01 19:49:24"
+      }
+    },
+    {
+      "cid": 2831,
+      "added_at": "2027-01-01",
+      "images": [
+        "2831_20270101205240_82d219f2.jpg"
+      ],
+      "text": "",
+      "forward_summary": "",
+      "ocr_text": "2027年到现在， 一发没打 自律，是长期的力量 持续，比爆发更重要 日复一日，从不松懈",
+      "expect": {
+        "shareable": true,
+        "note": "用户认定：有明确分享点，能判转发；当前模型误压低分"
+      },
+      "note": "",
+      "current_model_verdict": {
+        "category": "搞笑",
+        "score": 3,
+        "reason": "低质（worth=false，无实质分享理由）3→3 分｜仅文字：配自律鸡汤却写『2027年到现在一发没打』，疑似反差梗，画面未见",
+        "engine": "cloud",
+        "route": "cloud",
+        "status": "rejected_low",
+        "judged_at": "2027-01-01 20:53:06"
+      }
+    }
+  ]
+}

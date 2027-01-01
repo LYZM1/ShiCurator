@@ -413,7 +413,7 @@ function renderPills() {
   const lmOff = String(lm.error || "").includes("卸载");
   setPill("pill-local", !lm.ok ? "warn" : (lmBusy ? "warn" : "ok"),
     !lm.ok ? (lmOff ? "本地 VLM已卸载" : "本地 VLM离线")
-      : `本地 VLM ${shortModel(lm.text_model || lm.model)}${lmBusy ? "（未答话）" : ""}`);
+      : `本地 VLM ${modelName(lm.text_model || lm.model)}${lmBusy ? "（未答话）" : ""}`);
   if ($("pill-local")) {
     $("pill-local").title = lm.ok
       ? `本地视觉语言模型（Ollama/LM Studio）：${lm.note || (lmBusy ? "服务在线，试跑没答上来（模型可能正忙）" : "服务在线")}。`
@@ -541,6 +541,12 @@ function renderPills() {
 function shortModel(name) {
   if (!name) return "—";
   return String(name).replace(/\.gguf$/i, "").replace(/-Q\d.*$/i, "").slice(0, 26);
+}
+
+// 模型全称：去掉目录只留文件名（用户要求不带详细目录），文件名本身不截不削
+function modelName(name) {
+  if (!name) return "—";
+  return String(name).replace(/\\/g, "/").split("/").filter(Boolean).pop() || String(name);
 }
 
 function setPill(id, kind, text) {
