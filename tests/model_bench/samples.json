@@ -1,5 +1,5 @@
 {
-  "_说明": "模型能力测试样本库：expect.shareable=true 表示「应该能判转发」。当前模型判不出 → 模型能力问题。新增样本：python tests/model_bench/run_bench.py add <cid> （从 candidate_pool 收录）；跑测：run_bench.py run [cid ...]",
+  "_说明": "模型能力测试样本库：expect.shareable=true 表示「应该能判转发」。当前模型判不出 → 模型能力问题。新增样本：python tests/model_bench/run_bench.py add <cid>；跑测：run_bench.py run [cid ...]",
   "samples": [
     {
       "cid": 2792,
@@ -167,6 +167,30 @@
         "route": "cloud",
         "status": "rejected_low",
         "judged_at": "2027-01-01 20:53:06"
+      }
+    },
+    {
+      "cid": 2862,
+      "added_at": "2027-01-01",
+      "images": [
+        "2862_20270101224638_af289833.jpg"
+      ],
+      "text": "",
+      "forward_summary": "",
+      "ocr_text": "发帖 谁能告诉我男娘把裙子顶起来支成一个小帐篷的 tag叫什么，这对我真的很重要 26年12月29日，4:23·335K次浏览 3.6K 相关 查看引用> femboyskirttenting：就是你说的这种 femboysurprise：一般都顶会儿再掀开 femboyreveal：掀开的完整展示过程 femboybulge：顶起，加panty、skirt都行 bulge：主要是被 时腹或喉部凸起 cameltoe：女性的骆驼趾 skirtboner：女性穿短裙，男性穿裤子 你们喜欢男娘的真的很变态。 Q7",
+      "expect": {
+        "shareable": true,
+        "note": "用户认定：有明确分享点，能判转发；当前模型误压低分"
+      },
+      "note": "",
+      "current_model_verdict": {
+        "category": "日常",
+        "score": 3,
+        "reason": "",
+        "engine": "local:D:\\Ai\\Models\\mradermacher\\DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic-GGUF\\DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q8_0.gguf",
+        "route": "rejected_low",
+        "status": "rejected_low",
+        "judged_at": "2027-01-01 22:46:58"
       }
     }
   ]
