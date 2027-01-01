@@ -93,6 +93,13 @@ body {
 .pill.phase { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
 .pill.phase.valley { border-color: rgba(62,207,178,.4); color: var(--teal); background: var(--teal-soft); }
 .pill b { font-weight: 600; color: var(--text); }
+/* 本地 VLM 胶囊固定横向长度：模型全称超宽时跑马灯滚动，不挤占峰谷/参数体检按钮 */
+.pill.scrollable { width: 220px; flex: 0 0 220px; padding-right: 8px; }
+.pill .pill-clip { display: inline-block; flex: 1; min-width: 0; overflow: hidden; }
+.pill .pill-run { display: inline-block; white-space: nowrap; }
+.pill.scrolling .pill-run { animation: pill-marquee 12s linear infinite; }
+.pill.scrolling:hover .pill-run { animation-play-state: paused; }
+@keyframes pill-marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 
 .spacer { flex: 1; }
 .top-actions { display: flex; align-items: center; gap: 8px; }

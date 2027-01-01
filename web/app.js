@@ -411,7 +411,7 @@ function renderPills() {
   // 下一条还会继续试本地。当成离线会让用户以为本地彻底不干活了。
   const lmBusy = lm.ok && lm.warm === false;
   const lmOff = String(lm.error || "").includes("卸载");
-  setPill("pill-local", !lm.ok ? "warn" : (lmBusy ? "warn" : "ok"),
+  setScrollPill("pill-local", !lm.ok ? "warn" : (lmBusy ? "warn" : "ok"),
     !lm.ok ? (lmOff ? "本地 VLM已卸载" : "本地 VLM离线")
       : `本地 VLM ${modelName(lm.text_model || lm.model)}${lmBusy ? "（未答话）" : ""}`);
   if ($("pill-local")) {
@@ -554,6 +554,22 @@ function setPill(id, kind, text) {
   if (!p) return;
   p.className = "pill " + kind;
   p.innerHTML = `<i class="dot"></i>${esc(text)}`;
+}
+
+// 固定宽度的胶囊：模型全称太长时横向滚动（跑马灯），不把后面的峰谷/按钮挤没
+function setScrollPill(id, kind, text) {
+  const p = $(id);
+  if (!p) return;
+  p.className = "pill scrollable " + kind;
+  p.innerHTML = `<i class="dot"></i><span class="pill-clip"><span class="pill-run">${esc(text)}</span></span>`;
+  const clip = p.querySelector(".pill-clip");
+  const run = p.querySelector(".pill-run");
+  p.classList.remove("scrolling");
+  if (run && clip && run.scrollWidth > clip.clientWidth + 1) {
+    const gap = "\u00a0\u00a0\u00a0\u00a0";
+    run.innerHTML = `${esc(text)}${gap}${esc(text)}${gap}`;
+    p.classList.add("scrolling");
+  }
 }
 
 function tickPhase() {

@@ -1,0 +1,4 @@
+python tests/model_bench/run_bench.py add <cid>     # 从库里收录新样本（图自动拷）
+python tests/model_bench/run_bench.py run           # 全部样本过当前判定链路
+python tests/model_bench/run_bench.py run 2817      # 只跑指定 cid
+python tests/model_bench/run_bench.py list          # 看库里有什么
