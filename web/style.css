@@ -1782,8 +1782,13 @@ select.tw-in {
 
 /* 需求 15（2026-12-22）：API 池 / 搜索 API 卡片行编辑 */
 .api-editor { display: flex; flex-direction: column; gap: 6px; }
-.api-head, .api-row { display: grid; grid-template-columns: 110px 1fr 0.9fr 150px 28px; gap: 6px; align-items: center; }
-.api-head.four, .api-row.four { grid-template-columns: 100px 1fr 0.85fr 140px 60px; }
+.api-head, .api-row { display: grid; grid-template-columns: 22px 110px 1fr 0.9fr 150px 28px; gap: 6px; align-items: center; }
+.api-head.four, .api-row.four { grid-template-columns: 22px 100px 1fr 0.85fr 140px 60px; }
+/* 2027-01-01：行首 ↑/↓ 排序窄列（叠放一列 ~22px，替代拖拽省水平空间） */
+.api-mv { display: flex; flex-direction: column; gap: 2px; align-self: center; }
+.api-mv-btn { height: 14px; min-width: 22px; padding: 0 3px; font-size: 9.5px; line-height: 1; border-radius: 4px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+.api-mv-btn:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
+.api-mv-btn:disabled { opacity: 0.3; cursor: default; }
 .api-row-wrap { display: flex; flex-direction: column; gap: 3px; }
 .api-row-acts { display: flex; gap: 3px; align-items: center; justify-content: flex-end; }
 .api-row .api-mini, .api-row-acts .api-mini { height: 24px; min-width: 24px; padding: 0 5px; font-size: 11px; line-height: 1; flex: 0 0 auto; }
@@ -1791,7 +1796,7 @@ select.tw-in {
 .api-test.ok { color: var(--teal, #3fb8af); }
 .api-test.err { color: #ff8a8a; }
 .search-api .api-test { padding-left: 1px; }
-.api-head:not(.four), .api-row:not(.four) { grid-template-columns: 110px 1fr 150px 28px; }
+.api-head:not(.four), .api-row:not(.four) { grid-template-columns: 22px 110px 1fr 150px 28px; }
 .api-head span { font-size: 10.5px; color: var(--muted); padding-left: 2px; }
 .api-in { width: 100%; min-width: 0; font-size: 12px; padding: 5px 7px; border-radius: 6px; border: 1px solid var(--line); background: var(--input-bg, #0b1017); color: var(--text); font-family: inherit; }
 .api-in:focus { outline: none; border-color: var(--accent); }
@@ -1819,6 +1824,7 @@ select.tw-in {
 @media (max-width: 900px) {
   .api-head { display: none; }
   .api-row, .api-row.four, .api-row:not(.four) { grid-template-columns: 1fr 1fr; }
+  .api-mv { flex-direction: row; }
 }
 
 /* 候选队列头部（2026-12-23 紧凑单行）：标题+说明在左，搜索与工具在右，次要操作收进「更多」 */

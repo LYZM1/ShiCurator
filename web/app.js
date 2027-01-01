@@ -1454,12 +1454,26 @@ function apiListEditor(f, val) {
     if (rows.length) {
       const head = el("div", "api-head" + (hasModel ? " four" : ""));
       head.innerHTML = hasModel
-        ? "<span>名称（可选）</span><span>地址（到 /v1）</span><span>模型（可空）</span><span>Key</span><span></span>"
-        : "<span>名称（可选）</span><span>接口地址</span><span>Key</span><span></span>";
+        ? "<span></span><span>名称（可选）</span><span>地址（到 /v1）</span><span>模型（可空）</span><span>Key</span><span></span>"
+        : "<span></span><span>名称（可选）</span><span>接口地址</span><span>Key</span><span></span>";
       box.appendChild(head);
     }
     rows.forEach((r, idx) => {
       const rowEl = el("div", "api-row" + (hasModel ? " four" : ""));
+      // 2027-01-01：行首 ↑/↓ 排序（窄列叠放，替代拖拽——左栏空间有限、行数少，点击更稳）
+      const mv = el("div", "api-mv");
+      const up = el("button", "api-mv-btn", "↑");
+      up.type = "button";
+      up.title = "上移（顺序 = 优先级，越靠前越优先）";
+      up.disabled = idx === 0;
+      up.onclick = () => { [rows[idx - 1], rows[idx]] = [rows[idx], rows[idx - 1]]; commit(); draw(); };
+      const dn = el("button", "api-mv-btn", "↓");
+      dn.type = "button";
+      dn.title = "下移";
+      dn.disabled = idx === rows.length - 1;
+      dn.onclick = () => { [rows[idx + 1], rows[idx]] = [rows[idx], rows[idx + 1]]; commit(); draw(); };
+      mv.appendChild(up); mv.appendChild(dn);
+      rowEl.appendChild(mv);
       const mk = (k, ph, cls) => {
         const inp = el("input", cls || "api-in");
         inp.type = "text";

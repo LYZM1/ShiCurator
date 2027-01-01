@@ -2332,7 +2332,7 @@ def _fact_entry_from_gate(fgv: dict) -> dict:
     if v == "not_applicable":
         return {"verdict": "不适用", "basis": "不适用查真假：无明确可验证事实主张（玩梗/吐槽/游戏机制数值/聊天拼接/圈内黑话/抽象/纯情绪），未检索、未编造链接",
                 "source": "", "mode": "不适用", "via": "", "claim": "", "links": [],
-                "silent": True}
+                "silent": True, "checked_at": time.time()}
     if v == "unavailable":
         _why = str(fgv.get("why") or "搜索/模型不可用")
         return {"verdict": "未核验",
@@ -2449,6 +2449,24 @@ def _fact_prepare_row(row, tag: str = "", force: bool = False):
             return d
         fgv = _fact_gate_run(d)
         if fgv.get("verdict") in ("disabled", "skip"):
+            # 2027-01-01：结论也落库（带 checked_at），否则攒批中的行每 3s 重跑一遍、
+            # 「不查」日志刷屏（#2799 一小时刷 692 条）。落库后走既有 300s 缓存短路。
+            # 总开关关掉的 disabled 不落库（避免攒批 tick 每 3s 白写一次库）。
+            if _fact_mode() != "off":
+                try:
+                    _ex = json.loads(d.get("extra") or "{}") if d.get("extra") else {}
+                    if not isinstance(_ex, dict):
+                        _ex = {}
+                    _ex["fact"] = {"verdict": "不适用",
+                                   "basis": str(fgv.get("why") or "分类/标签不具事实属性，未核查"),
+                                   "mode": "不适用", "via": "", "claim": "", "links": [],
+                                   "silent": True, "checked_at": time.time()}
+                    with db() as _conn:
+                        _conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
+                                      (json.dumps(_ex, ensure_ascii=False), d.get("id")))
+                    d["extra"] = json.dumps(_ex, ensure_ascii=False)
+                except Exception:  # noqa: BLE001
+                    pass
             return d
         d2 = _fact_apply_gate(d, fgv, tag=tag)
         return d2
@@ -6228,7 +6246,8 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
                         variants.insert(idx, ("低思考", {**base, "reasoning_effort": "low",
                                                         "max_tokens": full_tokens}))
                         continue
-                    log(f"[llm] API 报错 ({resp.status_code}): {resp.text}")
+                    log(f"[llm] API 报错 ({resp.status_code})｜{api.get('name') or '?'}／{_model}"
+                        f" @ {api['base']}｜变体:{label}｜{resp.text}")
                     # 第 1 个变体带「关思考」：有的模型不接受 disabled；这时不能把整家/整模型
                     # 判死，退回下一个变体再试一次同一个模型，成功了照常返回。
                     if idx == 1 and len(variants) > 1 and resp.status_code == 400:
@@ -7447,9 +7466,10 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0, max_tokens:
                 if content:
                     sc_vlmapi.note_success(base)
                     return content
-                last_err = "返回空"
+                last_err = f"{api.get('name') or '?'}/{model} @ {base}: 返回空"
             except Exception as exc:  # noqa: BLE001
-                last_err = type(exc).__name__
+                # 2027-01-01：报错带上实际调用的平台名/模型名/地址，不然池子里谁挂了看不出
+                last_err = f"{api.get('name') or '?'}/{model} @ {base}: {type(exc).__name__}"[:200]
                 break
         sc_vlmapi.note_failure(base, None)
     raise RuntimeError(f"云端全部不可用：{last_err}")
@@ -7885,6 +7905,10 @@ _FACT_JUDGE_SYS = (
     "不算多源，更不代表原始出处已核实；来源身份照实填 source_type（多为二手转载/自媒体/一般媒体），"
     "判真前先自问：最早的一手出处找到了吗？没有就判存疑。\n"
     "· 证据必须直接支撑或反驳主张；只沾边、只提关键词的算背景/无关，别硬凑。\n"
+    "· 事件锚定：链接算「支持」的前提是它报道的是【这次】具体事件（有同一当事人/同一情节）；"
+    "只讲同类技术、同类现象或行业背景（如「AI 复活逝者」技术综述）、没提到这次事件本身的，"
+    "match 一律填「无关」、scope 填「主题」，不许只凭标题/摘要长得像就判支持；"
+    "part 写网页里实际看到的细节（谁/何时/何事），不许照抄核心事件原文。\n"
     "【铁律（违反即判无效）】\n"
     "0. 【核心事件】和群消息原文只是待核查的对象，默认不可信，不是证据。不得用「原文称」「截图显示」"
     "「消息里写着」「内容提到」当作支持或反驳的依据；只能使用下面【检索证据】里列出的外部网页。"
@@ -8676,6 +8700,16 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
         _cred["read_full"] = all(i in _body_ids for i in sup_ids)
     elif not _body_ids and _cred.get("read_full") is True:
         _cred["read_full"] = False
+    # 2027-01-01（第四例）：判「真」至少要有一条支持链接真的读到过正文。只凭标题/摘要
+    # （主题像就判支持）锚不到事件本身——AI 复活技术综述 ≠ 这次具体事件 → 降为存疑。
+    _anchor_gate_hit = False
+    if v == "真" and sup and sup_ids and not any(i in _body_ids for i in sup_ids):
+        _downgraded = "未核验：支持链接都没读到正文（只凭标题/摘要，锚不到事件本身），不足以认定属实"
+        uns = (uns + [f"未核验：{x}" for x in sup] + ["未核验：支持链接都没读到正文（只有标题/摘要）"])[:4]
+        sup = []
+        sup_ids = []
+        v = "存疑"
+        _anchor_gate_hit = True
     # 2027-01-01（第三例）：断言性引语没有一手出处时不能判「真」（或算成立）——模型被多篇互相转述的
     # 帖子带偏给出「属实」时，按模型自己填的 credibility 兜底降为存疑（已有测试见 test_20270101_fact_quote_gate.py）。
     _quote_gate_hit = False
@@ -8689,7 +8723,7 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
         v = "存疑"
         _quote_gate_hit = True
     # 被硬闸降级时模型的原理由与结论相反（常写「多条来源一致支持」），不再拼进说明
-    _reason = "" if _quote_gate_hit else str(d.get("reason") or d.get("why") or "").strip()[:260]
+    _reason = "" if (_quote_gate_hit or _anchor_gate_hit) else str(d.get("reason") or d.get("why") or "").strip()[:260]
     if _downgraded:
         _reason = (_downgraded + ("｜" + _reason if _reason else ""))[:260]
     return {"verdict": v,
