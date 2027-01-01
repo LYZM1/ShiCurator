@@ -42,6 +42,16 @@ const S = {
   stratState: null,     // 持久化状态：{pick, applied, ack}
   stratDev: [],         // 套用后被手动改掉的项
   stratConf: {},        // 其中真正与策略冲突的字段：path -> {why,...}
+  candFilter: {},       // 候选队列「筛选」条件（空对象=不筛）；后端对全量候选生效，可与搜索叠加
+  candFacets: null,     // 筛选项：分类 / 来源群（随 /api/candidates 返回）
+  qItems: [],           // 隔离区完整列表（筛选前）
+  qDescBase: "",        // 隔离区说明底稿（筛选时在后面追加计数）
+  qFilter: {},          // 隔离区「筛选」条件（本地过滤）
+  bench: null,          // 模型准确性测试页数据（/api/bench）
+  benchEngine: "cloud", // 跑测引擎：cloud / local / both
+  benchOnlyFailed: false, // 只重跑上次没达标的
+  benchSig: "",         // 上次渲染签名（轮询时数据没变不重画）
+  benchTimer: 0,        // 跑测进行中的轮询定时器
 };
 
 /* ------------------------------------------------------------------ 工具 */
@@ -4064,8 +4074,11 @@ async function loadCands(reset = false) {
   const seq = ++S.candReqSeq;
   const offset = reset ? 0 : S.cands.length;
   try {
-    const r = await api(`/api/candidates?offset=${offset}&limit=20&q=${encodeURIComponent(S.candQ || "")}`);
+    const _fq = Object.keys(S.candFilter || {}).length
+      ? `&f=${encodeURIComponent(JSON.stringify(S.candFilter))}` : "";
+    const r = await api(`/api/candidates?offset=${offset}&limit=20&q=${encodeURIComponent(S.candQ || "")}${_fq}`);
     if (seq !== S.candReqSeq) { S.candLoading = false; return; }
+    if (r.facets) S.candFacets = r.facets;
     const items = r.items || [];
     if (reset) S.cands = [];
     const seen = new Set((S.cands || []).map((c) => String(c.id)));
@@ -4095,10 +4108,17 @@ function renderCands(force = false) {
       : "";
     const tail = ` · 未投放的超过 ${rt.candidate_days || 30} 天自动删（连图）`
       + ` · 每天 ${rt.cleanup_at || "04:00"} 清一次` + itail;
-    desc.textContent = S.candQ
-      ? `搜索「${S.candQ}」：共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : "（继续向下滚动加载）"}${tail}`
+    const _nf = filterCountBadge(S.candFilter);
+    const _cond = [S.candQ ? `「${S.candQ}」` : "", _nf ? `筛选 ${_nf} 项` : ""].filter(Boolean).join(" + ");
+    desc.textContent = _cond
+      ? `条件 ${_cond}：共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : "（继续向下滚动加载）"}${tail}`
       : `共 ${total} 条，已加载 ${loaded} 条${S.candDone ? "" : " · 向下滚动加载更早的候选"}${tail}`;
     desc.title = desc.textContent;
+    const _fb = $("cand-filter-btn");
+    if (_fb) {
+      _fb.textContent = _nf ? `筛选 (${_nf})` : "筛选";
+      _fb.classList.toggle("on", !!_nf);
+    }
   }
   if (!S.cands.length) {
     host.innerHTML = `<div class="empty-c">候选池还是空的。等源群有新消息，这里会一条条冒出来。</div>`;
@@ -4440,6 +4460,11 @@ function candCard(c) {
         ${routeLabelShow ? `<span title="${esc(routeTip)}">${esc(routeLabelShow)}${esc(routeDelta)}</span>` : ""}
         ${["staged", "pending", "quarantined"].includes(c.status)
           ? `<button class="btn xs ghost rel" data-cid="${esc(c.id)}" title="跳过中转确认，直接发到目标群（多图/多条会合成一张合并转发卡）">发到目标群</button>` : ""}
+        <span class="bench-adds" title="把这条加入「模型准确性测试」样本库：应转 = 你认为模型该判它过线；不应转 = 你认为模型不该判它过线。跑测时模型会按线上同一口径重判，看判得对不对">
+          <span class="ba-lb">加入跑测：</span>
+          <button class="btn xs ghost bench-add" type="button" data-cid="${esc(c.id)}" data-expect="0">不应转</button>
+          <button class="btn xs ghost bench-add" type="button" data-cid="${esc(c.id)}" data-expect="1">应转</button>
+        </span>
       </div>
     </div>`;
   const _cmore = card.querySelector(".cthumbs .cmore");
@@ -4469,6 +4494,12 @@ function candCard(c) {
       releaseOne(Number(rel.dataset.cid));
     };
   }
+  card.querySelectorAll(".bench-add").forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      benchAdd([Number(b.dataset.cid)], b.dataset.expect === "1");
+    };
+  });
   // 搜索态：把命中的关键词在卡片上直接标黄（含隐藏的原文 pre，跳到时会自动展开）
   // 2026-12-23 第 11 条：支持空格分隔多个关键词，逐个高亮（与后端联合查找口径一致）
   if (S.candQ) {
@@ -7662,6 +7693,7 @@ function switchTabTo(name) {
   if (name === "audit") renderAuditPage();
   if (name === "strategy") renderStrategyPage();
   if (name === "cp") S._tabRenderPromise = renderCpPage();
+  if (name === "bench") S._tabRenderPromise = renderBenchPage();
   // ---- 2026-12-31 第 6 条：页签数据按需加载 / 闲置卸载 ----
   try {
     if (_prev && _prev !== name && _idleTimers[_prev]) { clearTimeout(_idleTimers[_prev]); _idleTimers[_prev] = 0; }
@@ -7769,26 +7801,72 @@ async function loadQuarantine() {
   try {
     const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "quarantine_list" }) });
     const items = r.items || [];
+    S.qItems = items;
     $("q-count").textContent = String(items.length);
     const enf = r.enforcement || "quarantine";
     const rt = (S.stats && S.stats.retention) || {};
     const keepDays = rt.candidate_days || 30;
     const blockedN = Number((r.counts && r.counts.blocked) || 0);
-    $("q-desc").textContent = (enf === "quarantine"
+    S.qDescBase = (enf === "quarantine"
       ? "当前档位 quarantine：不往任何目标群 / 中转群发；配了审核群的话只推一份到审核群给人看，"
         + "没配就只在本机留一条脱敏记录。"
       : `当前档位 ${enf}：命中的内容会按档位处理。能停在这里的多半是被降级/待人工复核的条目。`)
       + (blockedN ? `　其中 ${blockedN} 条是「已拦截」：只留了脱敏记录，没有原文和图。` : "")
       + `　保留 ${keepDays} 天，过期连图一起删。`;
-    if (!items.length) {
-      host.innerHTML = `<div class="empty-c">隔离区是空的。这是好事。</div>`;
-      return;
-    }
-    host.innerHTML = "";
-    items.forEach((it) => host.appendChild(qCard(it)));
+    renderQuarantineItems();
   } catch (e) {
     host.innerHTML = `<div class="empty-c">读取失败：${esc(String((e && e.message) || e))}</div>`;
   }
+}
+
+/* 隔离区筛选：列表本身是全量取回的（最多 100 条），筛选在本地做，改条件即时生效不重新请求 */
+function quarPass(it) {
+  const f = S.qFilter || {};
+  if (f.status && String(it.status || "") !== f.status) return false;
+  if (f.kind && String(it.sensitive_kind || "") !== f.kind) return false;
+  if (f.reason && String(it.block_reason || "") !== f.reason) return false;
+  if (f.group && String(it.group_id || "") !== String(f.group)) return false;
+  const sd = String(f.sender || "").trim().toLowerCase();
+  if (sd) {
+    const hay = (String(it.sender_name || "") + " " + String(it.sender_uin || "")).toLowerCase();
+    if (!hay.includes(sd)) return false;
+  }
+  const kw = String(f.kw || "").trim().toLowerCase();
+  if (kw) {
+    const hay = [it.text, it.masked_text, it.ocr, it.reason, it.category, it.block_label]
+      .map((x) => String(x || "")).join(" ").toLowerCase();
+    if (!hay.includes(kw)) return false;
+  }
+  if (f.days && !withinDays(it.created_at, Number(f.days))) return false;
+  return true;
+}
+
+function renderQuarantineItems() {
+  const host = $("q-list");
+  if (!host) return;
+  const all = S.qItems || [];
+  const items = all.filter(quarPass);
+  const nf = filterCountBadge(S.qFilter);
+  const desc = $("q-desc");
+  if (desc) {
+    desc.textContent = (S.qDescBase || "")
+      + (nf ? `　【已筛选 ${nf} 项：显示 ${items.length}/${all.length} 条】` : "");
+  }
+  const qb = $("q-filter-btn");
+  if (qb) {
+    qb.textContent = nf ? `筛选 (${nf})` : "筛选";
+    qb.classList.toggle("on", !!nf);
+  }
+  if (!all.length) {
+    host.innerHTML = `<div class="empty-c">隔离区是空的。这是好事。</div>`;
+    return;
+  }
+  if (!items.length) {
+    host.innerHTML = `<div class="empty-c">没有符合筛选条件的条目（共 ${all.length} 条）。点「筛选」里的「清空条件」可恢复全部。</div>`;
+    return;
+  }
+  host.innerHTML = "";
+  items.forEach((it) => host.appendChild(qCard(it)));
 }
 
 function qCard(it) {
@@ -7862,7 +7940,14 @@ function qCard(it) {
       ${it.ocr ? `<div class="qocr" title="图内文字">OCR：${esc(it.ocr)}</div>` : ""}
       ${thumbs}
     </div>
-    <button class="btn xs ghost qcopy" title="复制定位信息：群 / 发送者 / 消息 ID / 时间">复制源</button>`;
+    <div class="qside">
+      <button class="btn xs ghost qcopy" title="复制定位信息：群 / 发送者 / 消息 ID / 时间">复制源</button>
+      ${isBlocked ? "" : `<span class="bench-adds" title="把这条加入「模型准确性测试」样本库：应转 = 你认为模型该判它过线；不应转 = 你认为模型不该判它过线">
+        <span class="ba-lb">加入跑测：</span>
+        <button class="btn xs ghost bench-add" type="button" data-cid="${esc(it.id)}" data-expect="0">不应转</button>
+        <button class="btn xs ghost bench-add" type="button" data-cid="${esc(it.id)}" data-expect="1">应转</button>
+      </span>`}
+    </div>`;
 
   const textEl = row.querySelector(".qtext");
   if (shownText.length > 26) textEl.classList.add("clamp");
@@ -7900,6 +7985,12 @@ function qCard(it) {
     const cb = row.querySelector("input");
     cb.checked = !cb.checked;
   };
+  row.querySelectorAll(".bench-add").forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      benchAdd([Number(b.dataset.cid)], b.dataset.expect === "1");
+    };
+  });
   return row;
 }
 
@@ -9519,6 +9610,21 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-stop").onclick = stopCurator;
   $("btn-stopped-close").onclick = () => { $("stopped-mask").hidden = true; };
   $("q-refresh").onclick = loadQuarantine;
+  // 2027-01-02：候选 / 隔离区 筛选弹层 + 批量「加入跑测」
+  if ($("cand-filter-btn")) initFilterPop("cand-filter-btn", "cand-filter-pop", candFilterPopHtml, (f) => {
+    S.candFilter = f || {};
+    S.cands = [];
+    S.candDone = false;
+    loadCands(true);
+  });
+  if ($("q-filter-btn")) initFilterPop("q-filter-btn", "q-filter-pop", qFilterPopHtml, (f) => {
+    S.qFilter = f || {};
+    renderQuarantineItems();
+  });
+  if ($("c-bench-no")) $("c-bench-no").onclick = () => benchAdd(selectedCids(), false);
+  if ($("c-bench-yes")) $("c-bench-yes").onclick = () => benchAdd(selectedCids(), true);
+  if ($("q-bench-no")) $("q-bench-no").onclick = () => benchAdd(selectedQids(), false);
+  if ($("q-bench-yes")) $("q-bench-yes").onclick = () => benchAdd(selectedQids(), true);
   $("q-selectall").onclick = () => {
     const boxes = Array.from(document.querySelectorAll('#q-list input[data-qid]'));
     const allOn = boxes.every((b) => b.checked);
@@ -10542,3 +10648,464 @@ async function cpMove(i, dir) {
     }
   });
 })();
+
+/* ==================================================================
+   2027-01-02 候选 / 隔离区：筛选条件 + 加入模型准确性测试（单条 / 批量）
+   ================================================================== */
+function filterCountBadge(f) {
+  if (!f || typeof f !== "object") return 0;
+  return Object.keys(f).filter((k) => String(f[k] == null ? "" : f[k]).trim() !== "").length;
+}
+
+function withinDays(s, n) {
+  if (!s || !n) return true;
+  const t = Date.parse(String(s).replace(" ", "T"));
+  if (!isFinite(t)) return true;
+  return t >= Date.now() - n * 86400 * 1000;
+}
+
+function readPop(pop) {
+  const out = {};
+  pop.querySelectorAll("[data-f]").forEach((el) => {
+    const k = el.dataset.f;
+    const v = String(el.value == null ? "" : el.value).trim();
+    if (v !== "") out[k] = v;
+  });
+  return out;
+}
+
+/* 通用筛选弹层：点按钮时按当前数据现拼选项；「应用」把读到的条件交给 onApply，
+   「清空条件」把表单清空后以空对象回调。弹层外点击自动收起。 */
+function initFilterPop(btnId, popId, buildHtml, onApply) {
+  const btn = $(btnId), pop = $(popId);
+  if (!btn || !pop) return;
+  const bindActs = () => {
+    pop.querySelectorAll("[data-fact]").forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        if (b.dataset.fact === "reset") {
+          pop.querySelectorAll("[data-f]").forEach((el) => { el.value = ""; });
+          onApply({});
+        } else {
+          onApply(readPop(pop));
+        }
+        pop.hidden = true;
+      };
+    });
+  };
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    if (pop.hidden) {
+      pop.innerHTML = buildHtml();
+      pop.hidden = false;
+      bindActs();
+    } else {
+      pop.hidden = true;
+    }
+  };
+  document.addEventListener("click", (e) => {
+    if (pop.hidden) return;
+    const wrap = e.target && e.target.closest ? e.target.closest(".fwrap") : null;
+    if (!wrap || !wrap.contains(pop)) pop.hidden = true;
+  });
+}
+
+function _fsel(k, cur, opts) {
+  return `<select data-f="${k}">` + opts.map(([v, lb]) =>
+    `<option value="${esc(String(v))}"${String(cur == null ? "" : cur) === String(v) ? " selected" : ""}>${esc(lb)}</option>`).join("") + `</select>`;
+}
+
+function candFilterPopHtml() {
+  const f = S.candFilter || {};
+  const fac = S.candFacets || {};
+  const cats = fac.categories || [];
+  const grps = fac.groups || [];
+  const catOpts = [["", "全部分类"], ...cats.map((x) => [x.value, `${x.value}（${x.count}）`])];
+  const grpOpts = [["", "全部来源群"], ...grps.map((g) => [String(g.value), `${g.name || g.value}（${g.count}）`])];
+  const stOpts = [["", "全部状态"], ["pending", "待投"], ["deferred", "挂起"], ["published", "已投"],
+    ["staged", "仅中转"], ["quarantined", "隔离"], ["low", "低分 / 丢弃（未过线）"],
+    ["dup", "重复跳过"], ["other", "其他（过期 / 图丢 / 撤回）"]];
+  const passOpts = [["", "是否达标不限"], ["yes", "分数已过门槛"], ["no", "分数低于门槛"]];
+  const imgOpts = [["", "有无图不限"], ["yes", "有图"], ["no", "无图"]];
+  const routeOpts = [["", "全部路由"], ["cloud", "云端定稿"], ["local", "本地定稿"],
+    ["defer", "待谷时"], ["none", "未精修"]];
+  const dayOpts = [["", "不限时间"], ["1", "今天"], ["3", "近 3 天"], ["7", "近 7 天"], ["30", "近 30 天"]];
+  return `<div class="fhead"><b>筛选候选</b><span class="fhint">对全量候选生效，可与搜索叠加（同时满足）</span></div>
+    <div class="fgrid">
+      <label>分类${_fsel("cat", f.cat, catOpts)}</label>
+      <label>状态${_fsel("status", f.status, stOpts)}</label>
+      <label>来源群${_fsel("group", f.group, grpOpts)}</label>
+      <label>发送者（昵称 / 脱敏QQ）<input data-f="sender" type="text" value="${esc(f.sender || "")}" placeholder="如：大肥鱼 或 15***09"></label>
+      <label>分数下限（≥）<input data-f="min_score" type="number" min="0" max="10" step="0.5" value="${esc(f.min_score || "")}"></label>
+      <label>分数上限（≤）<input data-f="max_score" type="number" min="0" max="10" step="0.5" value="${esc(f.max_score || "")}"></label>
+      <label>门槛${_fsel("pass", f.pass, passOpts)}</label>
+      <label>图片${_fsel("has_img", f.has_img, imgOpts)}</label>
+      <label>路由${_fsel("route", f.route, routeOpts)}</label>
+      <label>时间${_fsel("days", f.days, dayOpts)}</label>
+    </div>
+    <div class="ffoot">
+      <span class="fhint">分类 / 来源群选项按当前候选池统计</span>
+      <button class="btn sm ghost" type="button" data-fact="reset">清空条件</button>
+      <button class="btn sm primary" type="button" data-fact="apply">应用筛选</button>
+    </div>`;
+}
+
+function qFilterPopHtml() {
+  const f = S.qFilter || {};
+  const items = S.qItems || [];
+  const cnt = (fn) => {
+    const m = new Map();
+    items.forEach((it) => {
+      const v = fn(it);
+      if (v !== "" && v != null) m.set(String(v), (m.get(String(v)) || 0) + 1);
+    });
+    return Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+  };
+  const kindLb = { porn: "色情", sexual: "色情", gore: "血腥暴力", blood: "血腥暴力",
+    violence: "暴力", politics: "政治", minor: "涉未成年", minor_suspect: "涉未成年嫌疑",
+    suggestive: "性暗示", other: "其他" };
+  const kindOpts = [["", "全部敏感类别"], ...cnt((it) => it.sensitive_kind).map(([v, c]) =>
+    [v, `${kindLb[v] || v}（${c}）`])];
+  const rmap = new Map();
+  items.forEach((it) => {
+    if (it.block_reason) {
+      const v = String(it.block_reason);
+      if (!rmap.has(v)) rmap.set(v, it.block_label || v);
+    }
+  });
+  const reasonOpts = [["", "全部拦截原因"], ...Array.from(rmap.entries()).map(([v, lb]) => [v, lb])];
+  const grpOpts = [["", "全部来源群"], ...cnt((it) => (it.group_id ? String(it.group_id) : "")).map(([v, c]) => {
+    const hit = items.find((it) => String(it.group_id) === v);
+    return [v, `${(hit && hit.group_name) || v}（${c}）`];
+  })];
+  const stOpts = [["", "全部类型"], ["quarantined", "隔离待处理"], ["staged", "仅中转"], ["blocked", "已拦截"]];
+  const dayOpts = [["", "不限时间"], ["1", "今天"], ["3", "近 3 天"], ["7", "近 7 天"], ["30", "近 30 天"]];
+  return `<div class="fhead"><b>筛选隔离区条目</b><span class="fhint">在当前已读取的 ${items.length} 条里筛选，可与刷新配合</span></div>
+    <div class="fgrid">
+      <label>类型${_fsel("status", f.status, stOpts)}</label>
+      <label>敏感类别${_fsel("kind", f.kind, kindOpts)}</label>
+      <label>拦截原因${_fsel("reason", f.reason, reasonOpts)}</label>
+      <label>来源群${_fsel("group", f.group, grpOpts)}</label>
+      <label>发送者（昵称 / 脱敏QQ）<input data-f="sender" type="text" value="${esc(f.sender || "")}" placeholder="如：大肥鱼 或 15***09"></label>
+      <label>时间${_fsel("days", f.days, dayOpts)}</label>
+      <label style="grid-column:1 / -1">内容关键词（正文 / OCR / 判定依据 / 原因）<input data-f="kw" type="text" value="${esc(f.kw || "")}" placeholder="如：引流 或 关键词"></label>
+    </div>
+    <div class="ffoot">
+      <span class="fhint">筛选只影响本页显示，不删除任何条目</span>
+      <button class="btn sm ghost" type="button" data-fact="reset">清空条件</button>
+      <button class="btn sm primary" type="button" data-fact="apply">应用筛选</button>
+    </div>`;
+}
+
+/* 加入模型准确性测试样本库（单条或勾选批量）。expect: true=应转 / false=不应转 */
+async function benchAdd(cids, expect) {
+  const ids = (cids || []).map((x) => Number(x)).filter(Boolean);
+  if (!ids.length) {
+    toast("先勾选条目", "warn", "勾选候选 / 隔离区条目后，再点「加入跑测：不应转 / 应转」", 3500);
+    return null;
+  }
+  try {
+    const r = await api("/api/bench", {
+      method: "POST",
+      body: JSON.stringify({ action: "add", cids: ids, expect: !!expect }),
+    });
+    if (r.ok === false) { toast("加入跑测失败", "err", r.error || "", 6000); return null; }
+    let msg = r.message || "";
+    if ((r.skipped || []).length) {
+      msg += "；" + r.skipped.slice(0, 4).map((x) => `#${x.cid} ${x.reason}`).join("；");
+    }
+    toast(`已加入跑测（${expect ? "应转" : "不应转"}）`, "ok", msg, 4800);
+    if (S.bench) loadBench(false); else S.bench = null;   // 下次进页面重新拉
+    return r;
+  } catch (e) {
+    toast("加入跑测失败", "err", String((e && e.message) || e), 6000);
+    return null;
+  }
+}
+
+/* ==================================================================
+   2027-01-02 模型准确性测试页（样本回测：云端模型 / 本地 VLM / 两者对比）
+   ================================================================== */
+async function loadBench(showErr) {
+  try {
+    S.bench = await api("/api/bench");
+  } catch (e) {
+    if (showErr && !S.bench) {
+      S.bench = { samples: [], counts: {}, state: {}, error: String((e && e.message) || e) };
+    }
+  }
+  if (S.tab === "bench") renderBenchPage();
+  scheduleBenchPoll();
+}
+
+function scheduleBenchPoll() {
+  clearTimeout(S.benchTimer || 0);
+  S.benchTimer = 0;
+  const st = (S.bench && S.bench.state) || {};
+  if (!st.running) return;
+  S.benchTimer = setTimeout(() => { loadBench(false); }, 1300);
+}
+
+function _benchStats(samples, engine) {
+  let n = 0, pass = 0, match = 0, miss = 0, leak = 0, err = 0, ms = 0, imp = 0, reg = 0;
+  (samples || []).forEach((s) => {
+    const r = (s.last_results || {})[engine];
+    if (!r) return;
+    n += 1;
+    if (r.error) {
+      err += 1;
+    } else {
+      if (r.passed) pass += 1;
+      if (r.match) match += 1;
+      else if (s.expect) miss += 1; else leak += 1;
+    }
+    ms += Number(r.elapsed_ms || 0);
+    const p = r.prev;
+    if (p && !p.error && !r.error && !!p.passed !== !!r.passed) {
+      if (r.passed) imp += 1; else reg += 1;
+    }
+  });
+  return { n, pass, match, miss, leak, err, ms: n ? Math.round(ms / n) : 0, imp, reg };
+}
+
+function _benchKpi(label, st) {
+  if (!st.n) {
+    return `<div class="bench-kpi"><b>${esc(label)}</b><br><span class="bench-note">还没跑过（点上方「开始跑测」）</span></div>`;
+  }
+  const rate = Math.round((st.match / st.n) * 100);
+  return `<div class="bench-kpi">
+    <b>${esc(label)}</b> <span class="bench-note">已测 ${st.n} 条 · 平均 ${st.ms}ms</span><br>
+    <span class="kbig">${rate}%</span> <span>符合期望</span>
+    （通过 ${st.pass} · 误杀 <span class="${st.miss ? "kbad" : ""}">${st.miss}</span> · 误放 <span class="${st.leak ? "kbad" : ""}">${st.leak}</span>${st.err ? ` · <span class="kbad">出错 ${st.err}</span>` : ""}）<br>
+    <span class="bench-note">符合期望 = 期望应转的判过线 / 期望不应转的没判过线。${(st.imp || st.reg) ? `较上次同引擎：<span class="kimpr">↑${st.imp}</span> <span class="kregr">↓${st.reg}</span>` : ""}</span>
+  </div>`;
+}
+
+function _benchCell(r, expect) {
+  if (!r) return `<span class="bench-note">— 未测</span>`;
+  if (r.error) {
+    return `<div class="bench-res"><div class="rl1"><span class="bench-pill err">出错</span></div><div class="rwhy">${esc(r.error)}</div></div>`;
+  }
+  const pass = !!r.passed;
+  const good = (pass === !!expect);
+  const rel = good ? (expect ? "符合·应转过线" : "符合·不应转没过") : (expect ? "误杀·应转没过" : "误放·不应转过线");
+  let delta = "";
+  if (r.prev && !r.prev.error && !!r.prev.passed !== pass) {
+    delta = pass
+      ? `<span class="bench-delta up" title="上次没过（${esc(String(r.prev.score))} 分）→ 这次通过">↑ 进步</span>`
+      : `<span class="bench-delta down" title="上次通过（${esc(String(r.prev.score))} 分）→ 这次没过">↓ 退步</span>`;
+  }
+  const when = r.at ? String(r.at).slice(5, 16) : "";
+  return `<div class="bench-res">
+    <div class="rl1">
+      <span class="bench-pill ${good ? "ok" : "bad"}">${rel}</span>
+      <b>${esc(r.category || "?")} ${esc(String(r.score))}分</b>${delta}
+    </div>
+    <div class="rwhy">门槛 ${r.floor != null ? Number(r.floor).toFixed(1) : "?"} · ${r.elapsed_ms || 0}ms${r.model ? " · " + esc(r.model) : ""}${when ? " · " + esc(when) : ""}</div>
+    ${r.reason ? `<div class="rwhy" title="${esc(r.reason)}">${esc(String(r.reason).slice(0, 90))}</div>` : ""}
+  </div>`;
+}
+
+function _benchRow(s) {
+  const exp = !!s.expect;
+  const imgs = s.images || [];
+  const thumbs = imgs.length
+    ? `<div class="bench-thumbs">${imgs.slice(0, 4).map((m) =>
+        `<img src="/api/bench_img?cid=${encodeURIComponent(s.cid)}&i=${m.i}&w=160" data-full="/api/bench_img?cid=${encodeURIComponent(s.cid)}&i=${m.i}" alt="图 ${m.i + 1}" loading="lazy">`).join("")}${
+        imgs.length > 4 ? `<span class="bench-note">+${imgs.length - 4}</span>` : ""}</div>`
+    : `<div class="bench-note">（无图）</div>`;
+  const txt = String(s.text || "").trim() || (s.forward_summary ? `[合并转发] ${s.forward_summary}` : "")
+    || (s.ocr_text ? `OCR：${s.ocr_text}` : "（只有图，没有文字）");
+  const cur = s.current_model_verdict || {};
+  const curTxt = (cur.category || cur.score != null)
+    ? `<div class="bench-src">入库当时：${esc(cur.category || "?")} ${esc(String(cur.score == null ? "?" : cur.score))}分${cur.status ? " · " + esc(cur.status) : ""}</div>`
+    : "";
+  return `<tr data-cid="${esc(String(s.cid))}">
+    <td><b>#${esc(String(s.cid))}</b><div class="bench-note">${esc(s.added_at || "")}</div></td>
+    <td class="bench-samp">
+      <div class="bench-text" title="点击展开 / 收起全文">${esc(txt)}</div>
+      ${thumbs}
+      ${curTxt}
+    </td>
+    <td>
+      <div class="bench-exp">
+        <button class="btn xs ghost${!exp ? " on-no" : ""}" data-bexp="0" type="button" title="把期望改为「不应转」：你认为模型不该判它过线">不应转</button>
+        <button class="btn xs ghost${exp ? " on-yes" : ""}" data-bexp="1" type="button" title="把期望改为「应转」：你认为模型该判它过线">应转</button>
+      </div>
+      ${s.expect_note ? `<div class="bench-note" style="margin-top:3px">${esc(s.expect_note)}</div>` : ""}
+    </td>
+    <td>${_benchCell((s.last_results || {}).cloud, exp)}</td>
+    <td>${_benchCell((s.last_results || {}).local, exp)}</td>
+    <td>
+      <div class="bench-ops">
+        <button class="btn xs ghost" data-brerun type="button" title="只用当前选中的引擎重跑这一条">重跑</button>
+        <button class="btn xs danger" data-bdel type="button" title="从样本库删除（连同复制的图片）">删除</button>
+      </div>
+    </td>
+  </tr>`;
+}
+
+async function benchRunSubmit(body) {
+  try {
+    const payload = Object.assign({ action: "run" }, body || {});
+    const samples = (S.bench && S.bench.samples) || [];
+    if ((payload.engine === "cloud" || payload.engine === "both") && !payload.cids && samples.length > 10) {
+      if (!window.confirm(`用云端模型跑 ${samples.length} 条样本？\n\n· 每条都会真实请求一次云端 API，消耗配额 / token（不计入今日用量统计）\n· 样本多时耗时会比较长，建议先用「只重跑上次没达标的」或「指定样本重跑」\n\n确定开始？`)) return;
+    }
+    const r = await api("/api/bench", { method: "POST", body: JSON.stringify(payload) });
+    if (r.ok === false) return toast("没法开始跑测", "err", r.error || "", 7000);
+    toast("已开始跑测", "ok", r.message || "", 4000);
+    await loadBench(true);
+  } catch (e) {
+    toast("跑测请求失败", "err", String((e && e.message) || e), 7000);
+  }
+}
+
+async function renderBenchPage() {
+  const host = $("bench-page");
+  if (!host) return;
+  if (S.tab !== "bench") return;
+  if (S.bench === null) {
+    host.innerHTML = `<div class="callout">正在读模型准确性测试样本…</div>`;
+    await loadBench(true);
+    return;
+  }
+  const samples = S.bench.samples || [];
+  const counts = S.bench.counts || {};
+  const st = S.bench.state || {};
+  const engine = S.benchEngine || "cloud";
+  const running = !!st.running;
+  if (S.bench.error) {
+    host.innerHTML = `<div class="callout warn">读取模型准确性测试数据失败：${esc(S.bench.error)}</div>`;
+    return;
+  }
+  const sc = _benchStats(samples, "cloud");
+  const sl = _benchStats(samples, "local");
+  let both = 0, agree = 0, diff = 0;
+  samples.forEach((s) => {
+    const c = (s.last_results || {}).cloud, l = (s.last_results || {}).local;
+    if (c && l && !c.error && !l.error) {
+      both += 1;
+      if (!!c.passed === !!l.passed) agree += 1; else diff += 1;
+    }
+  });
+  const tip = engine === "cloud"
+    ? "云端引擎：每条样本会真实请求云端 API，样本多时耗时且消耗配额"
+    : (engine === "local"
+      ? "本地引擎：不花 token，但每条要几秒，期间线上判定会变慢"
+      : "对比引擎：同一批样本两套都跑，耗时与云端消耗翻倍");
+  const prog = (running || st.done)
+    ? `<div class="bprog">
+        <div class="bench-pbar"><i style="width:${st.total ? Math.round((st.done / st.total) * 100) : 0}%"></i></div>
+        <span>${running
+          ? `正在跑测（${esc(String(st.engine || ""))}）· 当前 ${st.current_cid ? "#" + esc(String(st.current_cid)) : "准备中"} · 已完成 ${st.done}/${st.total} · 已用 ${st.elapsed_s || 0}s`
+          : `上次跑测${st.stopped ? "已手动停止" : "完成"}：${st.done}/${st.total}${st.error ? " · 出错：" + esc(st.error) : ""}`}${st.model ? ` · 模型：${esc(st.model)}` : ""}</span>
+      </div>`
+    : "";
+  host.innerHTML = `
+    <div class="cp-banner bench-banner">
+      <h3>🧪 模型准确性测试 <span class="badge-sm">${counts.total || 0} 条样本 · 应转 ${counts.yes || 0} · 不应转 ${counts.no || 0}</span></h3>
+      <div>把你认为「模型判错了」或「判对了」的候选内容存成样本，标上期望（<b>应转</b> / <b>不应转</b>）；
+      换模型、改提示词、调门槛之后，让模型按<b>线上同一套判定口径</b>把这些样本重判一遍，看误判有没有变好。
+      样本只保存在本机 <code>data/model_bench/</code>（不随仓库 / 发布版分发）。</div>
+      <div class="bench-help">
+        <div>
+          <h4>怎么用（三步）</h4>
+          <ol>
+            <li><b>加样本</b>：到「候选队列」或「隔离区」，在卡片上点「加入跑测：不应转 / 应转」；也可以先勾选多条，再用顶部工具栏的「加入跑测：不应转 / 应转」批量加入。同一个 cid 再加入一次 = 更新期望。</li>
+            <li><b>选引擎</b>：<b>云端模型</b>（线上云端定稿链路）/ <b>本地 VLM</b>（本机视觉语言模型，与线上同一口径）/ <b>两者对比</b>（同一批样本各跑一遍，看分歧）。</li>
+            <li><b>看结果</b>：每行显示「符合·应转过线 / 符合·不应转没过 / 误杀 / 误放 / 出错」，并标出与上次同引擎跑测相比的 ↑进步 / ↓退步。改完模型或提示词后再跑一遍，就知道是变好还是变坏。</li>
+          </ol>
+        </div>
+        <div>
+          <h4>注意</h4>
+          <ul>
+            <li class="warn"><b>云端模型会真实消耗 API 配额</b>：每条样本按线上同样方式请求一次云端（带图还会算图片 token）。样本越多，花费和耗时越长；建议先用「只重跑上次没达标的」或单条「重跑」控制量。跑测不计入今日 token 用量统计。</li>
+            <li class="warn"><b>本地 VLM 跑测时线上判定会变慢</b>：面板与搬屎共用同一个本机模型服务，跑测是单线程逐条请求，每条通常几秒；可随时点「停止」，会在当前这条跑完后停下。</li>
+            <li><b>不影响线上</b>：跑测不写候选池、不发布、不改任何候选或隔离条目状态，只更新样本库里的最近结果。</li>
+            <li><b>判过线口径</b>：分数达到当前配置的投放门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且模型 <code>worth ≠ false</code>，与线上投放一致；改门槛后重跑即可看影响。</li>
+            <li>纯文字样本（无图）只能用云端模型跑，本地 VLM 判不了；已拦截条目没有原文和图，不能当样本。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+    <div class="bench-bar">
+      <div class="seg" id="bench-engine">
+        <button type="button" data-engine="cloud" class="${engine === "cloud" ? "on" : ""}">云端模型</button>
+        <button type="button" data-engine="local" class="${engine === "local" ? "on" : ""}">本地 VLM</button>
+        <button type="button" data-engine="both" class="${engine === "both" ? "on" : ""}">两者对比</button>
+      </div>
+      <label class="bench-scope"><input type="checkbox" id="bench-only-failed"${S.benchOnlyFailed ? " checked" : ""}>只重跑上次没达标的（没测过的也会跑）</label>
+      <button class="btn sm primary" id="bench-start" type="button"${running || !samples.length ? " disabled" : ""}>${running ? "跑测中…" : "开始跑测"}</button>
+      <button class="btn sm ghost" id="bench-stop" type="button"${running ? "" : " disabled"}>停止</button>
+      <button class="btn sm ghost" id="bench-refresh" type="button">刷新</button>
+      <span class="bench-tip">${esc(tip)}</span>
+      ${prog}
+    </div>
+    <div class="bench-kpis">
+      ${_benchKpi("云端模型", sc)}
+      ${_benchKpi("本地 VLM", sl)}
+      <div class="bench-kpi"><b>云端 vs 本地</b><br>${both
+        ? `都有结果 ${both} 条 · 一致 <span class="kgood">${agree}</span> · 分歧 <span class="${diff ? "kbad" : ""}">${diff}</span>`
+        : `<span class="bench-note">两套都跑过才有对比</span>`}<br><span class="bench-note">分歧 = 一边判过线、一边判没过线</span></div>
+    </div>
+    ${samples.length
+      ? `<div class="bench-wrap"><table class="bench-table">
+          <thead><tr><th>#</th><th>样本（当时内容）</th><th>期望</th><th>云端模型最近结果</th><th>本地 VLM 最近结果</th><th>操作</th></tr></thead>
+          <tbody>${samples.map(_benchRow).join("")}</tbody>
+        </table></div>`
+      : `<div class="callout">样本库还是空的。到「候选队列」或「隔离区」的卡片上点「加入跑测：不应转 / 应转」（也可以先勾选多条批量加入），再回到这里开始跑测。</div>`}
+  `;
+  host.querySelectorAll("#bench-engine button").forEach((b) => {
+    b.onclick = () => { S.benchEngine = b.dataset.engine; renderBenchPage(); };
+  });
+  const of = $("bench-only-failed");
+  if (of) of.onchange = () => { S.benchOnlyFailed = of.checked; };
+  const bs = $("bench-start");
+  if (bs) bs.onclick = () => benchRunSubmit({ engine: S.benchEngine, only_failed: !!S.benchOnlyFailed });
+  const bstop = $("bench-stop");
+  if (bstop) bstop.onclick = async () => {
+    try {
+      const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "stop" }) });
+      toast(r.ok ? "正在停止" : "停止失败", r.ok ? "ok" : "err", r.message || r.error || "", 4000);
+    } catch (e) { toast("停止失败", "err", String((e && e.message) || e), 5000); }
+  };
+  const br = $("bench-refresh");
+  if (br) br.onclick = () => loadBench(true);
+  host.querySelectorAll("tr[data-cid]").forEach((tr) => {
+    const cid = Number(tr.dataset.cid);
+    tr.querySelectorAll("[data-bexp]").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          const r = await api("/api/bench", {
+            method: "POST",
+            body: JSON.stringify({ action: "set_expect", cid, expect: b.dataset.bexp === "1" }),
+          });
+          if (r.ok === false) return toast("没改成", "err", r.error || "", 5000);
+          toast("期望已改", "ok", r.message || "", 3000);
+          loadBench(true);
+        } catch (e) { toast("没改成", "err", String((e && e.message) || e), 5000); }
+      };
+    });
+    const rerun = tr.querySelector("[data-brerun]");
+    if (rerun) rerun.onclick = () => {
+      if (running) return toast("正在跑测中", "warn", "等这一轮结束再单独重跑", 4000);
+      benchRunSubmit({ engine: (S.benchEngine === "both" ? "both" : S.benchEngine), cids: [cid] });
+    };
+    const del = tr.querySelector("[data-bdel]");
+    if (del) del.onclick = async () => {
+      if (!window.confirm(`从样本库删除 #${cid}？\n\n· 只删样本库里的这条记录和图片副本\n· 不影响候选队列 / 隔离区里的原条目`)) return;
+      try {
+        const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "delete", cids: [cid] }) });
+        if (r.ok === false) return toast("删除失败", "err", r.error || "", 5000);
+        toast("已删除", "ok", r.message || "", 3500);
+        loadBench(true);
+      } catch (e) { toast("删除失败", "err", String((e && e.message) || e), 5000); }
+    };
+  });
+  host.querySelectorAll(".bench-text").forEach((el2) => { el2.onclick = () => el2.classList.toggle("open"); });
+  host.querySelectorAll(".bench-thumbs img").forEach((im) => {
+    im.onclick = (e) => { e.stopPropagation(); qLightbox(im.dataset.full, im.alt); };
+  });
+  scheduleBenchPoll();
+}

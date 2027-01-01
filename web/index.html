@@ -187,6 +187,7 @@
         <button class="tab" data-tab="audit" title="审核相关配置项汇总：审核推给谁、哪些情况进审核/隔离、审核通知模式（卡片三栏并排）、连发与嵌套记录转审、链接审查、隐私，全部集中一页（配置组可一键折叠）">审核配置项汇总</button>
         <button class="tab" data-tab="strategy" title="个性化快速配置策略：主策略单选 + 副策略多选，一键预配置参数；冲突自动拦截，套用前先看沙盘">个性化快速配置策略</button>
         <button class="tab hot" data-tab="cp" title="定制化内容处理策略：按内容语义让 AI 判断某类内容怎么处理（不转 / 送审 / 只记录 / 降权 / 加权）。它不是一键参数预设，和「个性化快速配置策略」是两回事">✦ 定制化内容处理策略</button>
+        <button class="tab hot" data-tab="bench" title="模型准确性测试：用你标注的样本（应转 / 不应转）让云端模型或本地 VLM 按线上同一口径重判，看换模型 / 改提示词 / 调门槛后误判有没有变好。跑测不发布、不写候选池、不记 token 用量">🧪 模型准确性测试</button>
         <div class="spacer"></div>
         <span class="badge-sm" id="save-state">配置已同步</span>
       </div>
@@ -231,36 +232,47 @@
 
       <!-- 候选 -->
       <div class="pane" id="pane-cands">
-        <div class="qbar cand-bar">
-          <div class="qinfo cand-info">
+        <div class="qbar cand-bar qbar-stack">
+          <div class="qinfo cand-info qbar-head">
             <div class="cand-title"><b>候选队列</b><span class="cand-sel" id="csel-count">未选</span></div>
             <span id="cbar-desc">正在加载…</span>
           </div>
-          <span class="sbox cand-sbox">
-            <input id="cand-search" class="cand-search" type="search"
-                   placeholder="搜索候选：关键词/分类/编号…（空格分隔多词联合查找）"
-                   title="搜索全部候选：关键词 / 发送者昵称 / 分类 / 理由 / 原文 / 编号（搜整个候选队列，不只是已加载的）；支持空格分隔多个关键词联合查找（同时命中才显示，比如「昵称 关键词」）。回车下一条，Shift+回车上一条">
-            <span class="snav" id="cand-nav">
-              <span class="scnt" id="cand-hcnt"></span>
-              <button type="button" class="sbtn" id="cand-prev" title="上一条（Shift+回车）">‹</button>
-              <button type="button" class="sbtn" id="cand-next" title="下一条（回车）">›</button>
+          <div class="qbar-tools">
+            <span class="sbox cand-sbox">
+              <input id="cand-search" class="cand-search" type="search"
+                     placeholder="搜索候选：卡片上显示的任何内容…（空格分隔多词联合查找）"
+                     title="搜索全部候选（不只是已加载的）：卡片上显示/悬停能看到的内容都能搜——候选号、分数、门槛差、分类、标签、展示状态、理由、关键词、原文、图内文字、群名、发送者昵称/脱敏QQ、消息号、时间、云端定稿/本地定稿等。空格分隔多个关键词联合查找（每个词都要命中，比如「昵称 关键词」）。回车下一条，Shift+回车上一条">
+              <span class="snav" id="cand-nav">
+                <span class="scnt" id="cand-hcnt"></span>
+                <button type="button" class="sbtn" id="cand-prev" title="上一条（Shift+回车）">‹</button>
+                <button type="button" class="sbtn" id="cand-next" title="下一条（回车）">›</button>
+              </span>
             </span>
-          </span>
-          <div class="cand-tools">
-            <button class="btn sm ghost" id="c-selectall">全选</button>
-            <button class="btn sm danger" id="c-destroy"
-                    title="直接删掉选中的候选（连带本地图片），今天已投放的会保留给日报">删除选中</button>
-            <span class="cand-more">
-              <button class="btn sm ghost" id="cand-more-btn" title="清理过期 / 按现门槛重判 / 补采历史">更多 ▾</button>
-              <div class="cand-more-menu" id="cand-more-menu" hidden>
-                <button class="btn sm ghost" id="c-clean"
-                        title="立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片">清理过期</button>
-                <button class="btn sm ghost" id="c-regate"
-                        title="按当前门槛把低分记录重新判一遍：够线的捞回待投。改了及格线或分类门槛后点它">按现门槛重判</button>
-                <button class="btn sm ghost" id="c-backfill"
-                        title="回头翻一遍源群历史，把程序没在线时群里发的内容补进来（关机、断网、重启那段的漏网）。重复内容会自动跳过，不会重复进候选">补采历史</button>
-              </div>
-            </span>
+            <div class="cand-tools">
+              <button class="btn sm ghost" id="c-selectall">全选</button>
+              <span class="fwrap">
+                <button class="btn sm ghost" id="cand-filter-btn" type="button"
+                        title="按分类 / 状态 / 来源群 / 发送者 / 分数区间 / 是否达标 / 有无图 / 时间 / 路由筛选整个候选池，可与搜索叠加">筛选</button>
+                <div class="fpop" id="cand-filter-pop" hidden></div>
+              </span>
+              <button class="btn sm ghost bench-batch" id="c-bench-no" type="button"
+                      title="把勾选的候选加入「模型准确性测试」样本库，期望标为「不应转」（你认为模型不该判它过线）">加入跑测：不应转</button>
+              <button class="btn sm ghost bench-batch" id="c-bench-yes" type="button"
+                      title="把勾选的候选加入「模型准确性测试」样本库，期望标为「应转」（你认为模型该判它过线）">加入跑测：应转</button>
+              <button class="btn sm danger" id="c-destroy"
+                      title="直接删掉选中的候选（连带本地图片），今天已投放的会保留给日报">删除选中</button>
+              <span class="cand-more">
+                <button class="btn sm ghost" id="cand-more-btn" title="清理过期 / 按现门槛重判 / 补采历史">更多 ▾</button>
+                <div class="cand-more-menu" id="cand-more-menu" hidden>
+                  <button class="btn sm ghost" id="c-clean"
+                          title="立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片">清理过期</button>
+                  <button class="btn sm ghost" id="c-regate"
+                          title="按当前门槛把低分记录重新判一遍：够线的捞回待投。改了及格线或分类门槛后点它">按现门槛重判</button>
+                  <button class="btn sm ghost" id="c-backfill"
+                          title="回头翻一遍源群历史，把程序没在线时群里发的内容补进来（关机、断网、重启那段的漏网）。重复内容会自动跳过，不会重复进候选">补采历史</button>
+                </div>
+              </span>
+            </div>
           </div>
         </div>
         <div class="cands" id="cands"><div class="empty-c">候选池还是空的。</div></div>
@@ -268,19 +280,29 @@
 
       <!-- 隔离区 -->
       <div class="pane" id="pane-quarantine">
-        <div class="qbar">
-          <div class="qinfo">
+        <div class="qbar qbar-stack">
+          <div class="qinfo qbar-head">
             <b>敏感内容隔离区</b>
             <span id="q-desc">命中敏感分类的内容不会发到任何目标群 / 中转群；配了审核群时只推一份到审核群给人看。</span>
           </div>
-          <div class="spacer"></div>
-          <button class="btn sm ghost" id="q-refresh">刷新</button>
-          <button class="btn sm ghost" id="q-selectall">全选</button>
-          <button class="btn sm danger" id="q-destroy">销毁选中</button>
-          <button class="btn sm" id="q-stage" title="把选中的条目发进中转群（逐条气泡，和正常投放同一种格式）。判定上被隔离、但你看过觉得能发的，用这里。发完再点「发到目标群」就能合并成一张卡">发到中转群</button>
-          <button class="btn sm" id="q-send" title="把选中的「仅中转」条目按批次合并成卡片发到目标群；用的是中转群已有的消息，不会重复发送。没有中转记录的老数据会用本地内容拼一张卡（多条合成同一张）">发到目标群</button>
-          <button class="btn sm ghost" id="q-send-all" title="中转群里所有待确认的条目，按批次各合成一张卡发出去">全部合并转发</button>
-          <button class="btn sm primary" id="q-release">放行选中</button>
+          <div class="qbar-tools">
+            <button class="btn sm ghost" id="q-refresh">刷新</button>
+            <button class="btn sm ghost" id="q-selectall">全选</button>
+            <span class="fwrap">
+              <button class="btn sm ghost" id="q-filter-btn" type="button"
+                      title="按类型 / 敏感类别 / 拦截原因 / 来源群 / 发送者 / 时间 / 内容关键词筛选隔离区条目">筛选</button>
+              <div class="fpop" id="q-filter-pop" hidden></div>
+            </span>
+            <button class="btn sm ghost bench-batch" id="q-bench-no" type="button"
+                    title="把勾选的条目加入「模型准确性测试」样本库，期望标为「不应转」">加入跑测：不应转</button>
+            <button class="btn sm ghost bench-batch" id="q-bench-yes" type="button"
+                    title="把勾选的条目加入「模型准确性测试」样本库，期望标为「应转」">加入跑测：应转</button>
+            <button class="btn sm danger" id="q-destroy">销毁选中</button>
+            <button class="btn sm" id="q-stage" title="把选中的条目发进中转群（逐条气泡，和正常投放同一种格式）。判定上被隔离、但你看过觉得能发的，用这里。发完再点「发到目标群」就能合并成一张卡">发到中转群</button>
+            <button class="btn sm" id="q-send" title="把选中的「仅中转」条目按批次合并成卡片发到目标群；用的是中转群已有的消息，不会重复发送。没有中转记录的老数据会用本地内容拼一张卡（多条合成同一张）">发到目标群</button>
+            <button class="btn sm ghost" id="q-send-all" title="中转群里所有待确认的条目，按批次各合成一张卡发出去">全部合并转发</button>
+            <button class="btn sm primary" id="q-release">放行选中</button>
+          </div>
         </div>
         <div class="callout warn" id="q-tip" style="margin:0 12px 8px">
           「发到中转群」只进你的中转群，你确认后再「发到目标群」；「放行选中」是把条目打回待投队列按正常规则走。
@@ -328,6 +350,13 @@
       <div class="pane" id="pane-cp">
         <div class="models" id="cp-page">
           <div class="callout">正在读定制化内容处理策略…</div>
+        </div>
+      </div>
+
+      <!-- 模型准确性测试（用样本回测模型判定能力 / 换模型、改提示词后的效果） -->
+      <div class="pane" id="pane-bench">
+        <div class="models bench-page" id="bench-page">
+          <div class="callout">正在读模型准确性测试样本…</div>
         </div>
       </div>
     </section>

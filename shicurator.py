@@ -6584,6 +6584,18 @@ def heuristic_score(text: str, images=None) -> dict:
             "reason": "启发式打分（未配 API key）", "roast": "", "fact": {}}
 
 
+_USAGE_MUTE_TLS = threading.local()
+
+
+def usage_muted(on: bool = True) -> None:
+    """当前线程暂停 token 记账（模型准确性测试跑测用）。
+
+    用 threading.local 而不是替换全局 record_usage：面板跑测线程与线上判定线程
+    共用同一个进程，全局替换会让线上并发期间的用量一起不记账。
+    """
+    _USAGE_MUTE_TLS.off = bool(on)
+
+
 def record_usage(usage: dict, out_chars: int = 0) -> None:
     """记一次调用的 token 用量。
 
@@ -6591,6 +6603,8 @@ def record_usage(usage: dict, out_chars: int = 0) -> None:
     现在只存 token 和峰谷档：token 是官方返回值，峰谷是调用当场记的 phase。
     这一行本身不存钱 —— 存钱就会存成旧价，改价之后全错。
     """
+    if getattr(_USAGE_MUTE_TLS, "off", False):
+        return
     usage = usage or {}
     p = int(usage.get("prompt_tokens") or 0)
     c = int(usage.get("completion_tokens") or 0)
@@ -24110,94 +24124,292 @@ def _disp_with_hold(disp: str, row=None, **kw) -> str:
     return disp
 
 
-def candidates_page(offset: int = 0, limit: int = 20, q: str = "") -> dict:
-    """候选队列分页/搜索（2026-12-21 第 16 条）：滚动加载旧消息 + 关键字搜全部候选。
+def _cand_item(r, kw_panel: bool):
+    """一行候选 → (面板卡片数据, extra 字典)。候选列表与搜索共用同一份转换。"""
+    try:
+        ev = json.loads(r["extra"] or "{}") if "extra" in r.keys() else {}
+    except Exception:  # noqa: BLE001
+        ev = {}
+    _f = ev.get("fact") if isinstance(ev.get("fact"), dict) else {}
+    item = {
+        "id": r["id"], "score": r["score"], "category": r["category"],
+        "tags": [t for t in (r["tags"] or "").split(",") if t],
+        "share": r["share"], "freshness": r["freshness"], "info": r["info_gain"],
+        "delight": r["delight"], "reason": r["reason"], "roast": r["roast"],
+        "keywords": ([k for k in (r["keywords"] or "").split(",") if k] if kw_panel else []),
+        "status": r["status"], "route": r["route"], "engine": r["engine"],
+        "agg": ev.get("agg") or {}, "screenshot": ev.get("screenshot") or {},
+        "text_only": ev.get("text_only") or {}, "punch": ev.get("punch") or {},
+        "local": ev.get("local") or {}, "route_why": ev.get("route_why") or "",
+        "vt_no_review": ev.get("vt_no_review") or "",
+        "fact": {
+            "verdict": _f.get("verdict") or "",
+            "basis": _f.get("basis") or "",
+            "mode": _f.get("mode") or "",
+            "via": _f.get("via") or "",
+            "source": _f.get("source") or "",
+            "claim": _f.get("claim") or "",
+            "supported_parts": list(_f.get("supported_parts") or []),
+            "unsupported_parts": list(_f.get("unsupported_parts") or []),
+            "supported_links": list(_f.get("supported_links") or []),
+            "unsupported_links": list(_f.get("unsupported_links") or []),
+            "silent": bool(_f.get("silent")),
+            "links": (list(_f.get("links") or [])
+                      or _fact_links(_f.get("source"))
+                      or _fact_links(_f.get("basis"))),
+        },
+        "disposition": _disp_with_hold(disposition_of(r["status"], r["score"], r["category"],
+                                      r["route"], defer=(r["defer_reason"] or ""),
+                                      engine=str(r["engine"] or ""), extra=ev), r),
+        "source_group": r["source_group"], "group_name": _group_name_of(r["source_group"]),
+        "created_at": (r["created_at"] or "")[5:16],
+        "created_full": r["created_at"] or "",
+        "text": (r["content_text"] or "")[:1200],
+        "images": [{"rid": r["raw_id"], "i": i}
+                   for i in range(min(len(_split_json_list(r["image_paths"])
+                                        or ([r["image_path"]] if r["image_path"] else [])), 9))],
+        "sender_name": r["sender_name"] or "",
+        "sender_uin": _mask_uin(r["sender_uin"]),
+        "msg_id": r["source_msg_id"] or 0,
+    }
+    return item, ev
 
-    q 命中范围：候选号/分数/状态/分类/理由/吐槽/延迟原因/标签/关键词/原文/图内文字/屏蔽原因/
-    发送者昵称与脱敏 QQ/消息号/来源群号。
-    返回 {items, total, offset, limit, q}。
+
+def _cand_haystack(it: dict, r, ev: dict) -> str:
+    """候选卡上能看到的全部文字（含悬停提示/徽标）→ 小写检索串。
+
+    搜索框承诺「卡片上显示的东西都能搜」：群名（协议端实时取，库里只有群号）、
+    脱敏 QQ、展示状态、门槛与差值、路由标签、连发/拆包/同批、影视/笑点/查真假/
+    预筛等徽标、原文全文、时间一并纳入；图内文字虽不显示在候选卡上，旧版能搜，保留。
+    """
+    cat = str(it.get("category") or "")
+    tags = list(it.get("tags") or [])
+    try:
+        score = float(it.get("score") or 0)
+    except (TypeError, ValueError):
+        score = 0.0
+    try:
+        floor = float(effective_floor(cat)) if cat else float(_cfg.get("score_threshold", 5) or 5)
+    except Exception:  # noqa: BLE001
+        floor = 0.0
+    gap = abs(score - floor)
+    route = str(it.get("route") or "")
+    route_label = {"cloud": "云端定稿", "api": "云端定稿", "local": "本地定稿",
+                   "defer": "待谷时"}.get(route, "")
+    if not route_label and it.get("status") in ("rejected_low", "rejected_dead"):
+        route_label = "未精修"
+    loc = it.get("local") or {}
+    parts = [
+        f"#{it.get('id')}", str(it.get("id") or ""), str(it.get("score") or ""),
+        cat, " ".join(tags), ("+" + " +".join(tags)) if tags else "",
+        f"门槛 {floor:.1f}｜{'+' if score >= floor else '−'}{gap:.1f}",
+        str(it.get("disposition") or ""), str(it.get("status") or ""),
+        str(it.get("reason") or ""), str(it.get("roast") or ""),
+        " ".join(it.get("keywords") or []),
+        str(r["ocr_text"] or "") if "ocr_text" in r.keys() else "",
+        str(r["content_text"] or "") if "content_text" in r.keys() else str(it.get("text") or ""),
+        str(it.get("group_name") or ""), str(it.get("source_group") or ""),
+        str(it.get("sender_name") or ""), str(it.get("sender_uin") or ""),
+        (f"消息 {it.get('msg_id')}" if it.get("msg_id") else ""),
+        str(it.get("created_at") or ""), str(it.get("created_full") or ""),
+        route_label, str(it.get("route_why") or ""), str(it.get("engine") or ""),
+    ]
+    loc_parts = [str(loc.get("engine") or ""), str(loc.get("engine_note") or ""),
+                 str(loc.get("fail") or "")]
+    try:
+        _lshare = float(loc.get("share"))
+        loc_parts.append(f"初筛{_lshare:.1f}→{it.get('score')}")
+    except (TypeError, ValueError):
+        pass
+    parts += loc_parts
+    agg = it.get("agg") or {}
+    if agg.get("parts"):
+        parts.append(f"连发 {agg.get('parts')}")
+    sp = agg.get("split") or {}
+    if sp.get("total"):
+        parts.append(f"拆 {sp.get('of')}/{sp.get('total')}")
+    ba = agg.get("batch") or {}
+    if ba.get("total"):
+        parts.append(f"同批 {ba.get('of')}/{ba.get('total')}")
+    ss = it.get("screenshot") or {}
+    if ss.get("hit"):
+        parts += ["影视" + ("" if ss.get("action") != "low" else "·无梗"),
+                  " ".join(str(x) for x in (ss.get("hits") or [])), str(ss.get("why") or "")]
+    pu = it.get("punch") or {}
+    if pu.get("quote"):
+        parts += [f"笑点·{pu.get('type') or '未归类'}", str(pu.get("type") or ""),
+                  str(pu.get("why") or ""), str(pu.get("quote") or "")]
+    fc = it.get("fact") or {}
+    if fc.get("verdict"):
+        _fm = str(fc.get("mode") or "")
+        parts += [f"查真假·{fc.get('verdict')}" + (f"·{_fm}" if _fm and _fm != "不适用" else ""),
+                  str(fc.get("verdict") or ""), _fm, str(fc.get("via") or ""),
+                  str(fc.get("claim") or ""), str(fc.get("basis") or ""),
+                  str(fc.get("source") or "")]
+        parts += [str(x) for x in (list(fc.get("supported_parts") or [])
+                                   + list(fc.get("unsupported_parts") or [])
+                                   + list(fc.get("links") or []))]
+    if it.get("vt_no_review"):
+        parts += ["无复核", str(it.get("vt_no_review") or "")]
+    _sf = ev.get("safety")
+    if _sf in ("high", "medium"):
+        parts.append("预筛·高" if _sf == "high" else "预筛·中")
+    elif _sf:
+        parts.append(str(_sf))
+    parts += [str(x) for x in (ev.get("safety_hits") or [])]
+    if "heuristic" in str(it.get("engine") or "") or "heuristic" in str(loc.get("engine") or ""):
+        parts.append("规则初筛")
+    return "\n".join(p for p in parts if p).lower()
+
+
+def _cand_pass_filters(it: dict, flt: dict) -> bool:
+    """候选队列「筛选」：结构化条件（分类/状态/来源群/发送者/分数区间/达标/有图/时间/路由）。"""
+    flt = flt or {}
+
+    def _s(k):
+        return str(flt.get(k) or "").strip()
+
+    cat = _s("cat")
+    if cat and str(it.get("category") or "") != cat:
+        return False
+    st = _s("status")
+    if st:
+        cur = str(it.get("status") or "")
+        if st == "low":
+            if cur not in ("rejected_low", "rejected_dead"):
+                return False
+        elif st == "dup":
+            if not cur.startswith("dup_"):
+                return False
+        elif st == "other":
+            if cur not in ("expired", "no_image", "withdrawn", "deferred"):
+                return False
+        elif cur != st:
+            return False
+    grp = _s("group")
+    if grp and str(it.get("source_group") or "") != grp:
+        return False
+    sender = _s("sender").lower()
+    if sender:
+        if (sender not in str(it.get("sender_name") or "").lower()
+                and sender not in str(it.get("sender_uin") or "").lower()):
+            return False
+    try:
+        mn = float(flt.get("min_score")) if flt.get("min_score") not in (None, "") else None
+        mx = float(flt.get("max_score")) if flt.get("max_score") not in (None, "") else None
+    except (TypeError, ValueError):
+        mn = mx = None
+    try:
+        sc = float(it.get("score") or 0)
+    except (TypeError, ValueError):
+        sc = 0.0
+    if mn is not None and sc < mn:
+        return False
+    if mx is not None and sc > mx:
+        return False
+    pv = _s("pass")
+    if pv in ("yes", "no"):
+        ccat = str(it.get("category") or "")
+        try:
+            floor = float(effective_floor(ccat)) if ccat else float(_cfg.get("score_threshold", 5) or 5)
+        except Exception:  # noqa: BLE001
+            floor = float(_cfg.get("score_threshold", 5) or 5)
+        ok = sc >= floor
+        if pv == "yes" and not ok:
+            return False
+        if pv == "no" and ok:
+            return False
+    hi = _s("has_img")
+    if hi == "yes" and not it.get("images"):
+        return False
+    if hi == "no" and it.get("images"):
+        return False
+    days = flt.get("days")
+    if days not in (None, "", 0, "0"):
+        try:
+            n = int(days)
+            dt = datetime.strptime(str(it.get("created_full") or "")[:19], "%Y-%m-%d %H:%M:%S")
+            if dt < datetime.now() - timedelta(days=n):
+                return False
+        except (TypeError, ValueError):
+            pass
+    rt = _s("route")
+    if rt:
+        cur = str(it.get("route") or "")
+        if rt == "cloud":
+            if cur not in ("cloud", "api"):
+                return False
+        elif rt == "local":
+            if cur != "local":
+                return False
+        elif rt == "defer":
+            if cur != "defer":
+                return False
+        elif rt == "none":
+            if cur:
+                return False
+    return True
+
+
+def candidates_page(offset: int = 0, limit: int = 20, q: str = "", filters: dict = None) -> dict:
+    """候选队列分页/搜索/筛选（2026-12-21 第 16 条）：滚动加载旧消息 + 关键字搜全部候选。
+
+    搜索口径（2027-01-02 修订）：只要候选卡上显示/悬停能看到的内容都能搜——
+    候选号、分数、门槛与差值、分类、标签、展示状态、理由、吐槽、关键词、原文全文、
+    图内文字、群名与群号、发送者昵称与脱敏 QQ、消息号、时间、路由与定稿引擎，
+    以及徽标里的连发/拆包/同批、影视截图、笑点、查真假、预筛等明细。
+    空格分隔多个关键词：每个词都要命中（组间 AND），每个词在全部展示字段里任意命中。
+    筛选（2027-01-02）：filters 为结构化条件（cat/status/group/sender/min_score/max_score/
+    pass/has_img/days/route），对全量候选生效，可与 q 组合（同时满足）。
+    返回 {items, total, offset, limit, q, filters, facets}。
     """
     offset = max(0, int(offset or 0))
     limit = max(1, min(100, int(limit or 20)))
     q = str(q or "").strip()
-    where, args = [], []
-    kws = [w for w in re.split(r"\s+", q) if w] if q else []
-    if kws:
-        fields = ["CAST(p.id AS TEXT)", "CAST(p.score AS TEXT)", "COALESCE(p.status,'')",
-                  "COALESCE(p.category,'')", "COALESCE(p.reason,'')", "COALESCE(p.roast,'')",
-                  "COALESCE(p.defer_reason,'')", "COALESCE(p.tags,'')", "COALESCE(p.keywords,'')",
-                  "COALESCE(p.block_reason,'')", "COALESCE(p.ocr_text,'')",
-                  "COALESCE(r.content_text,'')",
-                  # 2026-12-24：补发送者昵称/脱敏 QQ/消息号/来源群——之前「发布人昵称 + 内容」
-                  # 联合搜索时昵称不在字段列表里，整组 AND 条件永远不命中、一条都搜不到。
-                  "COALESCE(r.sender_name,'')", "COALESCE(r.sender_uin,'')",
-                  "CAST(COALESCE(r.source_msg_id,0) AS TEXT)", "COALESCE(r.source_group,'')"]
-        # 2026-12-23 第 11 条：空格分隔多个关键词 → 各关键词分组 OR、组间 AND（联合查找）
-        for _kw in kws:
-            like = "%" + _kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            where.append("(" + " OR ".join(f"{f} LIKE ? ESCAPE '\\'" for f in fields) + ")")
-            args.extend([like] * len(fields))
-    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    kws = [w.lower() for w in re.split(r"\s+", q) if w] if q else []
     kw_panel = sc_ocr.kw_opts(_cfg)["in_panel"]
+    flt = filters if isinstance(filters, dict) else {}
+    flt_on = any(v not in (None, "") for v in flt.values())
+    sel = ("SELECT p.*, r.content_text AS content_text, r.id AS raw_id, "
+           "r.image_path AS image_path, r.image_paths AS image_paths, "
+           "r.sender_name AS sender_name, r.sender_uin AS sender_uin, "
+           "r.source_msg_id AS source_msg_id FROM candidate_pool p "
+           "LEFT JOIN raw_messages r ON r.id = p.raw_message_id ")
     with db() as conn:
-        total = int(conn.execute(
-            "SELECT COUNT(*) c FROM candidate_pool p LEFT JOIN raw_messages r "
-            "ON r.id = p.raw_message_id" + wsql, tuple(args)).fetchone()["c"] or 0)
-        rows = conn.execute(
-            "SELECT p.*, r.content_text AS content_text, r.id AS raw_id, "
-            "r.image_path AS image_path, r.image_paths AS image_paths, "
-            "r.sender_name AS sender_name, r.sender_uin AS sender_uin, "
-            "r.source_msg_id AS source_msg_id FROM candidate_pool p "
-            "LEFT JOIN raw_messages r ON r.id = p.raw_message_id" + wsql +
-            " ORDER BY p.id DESC LIMIT ? OFFSET ?", tuple(args) + (limit, offset)).fetchall()
-        items = []
-        for r in rows:
-            try:
-                ev = json.loads(r["extra"] or "{}") if "extra" in r.keys() else {}
-            except Exception:  # noqa: BLE001
-                ev = {}
-            items.append({
-                "id": r["id"], "score": r["score"], "category": r["category"],
-                "tags": [t for t in (r["tags"] or "").split(",") if t],
-                "share": r["share"], "freshness": r["freshness"], "info": r["info_gain"],
-                "delight": r["delight"], "reason": r["reason"], "roast": r["roast"],
-                "keywords": ([k for k in (r["keywords"] or "").split(",") if k] if kw_panel else []),
-                "status": r["status"], "route": r["route"], "engine": r["engine"],
-                "agg": ev.get("agg") or {}, "screenshot": ev.get("screenshot") or {},
-                "text_only": ev.get("text_only") or {}, "punch": ev.get("punch") or {},
-                "local": ev.get("local") or {}, "route_why": ev.get("route_why") or "",
-                "vt_no_review": ev.get("vt_no_review") or "",
-                "fact": (lambda _f: {
-                    "verdict": _f.get("verdict") or "",
-                    "basis": _f.get("basis") or "",
-                    "mode": _f.get("mode") or "",
-                    "via": _f.get("via") or "",
-                    "source": _f.get("source") or "",
-                    "claim": _f.get("claim") or "",
-                    "supported_parts": list(_f.get("supported_parts") or []),
-                    "unsupported_parts": list(_f.get("unsupported_parts") or []),
-                    "supported_links": list(_f.get("supported_links") or []),
-                    "unsupported_links": list(_f.get("unsupported_links") or []),
-                    "silent": bool(_f.get("silent")),
-                    "links": (list(_f.get("links") or [])
-                              or _fact_links(_f.get("source"))
-                              or _fact_links(_f.get("basis"))),
-                })(ev.get("fact") if isinstance(ev.get("fact"), dict) else {}),
-                "disposition": _disp_with_hold(disposition_of(r["status"], r["score"], r["category"],
-                                              r["route"], defer=(r["defer_reason"] or ""),
-                                              engine=str(r["engine"] or ""), extra=ev), r),
-                "source_group": r["source_group"], "group_name": _group_name_of(r["source_group"]),
-                "created_at": (r["created_at"] or "")[5:16],
-                "created_full": r["created_at"] or "",
-                "text": (r["content_text"] or "")[:1200],
-                "images": [{"rid": r["raw_id"], "i": i}
-                           for i in range(min(len(_split_json_list(r["image_paths"])
-                                                or ([r["image_path"]] if r["image_path"] else [])), 9))],
-                "sender_name": r["sender_name"] or "",
-                "sender_uin": _mask_uin(r["sender_uin"]),
-                "msg_id": r["source_msg_id"] or 0,
-            })
-    return {"items": items, "total": total, "offset": offset, "limit": limit, "q": q}
+        _cats = conn.execute(
+            "SELECT COALESCE(category,'') c, COUNT(*) n FROM candidate_pool "
+            "GROUP BY 1 ORDER BY n DESC").fetchall()
+        _grps = conn.execute(
+            "SELECT COALESCE(source_group,0) g, COUNT(*) n FROM candidate_pool "
+            "GROUP BY 1 ORDER BY n DESC").fetchall()
+        facets = {
+            "categories": [{"value": x["c"], "count": x["n"]} for x in _cats if x["c"]],
+            "groups": [{"value": str(x["g"]), "name": _group_name_of(x["g"]), "count": x["n"]}
+                       for x in _grps],
+        }
+        if kws or flt_on:
+            # 展示字段（群名来自协议端、展示状态/门槛差值等是算出来的）库里没有现成列，
+            # 只能取回候选行在内存里拼出「卡片全文」再逐词匹配；候选池有保留期，量可控。
+            rows = conn.execute(sel + "ORDER BY p.id DESC").fetchall()
+            matched = []
+            for r in rows:
+                it, ev = _cand_item(r, kw_panel)
+                if kws and not all(k in _cand_haystack(it, r, ev) for k in kws):
+                    continue
+                if flt_on and not _cand_pass_filters(it, flt):
+                    continue
+                matched.append(it)
+            total = len(matched)
+            items = matched[offset:offset + limit]
+        else:
+            total = int(conn.execute(
+                "SELECT COUNT(*) c FROM candidate_pool p LEFT JOIN raw_messages r "
+                "ON r.id = p.raw_message_id").fetchone()["c"] or 0)
+            rows = conn.execute(sel + "ORDER BY p.id DESC LIMIT ? OFFSET ?",
+                                (limit, offset)).fetchall()
+            items = [_cand_item(r, kw_panel)[0] for r in rows]
+    return {"items": items, "total": total, "offset": offset, "limit": limit, "q": q,
+            "filters": (flt if flt_on else {}), "facets": facets}
 
 
 def candidates_brief(ids) -> dict:

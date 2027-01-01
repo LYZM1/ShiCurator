@@ -2233,3 +2233,135 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 @media (prefers-reduced-motion: reduce) {
   .ov-body, .ov-inner, .ov-fold, .ov-fold span { transition: none !important; }
 }
+
+/* ==========================================================================
+   2027-01-02 候选 / 隔离区：上下双排头部（文字占两行、省出横向给按钮）+ 筛选弹层 + 加入跑测
+   ========================================================================== */
+.qbar.qbar-stack {
+  flex-direction: column; align-items: stretch; gap: 6px;
+  padding: 8px 12px; flex-wrap: nowrap;
+}
+.qbar-stack .qbar-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 0 0 auto; }
+.qbar-stack .qbar-head > b { font-size: 13px; }
+.qbar-stack .qbar-head #cbar-desc,
+.qbar-stack .qbar-head #q-desc {
+  font-size: 11px; line-height: 1.45; color: var(--muted);
+  white-space: normal; overflow: visible; word-break: break-word;
+}
+.qbar-stack .qbar-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.qbar.qbar-stack .cand-info { flex: 0 0 auto; }
+.qbar.qbar-stack .qbar-tools .sbox.cand-sbox {
+  flex: 1 1 280px; max-width: 440px; min-width: 180px; width: auto; margin-left: 0;
+}
+.qbar.qbar-stack .qbar-tools .cand-tools {
+  flex: 1 1 auto; display: flex; align-items: center; gap: 4px;
+  flex-wrap: wrap; justify-content: flex-end;
+}
+.qbar.qbar-stack .qbar-tools .btn { white-space: nowrap; }
+
+/* 筛选弹层 */
+.fwrap { position: relative; display: inline-flex; }
+.fpop {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 60;
+  width: min(520px, calc(100vw - 32px));
+  background: #0e141d; border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .5); padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 8px; text-align: left;
+}
+.fpop[hidden] { display: none; }
+.fpop .fhead { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.fpop .fhead b { font-size: 12.5px; color: var(--text); }
+.fpop .fhead .fhint { font-size: 10.5px; color: var(--muted); }
+.fpop .fgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 10px; }
+.fpop .fgrid label { display: flex; flex-direction: column; gap: 3px; font-size: 10.5px; color: var(--muted); min-width: 0; }
+.fpop .fgrid select, .fpop .fgrid input {
+  height: 26px; padding: 0 6px; font-size: 11.5px; color: var(--text);
+  background: #0a0f16; border: 1px solid var(--line); border-radius: 6px;
+  outline: none; width: 100%; min-width: 0; box-sizing: border-box;
+}
+.fpop .fgrid select:focus, .fpop .fgrid input:focus { border-color: var(--accent-line); }
+.fpop .ffoot { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.fpop .ffoot .fhint { margin-right: auto; font-size: 10.5px; color: var(--muted); }
+.fwrap .btn.on { color: var(--accent); border-color: var(--accent-line); background: rgba(240,180,41,.08); }
+
+/* 卡片上的「加入跑测：不应转 / 应转」 */
+.bench-adds { display: inline-flex; align-items: center; gap: 3px; }
+.bench-adds .ba-lb { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.cand .meta .bench-adds { margin-left: auto; }
+.cand .meta .bench-adds .btn.xs { margin-left: 0; }
+.cand .meta .btn.xs.rel { margin-left: 0; }
+.qrow .qside { display: flex; flex-direction: column; align-items: stretch; gap: 4px; flex: none; }
+.qrow .qside .bench-adds { flex-direction: column; align-items: stretch; gap: 3px; }
+.qrow .qside .bench-adds .ba-lb { text-align: center; }
+
+/* ==========================================================================
+   2027-01-02 模型准确性测试页
+   ========================================================================== */
+.bench-page { gap: 10px; }
+.bench-page .cp-banner { flex: none; }
+.bench-help {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px;
+  margin-top: 8px; font-size: 11.5px; color: var(--text-2); line-height: 1.65;
+}
+.bench-help h4 { font-size: 11.5px; margin: 0 0 2px; color: var(--accent); }
+.bench-help ol, .bench-help ul { margin: 0; padding-left: 18px; }
+.bench-help .warn { color: var(--warn, #e8b04a); }
+.bench-help code { font-family: var(--mono); font-size: 10.5px; background: rgba(255,255,255,.05); padding: 0 4px; border-radius: 4px; }
+@media (max-width: 900px) { .bench-help { grid-template-columns: 1fr; } }
+
+.bench-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: 10px; padding: 8px 10px;
+}
+.bench-bar .bench-scope { font-size: 11.5px; color: var(--text-2); display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.bench-bar .bench-tip { font-size: 10.5px; color: var(--muted); margin-left: auto; }
+.bench-bar .bprog { flex: 1 1 100%; display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+.bench-pbar { height: 6px; background: #0a0f16; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+.bench-pbar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s ease; }
+
+.bench-kpis { display: flex; gap: 8px; flex-wrap: wrap; }
+.bench-kpi {
+  flex: 1 1 210px; background: var(--panel-2); border: 1px solid var(--line-soft);
+  border-radius: 10px; padding: 8px 10px; font-size: 11.5px; color: var(--text-2); line-height: 1.65;
+}
+.bench-kpi b { font-size: 12.5px; color: var(--text); }
+.bench-kpi .kbig { font-size: 16px; font-family: var(--mono); color: var(--accent); }
+.bench-kpi .kbad { color: var(--red); }
+.bench-kpi .kgood { color: #6fd39a; }
+.bench-kpi .kimpr { color: #6fd39a; }
+.bench-kpi .kregr { color: var(--red); }
+
+.bench-wrap { overflow-x: auto; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--panel-2); }
+.bench-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.bench-table th {
+  text-align: left; font-size: 11px; color: var(--muted); font-weight: 600;
+  padding: 6px 8px; border-bottom: 1px solid var(--line);
+  position: sticky; top: 0; background: #0d131c; z-index: 2; white-space: nowrap;
+}
+.bench-table td { padding: 7px 8px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+.bench-table tr:last-child td { border-bottom: 0; }
+.bench-samp { min-width: 220px; max-width: 340px; }
+.bench-text { color: var(--text-2); line-height: 1.55; white-space: pre-wrap; word-break: break-word; max-height: 4.6em; overflow: hidden; cursor: pointer; }
+.bench-text.open { max-height: none; }
+.bench-thumbs { display: flex; gap: 4px; margin-top: 4px; flex-wrap: wrap; }
+.bench-thumbs img { width: 54px; height: 54px; object-fit: cover; border-radius: 5px; border: 1px solid var(--line); cursor: zoom-in; }
+.bench-src { font-size: 10.5px; color: var(--muted); margin-top: 3px; line-height: 1.5; }
+.bench-exp { display: inline-flex; gap: 3px; }
+.bench-exp .btn.on-yes { color: #6fd39a; border-color: rgba(111,211,154,.5); background: rgba(111,211,154,.12); }
+.bench-exp .btn.on-no { color: var(--red); border-color: rgba(255,107,107,.5); background: var(--red-soft); }
+.bench-res { display: flex; flex-direction: column; gap: 2px; min-width: 160px; max-width: 300px; }
+.bench-res .rl1 { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.bench-res .rwhy { font-size: 10.5px; color: var(--muted); line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.bench-pill {
+  font-size: 10px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--line);
+  line-height: 17px; white-space: nowrap; color: var(--text-2);
+}
+.bench-pill.ok { color: #6fd39a; border-color: rgba(111,211,154,.45); background: rgba(111,211,154,.08); }
+.bench-pill.bad { color: var(--red); border-color: rgba(255,107,107,.45); background: var(--red-soft); }
+.bench-pill.err { color: var(--warn, #e8b04a); border-color: rgba(232,176,74,.45); }
+.bench-pill.mut { color: var(--muted); }
+.bench-delta { font-size: 10px; font-family: var(--mono); }
+.bench-delta.up { color: #6fd39a; }
+.bench-delta.down { color: var(--red); }
+.bench-ops { display: flex; flex-direction: column; gap: 3px; min-width: 92px; }
+.bench-note { font-size: 11px; color: var(--muted); line-height: 1.55; }

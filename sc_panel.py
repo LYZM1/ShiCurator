@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import sc_bench
 import sc_bus
 import sc_config
 import sc_custom_policy as sc_cp
@@ -1074,11 +1075,20 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     lim = 20
                 kw = str((qs.get("q") or [""])[0] or "")
+                flt = None
+                ftxt = str((qs.get("f") or [""])[0] or "")
+                if ftxt:
+                    try:
+                        _p = json.loads(ftxt)
+                        if isinstance(_p, dict):
+                            flt = _p
+                    except Exception:  # noqa: BLE001
+                        flt = None
                 fn = HOOKS.get("candidates")
                 if not fn:
                     return _json(self, {"items": [], "total": 0, "offset": off,
                                         "limit": lim, "q": kw})
-                return _json(self, fn(off, lim, kw))
+                return _json(self, fn(off, lim, kw, flt) if flt else fn(off, lim, kw))
             if path == "/api/stream":
                 return self._stream()
             if path == "/api/logs":
@@ -1282,6 +1292,11 @@ class Handler(BaseHTTPRequestHandler):
                     return _json(self, {"name": name, "text": f.read()})
             if path == "/api/health":
                 return _json(self, {"ok": True, "ts": time.time()})
+            if path == "/api/bench":
+                # 模型准确性测试：样本 + 计数 + 跑测进度 + 最近历史
+                return _json(self, sc_bench.payload())
+            if path == "/api/bench_img":
+                return self._bench_image(parsed.query)
             if path == "/api/img":
                 return self._image(parsed.query)
             if path in ("/", "/index.html"):
@@ -1483,6 +1498,32 @@ class Handler(BaseHTTPRequestHandler):
                     return _json(self, {"ok": False, "error": "引擎未就绪（面板孤立运行）"})
                 r = HOOKS["action"](action, payload)
                 return _json(self, r if isinstance(r, dict) else {"ok": True})
+            if path == "/api/bench":
+                body = _read_json(self)
+                act = str(body.get("action") or "")
+                if act == "run":
+                    if not HOOKS.get("action"):
+                        return _json(self, {"ok": False, "error": "引擎未就绪（面板孤立运行），没法调模型跑测"})
+                    cids = body.get("cids") or None
+                    return _json(self, sc_bench.start_run(str(body.get("engine") or "cloud"),
+                                                          cids=cids,
+                                                          only_failed=bool(body.get("only_failed"))))
+                if act == "stop":
+                    return _json(self, sc_bench.stop_run())
+                if act == "add":
+                    cids = body.get("cids")
+                    if not cids and body.get("cid"):
+                        cids = [body.get("cid")]
+                    return _json(self, sc_bench.add_samples(cids or [], bool(body.get("expect", True)),
+                                                           str(body.get("note") or "")))
+                if act == "set_expect":
+                    return _json(self, sc_bench.set_expect(body.get("cid"), bool(body.get("expect", True))))
+                if act == "delete":
+                    cids = body.get("cids")
+                    if not cids and body.get("cid"):
+                        cids = [body.get("cid")]
+                    return _json(self, sc_bench.delete_samples(cids or []))
+                return _json(self, {"ok": False, "error": f"未知操作：{act}"})
             if path == "/api/read_config":
                 cfg = sc_config.load()
                 return self._apply(cfg, reason="从 config.yaml 重新读取")
@@ -1638,6 +1679,38 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 return _json(self, {"error": str(exc)}, 500)
 
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=120")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _bench_image(self, query: str):
+        """模型准确性测试的样本图：只认样本库登记过的文件名，不接任意路径。"""
+        q = parse_qs(query)
+        try:
+            cid = int((q.get("cid") or ["0"])[0] or 0)
+            idx = int((q.get("i") or ["0"])[0] or 0)
+            width = int((q.get("w") or ["0"])[0] or 0)
+        except (TypeError, ValueError):
+            return _json(self, {"error": "bad param"}, 400)
+        path = sc_bench.image_path(cid, idx)
+        if not path or not os.path.isfile(path):
+            return _json(self, {"error": "not found"}, 404)
+        ext = os.path.splitext(path)[1].lower()
+        data, ctype = None, MIME.get(ext, "application/octet-stream")
+        if 32 <= width <= 2048:
+            hit = _thumb(path, width, os.path.getmtime(path))
+            if hit:
+                data, ctype = hit
+        if data is None:
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError as exc:
+                return _json(self, {"error": str(exc)}, 500)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
