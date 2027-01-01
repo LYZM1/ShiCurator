@@ -551,6 +551,13 @@ class Aggregator:
                     a["flood"] = {
                         "parts": parts,
                         "distinct": distinct,
+                        # 整包成员的协议端消息 id：下游留痕时逐条落「墓碑」行，
+                        # 补采的水位线扫描靠 raw_messages.source_msg_id 判断已处理——
+                        # 不登记的话，整包转审后补采会把没登记的成员当漏采消息
+                        # 重新逐条喂进判定流程，整包转人工就白转了（2027-01-02 实测）。
+                        "member_ids": [
+                            e.get("message_id") for e in evts
+                            if e.get("message_id") is not None],
                         "previews": [
                             (_text_of(e)[:24] or f"[{max(1, _n_media(e))} 图]")
                             for e in evts[:10]],

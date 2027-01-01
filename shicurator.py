@@ -10476,6 +10476,36 @@ def _handle_flood_bundle(evt: dict, agg: dict, group: int, group_name: str, send
                  json.dumps({"agg": {"parts": parts, "flood_bundle": True}},
                             ensure_ascii=False)))
             cid = int(cur2.lastrowid or 0)
+            # 整包成员逐条落「墓碑」行（只有协议端消息 id，没有候选）：整包已转人工，
+            # 成员不能再被补采当漏采消息重新喂进判定流程——否则整包转审之后，
+            # 下一次补采会把这批消息逐条判分、逐条送云端，白烧 token 还刷屏
+            # （2027-01-02 #2874 整包转审 → 00:22 补采 9 条重进流程 → #2875~#2879）。
+            _tomb = 0
+            for _mid in (fl.get("member_ids") or []):
+                try:
+                    _mid_i = int(_mid)
+                except (TypeError, ValueError):
+                    continue
+                try:
+                    _dup = conn.execute(
+                        "SELECT 1 FROM raw_messages WHERE source_group=? AND source_msg_id=?",
+                        (group, _mid_i)).fetchone()
+                    if _dup:
+                        _tomb += 1
+                        continue
+                    conn.execute(
+                        "INSERT INTO raw_messages (source_group,message_type,content_text,"
+                        "image_path,image_paths,video_urls,forward_nodes,source_msg_id,"
+                        "sender_uin,sender_name,forward_summary,msg_hash,status,created_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (group, "text", "", "", "[]", "[]", "[]", _mid_i,
+                         sender or None, (nickname or "")[:40] or None,
+                         "", f"flood_member:{_mid_i}", "flood_member", now_str()))
+                    _tomb += 1
+                except Exception:  # noqa: BLE001
+                    pass
+            if _tomb:
+                log(f"[flood] 整包成员留痕 {_tomb}/{parts} 条（补采不会再把它们当漏采重判）")
     except Exception as exc:  # noqa: BLE001
         log(f"[flood] 留痕失败（不影响已发审核群）：{exc}")
     lines = [
