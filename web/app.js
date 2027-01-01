@@ -551,7 +551,9 @@ function renderPills() {
 
 function shortModel(name) {
   if (!name) return "—";
-  return String(name).replace(/\.gguf$/i, "").replace(/-Q\d.*$/i, "").slice(0, 26);
+  // 先去目录只留文件名（完整路径会把链路卡/状态行撑爆），再去扩展名与量化后缀
+  const base = String(name).replace(/\\/g, "/").split("/").filter(Boolean).pop() || String(name);
+  return base.replace(/\.gguf$/i, "").replace(/-Q\d.*$/i, "").slice(0, 26);
 }
 
 // 模型全称：去掉目录只留文件名（用户要求不带详细目录），文件名本身不截不削
@@ -4784,7 +4786,7 @@ function hardCard() {
     const V = LEX.hardVlm || {};
     const why = vlmReview
       ? (vlmReady
-          ? `开 = 命中后先交本地 VLM 复核语境（${esc(V.model || "本地 VLM")}）：判误判可能（玩梗/科普/正常讨论）→ 不直接一刀切（必拦规则降级隔离待人工）；确认/无法判断 → 维持规则处置`
+          ? `开 = 命中后先交本地 VLM 复核语境（${esc(shortModel(V.model) || "本地 VLM")}）：判误判可能（玩梗/科普/正常讨论）→ 不直接一刀切（必拦规则降级隔离待人工）；确认/无法判断 → 维持规则处置`
           : `开 = 需本地 VLM 就绪才生效：当前未就绪${V.why ? "（" + esc(V.why) + "）" : ""}，此刻视同关闭、命中仍直接按规则处理；载入后自动生效`)
       : "关 = 命中后直接按规则处置（纯规则 0 Token 兜底）";
     actRow.innerHTML = `<b>本地 VLM复核（开/关）</b><span class="lexhint">${why}</span>`;
@@ -6318,7 +6320,7 @@ function renderModels(host) {
       const tip = el("div", "estrun");
       tip.dataset.runkey = runKey;
       tip.innerHTML = `✓ 检测到本地已有服务：<code>${esc(run.base)}</code>
-           当前模型：<code>${esc(run.model || "未知模型")}</code>
+           当前模型：<code title="${esc(run.model || "")}">${esc(shortModel(run.model) || "未知模型")}</code>
            <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap">
              <button class="btn sm primary" type="button" data-act="adopt">接管当前模型</button>
              <button class="btn sm ghost" type="button" data-act="ignore">忽略</button>
@@ -6503,7 +6505,7 @@ function renderModels(host) {
     ${hasCloud
       ? `你现在配了云端 Key，<b>云端仍然是最终判分者</b>；没本地模型时分数退化成纯规则，可能多花钱、也可能漏掉好内容。`
       : `<span style="color:var(--red)">你现在<b>没配云端 Key</b>：这时候没有本地模型就没有"AI 脑子"了，判断全靠规则，这类内容才真的需要你自己看。</span>`}
-    ${srv.running ? `<br>当前已载入 <code>${esc(srv.model || "")}</code>（pid ${esc(srv.pid || "")}）` : ""}
+    ${srv.running ? `<br>当前已载入 <code title="${esc(srv.model || "")}">${esc(shortModel(srv.model) || "")}</code>（pid ${esc(srv.pid || "")}）` : ""}
     ${MODELS_CACHE.scan_by === "sc_local" ? `<br><span style="color:var(--muted)">（GGUF 头没解析出来，当前用的是文件名级信息）</span>` : ""}`;
   host.appendChild(note);
 
