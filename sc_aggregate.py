@@ -60,6 +60,10 @@ def _opts(cfg: dict | None) -> dict:
         "image_wait_gap": max(2.0, float(a.get("image_wait_gap", 10) or 10)),
         # 两条之间最长还算同一梭子。隔一分半以上，同一个人也是另一件事了。
         "join_gap": max(10.0, float(a.get("join_gap", 90) or 90)),
+        # 2027-01-01：纯文字回看绑定。纯文字没赶上图窗时会被当场放行单独判，
+        # 这里记一小笔：同一人 text_recall 秒内又发图开新窗 → 把这条文字并回新窗
+        # 当配文一起判（#2811 观点先发、#2812 图文 23s 后到的案例）。0 = 关闭。
+        "text_recall": max(0.0, float(a.get("text_recall", 30) or 0)),
         # 2026-12-23 第 5 条：条数上限 / 时间上限恢复成两个独立可配参数，代码层不写死。
         # 0 = 不限制（默认，等这一梭子发完再结清）；>0 由用户自己设置上限。
         "max_parts": max(0, int(a.get("max_parts", 0) or 0)),
@@ -237,6 +241,8 @@ class Aggregator:
         self._store = None
         # 集中搬运闸的冷却：key → 上次整包转审核群的时间戳
         self._flood_last: dict = {}
+        # 2027-01-01 回看绑定：key → [(ts, evt)] 最近被当场放行的纯文字（短窗，不落库）
+        self._recent: dict = {}
 
     # ---------------------------------------------------------------- 持久化
     def bind_store(self, save, load, clear):
@@ -349,6 +355,8 @@ class Aggregator:
                 # 纯文字只在「已经有一个带图窗口」时搭便车当配文。
                 # 没有图片窗口就当场放行：别让「哎」这种碎片自己起个 90 秒窗口。
                 if buf is None or not any(_has_media(e) for e in buf["evts"]):
+                    # 2027-01-01：放行前记一小笔（text_recall 秒内同人发图可并回，见 _recall_texts）
+                    self._remember_text(key, now, evt, o)
                     return [evt]
                 gap = now - buf["last_ts"]
                 if gap > o["join_gap"]:
@@ -363,7 +371,18 @@ class Aggregator:
 
             # ---- 带图：开窗 / 并入 ----
             if buf is None:
-                # 第一条：只起缓冲，不判
+                # 第一条：只起缓冲，不判。开窗前先回看：同一人 text_recall 秒内
+                # 有被当场放行的纯文字 → 并回来当配文（观点先发、图后到的案例）
+                _rec = self._recall_texts(key, now, o)
+                if _rec:
+                    buf = {"key": key, "group": group, "sender": sender,
+                           "first_ts": now, "last_ts": now,
+                           "evts": _rec + [evt], "context": []}
+                    self._bufs[key] = buf
+                    self._persist(buf)
+                    _warn(f"[agg] 回看绑定：把 {len(_rec)} 条 {o['text_recall']:.0f}s 内同人已放行文字"
+                          f"并回新图窗一起判（{str(_text_of(_rec[0]))[:30]}…）")
+                    return []
                 buf = {"key": key, "group": group, "sender": sender,
                        "first_ts": now, "last_ts": now, "evts": [evt], "context": []}
                 self._bufs[key] = buf
@@ -375,8 +394,13 @@ class Aggregator:
             # 仍算同一梭子（灵笼双图案例：两图隔约 60 秒）；隔一分半以上就不等了。
             if gap > o["join_gap"]:
                 out.extend(self._flush(buf, f"间隔 {gap:.0f}s 超过窗口"))
+                _rec = self._recall_texts(key, now, o)
                 buf = {"key": key, "group": group, "sender": sender,
-                       "first_ts": now, "last_ts": now, "evts": [evt], "context": []}
+                       "first_ts": now, "last_ts": now,
+                       "evts": (_rec + [evt] if _rec else [evt]), "context": []}
+                if _rec:
+                    _warn(f"[agg] 回看绑定：把 {len(_rec)} 条 {o['text_recall']:.0f}s 内同人已放行文字"
+                          f"并回新图窗一起判（{str(_text_of(_rec[0]))[:30]}…）")
                 self._bufs[key] = buf
                 self._persist(buf)
                 return out
@@ -432,6 +456,28 @@ class Aggregator:
     def pending(self) -> int:
         with self._lock:
             return sum(1 for b in self._bufs.values() if b)
+
+    # ---------------------------------------------------- 回看绑定（2027-01-01）
+    def _remember_text(self, key, now: float, evt: dict, o: dict) -> None:
+        """纯文字被当场放行时记一小笔，供短窗回看；只留内存、超过窗口就清。"""
+        win = o["text_recall"]
+        if win <= 0:
+            return
+        lst = self._recent.setdefault(key, [])
+        lst.append((now, evt))
+        cut = now - win - 5
+        self._recent[key] = [(t, e) for (t, e) in lst if t >= cut]
+
+    def _recall_texts(self, key, now: float, o: dict) -> list:
+        """同一人 text_recall 秒内被当场放行的纯文字（图后到 → 并回新窗当配文）。"""
+        win = o["text_recall"]
+        lst = self._recent.get(key)
+        if win <= 0 or not lst:
+            return []
+        rec = [e for (t, e) in lst if now - t <= win]
+        if rec:
+            self._recent.pop(key, None)
+        return rec
 
     # ---------------------------------------------------------------- 合并
     def _flush(self, buf, why: str = "") -> list:

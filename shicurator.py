@@ -6159,7 +6159,9 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
         return heuristic_score(text, images)
     # 2026-12-15：按池子顺序逐家试；某家 400/429/5xx 失败就换下一家，成功记一笔。
     # 失败家冷却 120 秒，冷却到期后下次调用会先试回原来的主 API（成功自动恢复顺序）。
-    for api, _model in _pairs:
+    # 2027-01-01：换家时打出「下一家是谁」、成功时打出「谁最终响应」，不再猜。
+    _fail_n = 0
+    for _pi, (api, _model) in enumerate(_pairs, 1):
         key = api["key"]
 
         body = (text or "（只有图片）")[:1500]
@@ -6305,6 +6307,9 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
                         f"｜{out.get('keep_why') or '没写理由'}")
                 sc_vlmapi.note_success(api["base"])
                 sc_vlmapi.note_model_ok(api["base"], key, _model)
+                if _fail_n:
+                    log(f"[llm] 改用 {_api_disp(api, _model)} 响应成功"
+                        f"（本次报错后已跳过 {_fail_n} 家）")
                 return {
                     "category": main,
                     "worth": (None if out.get("worth") is None else (not _worth_false(out.get("worth")))),
@@ -6338,8 +6343,19 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
                 time.sleep(1)
             # 这一家的所有变体都没成功 → 标失败，换下一家 API
             sc_vlmapi.note_failure(api["base"])
+            _fail_n += 1
+            if _pi < len(_pairs):
+                _na, _nm = _pairs[_pi]
+                log(f"[llm] → 换下一家：{_na.get('name') or '?'}／{_nm}"
+                    f" @ {_na['base']}（{_api_disp(api, _model)} 已失败）")
 
+    if _fail_n:
+        log(f"[llm] 云端 {_fail_n} 个候选全部失败 → 本地启发式兜底")
     return heuristic_score(text, images)
+
+
+def _api_disp(api, model) -> str:
+    return f"{api.get('name') or '?'}/{model} @ {api.get('base') or '?'}"
 
 
 def heuristic_score(text: str, images=None) -> dict:
@@ -7429,7 +7445,8 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0, max_tokens:
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     last_err = ""
     _mt = int(max_tokens or 0)
-    for api in order:
+    _fail_n = 0
+    for _pi, api in enumerate(order, 1):
         base = str(api.get("base") or "").rstrip("/")
         model = str(api.get("model") or "")
         if not base:
@@ -7465,6 +7482,9 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0, max_tokens:
                     content = str(msg["reasoning_content"]).strip()
                 if content:
                     sc_vlmapi.note_success(base)
+                    if _fail_n:
+                        log(f"[fact] 改用 {api.get('name') or '?'}/{model} @ {base} 响应成功"
+                            f"（本次报错后已跳过 {_fail_n} 家）")
                     return content
                 last_err = f"{api.get('name') or '?'}/{model} @ {base}: 返回空"
             except Exception as exc:  # noqa: BLE001
@@ -7472,6 +7492,11 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0, max_tokens:
                 last_err = f"{api.get('name') or '?'}/{model} @ {base}: {type(exc).__name__}"[:200]
                 break
         sc_vlmapi.note_failure(base, None)
+        _fail_n += 1
+        if _pi < len(order):
+            _na = order[_pi]
+            log(f"[fact] → 换下一家：{_na.get('name') or '?'}/{_na.get('model') or '?'}"
+                f" @ {_na.get('base')}（{api.get('name') or '?'}/{model} 已失败：{last_err[:80]}）")
     raise RuntimeError(f"云端全部不可用：{last_err}")
 
 # 2026-12-26（R3）：链接审查的云端复核结果缓存：同一链接 + 同一网页片段 30 分钟内不重复花钱判；
@@ -8397,15 +8422,19 @@ def _fact_goal_search(query: str, fc: dict) -> list:
 
 
 def _fact_fetch_body(url: str, timeout: float = 5.0, max_chars: int = 1200) -> str:
-    """抓高相关网页正文节选（失败不影响判定，只用摘要）。"""
+    """抓高相关网页正文节选（失败不影响判定，只用摘要）。
+    2027-01-01：失败不再静默——打出原因，不然「判真却没读正文」查无可查。"""
+    _why = ""
     try:
         import sc_linkfetch as _lf
         r = _lf.fetch(str(url or ""), timeout=min(6.0, max(2.0, timeout)),
                       html_max_chars=max_chars, html_only=True) or {}
         if r.get("status") == "ok":
             return str(r.get("content") or "").strip()[:max_chars]
-    except Exception:  # noqa: BLE001
-        pass
+        _why = str(r.get("reason") or r.get("status") or "未知原因")
+    except Exception as exc:  # noqa: BLE001
+        _why = type(exc).__name__
+    log(f"[fact] 正文抓取失败 {str(url)[:70]}（{_why[:60]}）")
     return ""
 
 
@@ -8906,8 +8935,10 @@ def _fact_gate_run(row, force: bool = False) -> dict:
                                  "body": "", "mode": _mode, "via_name": _vname})
         per_goal.setdefault(goal or query, []).extend(gres)
         log(f"[fact] 子问题「{goal or query[:24]}」查询「{query[:40]}」→ {len(rs)} 条结果")
-    # 高相关结果读正文：每个子问题取第 1 条 + 总共最多 3 条，抓不到就用摘要
-    fetch_budget = 3
+    # 高相关结果读正文：每个子问题取第 1 条 + 总共最多 5 条，抓不到就用摘要。
+    # 2027-01-01：3→5——#2806 判「真」的支持链接恰好全在预算外（锚定闸只能降级），
+    # 且实测这些页面都能抓到正文，预算太紧纯属自缚。
+    fetch_budget = 5
     if evidence and fetch_budget > 0:
         picked_ids = []
         seen_goal = set()
@@ -8924,6 +8955,13 @@ def _fact_gate_run(row, force: bool = False) -> dict:
                     it["body"] = body
                     if not it.get("date_hint"):
                         it["date_hint"] = _fact_date_hint(body[:400])
+        _fb_ok = sum(1 for it in evidence if it["body"])
+        _fb_try = min(fetch_budget, len(evidence))
+        if _fb_ok < _fb_try:
+            log(f"[fact] 正文抓取：预算 {_fb_try} 条只成功 {_fb_ok} 条"
+                "（失败的见上方日志；抓不到就只能用标题+摘要，判「真」会被锚定闸拦）")
+        elif _fb_try:
+            log(f"[fact] 正文抓取：{_fb_ok}/{_fb_try} 条成功")
     _mode_top = modes[0] if modes else ""
     _vname_top = via_names[0] if via_names else ""
     _all_links = [it["url"] for it in evidence][:6]
