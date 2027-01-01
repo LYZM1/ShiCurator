@@ -10309,6 +10309,27 @@ def _sender_ignored(sender) -> bool:
     return False
 
 
+def _bl_aspect_pass(evt) -> bool:
+    """黑名单规格放行判定（2026-12-28 第 12 条）：文字够长或含非宽屏图 → True。
+
+    handle_event 闸与采集入口闸共用这一个判定——以前是两套代码，
+    上面放行、下面第二道闸又无条件拦，「放行照常判」成了死代码（2027-01-01 修）。
+    """
+    if not bool(_cfg.get("ignore_senders_aspect_filter", True)):
+        return False
+    _segs0 = evt.get("message") or []
+    _txt0 = seg_text(_segs0) if not isinstance(_segs0, str) else _segs0
+    _tmin = int(_cfg.get("ignore_senders_aspect_text_min", 30) or 0)
+    _ratio = float(_cfg.get("ignore_senders_aspect_ratio", 1.6) or 1.6)
+    _imgs0 = ([s for s in _segs0 if isinstance(s, dict) and s.get("type") == "image"]
+              if isinstance(_segs0, list) else [])
+    if len(str(_txt0 or "")) >= _tmin:
+        return True  # 文字达到门槛，放行
+    if not _imgs0:
+        return False  # 无图/文字未达门槛，拦
+    return not any(_seg_wide_image(s, _ratio) for s in _imgs0)  # 含宽屏影视截图 → 拦
+
+
 def _handle_group_recall(evt: dict) -> None:
     """OneBot 群撤回事件（notice group_recall）：原消息被撤回 → 还没投出去的候选作废。
 
@@ -10830,34 +10851,13 @@ def handle_event(evt: dict) -> None:
     # 只认源群：审核群/目标群的指令和反馈照旧，那是你自己的操作台。
     if (mtype == "group" and group in (_cfg.get("source_groups") or [])
             and _sender_ignored(sender)):
-        if not bool(_cfg.get("ignore_senders_aspect_filter", True)):
+        if _bl_aspect_pass(evt):
+            log(f"[blacklist] 源群 {group} 发送者 {sender} 在黑名单，但非影视截图比例 → 放行照常判")
+        else:
             _drop_note(str(group), "发送者在黑名单",
                        f"发送者 {sender} 在黑名单，整条跳过（不下载、不 OCR、不判分）",
                        every=3600)
             return
-        # 2026-12-28 第 12 条：黑名单也按图片规格放行——
-        # 宽屏影视截图（宽/高 >= 阈值，默认 1.6≈16:9）才拦；其他比例图不拦；文字够长也不拦。
-        _segs0 = evt.get("message") or []
-        _txt0 = seg_text(_segs0) if not isinstance(_segs0, str) else _segs0
-        _tmin = int(_cfg.get("ignore_senders_aspect_text_min", 30) or 0)
-        _ratio = float(_cfg.get("ignore_senders_aspect_ratio", 1.6) or 1.6)
-        _imgs0 = ([s for s in _segs0 if isinstance(s, dict) and s.get("type") == "image"]
-                  if isinstance(_segs0, list) else [])
-        if len(str(_txt0 or "")) >= _tmin:
-            pass  # 文字达到门槛，放行
-        elif not _imgs0:
-            _drop_note(str(group), "发送者在黑名单",
-                       f"发送者 {sender} 在黑名单且无图/文字未达 {_tmin} 字，整条跳过",
-                       every=3600)
-            return
-        elif any(_seg_wide_image(s, _ratio) for s in _imgs0):
-            _drop_note(str(group), "发送者在黑名单·影视截图比例",
-                       f"发送者 {sender} 在黑名单且含宽屏（{_ratio:g}:1）影视截图，整条跳过",
-                       every=3600)
-            return
-        else:
-            log(f"[blacklist] 源群 {group} 发送者 {sender} 在黑名单，但非影视截图比例"
-                f"（{_imgs0 and '其他规格图' or '文字'}）→ 放行照常判")
     # 中转群里引用我们发的卡 → 回一条来源。只在**中转群**接这件事（用户 2026-12-13
     # 22:30）：目标群是给群友看的，引用一张卡却冒出一条机器人说明，等于在群里自言自语。
     # 一条史可能拆成好几个气泡（吐槽/原文/每张图），staging_msg_ids 全记了，
@@ -12185,7 +12185,9 @@ def process_source_event(evt: dict) -> None:
         return
     # 队列/补采兜底：黑名单可能是这条已经进队之后才加的，补采也不经过 handle_event。
     # 这里再挡一次，保证「不下载、不 OCR、不判分」不是只靠上一层。
-    if _sender_ignored(sender):
+    # 2027-01-01：规格放行判定收敛到 _bl_aspect_pass——handle_event 放行的这条
+    # 到这里不会再被拦（此前这里无条件拦，「放行照常判」是死代码）。
+    if _sender_ignored(sender) and not _bl_aspect_pass(evt):
         _drop_note(str(group), "发送者在黑名单",
                    f"发送者 {sender} 在黑名单，整条跳过（不下载、不 OCR、不判分）",
                    every=3600)
@@ -24280,10 +24282,23 @@ def _model_load_inner(target: str, replace: bool) -> dict:
             + ("" if same else f"（配置里 base 还是 {lm.get('base')}，要改成 {base}）"))
         lm_now = sc_local.detect(_cfg, force=True)
         tail = "" if lm_now.get("ok") else f"；但试聊失败：{lm_now.get('error') or '未知原因'}"
+        # 2027-01-01：est_vram 拿不到时用 plan 现算兜底——别让「约多少G」空着（用户要看数）。
+        _est = r.get("est_vram")
+        try:
+            _est = round(float(_est), 1) if _est else None
+        except (TypeError, ValueError):
+            _est = None
+        if not _est:
+            try:
+                _est = round(float(sc_models.plan(model, float(model.get("size_gb") or 0),
+                                                  6.0).get("est_vram") or 0), 1) or None
+            except Exception:  # noqa: BLE001
+                _est = None
         sc_bus.emit("local_server", {"ok": bool(lm_now.get("ok")), "port": r["port"], "model": model["name"],
                                      "message": f"{model['name']} 已就绪 → 127.0.0.1:{r['port']}{tail}"})
         return {"ok": True, "title": "已载入",
-                "message": f"{model['name']} · 127.0.0.1:{r['port']} · ctx {r['ctx']} · 约 {r['est_vram']}G"
+                "message": f"{model['name']} · 127.0.0.1:{r['port']} · ctx {r['ctx']}"
+                           + (f" · 运行约 {_est:.1f}G" if _est else "")
                            + ("" if same else f"　← 记得把「本地模型 → 服务地址」改成 {base}") + tail,
                 "detail": {**r, "local": lm_now}, "refresh": True}
     return {"ok": False, "error": r.get("error", "载入失败"), "detail": r}
