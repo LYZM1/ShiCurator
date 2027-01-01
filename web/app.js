@@ -9712,22 +9712,6 @@ document.addEventListener("DOMContentLoaded", () => {
     updateCandSel();
   };
   $("c-destroy").onclick = destroyCands;
-  // 「更多」下拉：清理过期 / 按现门槛重判 / 补采历史（收起来给候选列表让高度）
-  const moreBtn = $("cand-more-btn"), moreMenu = $("cand-more-menu");
-  if (moreBtn && moreMenu) {
-    if (!S._candMoreBound) {
-      S._candMoreBound = true;
-      moreBtn.onclick = (e) => {
-        e.stopPropagation();
-        moreMenu.hidden = !moreMenu.hidden;
-      };
-      document.addEventListener("click", (e) => {
-        const inMenu = e.target && e.target.closest ? e.target.closest(".cand-more") : null;
-        if (!moreMenu.hidden && !inMenu) moreMenu.hidden = true;
-      });
-    }
-    moreBtn.onclick = (e) => { e.stopPropagation(); moreMenu.hidden = !moreMenu.hidden; };
-  }
   $("c-clean").onclick = cleanNow;
   $("c-regate").onclick = regateNow;
   // 浏览器可能还缓存着旧的 index.html：没有这个按钮时不能把整段绑定炸掉
@@ -9800,7 +9784,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const lw = $("log-window");
     if (lw) lw.value = "live";
     syncLogLiveBtn();
-    if (_logHist.on) enterLogLive();
+    // 解除搜索态：保留搜索框里键入的文字（方便接着改词再搜），但不再拦截实时日志流
+    clearTimeout(_logSearchTimer);
+    S.q = "";
+    if (_logNav) _logNav.clear();
+    if (_logHist.on) enterLogLive(); else { _setLogNav(false); const cb = $("log-ctx-back"); if (cb) cb.hidden = true; renderLiveLogs(); }
     _setLogPaused(false);
     const h = $("log");
     if (h) h.scrollTop = h.scrollHeight;
@@ -10676,6 +10664,25 @@ function readPop(pop) {
 
 /* 通用筛选弹层：点按钮时按当前数据现拼选项；「应用」把读到的条件交给 onApply，
    「清空条件」把表单清空后以空对象回调。弹层外点击自动收起。 */
+/* 筛选弹层定位：fixed 相对视口，按按钮位置算 left/top（弹层右缘对齐按钮右缘，下方放不下就翻到上方） */
+function placeFilterPop(btn, pop) {
+  const r = btn.getBoundingClientRect();
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1080;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+  const w = pop.offsetWidth || 320;
+  const h = pop.offsetHeight || 260;
+  let left = r.right - w;
+  left = Math.max(8, Math.min(left, vw - w - 8));
+  let top = r.bottom + 6;
+  if (top + h > vh - 8) {
+    const above = r.top - h - 6;
+    top = above >= 8 ? above : Math.max(8, vh - h - 8);
+  }
+  pop.style.left = Math.round(left) + "px";
+  pop.style.top = Math.round(top) + "px";
+  pop.style.right = "auto";
+}
+
 function initFilterPop(btnId, popId, buildHtml, onApply) {
   const btn = $(btnId), pop = $(popId);
   if (!btn || !pop) return;
@@ -10699,6 +10706,7 @@ function initFilterPop(btnId, popId, buildHtml, onApply) {
       pop.innerHTML = buildHtml();
       pop.hidden = false;
       bindActs();
+      placeFilterPop(btn, pop);
     } else {
       pop.hidden = true;
     }
@@ -10708,6 +10716,14 @@ function initFilterPop(btnId, popId, buildHtml, onApply) {
     const wrap = e.target && e.target.closest ? e.target.closest(".fwrap") : null;
     if (!wrap || !wrap.contains(pop)) pop.hidden = true;
   });
+  window.addEventListener("resize", () => { if (!pop.hidden) placeFilterPop(btn, pop); });
+  // 列表 / 页面滚动时按钮位置变了，弹层（fixed）留在原地会错位 → 直接收起
+  document.addEventListener("scroll", (e) => {
+    if (pop.hidden) return;
+    const t = e.target;
+    if (t && t !== document && (t === pop || (pop.contains && pop.contains(t)))) return;
+    pop.hidden = true;
+  }, true);
 }
 
 function _fsel(k, cur, opts) {
@@ -10831,8 +10847,13 @@ async function loadBench(showErr) {
     S.bench = await api("/api/bench");
   } catch (e) {
     if (showErr && !S.bench) {
-      S.bench = { samples: [], counts: {}, state: {}, error: String((e && e.message) || e) };
+      S.bench = { samples: [], models: [], counts: {}, state: {}, error: String((e && e.message) || e) };
     }
+  }
+  // 选中的模型存档不存在了（删了 / 换了模型）→ 默认选最近跑过的那个
+  const ms = (S.bench && S.bench.models) || [];
+  if (!S.benchModel || !ms.some((m) => m.key === S.benchModel)) {
+    S.benchModel = ms.length ? ms[0].key : null;
   }
   if (S.tab === "bench") renderBenchPage();
   scheduleBenchPoll();
@@ -10846,10 +10867,10 @@ function scheduleBenchPoll() {
   S.benchTimer = setTimeout(() => { loadBench(false); }, 1300);
 }
 
-function _benchStats(samples, engine) {
+function _benchStats(samples, key) {
   let n = 0, pass = 0, match = 0, miss = 0, leak = 0, err = 0, ms = 0, imp = 0, reg = 0;
   (samples || []).forEach((s) => {
-    const r = (s.last_results || {})[engine];
+    const r = key ? ((s.model_results || {})[key]) : null;
     if (!r) return;
     n += 1;
     if (r.error) {
@@ -10870,14 +10891,14 @@ function _benchStats(samples, engine) {
 
 function _benchKpi(label, st) {
   if (!st.n) {
-    return `<div class="bench-kpi"><b>${esc(label)}</b><br><span class="bench-note">还没跑过（点上方「开始跑测」）</span></div>`;
+    return `<div class="bench-kpi"><b>${esc(label)}</b><br><span class="bench-note">还没跑过（选引擎后点「开始跑测」）</span></div>`;
   }
   const rate = Math.round((st.match / st.n) * 100);
   return `<div class="bench-kpi">
     <b>${esc(label)}</b> <span class="bench-note">已测 ${st.n} 条 · 平均 ${st.ms}ms</span><br>
     <span class="kbig">${rate}%</span> <span>符合期望</span>
     （通过 ${st.pass} · 误杀 <span class="${st.miss ? "kbad" : ""}">${st.miss}</span> · 误放 <span class="${st.leak ? "kbad" : ""}">${st.leak}</span>${st.err ? ` · <span class="kbad">出错 ${st.err}</span>` : ""}）<br>
-    <span class="bench-note">符合期望 = 期望应转的判过线 / 期望不应转的没判过线。${(st.imp || st.reg) ? `较上次同引擎：<span class="kimpr">↑${st.imp}</span> <span class="kregr">↓${st.reg}</span>` : ""}</span>
+    <span class="bench-note">符合期望 = 期望应转的判过线 / 期望不应转的没判过线。${(st.imp || st.reg) ? `较同一模型上次跑测：<span class="kimpr">↑${st.imp}</span> <span class="kregr">↓${st.reg}</span>` : ""}</span>
   </div>`;
 }
 
@@ -10906,8 +10927,9 @@ function _benchCell(r, expect) {
   </div>`;
 }
 
-function _benchRow(s) {
+function _benchRow(s, mkey) {
   const exp = !!s.expect;
+  const res = mkey ? ((s.model_results || {})[mkey]) : null;
   const imgs = s.images || [];
   const thumbs = imgs.length
     ? `<div class="bench-thumbs">${imgs.slice(0, 4).map((m) =>
@@ -10934,8 +10956,7 @@ function _benchRow(s) {
       </div>
       ${s.expect_note ? `<div class="bench-note" style="margin-top:3px">${esc(s.expect_note)}</div>` : ""}
     </td>
-    <td>${_benchCell((s.last_results || {}).cloud, exp)}</td>
-    <td>${_benchCell((s.last_results || {}).local, exp)}</td>
+    <td>${_benchCell(res, exp)}</td>
     <td>
       <div class="bench-ops">
         <button class="btn xs ghost" data-brerun type="button" title="只用当前选中的引擎重跑这一条">重跑</button>
@@ -10955,10 +10976,36 @@ async function benchRunSubmit(body) {
     const r = await api("/api/bench", { method: "POST", body: JSON.stringify(payload) });
     if (r.ok === false) return toast("没法开始跑测", "err", r.error || "", 7000);
     toast("已开始跑测", "ok", r.message || "", 4000);
+    S.benchModel = null;   // 跑完/跑的过程中默认切到这次新模型的存档（旧模型的结果还在列表里）
     await loadBench(true);
   } catch (e) {
     toast("跑测请求失败", "err", String((e && e.message) || e), 7000);
   }
+}
+
+const BENCH_HELP_KEY = "sc_bench_help_open";
+
+function benchHelpOpen() {
+  if (S.benchHelpOpen == null) {
+    let v = "0";
+    try { v = localStorage.getItem(BENCH_HELP_KEY) || "0"; } catch (e) {}
+    S.benchHelpOpen = v === "1";
+  }
+  return !!S.benchHelpOpen;
+}
+
+function _benchModelChips(models, selKey) {
+  if (!models.length) {
+    return `<span class="bench-note">还没有跑过的模型：选引擎后点「开始跑测」；换过模型 / 重跑都会各存一份，互不覆盖</span>`;
+  }
+  return models.map((m) => {
+    const nm = m.model || "（未记录模型名）";
+    return `<span class="bm-chip${m.key === selKey ? " on" : ""}" data-mkey="${esc(m.key)}" title="${esc(m.engine_label)} · ${esc(nm)}（最近 ${esc(m.last_at || "")}）">
+      <span class="bm-eng">${esc(m.engine_label)}</span><b class="bm-name">${esc(nm)}</b>
+      <span class="bm-meta">${m.n} 条${m.errors ? ` · 出错 ${m.errors}` : ""} · ${esc(String(m.last_at || "").slice(5, 16))}</span>
+      <button type="button" class="bm-del" data-mdel title="删除这个模型在每条样本上的跑测结果（样本和其它模型都不受影响）">×</button>
+    </span>`;
+  }).join("");
 }
 
 async function renderBenchPage() {
@@ -10971,6 +11018,7 @@ async function renderBenchPage() {
     return;
   }
   const samples = S.bench.samples || [];
+  const models = S.bench.models || [];
   const counts = S.bench.counts || {};
   const st = S.bench.state || {};
   const engine = S.benchEngine || "cloud";
@@ -10979,21 +11027,23 @@ async function renderBenchPage() {
     host.innerHTML = `<div class="callout warn">读取模型准确性测试数据失败：${esc(S.bench.error)}</div>`;
     return;
   }
-  const sc = _benchStats(samples, "cloud");
-  const sl = _benchStats(samples, "local");
-  let both = 0, agree = 0, diff = 0;
-  samples.forEach((s) => {
-    const c = (s.last_results || {}).cloud, l = (s.last_results || {}).local;
-    if (c && l && !c.error && !l.error) {
-      both += 1;
-      if (!!c.passed === !!l.passed) agree += 1; else diff += 1;
-    }
-  });
+  let selKey = S.benchModel;
+  if (!selKey || !models.some((m) => m.key === selKey)) {
+    selKey = models.length ? models[0].key : null;
+    S.benchModel = selKey;
+  }
+  const selModel = models.find((m) => m.key === selKey) || null;
+  const selName = selModel ? (selModel.model || "（未记录模型名）") : "";
+  const selLabel = selModel ? `${selModel.engine_label} · ${selName}` : "选中模型";
+  const sc = _benchStats(samples, selKey);
+  const helpOpen = benchHelpOpen();
+  const nc = models.filter((m) => m.engine === "cloud").length;
+  const nl = models.filter((m) => m.engine === "local").length;
   const tip = engine === "cloud"
-    ? "云端引擎：每条样本会真实请求云端 API，样本多时耗时且消耗配额"
+    ? "云端引擎：每条样本会真实请求云端 API，样本多时耗时且消耗配额；换云端模型后再跑，旧模型的结果仍保留"
     : (engine === "local"
-      ? "本地引擎：不花 token，但每条要几秒，期间线上判定会变慢"
-      : "对比引擎：同一批样本两套都跑，耗时与云端消耗翻倍");
+      ? "本地引擎：不花 token，但每条要几秒，期间线上判定会变慢；换本地模型后再跑，旧模型的结果仍保留"
+      : "对比引擎：同一批样本两套都跑，耗时与云端消耗翻倍；两套结果各存一份");
   const prog = (running || st.done)
     ? `<div class="bprog">
         <div class="bench-pbar"><i style="width:${st.total ? Math.round((st.done / st.total) * 100) : 0}%"></i></div>
@@ -11004,17 +11054,19 @@ async function renderBenchPage() {
     : "";
   host.innerHTML = `
     <div class="cp-banner bench-banner">
-      <h3>🧪 模型准确性测试 <span class="badge-sm">${counts.total || 0} 条样本 · 应转 ${counts.yes || 0} · 不应转 ${counts.no || 0}</span></h3>
-      <div>把你认为「模型判错了」或「判对了」的候选内容存成样本，标上期望（<b>应转</b> / <b>不应转</b>）；
+      <h3>🧪 模型准确性测试 <span class="badge-sm">${counts.total || 0} 条样本 · 应转 ${counts.yes || 0} · 不应转 ${counts.no || 0}</span>
+        <button type="button" class="btn xs ghost bh-toggle" id="bench-help-toggle" title="收起 / 展开用法与注意事项（状态会记住）">${helpOpen ? "收起说明 ▴" : "展开说明 ▾"}</button>
+      </h3>
+      <div class="bench-intro${helpOpen ? "" : " closed"}">把你认为「模型判错了」或「判对了」的候选内容存成样本，标上期望（<b>应转</b> / <b>不应转</b>）；
       换模型、改提示词、调门槛之后，让模型按<b>线上同一套判定口径</b>把这些样本重判一遍，看误判有没有变好。
       样本只保存在本机 <code>data/model_bench/</code>（不随仓库 / 发布版分发）。</div>
-      <div class="bench-help">
+      ${helpOpen ? `<div class="bench-help">
         <div>
           <h4>怎么用（三步）</h4>
           <ol>
             <li><b>加样本</b>：到「候选队列」或「隔离区」，在卡片上点「加入跑测：不应转 / 应转」；也可以先勾选多条，再用顶部工具栏的「加入跑测：不应转 / 应转」批量加入。同一个 cid 再加入一次 = 更新期望。</li>
             <li><b>选引擎</b>：<b>云端模型</b>（线上云端定稿链路）/ <b>本地 VLM</b>（本机视觉语言模型，与线上同一口径）/ <b>两者对比</b>（同一批样本各跑一遍，看分歧）。</li>
-            <li><b>看结果</b>：每行显示「符合·应转过线 / 符合·不应转没过 / 误杀 / 误放 / 出错」，并标出与上次同引擎跑测相比的 ↑进步 / ↓退步。改完模型或提示词后再跑一遍，就知道是变好还是变坏。</li>
+            <li><b>看结果</b>：每个跑过的模型（含换过的云端 / 本地模型）<b>结果各存一份</b>，在「已跑过的模型」条里切换查看；每行显示「符合·应转过线 / 符合·不应转没过 / 误杀 / 误放 / 出错」，并标出与<b>同一模型</b>上次跑测相比的 ↑进步 / ↓退步。不要的模型存档点它右边的 × 删除。</li>
           </ol>
         </div>
         <div>
@@ -11022,12 +11074,12 @@ async function renderBenchPage() {
           <ul>
             <li class="warn"><b>云端模型会真实消耗 API 配额</b>：每条样本按线上同样方式请求一次云端（带图还会算图片 token）。样本越多，花费和耗时越长；建议先用「只重跑上次没达标的」或单条「重跑」控制量。跑测不计入今日 token 用量统计。</li>
             <li class="warn"><b>本地 VLM 跑测时线上判定会变慢</b>：面板与搬屎共用同一个本机模型服务，跑测是单线程逐条请求，每条通常几秒；可随时点「停止」，会在当前这条跑完后停下。</li>
-            <li><b>不影响线上</b>：跑测不写候选池、不发布、不改任何候选或隔离条目状态，只更新样本库里的最近结果。</li>
+            <li><b>不影响线上</b>：跑测不写候选池、不发布、不改任何候选或隔离条目状态，只把结果记到样本库（按模型分开存档）。</li>
             <li><b>判过线口径</b>：分数达到当前配置的投放门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且模型 <code>worth ≠ false</code>，与线上投放一致；改门槛后重跑即可看影响。</li>
             <li>纯文字样本（无图）只能用云端模型跑，本地 VLM 判不了；已拦截条目没有原文和图，不能当样本。</li>
           </ul>
         </div>
-      </div>
+      </div>` : ""}
     </div>
     <div class="bench-bar">
       <div class="seg" id="bench-engine">
@@ -11042,20 +11094,34 @@ async function renderBenchPage() {
       <span class="bench-tip">${esc(tip)}</span>
       ${prog}
     </div>
+    <div class="bench-models">
+      <span class="bm-lb">已跑过的模型</span>
+      ${_benchModelChips(models, selKey)}
+    </div>
     <div class="bench-kpis">
-      ${_benchKpi("云端模型", sc)}
-      ${_benchKpi("本地 VLM", sl)}
-      <div class="bench-kpi"><b>云端 vs 本地</b><br>${both
-        ? `都有结果 ${both} 条 · 一致 <span class="kgood">${agree}</span> · 分歧 <span class="${diff ? "kbad" : ""}">${diff}</span>`
-        : `<span class="bench-note">两套都跑过才有对比</span>`}<br><span class="bench-note">分歧 = 一边判过线、一边判没过线</span></div>
+      <div class="bench-kpi"><b>样本库</b> <span class="bench-note">应转 ${counts.yes || 0} · 不应转 ${counts.no || 0}</span><br>
+        <span class="kbig">${counts.total || 0}</span> 条样本<br>
+        <span class="bench-note">选中模型已测 ${sc.n} / ${counts.total || 0} 条。样本是「加样本」进来并标了期望的候选；删除样本会连同样本库里的图片副本一起删。</span></div>
+      ${_benchKpi(selLabel, sc)}
+      <div class="bench-kpi"><b>结果存档</b> <span class="bench-note">${models.length ? `已存档 ${models.length} 个模型（云端 ${nc} · 本地 ${nl}）` : "还没有存档"}</span><br>
+        ${models.length
+          ? "每个模型的结果单独保存：换模型 / 重跑不会覆盖别的模型；点上方模型名切换查看，点它右边的 × 删除该模型的全部结果。"
+          : "跑过的模型（含以后换的云端 / 本地模型）会各自存档，随时切回来看。"}<br>
+        <span class="bench-note">判过线口径不变：分数达当前门槛且 worth≠false</span></div>
     </div>
     ${samples.length
       ? `<div class="bench-wrap"><table class="bench-table">
-          <thead><tr><th>#</th><th>样本（当时内容）</th><th>期望</th><th>云端模型最近结果</th><th>本地 VLM 最近结果</th><th>操作</th></tr></thead>
-          <tbody>${samples.map(_benchRow).join("")}</tbody>
+          <thead><tr><th>#</th><th>样本（当时内容）</th><th>期望</th><th>结果 · ${selModel ? esc(selLabel) : "（还没跑过模型）"}</th><th>操作</th></tr></thead>
+          <tbody>${samples.map((s) => _benchRow(s, selKey)).join("")}</tbody>
         </table></div>`
       : `<div class="callout">样本库还是空的。到「候选队列」或「隔离区」的卡片上点「加入跑测：不应转 / 应转」（也可以先勾选多条批量加入），再回到这里开始跑测。</div>`}
   `;
+  const bht = $("bench-help-toggle");
+  if (bht) bht.onclick = () => {
+    S.benchHelpOpen = !helpOpen;
+    try { localStorage.setItem(BENCH_HELP_KEY, S.benchHelpOpen ? "1" : "0"); } catch (e) {}
+    renderBenchPage();
+  };
   host.querySelectorAll("#bench-engine button").forEach((b) => {
     b.onclick = () => { S.benchEngine = b.dataset.engine; renderBenchPage(); };
   });
@@ -11072,6 +11138,31 @@ async function renderBenchPage() {
   };
   const br = $("bench-refresh");
   if (br) br.onclick = () => loadBench(true);
+  host.querySelectorAll(".bm-chip").forEach((chip) => {
+    chip.onclick = (e) => {
+      if (e.target && e.target.closest && e.target.closest(".bm-del")) return;
+      if (S.benchModel === chip.dataset.mkey) return;
+      S.benchModel = chip.dataset.mkey;
+      renderBenchPage();
+    };
+  });
+  host.querySelectorAll(".bm-del").forEach((b) => {
+    b.onclick = async (e) => {
+      e.stopPropagation();
+      const chip = b.closest(".bm-chip");
+      const key = chip ? chip.dataset.mkey : "";
+      const mm = models.find((x) => x.key === key);
+      const nm = mm ? `${mm.engine_label} · ${mm.model || "（未记录模型名）"}` : key;
+      if (!window.confirm(`删除模型「${nm}」的跑测结果？\n\n· 删掉它在每条样本上存档的结果（${mm ? mm.n : "?"} 条）\n· 样本本身、其它模型的结果都不受影响；删了就没法再切回来看`)) return;
+      try {
+        const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "delete_model", key }) });
+        if (r.ok === false) return toast("删除失败", "err", r.error || "", 5000);
+        toast("已删除模型结果", "ok", r.message || "", 3500);
+        if (S.benchModel === key) S.benchModel = null;
+        loadBench(true);
+      } catch (err) { toast("删除失败", "err", String((err && err.message) || err), 5000); }
+    };
+  });
   host.querySelectorAll("tr[data-cid]").forEach((tr) => {
     const cid = Number(tr.dataset.cid);
     tr.querySelectorAll("[data-bexp]").forEach((b) => {
@@ -11094,7 +11185,7 @@ async function renderBenchPage() {
     };
     const del = tr.querySelector("[data-bdel]");
     if (del) del.onclick = async () => {
-      if (!window.confirm(`从样本库删除 #${cid}？\n\n· 只删样本库里的这条记录和图片副本\n· 不影响候选队列 / 隔离区里的原条目`)) return;
+      if (!window.confirm(`从样本库删除 #${cid}？\n\n· 只删样本库里的这条记录、图片副本和它在各模型下的结果\n· 不影响候选队列 / 隔离区里的原条目`)) return;
       try {
         const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "delete", cids: [cid] }) });
         if (r.ok === false) return toast("删除失败", "err", r.error || "", 5000);

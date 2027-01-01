@@ -93,8 +93,11 @@ body {
 .pill.phase { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
 .pill.phase.valley { border-color: rgba(62,207,178,.4); color: var(--teal); background: var(--teal-soft); }
 .pill b { font-weight: 600; color: var(--text); }
-/* 本地 VLM 胶囊固定横向长度：模型全称超宽时跑马灯滚动，不挤占峰谷/参数体检按钮 */
-.pill.scrollable { width: 220px; flex: 0 0 220px; padding-right: 8px; }
+/* 本地 VLM 胶囊：宽度自适应——文字短时框贴内容（未载入/离线的短文案不再空一大截），
+   模型全称超长时封顶 220px 跑马灯滚动，不挤占峰谷/参数体检按钮 */
+.pill.scrollable { width: auto; max-width: 220px; min-width: 0; flex: 0 1 auto; padding-right: 8px; }
+.pill.scrollable .pill-clip { flex: 0 1 auto; }
+.pill.scrolling { flex: 0 0 220px; }
 .pill .pill-clip { display: inline-block; flex: 1; min-width: 0; overflow: hidden; }
 .pill .pill-run { display: inline-block; white-space: nowrap; }
 .pill.scrolling .pill-run { animation: pill-marquee 12s linear infinite; }
@@ -2259,13 +2262,14 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 }
 .qbar.qbar-stack .qbar-tools .btn { white-space: nowrap; }
 
-/* 筛选弹层 */
+/* 筛选弹层：fixed + JS 定位（原来 absolute 会被 .pane / overflow:hidden 裁掉，用户的「筛选框看不见了」） */
 .fwrap { position: relative; display: inline-flex; }
 .fpop {
-  position: absolute; right: 0; top: calc(100% + 6px); z-index: 60;
-  width: min(520px, calc(100vw - 32px));
+  position: fixed; left: 0; top: 0; z-index: 90;
+  width: min(520px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px); overflow-y: auto;
   background: #0e141d; border: 1px solid var(--line); border-radius: 10px;
-  box-shadow: 0 12px 30px rgba(0, 0, 0, .5); padding: 10px 12px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .55); padding: 10px 12px;
   display: flex; flex-direction: column; gap: 8px; text-align: left;
 }
 .fpop[hidden] { display: none; }
@@ -2299,6 +2303,10 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
    ========================================================================== */
 .bench-page { gap: 10px; }
 .bench-page .cp-banner { flex: none; }
+.bench-banner h3 { width: 100%; }
+.bench-banner .bh-toggle { margin-left: auto; flex: none; }
+.bench-banner .bench-intro { line-height: 1.6; }
+.bench-banner .bench-intro.closed { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .bench-help {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px;
   margin-top: 8px; font-size: 11.5px; color: var(--text-2); line-height: 1.65;
@@ -2308,6 +2316,29 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .bench-help .warn { color: var(--warn, #e8b04a); }
 .bench-help code { font-family: var(--mono); font-size: 10.5px; background: rgba(255,255,255,.05); padding: 0 4px; border-radius: 4px; }
 @media (max-width: 900px) { .bench-help { grid-template-columns: 1fr; } }
+
+/* 已跑过的模型存档条 */
+.bench-models {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: 10px; padding: 6px 10px;
+}
+.bench-models .bm-lb { font-size: 11px; color: var(--muted); margin-right: 2px; white-space: nowrap; }
+.bm-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+  border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 8px;
+  font-size: 11px; color: var(--text-2); cursor: pointer; line-height: 1.5; user-select: none;
+}
+.bm-chip:hover { border-color: var(--muted); color: var(--text); }
+.bm-chip.on { border-color: var(--accent-line); background: rgba(240,180,41,.10); color: var(--text); }
+.bm-chip .bm-eng { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.bm-chip.on .bm-eng { color: var(--accent); }
+.bm-chip .bm-name { font-weight: 600; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bm-chip .bm-meta { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.bm-chip .bm-del {
+  border: 0; background: transparent; color: var(--muted); cursor: pointer;
+  font-size: 13px; line-height: 1; padding: 1px 5px; border-radius: 999px; font-family: inherit;
+}
+.bm-chip .bm-del:hover { color: var(--red); background: var(--red-soft); }
 
 .bench-bar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;

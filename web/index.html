@@ -261,17 +261,12 @@
                       title="把勾选的候选加入「模型准确性测试」样本库，期望标为「应转」（你认为模型该判它过线）">加入跑测：应转</button>
               <button class="btn sm danger" id="c-destroy"
                       title="直接删掉选中的候选（连带本地图片），今天已投放的会保留给日报">删除选中</button>
-              <span class="cand-more">
-                <button class="btn sm ghost" id="cand-more-btn" title="清理过期 / 按现门槛重判 / 补采历史">更多 ▾</button>
-                <div class="cand-more-menu" id="cand-more-menu" hidden>
-                  <button class="btn sm ghost" id="c-clean"
-                          title="立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片">清理过期</button>
-                  <button class="btn sm ghost" id="c-regate"
-                          title="按当前门槛把低分记录重新判一遍：够线的捞回待投。改了及格线或分类门槛后点它">按现门槛重判</button>
-                  <button class="btn sm ghost" id="c-backfill"
-                          title="回头翻一遍源群历史，把程序没在线时群里发的内容补进来（关机、断网、重启那段的漏网）。重复内容会自动跳过，不会重复进候选">补采历史</button>
-                </div>
-              </span>
+              <button class="btn sm ghost" id="c-clean"
+                      title="立刻按保留期清一遍：候选 / 原始消息 / 没人引用的图片">清理过期</button>
+              <button class="btn sm ghost" id="c-regate"
+                      title="按当前门槛把低分记录重新判一遍：够线的捞回待投。改了及格线或分类门槛后点它">按现门槛重判</button>
+              <button class="btn sm ghost" id="c-backfill"
+                      title="回头翻一遍源群历史，把程序没在线时群里发的内容补进来（关机、断网、重启那段的漏网）。重复内容会自动跳过，不会重复进候选">补采历史</button>
             </div>
           </div>
         </div>

@@ -1523,6 +1523,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not cids and body.get("cid"):
                         cids = [body.get("cid")]
                     return _json(self, sc_bench.delete_samples(cids or []))
+                if act == "delete_model":
+                    return _json(self, sc_bench.delete_model(str(body.get("key") or "")))
                 return _json(self, {"ok": False, "error": f"未知操作：{act}"})
             if path == "/api/read_config":
                 cfg = sc_config.load()

@@ -28,7 +28,8 @@ ENGINE_LABELS = {"cloud": "云端模型", "local": "本地 VLM", "both": "两者
 
 SAMPLES_DOC = ("模型准确性测试样本库（面板「模型准确性测试」页与 tests/model_bench/run_bench.py 共用）。"
                "expect.shareable=true 期望判转 / false 期望不判转；"
-               "last_results 只留每个引擎最近一次跑测结果（prev 为上一次同引擎结果）。"
+               "model_results 按「引擎|模型名」分别存每个模型最近一次跑测结果（prev 为同一模型上一次的结果），"
+               "换模型 / 重跑不会覆盖其它模型；last_results 只是兼容旧版的每引擎最近一条。"
                "样本只在工作仓 data/model_bench/，不进仓库/发布版。")
 
 _LOCK = threading.RLock()
@@ -94,8 +95,36 @@ def _load() -> list:
     except (OSError, ValueError):
         return []
     if isinstance(data, dict):
-        return data.get("samples") or []
-    return data if isinstance(data, list) else []
+        samples = data.get("samples") or []
+    else:
+        samples = data if isinstance(data, list) else []
+    if isinstance(samples, list):
+        # 旧版只有 last_results（按引擎一条）：读进内存时顺手补成按模型的 model_results，下次保存落盘
+        for s in samples:
+            if isinstance(s, dict) and not isinstance(s.get("model_results"), dict):
+                s["model_results"] = _model_results(s)
+    return samples
+
+
+def _mkey(engine: str, model: str) -> str:
+    """结果存档键：引擎|模型名（同一引擎换模型 → 各自一份结果，互不覆盖）。"""
+    return f"{engine}|{str(model or '').strip() or '未记录模型'}"
+
+
+def _model_results(s: dict) -> dict:
+    """每条样本按「引擎|模型」分开存的跑测结果；旧字段 last_results 自动迁移成内存里的 model_results。"""
+    mr = s.get("model_results") if isinstance(s, dict) else None
+    if isinstance(mr, dict) and mr:
+        return mr
+    out = {}
+    lr = (s.get("last_results") or {}) if isinstance(s, dict) else {}
+    for eng in ("cloud", "local"):
+        r = lr.get(eng) if isinstance(lr, dict) else None
+        if isinstance(r, dict) and r:
+            r2 = dict(r)
+            r2.setdefault("engine", eng)
+            out[_mkey(eng, str(r2.get("model") or ""))] = r2
+    return out
 
 
 def _save(samples: list) -> None:
@@ -337,20 +366,21 @@ def _prepare(engine: str, cids=None, only_failed: bool = False) -> dict:
             return {"ok": False, "error": "指定的 cid 不在样本库"}
     elif only_failed:
         engs = ["cloud", "local"] if engine == "both" else [engine]
+        keys = {e: _mkey(e, labels.get(e) or "") for e in engs}
 
         def _need(s):
-            lr = s.get("last_results") or {}
+            mr = _model_results(s)
             for e in engs:
-                r = lr.get(e)
+                r = mr.get(keys[e])
                 if not isinstance(r, dict) or not r:
-                    return True     # 没测过的也算进来
+                    return True     # 这个模型没测过（或没测过这条）也算进来
                 if r.get("error") or bool(r.get("passed")) != _expect_of(s):
                     return True
             return False
 
         samples = [s for s in samples if _need(s)]
         if not samples:
-            return {"ok": False, "error": "没有要重跑的样本：这个引擎上次跑过的都符合期望"}
+            return {"ok": False, "error": "没有要重跑的样本：这个模型上次跑过的都符合期望"}
     run_cids = [int(s["cid"]) for s in samples]
     _RUN_CFG = cfg
     _RUN_S = S
@@ -375,6 +405,7 @@ def _execute(engine: str, run_cids: list, labels: dict = None, cfg: dict = None,
     cfg = cfg or _RUN_CFG or getattr(S, "_cfg", None) or S.load_config()
     labels = labels or {}
     engs = ["cloud", "local"] if engine == "both" else [engine]
+    keys = {e: _mkey(e, labels.get(e) or "") for e in engs}
     cats = rules = None
     if "local" in engs:
         cats = S.prompt_categories(has_images=True)
@@ -411,11 +442,18 @@ def _execute(engine: str, run_cids: list, labels: dict = None, cfg: dict = None,
                     continue
                 exp = _expect_of(cs)
                 out = _norm_result(res, e, cfg, labels.get(e) or res.get("model") or "")
-                lr = cs.setdefault("last_results", {})
-                prev = lr.get(e) if isinstance(lr.get(e), dict) else None
+                # 按「引擎|模型名」存档：换模型跑不会覆盖别的模型；同模型重跑才覆盖并留 prev
+                mr = cs.get("model_results")
+                if not isinstance(mr, dict):
+                    mr = _model_results(cs)
+                    cs["model_results"] = mr
+                mk = _mkey(e, out.get("model") or labels.get(e) or "")
+                prev = mr.get(mk) if isinstance(mr.get(mk), dict) else None
                 if prev:
                     out["prev"] = {"passed": prev.get("passed"), "score": prev.get("score"),
                                    "at": prev.get("at") or "", "error": prev.get("error") or ""}
+                mr[mk] = out
+                lr = cs.setdefault("last_results", {})
                 lr[e] = out
                 _save(cur)
                 _RUN["passed"] += 1 if out.get("passed") else 0
@@ -429,7 +467,8 @@ def _execute(engine: str, run_cids: list, labels: dict = None, cfg: dict = None,
         items.append(row)
     elapsed = round(time.time() - float(_RUN.get("started_at") or time.time()), 1)
     summary = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "engine": engine,
-               "model": _RUN.get("model") or "", "total": len(run_cids), "done": len(items),
+               "model": _RUN.get("model") or "", "keys": keys,
+               "total": len(run_cids), "done": len(items),
                "passed": int(_RUN.get("passed") or 0), "match": int(_RUN.get("match") or 0),
                "stopped": bool(_RUN.get("stopped")), "error": "", "elapsed_s": elapsed,
                "items": items}
@@ -478,6 +517,13 @@ def state() -> dict:
 
 def _view(s: dict) -> dict:
     exp = _expect_of(s)
+    mr = {}
+    for k, r in _model_results(s).items():
+        if isinstance(r, dict) and r:
+            r2 = dict(r)
+            r2["match"] = None if r2.get("error") else (bool(r2.get("passed")) == exp)
+            r2["key"] = k
+            mr[k] = r2
     lr = {}
     for eng in ("cloud", "local"):
         r = (s.get("last_results") or {}).get(eng)
@@ -495,13 +541,36 @@ def _view(s: dict) -> dict:
         "ocr_text": s.get("ocr_text") or "",
         "images": [{"i": i, "name": n} for i, n in enumerate(s.get("images") or [])],
         "current_model_verdict": s.get("current_model_verdict") or {},
+        "model_results": mr,
         "last_results": lr,
     }
 
 
+def _models_index(samples: list) -> list:
+    """已跑过的模型存档列表（按最近跑测时间倒序）：每个模型记录引擎、模型名、覆盖样本数与最近时间。"""
+    seen = {}
+    for s in samples:
+        for k, r in _model_results(s).items():
+            if not isinstance(r, dict) or not r:
+                continue
+            engine = str(r.get("engine") or k.split("|", 1)[0])
+            m = seen.setdefault(k, {
+                "key": k, "engine": engine, "engine_label": ENGINE_LABELS.get(engine, engine),
+                "model": str(r.get("model") or ""), "n": 0, "errors": 0, "last_at": "",
+            })
+            m["n"] += 1
+            if r.get("error"):
+                m["errors"] += 1
+            at = str(r.get("at") or "")
+            if at > m["last_at"]:
+                m["last_at"] = at
+    return sorted(seen.values(), key=lambda x: (x["last_at"], x["key"]), reverse=True)
+
+
 def payload() -> dict:
-    """面板 GET /api/bench 的数据：样本 + 计数 + 任务进度 + 最近历史。"""
-    views = [_view(s) for s in _load()]
+    """面板 GET /api/bench 的数据：样本 + 计数 + 模型存档列表 + 任务进度 + 最近历史。"""
+    samples = _load()
+    views = [_view(s) for s in samples]
     yes = sum(1 for v in views if v["expect"])
     hist = _history_lines()[-20:]
     last_by_engine = {}
@@ -511,6 +580,7 @@ def payload() -> dict:
             last_by_engine[e] = h
     return {
         "samples": views,
+        "models": _models_index(samples),
         "counts": {"total": len(views), "yes": yes, "no": len(views) - yes,
                    "cloud": sum(1 for v in views if "cloud" in v["last_results"]),
                    "local": sum(1 for v in views if "local" in v["last_results"])},
@@ -639,6 +709,7 @@ def add_samples(cids, expect: bool = True, note: str = "") -> dict:
                         "judged_at": c["created_at"],
                     },
                     "last_results": {},
+                    "model_results": {},
                 }
                 samples.append(sample)
                 by_cid[cid] = sample
@@ -682,6 +753,41 @@ def delete_samples(cids) -> dict:
             _save(keep)
     return {"ok": True, "removed": [s.get("cid") for s in removed],
             "message": f"已删除 {len(removed)} 条样本（连同样本库里的图片副本）"}
+
+
+def delete_model(key: str) -> dict:
+    """删除某个模型在所有样本上存档的跑测结果（样本本身与其它模型的结果不受影响）。"""
+    key = str(key or "").strip()
+    if not key:
+        return {"ok": False, "error": "没指定要删除的模型存档（key）"}
+    eng = key.split("|", 1)[0]
+    with _LOCK:
+        samples = _load()
+        removed = 0
+        for s in samples:
+            mr = s.get("model_results") if isinstance(s.get("model_results"), dict) else None
+            if mr and key in mr:
+                mr.pop(key, None)
+                removed += 1
+                # 兼容字段 last_results[引擎] 指向剩下最新的那个模型
+                lr = s.setdefault("last_results", {})
+                best = None
+                for k2, r2 in mr.items():
+                    if not isinstance(r2, dict):
+                        continue
+                    e2 = str(r2.get("engine") or k2.split("|", 1)[0])
+                    if e2 == eng and (best is None or str(r2.get("at") or "") > str(best.get("at") or "")):
+                        best = r2
+                if best is not None:
+                    lr[eng] = best
+                else:
+                    lr.pop(eng, None)
+        if removed:
+            _save(samples)
+    if not removed:
+        return {"ok": False, "error": "样本库里没有这个模型的跑测结果（可能已经删过）"}
+    return {"ok": True, "removed": removed,
+            "message": f"已删除该模型在 {removed} 条样本上的跑测结果（样本和其它模型的结果都还在）"}
 
 
 def set_expect(cid, expect: bool) -> dict:

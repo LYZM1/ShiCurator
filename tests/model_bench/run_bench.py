@@ -50,12 +50,13 @@ def cmd_list() -> None:
     for s in samples:
         cur = s.get("current_model_verdict") or {}
         exp = "应转" if sc_bench._expect_of(s) else "不应转"
-        lr = s.get("last_results") or {}
+        mr = sc_bench._model_results(s)
         print(f"cid {s['cid']} | {len(s.get('images') or [])} 图 | 期望: {exp} | "
               f"当时: {cur.get('category')} {cur.get('score')}分 {cur.get('status')}")
-        for e in ("cloud", "local"):
-            if lr.get(e):
-                print(f"    {sc_bench.ENGINE_LABELS[e]}: {_fmt(lr.get(e))}")
+        for k, r in mr.items():
+            if r:
+                lbl = sc_bench.ENGINE_LABELS.get(str(r.get("engine") or k.split("|", 1)[0]), "")
+                print(f"    {lbl} · {r.get('model') or k.split('|', 1)[-1]}: {_fmt(r)}")
 
 
 def cmd_add(args) -> None:
@@ -117,6 +118,7 @@ def cmd_run(args) -> None:
         return
     ran = [int(x) for x in (r.get("run_cids") or [])]
     by_cid = {int(s.get("cid") or 0): s for s in sc_bench._load()}
+    keys = (r.get("summary") or {}).get("keys") or {}
     label = sc_bench.ENGINE_LABELS.get(engine, engine)
     print(f"=== 跑测引擎：{label} | 样本 {len(ran)} 条 | 判过线=达当前配置投放门槛且 worth≠false ===")
     if engine == "both":
@@ -125,15 +127,16 @@ def cmd_run(args) -> None:
     ok = {"cloud": 0, "local": 0}
     errs = 0
     for cid in ran:
-        lr = (by_cid.get(cid) or {}).get("last_results") or {}
+        mr = sc_bench._model_results(by_cid.get(cid) or {})
         if engine == "both":
-            c, l = lr.get("cloud") or {}, lr.get("local") or {}
+            c = mr.get(keys.get("cloud") or "") or {}
+            l = mr.get(keys.get("local") or "") or {}
             ok["cloud"] += 1 if c.get("passed") else 0
             ok["local"] += 1 if l.get("passed") else 0
             same = "一致" if bool(c.get("passed")) == bool(l.get("passed")) else "分歧"
             print(f"{cid:>6}  {_fmt(c):<52}  {_fmt(l):<52}  {same}")
         else:
-            out = lr.get(engine) or {}
+            out = mr.get(keys.get(engine) or "") or {}
             ok[engine] += 1 if out.get("passed") else 0
             if out.get("error"):
                 errs += 1
