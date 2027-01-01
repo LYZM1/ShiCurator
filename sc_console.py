@@ -883,7 +883,9 @@ def _status_text() -> str:
 
         # ---- 本地 VLM：单模型兼任裁判/安全预筛/图文兜底
         lm = st.get("local_model") or {}
-        _lm_name = str(lm.get("text_model") or lm.get("model") or "").strip()
+        _lm_raw = str(lm.get("text_model") or lm.get("model") or "").strip()
+        # 只显示模型文件名，不显示目录（路径太长会把状态卡撑爆）
+        _lm_name = _lm_raw.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
         rtag = "主模型兼任" if _lm_name else "未载入模型"
         if lm.get("ok"):
             link.append((f"本地 VLM（{rtag}）：可用",

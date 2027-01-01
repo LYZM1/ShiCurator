@@ -2765,11 +2765,11 @@ def _fact_short_verdict(fact: dict) -> str:
     if "半真" in v and "存疑" in v:
         return "⚠️置顶提醒【AI 判断】半真半存疑（成立部分附证据；其余未证实/存疑，不等于假，见下）"
     if v == "存疑":
-        return "【AI 判断】存疑（未核验，证据不足；不拦发布）"
+        return "【AI 判断】存疑（未核验，证据不足）"
     if v == "不适用":
         return "【AI 判断】不适用查真假（不引用回复）"
     if v == "无法判断":
-        return "【AI 判断】无法判断（未核验，原因见下；不拦发布）"
+        return "【AI 判断】无法判断（未核验，原因见下）"
     if not v:
         return "【AI 判断】未核验（原因见下）"
     return f"【AI 判断】{v}"
@@ -10547,9 +10547,12 @@ def _fact_cmd_manual(evt: dict, uid: int) -> None:
     if _m and any(k in (qtxt or "") for k in ("【AI 判断】", "【查真假未完成】", "【AI 辟谣】", "查真假详情")):
         qtxt = _m.group(1).strip()
     extra_txt = []
-    for u in _fact_msg_image_urls(data)[:4]:
+    _img_urls = _fact_msg_image_urls(data)
+    _img_dl_fail = 0
+    for u in _img_urls[:4]:
         pth = _fact_dl_temp(u)
         if not pth:
+            _img_dl_fail += 1
             continue
         try:
             ocr, _known = _ocr_for_image(pth)
@@ -10564,6 +10567,18 @@ def _fact_cmd_manual(evt: dict, uid: int) -> None:
     if len(text) < 4:
         _fact_cmd_reply(evt, "引用的消息里没有可核查的文字/图内文字，无法查真假", reply_to=mid)
         return
+    # 2027-01-01：引用的是纯配图、图又没读出来（链接失效/下载失败）时，
+    # 剩下的只是消息元数据（图片链接之类）——拿去核查只会让模型编出「核实配图内容」这种空主张。
+    # 剥掉链接后没有实质文字 → 如实回复读不了，不硬查。
+    if _img_urls and not extra_txt:
+        _core_txt = re.sub(_FACT_URL_RX, "", text)
+        _core_txt = re.sub(_FACT_BARE_URL_RX, "", _core_txt)
+        if len(_core_txt.strip()) < 12:
+            _fact_cmd_reply(evt, "这条是纯配图消息，但图片读取失败（链接可能已失效），"
+                                 "图内内容无法核查；可以把文字打出来再引用，或重新发一遍图后再试", reply_to=mid)
+            log(f"[fact] 管理员 /查真假 中止：配图 {_img_dl_fail}/{len(_img_urls[:4])} 张下载失败且无图内文字，"
+                f"剩余文本剥链接后不足 12 字，不硬查")
+            return
     qgroup = int(data.get("group_id") or 0) or int(evt.get("group_id") or 0)
     _fact_cmd_reply(evt, "收到，正在查真假…", reply_to=mid)
     threading.Thread(target=_fact_cmd_worker, args=(dict(evt), mid, text, qgroup), daemon=True).start()

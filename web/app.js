@@ -434,8 +434,12 @@ function renderPills() {
   $("s-ws-b").textContent = wsOk ? "在线" : "离线";
 
   // 本地 VLM：单模型兼任裁判 / 安全预筛 / 图文兜底，不再分角色展示
-  const lmName = lm.ok ? (lm.text_model || lm.model || "") : (lm.error || "未运行");
-  // 本地 VLM预筛：模型名不再截断（shortModel），状态行支持换行显示完整名称，换行后与值列首字对齐。
+  // 只显示模型文件名，不显示目录（完整路径太长会把链路卡撑爆）
+  const lmNameRaw = lm.ok ? (lm.text_model || lm.model || "") : (lm.error || "未运行");
+  const lmName = lm.ok
+    ? String(lmNameRaw).replace(/\\/g, "/").split("/").filter(Boolean).pop() || lmNameRaw
+    : lmNameRaw;
+  // 状态行显示 完整模型文件名 + 耗时，换行后与值列首字对齐。
   $("s-lm").textContent = lm.ok
     ? `${lmName}${lm.latency_ms ? " · " + lm.latency_ms + "ms" : ""}`
     : lmName;
