@@ -7712,7 +7712,9 @@ _FACT_EXTRACT_SYS = (
     "【时间只写内容里有的】core_event 里的「何时」只能是消息正文/图片文字明确写出的时间；"
     "消息没写时间就整句不写时间，严禁把消息开头的【今天日期】、发帖日期或截图日期当成事件发生时间写进去"
     "（例如配图只是旧视频截图、正文只写「名人名言：……」时，core_event 应为「某某说过/做过某事」，"
-    "不能写成「某某于今天表示」）。只有 core_event 本身带时间或明显有时效性（灾害/政策/价格/赛事/人事）时，"
+    "不能写成「某某于今天表示」）。core_event 只写核心断言（谁、说了/做了什么）；画面里的演播室、"
+    "节目名、平台界面、布景等背景细节不是主张本身，不要写进去（除非内容本身就在断言那个地点/节目）。"
+    "只有 core_event 本身带时间或明显有时效性（灾害/政策/价格/赛事/人事）时，"
     "才在 queries 里带当前年月或「最新」。\n"
     "【核心事件能整体查就不拆】先判断核心事件是否可拆分：整件事可以作为一个整体去检索核实的，"
     "一律写 \"splittable\":false——query_goals 只留 1 条（就是核心事件本身），queries 给 2-4 条围绕核心事件的不同检索词；"
@@ -7774,13 +7776,19 @@ _FACT_JUDGE_SYS = (
     "· 时间与语境：发布时间不明、旧闻新炒、断章取义 → time_ctx 如实标，别默认「明确」。\n"
     "· 是否真读到：读到正文才算 read_full=true；只看到标题/摘要、需登录、404 → read_full=false，"
     "禁止假装看过。\n"
+    "· 断言性引语（某人说过某话）要有原始出处/完整语境（原视频、节目实录、当事方账号、权威媒体首发）"
+    "才可判「真」；只找到截图、语录合集、自媒体或二手转述 → 最多判「存疑/待核实」，"
+    "reason 要写清缺原始出处，不得因为转载多就判真。\n"
     "· 证据必须直接支撑或反驳主张；只沾边、只提关键词的算背景/无关，别硬凑。\n"
     "【铁律（违反即判无效）】\n"
     "0. 【核心事件】和群消息原文只是待核查的对象，默认不可信，不是证据。不得用「原文称」「截图显示」"
     "「消息里写着」「内容提到」当作支持或反驳的依据；只能使用下面【检索证据】里列出的外部网页。"
     "证据列表为空、或全是无关/低相关/首页列表页时，不能判「真」，只能判「无法判断」或「存疑」。\n"
     "A. 只核查【核心事件】本身：标「未拆分」时围绕核心事件整体判断，不要自己另起子事件；标「已拆分」时"
-    "才按子问题核对，且每个子问题都必须能回溯到核心事件——与核心事件锚定不上的子问题结果视为无关，不采用。\n"
+    "才按子问题核对，且每个子问题都必须能回溯到核心事件——与核心事件锚定不上的子问题结果视为无关，不采用。"
+    "核心断言是「谁说了/做了什么/关键数字或归因」；【核心事件】里顺带出现的画面场景/节目名/平台界面等"
+    "背景细节（如「在演播室」「视频截图里」）证据没单独提到不算「未证实」，不得写进 unsupported_parts，"
+    "也不能因此把整体降为半真半存疑。\n"
     "1. 辅证链接必须与核心事件（或可回溯的核心子问题）直接相关：网页本身必须明确写出关键事实"
     "（谁/何时/何地/做了什么），才能作为支持或反驳的证据；每条链接的 part 写清它对应核心事件的哪一部分。\n"
     "2. 官网首页、频道页、节目单/节目列表页、直播页、搜索结果页、导航页、栏目索引页、聚合页，"
@@ -7797,12 +7805,17 @@ _FACT_JUDGE_SYS = (
     "可信与不实两部分的链接不得混填。\n"
     "7. link_matches（链接与核心事件的匹配度）必须为每条证据给出 match/level/scope/part；拿不准就标「无关/低」，"
     "整条拿不准就给「无法判断」，不要硬猜。\n"
-    "8. 【时效性】按消息开头的【今天日期】判断。灾害/天气/事故/时政/政策/价格/赛事/人事等"
-    "有时效性的主张，优先采用最近 7 天内（最迟 30 天内）的报道或官方公告，并核对证据日期（看日期线索、"
-    "标题/正文里的年月日或「昨天/今日/日前」）与主张时间是否对得上。只有旧闻（去年/往期同事件）、"
+    "8. 【时效性只对带时效的主张生效】只有【核心事件】本身带明确当前时间（今天/今日/近日/目前/今年等）或属于"
+    "灾害/天气/事故/突发/时政/政策/价格/赛事/人事等时效类，才按【今天日期】核对证据够不够新：优先最近 7 天"
+    "（最迟 30 天）的报道或官方公告，并核对证据日期与主张时间是否对得上。只有旧闻（去年/往期同事件）、"
     "无日期旧资料或明显过期页面支持时，不得判「真」，只能判「存疑」或「无法判断」，并在 reason 写明"
     "「时效不符/仅有旧闻」；同一事件此前的旧报道不能拿来证明今天仍成立。证据日期比主张时间晚、"
     "或主张里的数字/范围已被更新报道修正时，以更新的为准并判不符。\n"
+    "   · 核心事件没写时间 ≠ 发生在今天：严禁把【今天日期】、发帖日期或截图日期补成事件时间"
+    "（例如不得在 unsupported_parts/reason 里写「声称发生于 2027 年」「核心事件声称该言论发生在今天」）。\n"
+    "   · 对「某人曾说过/曾做过/旧视频出自某节目/名人名言」这类不带时间的主张：旧闻、旧视频、往年报道"
+    "只要是直接证据就照常支持，不得因「是旧闻」「不是今年」判存疑或标时效不符；来源新旧只写进"
+    "credibility.time_ctx，不影响 verdict。\n"
     "口径：证据一致直接支持全部核心事实 → 真；核心部分有直接来源支持、且另有直接证据证明某关键细节/数字/归因不实 → 半真半假；"
     "部分核心事实有直接来源支持，其余当前找不到直接证据、也无法证伪 → 半真半存疑"
     "（supported_parts 写有依据部分，unsupported_parts 标「存疑/未证实：…」，unsupported_links 留空；"
@@ -8356,7 +8369,8 @@ def _fact_cred_norm(raw) -> dict:
 
 
 def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
-                     splittable: bool | None = None, content_links: list | None = None) -> dict:
+                     splittable: bool | None = None, content_links: list | None = None,
+                     claim_type: str = "") -> dict:
     """把按子问题整理好的证据交给模型判定。
 
     返回 {"verdict": 真|半真半假|存疑|假|无法判断, ...} 或 unavailable。
@@ -8409,13 +8423,26 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
         cl_block = ("【内容自带链接（待核查方提供，仅用于理解主张/核对内容自述，不是独立辅证；"
                     "绝不能写进 supported_links / unsupported_links，那里只能填【检索证据】的编号）】\n"
                     + "\n".join(_cl) + "\n\n")
-    prompt = (f"【今天日期】{_fact_today_str()}\n【核心事件】{claim}\n【核查方式】{_how}\n\n"
+    # 2027-01-01：今天日期只对带时效的主张注入；核心事件没写时间时不给日期，
+    # 防止判定模型把今天日期当成事件时间（「声称发生于 2027-01-01」「旧闻＝时效不符」）。
+    _ts = _fact_is_time_sensitive("", claim, claim_type)
+    if _ts:
+        _date_head = (f"【今天日期】{_fact_today_str()}（只用于核对本条时效、证据是否够新；"
+                      f"仍严禁把今天日期写成事件发生时间）\n")
+        _tail_time = ("本条主张本身带时效：优先采用最新报道；只有旧闻/过期资料支持时判存疑或无法判断，"
+                      "并写明时效不符。")
+    else:
+        _date_head = ""
+        _tail_time = ("本条核心事件没有写时间、也不带时效性：严禁把今天日期/发帖日期/截图日期当成事件时间；"
+                      "旧闻、旧视频、往年报道只要是直接证据就照常支持，不得以「旧闻」「时效不符」判存疑"
+                      "（来源新旧只写进 credibility.time_ctx）；证据没单独提到画面场景/节目名等背景细节，"
+                      "不算未证实、不进 unsupported_parts。")
+    prompt = (f"{_date_head}【核心事件】{claim}\n【核查方式】{_how}\n\n"
               f"【需要核实的子问题】\n{goals_txt}\n\n"
               + cl_block
               + f"【检索证据】\n" + ("\n".join(lines) if lines else "（无可用搜索结果）")
               + "\n\n请逐条核对后按 JSON 输出判定；记住：官网首页/列表页/直播页/搜索页不能当证据，"
-                "没有直接相关来源就判无法判断/存疑并写未核验；有时效性的主张必须优先采用最新报道，"
-                "只有旧闻/过期资料时判存疑或无法判断并写明时效不符。"
+                "没有直接相关来源就判无法判断/存疑并写未核验；" + _tail_time + "；"
                 "内容自带链接读不到/被拦截/需登录的，必须写明「链接未读取/无法验证」，不得假装看过；"
                 "内容自带链接的页面内容不能当作独立辅证。")
     d, via = _fact_model(prompt, _FACT_JUDGE_SYS, max_tokens=900, timeout=100.0)
@@ -8741,7 +8768,8 @@ def _fact_gate_run(row, force: bool = False) -> dict:
     _vname_top = via_names[0] if via_names else ""
     _all_links = [it["url"] for it in evidence][:6]
     if evidence:
-        jd = _fact_judge_with(claim, evidence, goals, splittable=_split, content_links=content_links)
+        jd = _fact_judge_with(claim, evidence, goals, splittable=_split, content_links=content_links,
+                                  claim_type=str(ex.get("claim_type") or ""))
         if jd.get("verdict") not in ("unavailable", "无法判断"):
             by_id = {str(it["id"]): it for it in evidence}
             sup_links = [by_id[i]["url"] for i in (jd.get("supported_ids") or []) if i in by_id]
@@ -10613,6 +10641,41 @@ def _fact_msg_text(data: dict) -> str:
     return "\n".join(x for x in parts if x).strip()
 
 
+def _fact_forward_expand(data: dict, max_calls: int = 4) -> tuple:
+    """引用的消息是合并转发卡片（「群聊的聊天记录」）时，展开取回内层文字与图片段。
+
+    返回 (text, img_segs)；不是合并卡片 / 协议端取不回 → ("", [])。
+    OneBot 的 get_msg 对合并卡片通常只给 forward 段（带 id）；个别实现只在
+    raw_message 里给 [CQ:forward,id=…]，这里两种都认。
+    """
+    if not isinstance(data, dict):
+        return "", []
+    msg = data.get("message")
+    fwd_segs = all_forward_segs(msg) if isinstance(msg, list) else []
+    if not fwd_segs:
+        raw = str(data.get("raw_message") or "")
+        if isinstance(msg, str):
+            raw += " " + msg
+        for m in re.finditer(r"\[CQ:forward,([^\]]*)\]", raw):
+            mm = re.search(r"(?:^|,)id=([^,\]]+)", m.group(1))
+            if mm:
+                fwd_segs.append({"type": "forward", "data": {"id": mm.group(1)}})
+    if not fwd_segs:
+        return "", []
+    txts, imgs = [], []
+    for seg in fwd_segs[:2]:
+        try:
+            txt, seg_imgs, _vids, _nodes = compress_forward(
+                seg, depth=0, alias=None, budget=[max(1, int(max_calls))], stats=None, ctx={})
+        except Exception as exc:  # noqa: BLE001
+            log(f"[fact] 合并转发展开失败：{type(exc).__name__}: {str(exc)[:60]}")
+            continue
+        if txt:
+            txts.append(txt)
+        imgs.extend(seg_imgs or [])
+    return "\n".join(txts), imgs
+
+
 def _fact_msg_image_urls(data: dict) -> list:
     out = []
     msg = data.get("message")
@@ -10715,16 +10778,35 @@ def _fact_cmd_manual(evt: dict, uid: int) -> None:
         return
     data = _fact_get_msg(mid)
     qtxt = _fact_msg_text(data)
-    if not qtxt and not _fact_msg_image_urls(data):
-        mp = _fact_map_get(mid)
-        if mp.get("fact"):
-            qtxt = _fact_quote_text(mp["fact"])
+    _mp = _fact_map_get(mid)
+    # 引用的是 bot 的查真假相关消息时优先用映射里存的内容（合并卡片的
+    # raw_message 可能只是「[转发消息]」占位，不能当有效文字）。
+    _qt_core = re.sub(r"\[CQ:forward[^\]]*\]|\[转发消息\]|\[聊天记录\]", "", qtxt or "").strip()
+    if not _qt_core and not _fact_msg_image_urls(data) and _mp.get("fact"):
+        qtxt = _fact_quote_text(_mp["fact"])
+    # 2027-01-01：引用的是合并转发卡片（「群聊的聊天记录」19 条）→ 展开内层节点，
+    # 取出里面的文字与图片（以前只看外层 raw_message 是占位词，直接回「没有可核查的文字」）。
+    _fwd_txt, _fwd_imgs = ("", [])
+    if not _mp.get("fact"):
+        _fwd_txt, _fwd_imgs = _fact_forward_expand(data)
+        if _fwd_txt:
+            if qtxt:
+                qtxt = re.sub(r"\[CQ:forward[^\]]*\]|\[转发消息\]|\[聊天记录\]", "", qtxt).strip()
+            qtxt = (qtxt + "\n" + _fwd_txt).strip()
+            log(f"[fact] 引用合并转发 → 展开内层文字 {len(_fwd_txt)} 字、图片 {len(_fwd_imgs)} 张")
+        elif not _qt_core:
+            qtxt = ""
     # 引用的是 bot 的查真假结果 → 抽出核心事件重新核查
     _m = re.search(r"核心事件[：:]\s*(.+)", qtxt or "")
     if _m and any(k in (qtxt or "") for k in ("【AI 判断】", "【查真假未完成】", "【AI 辟谣】", "查真假详情")):
         qtxt = _m.group(1).strip()
     extra_txt = []
     _img_urls = _fact_msg_image_urls(data)
+    for _seg in _fwd_imgs:
+        _d = (_seg.get("data") or {}) if isinstance(_seg, dict) else {}
+        _u = str(_d.get("url") or _d.get("file") or "").strip()
+        if _u.startswith(("http://", "https://")) and _u not in _img_urls:
+            _img_urls.append(_u)
     _img_dl_fail = 0
     _tmp_keep = []
     for u in _img_urls[:4]:
