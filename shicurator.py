@@ -2370,7 +2370,7 @@ def _fact_apply_gate(row, fgv: dict, tag: str = "") -> dict:
         elif v in ("假", "半真半假", "半真半存疑"):
             log(f"[fact] #{row['id']} {tag}查真假判「{v}」"
                 f"（主张：{ent.get('claim') or '—'}；来源类型：{ent.get('mode') or '未知'}）"
-                f"→ 置顶提醒 + 引用回复（附依据与{'证伪链接' if v == '假' else '对应链接'} {_fl} 条）"
+                f"→ ⚠️提示 + 引用回复（附依据与{'证伪链接' if v == '假' else '对应链接'} {_fl} 条）"
                 + ("" if _fl else "（未找到可验证链接，不编造）"))
         else:
             log(f"[fact] #{row['id']} {tag}查真假判「{v}」"
@@ -2587,14 +2587,15 @@ def _fact_quote_text(fact: dict) -> str:
         lines.append("核心事件：" + core)
     if split_note:
         lines.append("核查方式：" + _fact_short_part(split_note, 80))
-    # 2026-12-30（第 9 条）：假 / 半真半假 / 半真半存疑 在前面加一条置顶提醒；
+    # 2026-12-30（第 9 条）：假 / 半真半假 / 半真半存疑 在前面加一条 ⚠️ 提示行；
+    # 2027-01-01：去掉「置顶提醒」字样（只留 ⚠️）。
     # 存疑 / 无法判断 标「未核验 + 原因」，不拦发布；不适用只记日志（不会走到引用）。
     if verdict in ("假", "不实", "虚假"):
-        lines.append("⚠️置顶提醒：本条被核查为不实（结论、依据与证伪链接见下）")
+        lines.append("⚠️本条被核查为不实（结论、依据与证伪链接见下）")
     elif verdict == "半真半假":
-        lines.append("⚠️置顶提醒：本条半真半假（成立部分附证据链接、不实部分附证伪链接）")
+        lines.append("⚠️本条半真半假（成立部分附证据链接、不实部分附证伪链接）")
     elif verdict == "半真半存疑":
-        lines.append("⚠️置顶提醒：本条半真半存疑（成立部分附证据；其余未证实/存疑，不等于假）")
+        lines.append("⚠️本条半真半存疑（成立部分附证据；其余未证实/存疑，不等于假）")
     if verdict.startswith("未核验"):
         lines.append("【查真假未完成】未核验/无法判断：该条未核验，请自行判断")
     elif verdict in ("真", "属实", "真实"):
@@ -2623,7 +2624,11 @@ def _fact_quote_text(fact: dict) -> str:
             _ul = "存疑/未证实部分（不等于不实）："
         else:
             _ul = "不实/无依据部分："
-        lines.append(_ul + "；".join(_fact_short_part(x) for x in uns[:3]))
+        # 2027-01-01：要点本身可能已带「存疑/未证实：」前缀（模型原文或落库时补的），
+        # 行首标签已经说了同样的意思，去掉重复前缀（原会印成「存疑/未证实部分（不等于不实）：存疑/未证实：…」）。
+        _uns_show = [re.sub(r"^(?:存疑/未证实|存疑/未核验|未证实|未核验|存疑|不实/无依据|不实部分)\s*[：:]\s*", "",
+                            str(x)).strip() or str(x) for x in uns]
+        lines.append(_ul + "；".join(_fact_short_part(x) for x in _uns_show[:3]))
     if sup or uns:
         # 有成立/不实要点时，只展示不重复的补充说明；旧数据从 basis 里剥，新数据读 reason。
         _raw_extra = str(fact.get("reason") or "").strip() or _fact_basis_extra(basis, sup, uns)
@@ -2794,9 +2799,9 @@ def _fact_quote_text(fact: dict) -> str:
 
 
 def _fact_short_verdict(fact: dict) -> str:
-    """引用原消息后先发的短判定（2026-12-30 第 9 条：六分类 + 置顶提醒）。
+    """引用原消息后先发的短判定（2026-12-30 第 9 条：六分类；2027-01-01 去掉「置顶提醒」字样）。
 
-    真 → 属实（依据/辅证链接见下）；假 / 半真半假 / 半真半存疑 → 开头「⚠️置顶提醒」；
+    真 → 属实（依据/辅证链接见下）；假 / 半真半假 / 半真半存疑 → 开头「⚠️【AI 判断】」；
     存疑 / 无法判断 → 标「未核验/无法判断」（不拦发布）；不适用 → 调用方已静默，不引用。
     """
     v = str((fact or {}).get("verdict") or "").strip()
@@ -2805,11 +2810,11 @@ def _fact_short_verdict(fact: dict) -> str:
     if v in ("真", "属实", "真实"):
         return "【AI 判断】属实（依据与辅证链接见下）"
     if v in ("假", "不实", "虚假"):
-        return "⚠️置顶提醒【AI 判断】虚假（不实：依据与证伪链接见下）"
+        return "⚠️【AI 判断】虚假（不实：依据与证伪链接见下）"
     if v == "半真半假":
-        return "⚠️置顶提醒【AI 判断】半真半假（成立部分附证据、不实部分附证伪链接，见下）"
+        return "⚠️【AI 判断】半真半假（成立部分附证据、不实部分附证伪链接，见下）"
     if "半真" in v and "存疑" in v:
-        return "⚠️置顶提醒【AI 判断】半真半存疑（成立部分附证据；其余未证实/存疑，不等于假，见下）"
+        return "⚠️【AI 判断】半真半存疑（成立部分附证据；其余未证实/存疑，不等于假，见下）"
     if v == "存疑":
         return "【AI 判断】存疑（未核验，证据不足）"
     if v == "不适用":
@@ -5253,7 +5258,7 @@ DEFAULT_FACT_BLOCK = (
     "只查明确事实主张：先找主体+发生了什么/说了什么；禁止拿普通词查百科/词典（「群」「图」「好家伙」不算主张）。OCR/截图杂项（状态栏时间/电量/信号、按钮返回/发送/确定/点赞等、水印、页码、IP 属地、发布来源/客户端尾巴、未读数、编号）不是主张，先剥掉只盯核心事件；纯教程步骤/操作演示/菜谱/纯情绪感叹/纯审美评价不是公共事实，判 不适用。"
     "核查核心事件：能整体查就不拆；仅彼此独立、各自可证伪的硬事实才拆，子问题须可回溯核心事件，锚不上的检索片段按无关处理。"
     "【铁律·原文不是证据】正文/图片/OCR/截图只是待核查说法，默认不可信，不能拿自身/截图/「可验证」字样当依据，「原文称…」「截图显示…」不算证据。只靠独立依据：自身可靠知识（未联网，可能过时）或真实外部来源；没有就判 无法判断，basis 写「未核验：无独立来源」，不许复述原文。"
-    "verdict 取 真|假|半真半假|半真半存疑|存疑|无法判断|不适用：属实 真；不实/张冠李戴/夸大 假；核心成立但关键细节/数字/归因被直接证据证伪 半真半假；部分有依据、其余查不到直接证据（≠假）半真半存疑（不实部分不得写进 unsupported_parts，存疑的标「存疑/未证实」）；证据不足/矛盾 存疑（≠假）；查不出/未核验 无法判断；无明确可验证事实主张 不适用。展示：真附依据+辅证链接；假/半真半假/半真半存疑 置顶提醒+引用回复（假附证伪链接、半真半假真部分附证据/假部分附证伪、半真半存疑只附真部分证据、存疑部分标未证实不贴假证据）；存疑/无法判断 不拦发布，标「未核验/无法判断+原因」，找不到就写「未找到可验证链接」不编造；不适用只记日志、不引用回复。"
+    "verdict 取 真|假|半真半假|半真半存疑|存疑|无法判断|不适用：属实 真；不实/张冠李戴/夸大 假；核心成立但关键细节/数字/归因被直接证据证伪 半真半假；部分有依据、其余查不到直接证据（≠假）半真半存疑（不实部分不得写进 unsupported_parts，存疑的标「存疑/未证实」）；证据不足/矛盾 存疑（≠假）；查不出/未核验 无法判断；无明确可验证事实主张 不适用。展示：真附依据+辅证链接；假/半真半假/半真半存疑 ⚠️提示+引用回复（假附证伪链接、半真半假真部分附证据/假部分附证伪、半真半存疑只附真部分证据、存疑部分标未证实不贴假证据）；存疑/无法判断 不拦发布，标「未核验/无法判断+原因」，找不到就写「未找到可验证链接」不编造；不适用只记日志、不引用回复。"
     "supported_parts/unsupported_parts 列成立/不实或存疑部分；basis 写依据（第三方来源/公开通报/当事方，或矛盾/证伪点），不得只写「原文提到」；source 只填独立外部 http(s) 链接，一行一个，无则留空（程序标未找到）——严禁编造网址/填原文链接/把无链接说法当来源。"
     "链接只放直接相关来源；首页、频道、节目单、直播、搜索、导航、聚合页不算证据；半真半假时成立与不实部分各列各自链接，不得混填。"
     "fact 只是旁证/辟谣插件：不改分类/score/发不发；过门槛照常发，结论随引用附出。"
@@ -7704,6 +7709,11 @@ _FACT_EXTRACT_SYS = (
     "【先剥杂项，只盯核心事件】图片/截图 OCR 里常混着手机状态栏（时间、电量、信号、VPN）、按钮、菜单、"
     "水印、页码、无意义编号等，一律无视，绝不当核查对象，也不能因为 OCR 里出现「电量/返回/普通词」就去查它；"
     "只取这条内容真正想让别人相信的核心事件/核心主张（谁、何时、何地、做了什么/发生了什么）。\n"
+    "【时间只写内容里有的】core_event 里的「何时」只能是消息正文/图片文字明确写出的时间；"
+    "消息没写时间就整句不写时间，严禁把消息开头的【今天日期】、发帖日期或截图日期当成事件发生时间写进去"
+    "（例如配图只是旧视频截图、正文只写「名人名言：……」时，core_event 应为「某某说过/做过某事」，"
+    "不能写成「某某于今天表示」）。只有 core_event 本身带时间或明显有时效性（灾害/政策/价格/赛事/人事）时，"
+    "才在 queries 里带当前年月或「最新」。\n"
     "【核心事件能整体查就不拆】先判断核心事件是否可拆分：整件事可以作为一个整体去检索核实的，"
     "一律写 \"splittable\":false——query_goals 只留 1 条（就是核心事件本身），queries 给 2-4 条围绕核心事件的不同检索词；"
     "只有核心事件本身包含两个以上互相独立的硬事实、并且拆开后每个子问题仍能明确回溯到核心事件、"
@@ -7746,6 +7756,8 @@ _FACT_JUDGE_SYS = (
     '"read_full":true|false|"unknown","contradicted":true|false,'
     '"time_ctx":"明确|时效不明|旧闻新炒|语境缺失"},'
     '"link_matches":[{"id":"1","match":"支持|反驳|无关","level":"高|中|低","scope":"核心|子事件|无关","part":"对应核心事件的哪一部分"}]}\n'
+    "枚举只填其中一个词，不要照抄带竖线的写法：match 填 支持 或 反驳 或 无关；level 填 高/中/低 之一；"
+    "scope 填 核心/子事件/无关 之一；credibility 的字段同样各选一个值（照抄枚举会被当成无效）。\n"
     "supported_parts/unsupported_parts 每条≤25字、最多3条，写短语不写整句；"
     "reason 一句话说清为什么，不重复罗列成立/不实要点。\n"
     "【证据链可信度（决定能不能判真，不只是「有没有链接」）】\n"
@@ -8117,7 +8129,8 @@ def _fact_extract(text: str, fc: dict) -> dict:
     模型抽不出来时退回规则 `_fact_claim`（只认明确陈述句，宁缺毋滥）。
     """
     t = str(text or "").strip()[:1200]
-    prompt = (f"今天日期：{_fact_today_str()}\n群消息：\n{t}\n\n"
+    prompt = (f"【今天日期】{_fact_today_str()}（只给你在有时效的搜索词里带年月用；绝不是事件发生时间，"
+              f"不要写进 core_event/claim）\n群消息：\n{t}\n\n"
               "请判断有没有可验证的事实性主张，并拆出核查子问题和搜索词；"
               "有时效性的事件/数据/政策，搜索词里带上当前年月或「最新」。")
     # 2026-12-27：380 token 对本地 VLM 不够——输出常在 queries 数组中间被截断成半截 JSON，
@@ -8296,6 +8309,52 @@ def _fact_content_links(text: str, max_n: int = 4) -> list:
     return out
 
 
+def _fact_enum_pick(v, allowed, default: str = "") -> str:
+    """把模型可能照抄回来的枚举串（如「支持|反驳|无关」「高|中|低」）归一化。
+
+    2027-01-01：实测模型会把 schema 里的枚举原样填回 match 字段（「支持|反驳|无关·高」直接印在链接后面，
+    且 _direct_ok 会把枚举串当成有效「支持」放行——有误判真的风险）。认不出的值一律按最保守的 default 处理。"""
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    if s in allowed:
+        return s
+    return default
+
+
+def _fact_cred_norm(raw) -> dict:
+    """查真假「证据可信度」归一化：只保留认识的字段；枚举照抄/脏值当未知，不硬猜。"""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    _st = str(raw.get("source_type") or "").strip()
+    if _st and "|" not in _st and _st != "无来源":
+        out["source_type"] = _st[:24]
+
+    def _tri(v):
+        if v is True or v is False:
+            return v
+        s = str(v or "").strip().lower()
+        if s in ("true", "是", "yes"):
+            return True
+        if s in ("false", "否", "no"):
+            return False
+        return "unknown"
+
+    for k in ("first_hand", "multi_source", "read_full"):
+        x = _tri(raw.get(k))
+        if x is not True and x is not False and x != "unknown":
+            continue
+        if x != "unknown":
+            out[k] = x
+    if _tri(raw.get("contradicted")) is True:
+        out["contradicted"] = True
+    _tc = str(raw.get("time_ctx") or "").strip()
+    if _tc and "|" not in _tc:
+        out["time_ctx"] = _tc[:12]
+    return out
+
+
 def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
                      splittable: bool | None = None, content_links: list | None = None) -> dict:
     """把按子问题整理好的证据交给模型判定。
@@ -8411,13 +8470,14 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
             if not _id or _id in _lm_seen:
                 continue
             _lm_seen.add(_id)
-            _mk = str(x.get("match") or "").strip()[:12]
-            _lv = str(x.get("level") or x.get("relevance") or "").strip()[:6]
+            _mk = _fact_enum_pick(x.get("match"), ("支持", "反驳", "无关"), "未判")
+            _lv = _fact_enum_pick(x.get("level") or x.get("relevance"), ("高", "中", "低"), "低")
+            _sc = _fact_enum_pick(x.get("scope"), ("核心", "子事件", "无关"), "无关")
             if _id in bad_ids:
-                _mk, _lv = "无关", "低"
+                _mk, _lv, _sc = "无关", "低", "无关"
             lm_out.append({"id": _id, "url": str((_by_id.get(_id) or {}).get("url") or "")[:200],
                            "match": _mk or "未判", "level": _lv or "低",
-                           "scope": str(x.get("scope") or "").strip()[:8],
+                           "scope": _sc,
                            "part": str(x.get("part") or x.get("claim") or "")[:80]})
     for i, it in enumerate(evidence):
         _id = str(it.get("id"))
@@ -8487,6 +8547,7 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
             "link_matches": lm_out,
             "bad_ids": sorted(bad_ids),
             "unused_ids": unused_ids,
+            "credibility": _fact_cred_norm(d.get("credibility")),
             "judge_via": via}
 
 
@@ -8721,6 +8782,7 @@ def _fact_gate_run(row, force: bool = False) -> dict:
                     "links": links, "source": "\n".join(links), "results": len(evidence),
                     "mode": _mode_top, "via_name": _vname_top, "silent": False,
                     "judge_via": jd.get("judge_via") or "",
+                    "credibility": jd.get("credibility") or {},
                     "content_links": content_links,
                     "search_failed": False}
         _why = jd.get("why") or jd.get("reason") or "证据不足"
