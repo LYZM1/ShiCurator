@@ -190,6 +190,17 @@ def call_order(cfg: dict | None = None) -> list:
 def _classify(exc) -> str:
     """把异常翻成人话。面板上写「URLError」等于没说。"""
     if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 404:
+            # 2027-01-01：中转站/未开通分组的 key 常见「/models 通、一对话就 404 model_not_found」，
+            # 不能再笼统报「路径不对（base 写到 /v1）」把用户带偏。
+            try:
+                _b404 = (exc.read() or b"").decode("utf-8", "ignore")[:300].lower()
+            except Exception:  # noqa: BLE001
+                _b404 = ""
+            if "model" in _b404 and any(k in _b404 for k in ("not_found", "not available",
+                                                             "not_found_error", "does not exist",
+                                                             "no available", "无可用")):
+                return "模型不可用（404）：这个 key 用不了该模型（分组没开通 / 模型名不对）"
         if exc.code in (401, 403):
             return f"鉴权失败（{exc.code}）：key 不对、没开通、或额度用完"
         if exc.code == 404:
@@ -373,7 +384,32 @@ def probe_one(item: dict, cfg: dict | None = None) -> dict:
             except Exception:  # noqa: BLE001
                 pass
             row["ok"] = 200 <= status < 300
-            if not row["ok"]:
+            if row["ok"] and not names:
+                # 2027-01-01：/models 200 但 data 为空 ≠ 能用——中转站/未开通分组的 key 就是这样
+                # （能连上、列表空、chat 全报 model_not_found）。只认 HTTP 200 会把这种误报成
+                # 「连通正常（自动）」，用户以为可用。行里写了模型名就发一次最小对话实测。
+                row["how"] = "models-empty"
+                row["ok"] = False
+                row["error"] = ("模型列表为空：这个 key 的分组里没有可用模型（多半没开通/分组选错），"
+                                "对话接口也会报 model_not_found")
+                if item.get("model"):
+                    try:
+                        st2, _ = _mini_chat(item, o["timeout_s"])
+                        row["how"] = "chat"
+                        row["ok"] = 200 <= st2 < 300
+                        if not row["ok"]:
+                            row["error"] = f"HTTP {st2}"
+                        else:
+                            row["error"] = ""
+                    except urllib.error.HTTPError as e2:
+                        row["ok"] = False
+                        row["error"] = _classify(e2)
+                    except Exception as exc2:  # noqa: BLE001
+                        row["ok"] = False
+                        row["error"] = _classify(exc2)
+                if row["ok"]:
+                    row["error"] = ""
+            elif not row["ok"]:
                 row["error"] = f"HTTP {status}"
         except urllib.error.HTTPError as e:
             if e.code in (404, 405):

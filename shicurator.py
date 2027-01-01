@@ -7702,6 +7702,38 @@ def _fact_is_time_sensitive(text: str, claim: str, claim_type: str) -> bool:
     return any(k in blob for k in _FACT_TIME_MARKS)
 
 
+# 2027-01-01（第三例）：断言性引语/表态类主张（「某人说过什么」）——判「真」必须有一手出处
+# （原视频/原节目/原话记录/权威媒体首发）。只有二手转述时，模型常被一堆互相转述的帖子带偏判「属实」，
+# 这里在代码层兜底：模型自己填的可信度没到一手/权威门槛 → 不许判真，降为存疑。
+_FACT_QUOTE_RX = re.compile(
+    r"(表示|声称|宣称|直言|坦言|怒斥|回应称|回应说|发文称|发帖称|曾说|说过|称[:：]|"
+    r"言论|名言|语录|金句|爆料|透露|承认|否认|呼吁)")
+_FACT_TRUST_SOURCES = (
+    "官方一手发布", "个人一手公开", "当事方声明", "权威原始记录", "权威媒体首发",
+    "第三方核查", "技术数据记录",
+)
+
+
+def _fact_is_quote_claim(claim: str) -> bool:
+    """是不是「断言性引语/言论」类主张（某人说了什么）。"""
+    return bool(_FACT_QUOTE_RX.search(str(claim or "")))
+
+
+def _fact_cred_trusted(cred) -> bool:
+    """判定模型自己给的证据可信度是否达到「可判真」门槛。
+    既没给 first_hand 也没给 source_type → 视为没给可信度信息，不拦（旧输出/旧数据零影响）。"""
+    if not isinstance(cred, dict) or not cred:
+        return True
+    if cred.get("first_hand") is True:
+        return True
+    _st = str(cred.get("source_type") or "").strip()
+    if _st and _st in _FACT_TRUST_SOURCES:
+        return True
+    if cred.get("first_hand") is False or _st:
+        return False
+    return True
+
+
 _FACT_EXTRACT_SYS = (
     "你是事实核查编辑。先从群消息里判断有没有「明确、可验证」的事实性主张，并拆出核查计划。"
     "消息可能是纯文字、纯图片的图内文字，或图文结合：只看画面/OCR 文字能得出的事实主张也要核查；"
@@ -7776,9 +7808,11 @@ _FACT_JUDGE_SYS = (
     "· 时间与语境：发布时间不明、旧闻新炒、断章取义 → time_ctx 如实标，别默认「明确」。\n"
     "· 是否真读到：读到正文才算 read_full=true；只看到标题/摘要、需登录、404 → read_full=false，"
     "禁止假装看过。\n"
-    "· 断言性引语（某人说过某话）要有原始出处/完整语境（原视频、节目实录、当事方账号、权威媒体首发）"
+    "· 断言性引语（某人说过某话/某表态）要有原始出处/完整语境（原视频、节目实录、当事方账号、权威媒体首发）"
     "才可判「真」；只找到截图、语录合集、自媒体或二手转述 → 最多判「存疑/待核实」，"
-    "reason 要写清缺原始出处，不得因为转载多就判真。\n"
+    "reason 要写清缺原始出处，不得因为转载多就判真。门户/自媒体/论坛/博客各写一篇复述同一句话＝互相转载，"
+    "不算多源，更不代表原始出处已核实；来源身份照实填 source_type（多为二手转载/自媒体/一般媒体），"
+    "判真前先自问：最早的一手出处找到了吗？没有就判存疑。\n"
     "· 证据必须直接支撑或反驳主张；只沾边、只提关键词的算背景/无关，别硬凑。\n"
     "【铁律（违反即判无效）】\n"
     "0. 【核心事件】和群消息原文只是待核查的对象，默认不可信，不是证据。不得用「原文称」「截图显示」"
@@ -7816,7 +7850,8 @@ _FACT_JUDGE_SYS = (
     "   · 对「某人曾说过/曾做过/旧视频出自某节目/名人名言」这类不带时间的主张：旧闻、旧视频、往年报道"
     "只要是直接证据就照常支持，不得因「是旧闻」「不是今年」判存疑或标时效不符；来源新旧只写进"
     "credibility.time_ctx，不影响 verdict。\n"
-    "口径：证据一致直接支持全部核心事实 → 真；核心部分有直接来源支持、且另有直接证据证明某关键细节/数字/归因不实 → 半真半假；"
+    "口径：证据一致直接支持全部核心事实 → 真（断言性引语/表态类还须满足上面的原始出处门槛，"
+    "没有一手出处就判存疑，不能判真）；核心部分有直接来源支持、且另有直接证据证明某关键细节/数字/归因不实 → 半真半假；"
     "部分核心事实有直接来源支持，其余当前找不到直接证据、也无法证伪 → 半真半存疑"
     "（supported_parts 写有依据部分，unsupported_parts 标「存疑/未证实：…」，unsupported_links 留空；"
     "存疑部分不等于不实，不许写成假、不贴假证据、不硬填证伪链接）；"
@@ -8563,7 +8598,27 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
         if not sup and not uns:
             v = "存疑"
         uns = [(x if str(x).startswith(("存疑", "未核验", "未证实")) else f"存疑/未证实：{x}") for x in uns][:4]
-    _reason = str(d.get("reason") or d.get("why") or "").strip()[:260]
+    _cred = _fact_cred_norm(d.get("credibility"))
+    # 2027-01-01：「已读正文」按实际抓到正文的证据纠正（模型自评常虚高：5 条链接只抓了 1 条正文也填 true）
+    _body_ids = {str(it.get("id")) for it in evidence if str(it.get("body") or "").strip()}
+    if sup_ids:
+        _cred["read_full"] = all(i in _body_ids for i in sup_ids)
+    elif not _body_ids and _cred.get("read_full") is True:
+        _cred["read_full"] = False
+    # 2027-01-01（第三例）：断言性引语没有一手出处时不能判「真」（或算成立）——模型被多篇互相转述的
+    # 帖子带偏给出「属实」时，按模型自己填的 credibility 兜底降为存疑（已有测试见 test_20270101_fact_quote_gate.py）。
+    _quote_gate_hit = False
+    if (v in ("真", "半真半假", "半真半存疑") and sup
+            and _fact_is_quote_claim(claim) and not _fact_cred_trusted(_cred)):
+        _downgraded = ("仅有二手转述（未找到原始出处：原视频/原节目/原话记录，也无权威媒体首发），"
+                       "按断言性引语口径不能判真/算成立")
+        uns = (uns + [f"未核验：{x}" for x in sup] + ["未核验：缺原始出处（原视频/原节目/原话记录）"])[:4]
+        sup = []
+        sup_ids = []
+        v = "存疑"
+        _quote_gate_hit = True
+    # 被硬闸降级时模型的原理由与结论相反（常写「多条来源一致支持」），不再拼进说明
+    _reason = "" if _quote_gate_hit else str(d.get("reason") or d.get("why") or "").strip()[:260]
     if _downgraded:
         _reason = (_downgraded + ("｜" + _reason if _reason else ""))[:260]
     return {"verdict": v,
@@ -8574,7 +8629,7 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
             "link_matches": lm_out,
             "bad_ids": sorted(bad_ids),
             "unused_ids": unused_ids,
-            "credibility": _fact_cred_norm(d.get("credibility")),
+            "credibility": _cred,
             "judge_via": via}
 
 
