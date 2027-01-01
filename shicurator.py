@@ -6149,11 +6149,13 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
     _o = sc_vlmapi.opts(_cfg)
     _pairs = []
     for api in cands:
-        # 2027-01-01：峰谷调度——峰段的候选本轮不调用（等谷时或原优先 API 恢复），
-        # 不硬调不烧报错；全在峰段时自然落到本地兜底，同「云端全挂」口径。
-        if not api.get("_in_window", True):
-            log(f"[llm] 峰谷调度：{api.get('name') or '?'}/{api.get('model') or '?'} 当前为峰段"
-                f"（可用窗 {api.get('hours') or '?'}）→ 本轮不调用")
+        # 2027-01-01（D-024）：兜底候选也遵循「峰谷调度」既有配置——总开关开着、
+        # 这家接口在峰谷清单（offpeak.providers_text，空=全部）、当前是峰段 → 本轮不调用，
+        # 不硬调不烧报错；已抓好的本地数据保留（检索缓存 30 分钟），等谷时或原优先 API 恢复再判。
+        # 峰谷总开关关着 / cloud_policy=anytime / 接口不在清单时 cloud_timing 恒为 now，行为与以前一致。
+        if sc_pricing.cloud_timing(_cfg, provider=f"{api.get('name')} {api.get('base')}") == "defer":
+            log(f"[llm] 峰谷调度：{api.get('name') or '?'}/{api.get('model') or '?'} "
+                f"在峰谷清单且当前为峰段 → 本轮不调用（等谷时或原优先 API 恢复）")
             continue
         _models = sc_vlmapi.resolve_models(api, _o, vision=bool(images))
         if not _models:
@@ -6347,13 +6349,16 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
             except Exception as exc:  # noqa: BLE001
                 log(f"[llm] 第 {idx} 次（{label}）失败: {exc}")
                 time.sleep(1)
-            # 这一家的所有变体都没成功 → 标失败，换下一家 API
-            sc_vlmapi.note_failure(api["base"])
-            _fail_n += 1
-            if _pi < len(_pairs):
-                _na, _nm = _pairs[_pi]
-                log(f"[llm] → 换下一家：{_na.get('name') or '?'}／{_nm}"
-                    f" @ {_na['base']}（{_api_disp(api, _model)} 已失败）")
+        # 这一家的所有变体都没成功（含 429/5xx 的 break 走到这）→ 标失败，换下一家 API。
+        # 2027-01-01 修复：这块以前缩进在变体循环里，429 直接 break 把它整个跳过——
+        # 「换下一家/改用 X 响应成功」的日志一次都不会打（线上 19:56/20:00 两例实测）。
+        # 挪到变体循环之外（候选循环内），break 和变体耗尽两条路都如实记账。
+        sc_vlmapi.note_failure(api["base"])
+        _fail_n += 1
+        if _pi < len(_pairs):
+            _na, _nm = _pairs[_pi]
+            log(f"[llm] → 换下一家：{_na.get('name') or '?'}／{_nm}"
+                f" @ {_na['base']}（{_api_disp(api, _model)} 已失败）")
 
     if _fail_n:
         log(f"[llm] 云端 {_fail_n} 个候选全部失败 → 本地启发式兜底")
@@ -7457,15 +7462,12 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0, max_tokens:
         model = str(api.get("model") or "")
         if not base:
             continue
-        # 2027-01-01：峰谷调度——API 行第 5 段填了「谷时可用窗」时，峰段一律不调用
-        # （哪怕池子只剩它）：峰段硬调只会烧一轮报错。已抓好的检索证据本地保留，
-        # 等谷时或原优先 API 恢复再判（_fact_gate_run 的检索缓存）。
-        if not api.get("_in_window", True):
+        # 2027-01-01（D-024）：兜底候选也遵循「峰谷调度」既有配置（同 llm_score 的口径）。
+        if sc_pricing.cloud_timing(_cfg, provider=f"{api.get('name')} {base}") == "defer":
             _fail_n += 1
-            last_err = (f"{api.get('name') or '?'}/{model} 在峰段"
-                        f"（可用窗 {api.get('hours') or '?'}），按峰谷调度暂不调用")
-            log(f"[fact] 峰谷调度：{api.get('name') or '?'}/{model} 当前为峰段"
-                f"（可用窗 {api.get('hours') or '?'}）→ 本轮不调用"
+            last_err = (f"{api.get('name') or '?'}/{model} 在峰谷清单且当前为峰段，"
+                        "按峰谷调度暂不调用")
+            log(f"[fact] 峰谷调度：{api.get('name') or '?'}/{model} 当前为峰段 → 本轮不调用"
                 "（等谷时或原优先 API 恢复；已抓好的检索证据保留待重判）")
             continue
         headers = {"Content-Type": "application/json"}
@@ -26311,13 +26313,31 @@ def main() -> None:
     _open_log(_cfg["log_file"])
     # 2026-12-27：上一次搬屎若没来得及停自家 llama-server（崩溃/强杀），显存和内存会一直被
     # 占着，新进程一启动还显示「本地模型链路通、载入开关亮着」。按 pid 文件收尸（只认 llama-server）。
-    try:
-        import sc_models as _sm0
-        _stale = _sm0.cleanup_stale()
-        if _stale:
-            log(f"[model] 启动清理：已停掉上次遗留的 llama-server 进程 #{_stale}，释放显存")
-    except Exception as exc:  # noqa: BLE001
-        log(f"[model] 启动清理遗留本地模型失败（忽略）：{exc}")
+    # 2027-01-01 防误杀（当晚 20:00 实况）：第二个实例（面板模式）启动时把正在服役的
+    # llama-server 当「遗留」杀了 → 主实例 20:00–20:25 本地 VLM 全断、那几分钟全走云端。
+    # 现在先探面板：--panel-only 本身不占显存、或者主实例还活着（面板在线）→ 跳过清理。
+    _skip_clean = ""
+    if args.panel_only:
+        _skip_clean = "--panel-only 模式不碰模型（面板不占显存）"
+    else:
+        try:
+            import urllib.request as _ur0
+            _pp = int((_cfg.get("panel") or {}).get("port", 8765) or 8765)
+            with _ur0.urlopen(f"http://127.0.0.1:{_pp}/api/health", timeout=1.5) as _r0:
+                _r0.read(1)
+            _skip_clean = f"检测到搬屎主实例仍在运行（面板 :{_pp} 在线）"
+        except Exception:  # noqa: BLE001
+            _skip_clean = ""
+    if _skip_clean:
+        log(f"[model] 启动清理跳过：{_skip_clean}，不动正在服役的 llama-server")
+    else:
+        try:
+            import sc_models as _sm0
+            _stale = _sm0.cleanup_stale()
+            if _stale:
+                log(f"[model] 启动清理：已停掉上次遗留的 llama-server 进程 #{_stale}，释放显存")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[model] 启动清理遗留本地模型失败（忽略）：{exc}")
     # 守护联动：服务起来了就删「故意停止」标记，崩溃守护恢复正常工作
     try:
         _wp = os.path.join("logs", "watchdog.pause")

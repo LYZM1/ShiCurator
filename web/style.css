@@ -1783,7 +1783,7 @@ select.tw-in {
 /* 需求 15（2026-12-22）：API 池 / 搜索 API 卡片行编辑 */
 .api-editor { display: flex; flex-direction: column; gap: 6px; }
 .api-head, .api-row { display: grid; grid-template-columns: 22px 110px 1fr 0.9fr 150px 28px; gap: 6px; align-items: center; }
-.api-head.four, .api-row.four { grid-template-columns: 22px 92px 1fr 0.75fr 118px 86px 60px; }
+.api-head.four, .api-row.four { grid-template-columns: 22px 100px 1fr 0.85fr 140px 60px; }
 /* 2027-01-01：行首 ↑/↓ 排序窄列（叠放一列 ~22px，替代拖拽省水平空间） */
 .api-mv { display: flex; flex-direction: column; gap: 2px; align-self: center; }
 .api-mv-btn { height: 14px; min-width: 22px; padding: 0 3px; font-size: 9.5px; line-height: 1; border-radius: 4px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
