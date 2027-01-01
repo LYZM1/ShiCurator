@@ -7841,6 +7841,14 @@ def _fact_clean_text(text: str) -> tuple:
     if not s.strip():
         return "", []
     s = s.replace("\u200b", "").replace("\ufeff", "").replace("\xa0", " ")
+    # 2027-01-01：剥掉 CQ 码（QQ 引用消息文本里常带 [CQ:image,file=...,url=...]）——
+    # 不剥的话模型会把 CQ 码当事实主张去核查（出现过「file=url 参数冲突」的荒谬结论），
+    # CQ 里的图片链接还会被当「内容自带链接」去抓（rkey 过期必 HTTP 400）。
+    # 图/语音/视频 → 占位词（让模型知道有配图），其余 CQ 码（at/reply/face/...）→ 删。
+    s = re.sub(r"\[CQ:image[^\]]*\]", "（配图）", s)
+    s = re.sub(r"\[CQ:record[^\]]*\]", "（语音）", s)
+    s = re.sub(r"\[CQ:video[^\]]*\]", "（视频）", s)
+    s = CQ_RE.sub("", s)
     # 2026-12-30（第 9 条）第三轮修正：IP 属地 / 发布来源 等平台元信息只在「独立成行」或
     # 「行尾附带」时剥掉（正则要求行首或分隔符开头、一直匹配到行尾）。正文里把 IP 属地
     # 当信息内容的句子（「该博主IP属地为山东，却自称在广东」「属地：山东的网友…」）
@@ -10534,7 +10542,7 @@ def _fact_cmd_worker(evt: dict, mid: int, text: str, qgroup: int) -> None:
 def _fact_cmd_manual(evt: dict, uid: int) -> None:
     mid = _fact_quote_mid(evt)
     if not mid:
-        _fact_cmd_reply(evt, "用法：引用一条消息（群友/管理员/搬史 bot 的都可以）再发 /查真假")
+        _fact_cmd_reply(evt, "用法：引用一条消息（群友/管理员/搬史 bot 的都可以）再发「查真假」（带不带 / 都行）")
         return
     data = _fact_get_msg(mid)
     qtxt = _fact_msg_text(data)
@@ -10705,19 +10713,19 @@ def _fact_sync_to_source(evt: dict, uid: int) -> None:
 
 
 _FACT_CMD_RX = re.compile(
-    r"/(?:查|查下|查一下|查真假|查一下真假|查真假一下|查询真假|核验|核验一下|核验真假|"
+    r"[/／]?\s*(?:查|查下|查一下|查真假|查一下真假|查真假一下|查询真假|核验|核验一下|核验真假|"
     r"核实|核实一下|核实真假|查证|查证一下|验证|验证一下|验证真假|验一下)\s*")
 
 
 def _admin_fact_cmd(evt: dict, uid: int) -> bool:
-    """管理员 QQ 的 /查真假 与 /源群同步（必须带斜杠）。返回 True=已消费。"""
+    """管理员 QQ 的 查真假 与 /源群同步（查真假带不带斜杠都行）。返回 True=已消费。"""
     segs = evt.get("message") or []
     if not isinstance(segs, list):
         return False
     if not any(isinstance(x, dict) and x.get("type") == "reply" for x in segs):
         _t = str(seg_text(segs) or "").strip().replace("／", "/")
         if _FACT_CMD_RX.fullmatch(_t):
-            _fact_cmd_reply(evt, "用法：引用一条消息再发 /查真假（需管理员 QQ）")
+            _fact_cmd_reply(evt, "用法：引用一条消息再发「查真假」（带不带 / 都行，需管理员 QQ）")
             return True
         return False
     text = _review_cmd_text(segs).replace("／", "/").strip()
