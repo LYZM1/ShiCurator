@@ -8913,6 +8913,24 @@ _GIF_STYLE_FRAMES = 3
 _GIF_SHEET_MAX_FRAMES = 6
 _GIF_SHEET_SIDE = 512
 _GIF_SHEET_VETO_CONF = 0.5
+# 2027-01-01：小贴纸/表情包动图不走「三次元动图转审」。
+#   实测 148×148、7 帧、12KB 的粉色卡通小表情（图文混排里的一张动图），风格模型中段 3 帧
+#   和 6 帧联系表全部判 real 1.00，直接整条转审核群；这类低清小图本来就容易被误判成实拍。
+#   手机实拍/视频截的动图（如已转审的 240×226、100 帧、1.5MB）不会这么小；
+#   小图回退中段 3 帧走正常判定，真敏感内容由本地安全预筛/云端兜底，不会漏发。
+_GIF_STICKER_MAX_SIDE = 200
+_GIF_STICKER_MAX_BYTES = 100 * 1024
+
+
+def _gif_is_small_sticker(path: str) -> bool:
+    """动图是不是小贴纸/表情包尺寸（最长边 ≤200px 且文件 ≤100KB）；读不出返回 False。"""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            w, h = im.size
+        return max(int(w), int(h)) <= _GIF_STICKER_MAX_SIDE and os.path.getsize(path) <= _GIF_STICKER_MAX_BYTES
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _gif_style_probe(path: str) -> dict:
@@ -12959,6 +12977,10 @@ def process_source_event(evt: dict) -> None:
                         f"{int(_vt.get('real') or 0)} 帧判 real，但 6 帧联系表复核判 {_pr.get('label')}"
                         f"（{float(_sh.get('conf') or 0):.0%}）→ 否决三次元判定，按二次元/3D 继续")
                 if _pr.get("label") == "real" and float(_pr.get("conf") or 0.0) >= _style_conf:
+                    if _gif_is_small_sticker(_gp):
+                        log(f"[gif] {group_name} 小贴纸动图（≤{_GIF_STICKER_MAX_SIDE}px 且 ≤{_GIF_STICKER_MAX_BYTES // 1024}KB）"
+                            f"风格模型虽判 real，但不按三次元转审核群 → 取中段三帧继续判定")
+                        continue
                     _gif_real.append({"path": _gp, "conf": float(_pr.get("conf") or 0.0),
                                       "votes": _vt, "frames": len(_pr.get("frames") or [])})
             if _gif_anim and not _gif_real:
