@@ -78,6 +78,14 @@
     <section class="stage">
       <div class="banner hide" id="banner"></div>
 
+      <!-- 概览区（统计卡+仪表盘）：悬浮分界线滑出「向上收起」，收起后空间让给下方页面；
+           2027-01-01 新增折叠，按钮/动效见 style.css 的 .ov 系列 -->
+      <div class="ov" id="ov">
+        <button type="button" class="ov-fold" id="ov-fold"
+                title="收起概览区，把空间让给下方页面；收起后点「向下展开」恢复">
+          <span>向上收起</span>
+        </button>
+        <div class="ov-body"><div class="ov-inner">
       <div class="kpis" id="kpis">
         <div class="kpi gold">
           <div class="k-label">今日投放</div>
@@ -165,6 +173,8 @@
             <div class="status-item"><span class="si-name">队列</span><span class="si-val" id="s-q">—</span><span class="badge-sm" id="s-q-b">—</span></div>
           </div>
         </div>
+      </div>
+        </div></div>
       </div>
 
       <div class="tabs">

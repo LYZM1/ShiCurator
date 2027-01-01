@@ -10511,3 +10511,34 @@ async function cpMove(i, dir) {
     renderCpPage();
   } catch (e) { toast("排序失败", "err", String((e && e.message) || e), 6000); }
 }
+
+// ===== 概览区折叠（2027-01-01）：悬浮分界线滑出「向上收起」；收起后按钮 180° 翻到
+// 分界线上方变「向下展开」；展开时按钮随翻转淡化消失。折叠状态记住（localStorage）。
+(function () {
+  const ov = document.getElementById("ov");
+  const btn = document.getElementById("ov-fold");
+  if (!ov || !btn) return;
+  const lab = btn.querySelector("span") || btn;
+  let quietTimer = 0;
+  if (localStorage.getItem("ov-collapsed") === "1") {
+    ov.classList.add("collapsed", "ov-noanim"); // 恢复上次状态不播动画
+    lab.textContent = "向下展开";
+  }
+  requestAnimationFrame(() => requestAnimationFrame(() => ov.classList.remove("ov-noanim")));
+  btn.addEventListener("click", () => {
+    if (ov.classList.contains("collapsed")) {
+      // 展开：下方页面把空间还给概览区；按钮翻转回线下并淡化消失（短窗内屏蔽悬浮重现）
+      ov.classList.remove("collapsed");
+      ov.classList.add("ov-quiet");
+      lab.textContent = "向上收起";
+      localStorage.setItem("ov-collapsed", "0");
+      clearTimeout(quietTimer);
+      quietTimer = setTimeout(() => ov.classList.remove("ov-quiet"), 800);
+    } else {
+      // 收起：概览区被「吸进」按钮，空间让给下方页面；按钮翻转成「向下展开」
+      ov.classList.add("collapsed");
+      localStorage.setItem("ov-collapsed", "1");
+      setTimeout(() => { lab.textContent = "向下展开"; }, 220);
+    }
+  });
+})();

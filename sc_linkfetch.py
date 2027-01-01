@@ -47,6 +47,66 @@ _PAGE_LIST_LEAVES = (
 _PAGE_INDEX_LEAVES = ("index", "home", "default", "main")
 
 
+_META_CHARSET_RX = re.compile(
+    r"""charset\s*=\s*["']?\s*([a-zA-Z0-9_\-]+)""", re.I)
+_ENC_ALIAS = {
+    "gb2312": "gbk", "gbk": "gbk", "gb18030": "gb18030",
+    "big5": "big5", "big5-hkscs": "big5", "utf-8": "utf-8", "utf8": "utf-8",
+}
+# requests 没在 HTTP 头里看到 charset 时会自作主张填 latin-1/iso-8859-1，
+# 用它解码中文页面必乱码——这些「伪声明」不作为候选。
+_ENC_FAKE_HEADERS = {"latin-1", "iso-8859-1", "ascii", "windows-1252"}
+
+
+def _norm_encoding(cs: str) -> str:
+    cs = str(cs or "").strip().strip("\"'").lower()
+    return _ENC_ALIAS.get(cs, cs)
+
+
+def _decode_html_bytes(raw: bytes, header_charset: str = "") -> tuple:
+    """网页字节流 → (文本, 实际用的编码)。
+
+    2027-01-01：requests 的 r.encoding 只看 HTTP Content-Type 头，头里没写
+    charset 时默认 latin-1，GBK/GB2312 页面（财富中文网等）整篇变乱码
+    （read_full=true 但内容全是 � 的旧案）。这里按
+    「HTTP 头 charset → HTML meta charset → utf-8/gbk/gb18030/big5 逐个
+    严格解码」择优；全失败再按 U+FFFD 替换字符最少的那档宽松解码。
+    """
+    cands = []
+    hc = _norm_encoding(header_charset)
+    if hc and hc not in _ENC_FAKE_HEADERS and hc not in cands:
+        cands.append(hc)
+    try:
+        head = raw[:4096].decode("ascii", errors="ignore")
+    except Exception:
+        head = ""
+    m = _META_CHARSET_RX.search(head)
+    if m:
+        mc = _norm_encoding(m.group(1))
+        if mc and mc not in _ENC_FAKE_HEADERS and mc not in cands:
+            cands.append(mc)
+    for c in ("utf-8", "gbk", "gb18030", "big5"):
+        if c not in cands:
+            cands.append(c)
+    for c in cands:
+        try:
+            return raw.decode(c), c
+        except (UnicodeDecodeError, LookupError):
+            continue
+    best, best_bad, best_name = "", None, ""
+    for c in cands:
+        try:
+            t = raw.decode(c, errors="replace")
+        except Exception:
+            continue
+        bad = t.count("\ufffd")
+        if best_bad is None or bad < best_bad:
+            best, best_bad, best_name = t, bad, c
+    if best:
+        return best, f"{best_name}（宽松）"
+    return raw.decode("utf-8", errors="replace"), "utf-8（宽松）"
+
+
 def page_kind(url: str) -> str:
     """判断网页类型（2026-12-26 底层通用）：article=可作证据的正文页；
     index/live/search/list=不能当直接证据的页面（首页/直播页/搜索页/导航列表页）。
@@ -214,7 +274,15 @@ def fetch(url: str, timeout: float = 8.0, html_max_chars: int = 4000,
             if len(raw) >= MAX_BYTES:
                 break
         try:
-            text = raw.decode(r.encoding or "utf-8", errors="replace")
+            # 2027-01-01：不再直接信 r.encoding（HTTP 头没写 charset 时 requests 默认
+            # latin-1，GBK 页面整篇乱码）。按头 → meta → 常见编码逐个严格解码择优。
+            _hc = ""
+            try:
+                _hm0 = re.search(r"charset\s*=\s*([\w\-]+)", ctype, re.I)
+                _hc = _hm0.group(1) if _hm0 else ""
+            except Exception:
+                _hc = ""
+            text, _used_cs = _decode_html_bytes(raw, _hc)
         except Exception:  # noqa: BLE001
             text = raw.decode("utf-8", errors="replace")
         text = _strip_html(text)
@@ -900,9 +968,12 @@ def _get_html(url: str, timeout: float) -> str:
             if len(raw) >= MAX_BYTES:
                 break
         try:
-            return raw.decode(r.encoding or "utf-8", errors="replace")
+            _hm = re.search(r"charset\s*=\s*([\w\-]+)",
+                            str(r.headers.get("Content-Type") or ""), re.I)
+            text, _used_cs = _decode_html_bytes(raw, _hm.group(1) if _hm else "")
         except Exception:  # noqa: BLE001
-            return raw.decode("utf-8", errors="replace")
+            text = raw.decode("utf-8", errors="replace")
+        return text
     finally:
         try:
             r.close()

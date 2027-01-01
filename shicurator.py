@@ -121,6 +121,13 @@ _RESTART = threading.Event()
 _LOCK_FH = None
 _SHOULD_EXIT = threading.Event()   # 置位后整个进程准备结束
 
+# 2027-01-01（I-018）：面板点「停止搬屎」偶发不退出——_STOP 置位了，但调度循环里
+# 某个同步调用（发送/检索等）阻塞超过预期，永远走不到 _STOP.wait(tick)。
+# 停止强制兜底：置位 _STOP 45 秒后仍未收尾完成 → 把全部线程栈写进日志（留根因证据），
+# 尽力释放本地模型/子进程，然后 os._exit 强制退出。正常收尾完成时 _EXIT_DONE 置位，兜底线程自然不触发。
+_EXIT_DONE = threading.Event()
+_EXIT_ENFORCER_ARMED = False
+
 # 连发聚合器：按 (群, 发送者) 的时间窗缓冲。cfg 用 getter 传进去，
 # 这样面板改 gap_done / join_gap 之类的参数，下一轮 feed 就生效，不用重建对象。
 AGG = sc_aggregate.Aggregator(lambda: _cfg)
@@ -2275,6 +2282,8 @@ def _fact_row_info(row) -> dict:
             "unused_links": [str(u) for u in (f.get("unused_links") or []) if str(u).startswith(("http://", "https://"))],
             "credibility": dict(f.get("credibility")) if isinstance(f.get("credibility"), dict) else None,
             "links": links,
+            # 2027-01-01（谷时补判）：未核验是否因峰段 defer 造成，供 _quote_fact_to_target 决定是否入重判队列
+            "peak_defer": bool(f.get("peak_defer")),
             # 不适用只记日志、不引用回复；未核验/无法判断要标出来（用户 2026-12-25 固定口径）。
             "silent": bool(f.get("silent")) or verdict == "不适用"}
 
@@ -2343,7 +2352,12 @@ def _fact_entry_from_gate(fgv: dict) -> dict:
                 "splittable": fgv.get("splittable"),
                 "split_note": str(fgv.get("split_note") or "")[:80],
                 "links": links, "silent": False,
-                "content_links": list(fgv.get("content_links") or [])[:4]}
+                # 2027-01-01（谷时补判）：峰段 defer 的未核验带标记，谷时/原 API 恢复后
+                # 自动重判并把正式结论补发回原消息引用（见 _fact_retry_*）。
+                "peak_defer": bool(fgv.get("peak_defer")),
+                # unavailable 也带 checked_at：300s 缓存短路靠它判断，缺了会反复重跑
+                "content_links": list(fgv.get("content_links") or [])[:4],
+                "checked_at": time.time()}
     return {}
 
 
@@ -2892,6 +2906,11 @@ def _quote_fact_to_target(row, target_label: str, message_id, in_card: bool = Fa
     short_txt = _fact_short_verdict(fact)
     if _fact_is_unverified(fact):
         # 2027-01-01：免费与 API 都无结果 → 一条「未核验」+ 简短原因，卡片也不用了
+        # 2027-01-01（谷时补判）：峰段 defer 造成的未核验，入重判队列——谷时/原优先 API
+        # 恢复后自动重判，把正式结论补发回同一条原消息的引用（回复去重：同一条只补发一次）。
+        if bool((fact or {}).get("peak_defer")):
+            _fact_retry_enqueue(int(row.get("id") or 0), gid, int(message_id or 0),
+                                why=str(fact.get("basis") or fact.get("claim") or "")[:80])
         try:
             msg = [{"type": "reply", "data": {"id": str(message_id)}},
                    {"type": "text", "data": {"text": short_txt}}]
@@ -2951,6 +2970,134 @@ def _quote_fact_to_target(row, target_label: str, message_id, in_card: bool = Fa
         except Exception as exc2:  # noqa: BLE001
             log(f"[fact] 目标群 {gid} 详情文本也失败（不影响已发内容）：{str(exc2)[:80]}")
             return False
+
+
+def _fact_retry_enqueue(cid: int, gid: int, source_mid: int, why: str = "") -> None:
+    """把「峰段 defer 造成的未核验」登记进谷时重判补发队列（内存，重启即清）。"""
+    if not cid or not gid or not source_mid:
+        return
+    key = f"{int(cid)}:{int(gid)}"
+    if key in _FACT_RETRY_Q:
+        return  # 回复去重：同一条候选 × 同一个目标群只排一次
+    # 队列上限：丢最老的，防止峰段长时间积压把内存吃穿
+    while len(_FACT_RETRY_Q) >= _FACT_RETRY_MAX:
+        try:
+            _oldest = min(_FACT_RETRY_Q, key=lambda k: _FACT_RETRY_Q[k].get("queued_at") or 0)
+            _FACT_RETRY_Q.pop(_oldest, None)
+        except Exception:
+            break
+    _FACT_RETRY_Q[key] = {"cid": int(cid), "gid": int(gid), "source_mid": int(source_mid),
+                          "why": str(why or "")[:80], "queued_at": time.time(),
+                          "attempts": 0, "last_try": 0.0}
+    log(f"[fact] #{cid} 峰段 defer 未核验 → 入谷时补判队列（目标群 {gid}，"
+        f"引用消息 {source_mid}；队列现 {len(_FACT_RETRY_Q)} 条）")
+
+
+def _fact_retry_allowed() -> tuple:
+    """现在能不能补判：谷时 → 行；峰时但原优先 API 不在峰段清单（已恢复）→ 也行。"""
+    if _fact_mode() == "off":
+        return False, "查真假已关"
+    try:
+        import sc_pricing
+        info = sc_pricing.info(_cfg)
+        if info.get("phase") == "offpeak":
+            return True, "谷时"
+        import sc_vlmapi
+        order = sc_vlmapi.call_order(_cfg)
+        if not order:
+            return False, "云端池为空"
+        api0 = order[0]
+        if sc_pricing.cloud_timing(_cfg, provider=f"{api0.get('name')} {api0.get('base')}") == "now":
+            return True, "原优先 API 已恢复"
+        return False, "峰段且原优先 API 未恢复"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {str(exc)[:60]}"
+
+
+def _fact_retry_process(key: str, ent: dict) -> None:
+    """重判一条队列项：判出正式结论 → 落库并按原样补发引用回复；仍不可用 → 计数次后再试。"""
+    cid, gid, source_mid = ent.get("cid"), ent.get("gid"), ent.get("source_mid")
+    try:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT p.id, p.category AS category, p.tags AS tags, p.extra AS extra, "
+                "p.ocr_text AS ocr_text, p.reason AS reason, "
+                "r.content_text AS content_text FROM candidate_pool p "
+                "LEFT JOIN raw_messages r ON r.id=p.raw_message_id WHERE p.id=?",
+                (int(cid),)).fetchone()
+        if row is None:
+            _FACT_RETRY_Q.pop(key, None)
+            log(f"[fact] 谷时补判：#{cid} 候选已不存在 → 出队")
+            return
+        # 回复去重：库里已有正式结论（非未核验）说明别处已判过 → 只出队不重发
+        try:
+            _f0 = (json.loads(row["extra"] or "{}").get("fact") or {}) if row["extra"] else {}
+            if _f0.get("verdict") and str(_f0["verdict"]) != "未核验":
+                _FACT_RETRY_Q.pop(key, None)
+                log(f"[fact] 谷时补判：#{cid} 库里已有结论「{_f0['verdict']}」→ 出队不重发")
+                return
+        except Exception:
+            pass
+        fgv = _fact_gate_run(row, force=True)
+        v = str(fgv.get("verdict") or "")
+        if v in ("disabled", "skip", "not_applicable"):
+            _FACT_RETRY_Q.pop(key, None)
+            log(f"[fact] 谷时补判：#{cid} 重判为 {v} → 出队，不补发")
+            return
+        if v == "unavailable":
+            ent["attempts"] = int(ent.get("attempts") or 0) + 1
+            ent["last_try"] = time.time()
+            if ent["attempts"] >= _FACT_RETRY_ATTEMPTS:
+                _FACT_RETRY_Q.pop(key, None)
+                log(f"[fact] 谷时补判：#{cid} 连续 {ent['attempts']} 次仍不可用 → 放弃出队")
+            return
+        # 正式结论：落库 + 按原样补发（引用回同一条原消息；发送失败保留队列下轮再试）
+        row2 = _fact_apply_gate(row, fgv, tag="谷时补判·")
+        log(f"[fact] 谷时补判：#{cid} 峰段 defer 的未核验已重判为「{v}」→ 补发结论到群 {gid}")
+        if _quote_fact_to_target(row2, f"group:{int(gid)}", int(source_mid)):
+            _FACT_RETRY_Q.pop(key, None)
+        else:
+            ent["attempts"] = int(ent.get("attempts") or 0) + 1
+            ent["last_try"] = time.time()
+            if ent["attempts"] >= _FACT_RETRY_ATTEMPTS:
+                _FACT_RETRY_Q.pop(key, None)
+                log(f"[fact] 谷时补判：#{cid} 结论补发连续失败 {ent['attempts']} 次 → 放弃出队")
+    except Exception as exc:  # noqa: BLE001
+        ent["attempts"] = int(ent.get("attempts") or 0) + 1
+        ent["last_try"] = time.time()
+        log(f"[fact] 谷时补判：#{cid} 重判异常（{type(exc).__name__}: {str(exc)[:60]}，"
+            f"第 {ent['attempts']}/{_FACT_RETRY_ATTEMPTS} 次）")
+        if ent["attempts"] >= _FACT_RETRY_ATTEMPTS:
+            _FACT_RETRY_Q.pop(key, None)
+
+
+def _fact_retry_loop() -> None:
+    """谷时补判守护：每 60 秒看一眼队列；条件满足（谷时 / 原优先 API 恢复）时
+    每轮最多补判 2 条，判出正式结论就补发引用回复并出队。超过 12 小时或重试上限的丢弃。"""
+    while True:
+        time.sleep(60)
+        try:
+            if not _FACT_RETRY_Q or _STOP.is_set():
+                continue
+            # 过期清理（重启会清空内存队列，这里是长时间运行的兜底）
+            _now = time.time()
+            for k in [k for k, e in _FACT_RETRY_Q.items()
+                      if _now - float(e.get("queued_at") or 0) > _FACT_RETRY_TTL]:
+                _FACT_RETRY_Q.pop(k, None)
+                log(f"[fact] 谷时补判：{k} 排队超过 12 小时 → 丢弃")
+            if not _FACT_RETRY_Q:
+                continue
+            ok, why = _fact_retry_allowed()
+            if not ok:
+                continue
+            log(f"[fact] 谷时补判开始（{why}；队列 {len(_FACT_RETRY_Q)} 条，本轮最多 2 条）")
+            for _k in list(_FACT_RETRY_Q)[:2]:
+                _e = _FACT_RETRY_Q.get(_k)
+                if not _e:
+                    continue
+                _fact_retry_process(_k, _e)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[fact] 谷时补判守护异常（忽略）：{type(exc).__name__}: {str(exc)[:80]}")
 
 
 def _send_card_nodes(nodes, targets, tag: str = "card", out_ids: dict | None = None) -> tuple:
@@ -7516,6 +7663,8 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0, max_tokens:
             continue
         # 2027-01-01（D-024）：兜底候选也遵循「峰谷调度」既有配置（同 llm_score 的口径）。
         if sc_pricing.cloud_timing(_cfg, provider=f"{api.get('name')} {base}") == "defer":
+            # 谷时补判：本线程发生过峰段 defer，查真假闸门据此把 unavailable 标 peak_defer
+            _PEAK_DEFER_TL.flag = True
             _fail_n += 1
             last_err = (f"{api.get('name') or '?'}/{model} 在峰谷清单且当前为峰段，"
                         "按峰谷调度暂不调用")
@@ -7569,6 +7718,20 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0, max_tokens:
             log(f"[fact] → 换下一家：{_na.get('name') or '?'}/{_na.get('model') or '?'}"
                 f" @ {_na.get('base')}（{api.get('name') or '?'}/{model} 已失败：{last_err[:80]}）")
     raise RuntimeError(f"云端全部不可用：{last_err}")
+
+
+# 2027-01-01（谷时补判）：线程局部「本轮云端调用发生过峰段 defer」标记。
+# 查真假闸门（_fact_gate_run）每次开跑先清零；_link_cloud_chat 在 defer 跳过时置位。
+# 判定最终 unavailable 且标记为真 → 结果带 peak_defer=True，进谷时/原 API 恢复后的
+# 自动重判补发队列（_fact_retry_*）；判出真结论则该标记无关紧要。
+_PEAK_DEFER_TL = threading.local()
+
+
+# 谷时补判队列（内存）：峰段 defer 造成的查真假未核验，谷时/原优先 API 恢复后自动重判补发。
+_FACT_RETRY_Q: dict = {}
+_FACT_RETRY_MAX = 60                # 队列上限（超出丢最老）
+_FACT_RETRY_ATTEMPTS = 3            # 重判/补发最多试 3 次
+_FACT_RETRY_TTL = 12 * 3600.0       # 排队超过 12 小时丢弃
 
 # 2026-12-26（R3）：链接审查的云端复核结果缓存：同一链接 + 同一网页片段 30 分钟内不重复花钱判；
 # 打分上下文里已带过外链提示的，这层仍按配置兜底（拿不准照旧转审），只是不重复问同一个问题。
@@ -9021,6 +9184,8 @@ def _fact_gate_run(row, force: bool = False) -> dict:
     返回 {"verdict": "disabled|skip|not_applicable|真|半真半假|存疑|假|无法判断|unavailable",
           ... , "silent": bool}
     """
+    # 谷时补判：每次闸门开跑先清掉本线程的峰段 defer 标记（只对本次判定的 unavailable 生效）
+    _PEAK_DEFER_TL.flag = False
     fc = _cfg.get("fact_check")
     fc = fc if isinstance(fc, dict) else {}
     if _fact_mode() == "off" and not force:
@@ -9161,17 +9326,20 @@ def _fact_gate_run(row, force: bool = False) -> dict:
         _why = jd.get("why") or jd.get("reason") or "证据不足"
         # 2027-01-01：不再退回云端知识复核。有检索结果但判不出 / 判定模型不可用，
         # 一律 unavailable（展示层「未核验」+ 简短原因、不发详情卡、不贴笼统链接）。
+        _pd = bool(getattr(_PEAK_DEFER_TL, "flag", False))
         if jd.get("verdict") == "无法判断" or not _all_links:
             _uwhy = f"已检索到 {len(evidence)} 条参考网页，但{_why}"
-            log(f"[fact] 未核验：{_uwhy[:80]}（不再用云端知识兜底）")
-            return {"verdict": "unavailable", "why": _uwhy,
+            log(f"[fact] 未核验：{_uwhy[:80]}（不再用云端知识兜底）"
+                + ("（峰段 defer → 已入谷时补判队列）" if _pd else ""))
+            return {"verdict": "unavailable", "why": _uwhy, "peak_defer": _pd,
                     "claim": claim, "core_event": claim, "splittable": _split,
                     "split_note": _split_note, "query_goals": goals, "queries": queries,
                     "per_goal": per_goal, "links": [], "results": len(evidence),
                     "mode": _mode_top, "via_name": _vname_top, "silent": False}
         _uwhy = f"已检索到 {len(evidence)} 条参考网页，但判定模型不可用"
-        log(f"[fact] 未核验：{_uwhy}（不再用云端知识兜底）")
-        return {"verdict": "unavailable", "why": _uwhy,
+        log(f"[fact] 未核验：{_uwhy}（不再用云端知识兜底）"
+            + ("（峰段 defer → 已入谷时补判队列）" if _pd else ""))
+        return {"verdict": "unavailable", "why": _uwhy, "peak_defer": _pd,
                 "claim": claim, "core_event": claim, "splittable": _split,
                 "split_note": _split_note, "query_goals": goals, "queries": queries,
                 "per_goal": per_goal, "links": [], "results": len(evidence),
@@ -9183,7 +9351,7 @@ def _fact_gate_run(row, force: bool = False) -> dict:
               else "免费搜索与搜索 API 均未找到结果")
     _uwhy = f"{_mfail}，未找到可验证依据"
     log(f"[fact] 未核验：{_uwhy}（不再用云端知识兜底）")
-    return {"verdict": "unavailable", "why": _uwhy,
+    return {"verdict": "unavailable", "why": _uwhy, "peak_defer": False,
             "claim": claim, "core_event": claim, "splittable": _split,
             "split_note": _split_note, "query_goals": goals, "queries": queries, "per_goal": per_goal,
             "links": [], "results": len(evidence), "mode": _mode_top,
@@ -24629,9 +24797,49 @@ def panel_stats() -> dict:
     }
 
 
+def _stop_enforcer(reason: str) -> None:
+    """I-018 兜底：优雅停止 45 秒没走完 → 记录全部线程栈（留根因证据）→
+    尽力释放本地资源 → 强制退出。正常路径 _graceful_shutdown 结束前会置位
+    _EXIT_DONE，本线程等待期内看到置位就直接返回，什么都不做。"""
+    deadline = time.time() + 45.0
+    while time.time() < deadline and not _EXIT_DONE.is_set():
+        time.sleep(0.5)
+    if _EXIT_DONE.is_set():
+        return
+    log(f"[stop] 收尾 45 秒未完成（{reason}）→ 打印线程栈并强制退出"
+        "（强制退出前尽力释放本地模型/子进程）")
+    try:
+        _cur = sys._current_frames()
+        _names = {t.ident: t.name for t in threading.enumerate()}
+        _dump = []
+        for _tid, _frm in _cur.items():
+            _nm = _names.get(_tid, f"tid-{_tid}")
+            if _nm in ("stop-enforcer", "MainThread") and _nm == "stop-enforcer":
+                continue
+            _dump.append(f"--- 线程 {_nm} ---\n"
+                         + "".join(traceback.format_stack(_frm)[-12:]))
+        log("[stop] 强制退出前的线程栈：\n" + "\n".join(_dump))
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stop] 线程栈打印失败（忽略）：{exc}")
+    try:
+        _release_local_resources("停止超时强制退出")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[stop] 强制退出前释放本地资源失败（忽略）：{exc}")
+    try:
+        with db() as _conn:
+            _conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        pass
+    os._exit(1)
+
+
 def _request_stop(reason: str = "") -> None:
-    """置位停止标记。调度器会在当前任务收尾后自行退出，不 kill 进程。"""
-    global _STOP_REASON
+    """置位停止标记。调度器会在当前任务收尾后自行退出，不 kill 进程。
+
+    2027-01-01（I-018）：置位的同时武装「停止强制兜底」线程——45 秒收尾没完成
+    就打印线程栈并强制退出（面板停止按钮偶发不退出的兜底，根因从栈里追）。
+    """
+    global _STOP_REASON, _EXIT_ENFORCER_ARMED
     if _STOP.is_set():
         return
     _STOP_REASON = reason or "手动停止"
@@ -24644,6 +24852,10 @@ def _request_stop(reason: str = "") -> None:
     except Exception:  # noqa: BLE001
         pass
     _STOP.set()
+    if not _EXIT_ENFORCER_ARMED:
+        _EXIT_ENFORCER_ARMED = True
+        threading.Thread(target=_stop_enforcer, args=(_STOP_REASON,),
+                         daemon=True, name="stop-enforcer").start()
 
 
 def _panel_closed_stop(reason: str = "") -> None:
@@ -26269,6 +26481,8 @@ def _graceful_shutdown() -> None:
 
     _SESSION["stopped_at"] = now_str()
     log("[exit] 已完全停止。要重新开始：双击「启动搬屎.bat」")
+    # I-018：正常收尾完成，撤销停止强制兜底（45 秒内到不了这一步才会触发强制退出）
+    _EXIT_DONE.set()
     # 控制台 /重启：收尾完成后再拉起新进程（协议端 SnowLuma 不动）。
     if _RESTART.is_set():
         try:
@@ -26432,6 +26646,9 @@ def main() -> None:
     for i in range(workers):
         threading.Thread(target=scorer_worker, args=(str(i + 1),), daemon=True).start()
     log(f"[queue] 打分线程 {workers} 个")
+    # 谷时补判守护：峰段 defer 的查真假未核验，谷时/原优先 API 恢复后自动重判补发结论
+    threading.Thread(target=_fact_retry_loop, daemon=True, name="fact-retry").start()
+    log("[fact] 谷时补判守护已启动（每 60s 检查一次队列）")
 
     if not (args.once or args.dry_run):
         threading.Thread(target=index_refresher, daemon=True).start()

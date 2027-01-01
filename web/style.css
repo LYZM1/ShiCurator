@@ -2181,3 +2181,55 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .lm-own-head b { font-size: 13px; }
 .lm-own-head span { font-size: 11px; color: var(--muted); line-height: 1.5; }
 .lm-own-block .lm-param-grid { margin-top: 0; }
+
+/* ============================ 概览区折叠（2027-01-01） ============================ */
+/* 概览区 = 统计卡(.kpis) + 仪表盘行(.dash)。悬浮概览区时，分界线处由上朝下滑出
+   「向上收起」按钮（按钮框顶部与分界线重合）；点击后区域被「吸进」按钮（高度收拢+
+   内层上移），按钮以顶部为转轴 180° 翻到分界线上方显示「向下展开」；再点展开时
+   区域还原、按钮随翻转淡化消失。动效只动 transform/opacity/grid-rows 三个属性，
+   不逐帧改布局，资源占用可控。 */
+.ov { position: relative; flex: 0 0 auto; min-height: 0; }
+.ov-body {
+  display: grid; grid-template-rows: 1fr; opacity: 1;
+  transition: grid-template-rows .45s cubic-bezier(.4, 0, .2, 1), opacity .45s ease;
+}
+.ov-inner {
+  min-height: 0; overflow: hidden;
+  display: flex; flex-direction: column; gap: 12px;
+  transition: transform .45s cubic-bezier(.4, 0, .2, 1);
+}
+.ov.collapsed .ov-body { grid-template-rows: 0fr; opacity: 0; pointer-events: none; }
+.ov.collapsed .ov-inner { transform: translateY(-28px); }
+
+.ov-fold {
+  position: absolute; top: 0; left: 50%; z-index: 30;
+  height: 24px; padding: 0 14px; cursor: pointer;
+  display: flex; align-items: center; white-space: nowrap;
+  font-size: 11px; color: var(--fg, #e7edf6);
+  background: #131b27; border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 6px 6px 10px 10px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .35);
+  transform: translateX(-50%) translateY(-100%);
+  transform-origin: top center;
+  opacity: 0; pointer-events: none;
+  transition: transform .3s cubic-bezier(.4, 0, .2, 1), opacity .3s ease;
+}
+.ov-fold span { display: block; transition: transform .3s cubic-bezier(.4, 0, .2, 1); }
+.ov:hover .ov-fold {
+  transform: translateX(-50%) translateY(0);
+  opacity: 1; pointer-events: auto;
+}
+/* 收起态：按钮常驻在分界线上方（绕顶边翻转 180°，文字由内层反转保持可读） */
+.ov.collapsed .ov-fold {
+  transform: translateX(-50%) rotateX(180deg);
+  opacity: 1; pointer-events: auto;
+}
+.ov.collapsed .ov-fold span { transform: rotateX(180deg); }
+/* 展开后的短窗：屏蔽悬浮重现，让按钮按「淡化消失」走完 */
+.ov-quiet .ov-fold { opacity: 0 !important; pointer-events: none !important; }
+/* 初始恢复上次折叠状态时不播动画 */
+.ov-noanim .ov-body, .ov-noanim .ov-inner,
+.ov-noanim .ov-fold, .ov-noanim .ov-fold span { transition: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .ov-body, .ov-inner, .ov-fold, .ov-fold span { transition: none !important; }
+}
