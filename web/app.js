@@ -1060,6 +1060,8 @@ function _apiLooksKey(s) {
     || (t.length >= 20 && /^[A-Za-z0-9._-]+$/.test(t)
         && !/^(gpt|claude|gemini|glm|deepseek|qwen|moonshot|doubao)/i.test(t));
 }
+// 峰谷调度：可选「谷时段」段（如 22:00-08:00）的形状（2027-01-01）。key 不会长这样。
+const _HOURS_RX = /^\d{1,2}(:\d{2})?-\d{1,2}(:\d{2})?$/;
 function _apiParseLine(line, hasModel) {
   const raw = String(line || "").trim();
   if (!raw || raw.startsWith("#")) return null;
@@ -1095,18 +1097,26 @@ function _apiParseLine(line, hasModel) {
     name = parts[0] || ""; base = parts[1] || "";
     model = parts[2] || ""; key = parts[3] || "";
   }
-  return { name, base, model, key, auth: "" };
+  // 2027-01-01：可选「谷时段」段（峰谷调度，如 22:00-08:00）——长得像时间段的就是它，
+  // key 永远不会长这样；若它占了 key 的位置（名称|地址|模型|22:00-08:00），把 key 槽还回去
+  let hours = "";
+  for (const seg of parts.slice(1)) { if (_HOURS_RX.test(seg)) { hours = seg; break; } }
+  if (hours && key === hours) key = "";
+  return { name, base, model, key, auth: "", hours };
 }
 function _apiSerializeRow(row, hasModel) {
   const name = String(row.name || "").trim(), base = String(row.base || "").trim();
   const model = hasModel ? String(row.model || "").trim() : "", key = String(row.key || "").trim();
-  if (!name && !base && !model && !key) return "";
+  const hours = hasModel ? String(row.hours || "").trim() : "";
+  if (!name && !base && !model && !key && !hours) return "";
   if (name) {
     const arr = hasModel ? [name, base, model, key] : [name, base, key];
+    if (hasModel && hours) arr.push(hours);
     while (arr.length > 2 && !arr[arr.length - 1]) arr.pop();
     return arr.join(" | ");
   }
   if (hasModel) {
+    if (hours) return [base, model, key, hours].join(" | ");
     if (key) return [base, model, key].join(" | ");
     if (model) return [base, model].join(" | ");
     return base;
@@ -1454,7 +1464,7 @@ function apiListEditor(f, val) {
     if (rows.length) {
       const head = el("div", "api-head" + (hasModel ? " four" : ""));
       head.innerHTML = hasModel
-        ? "<span></span><span>名称（可选）</span><span>地址（到 /v1）</span><span>模型（可空）</span><span>Key</span><span></span>"
+        ? "<span></span><span>名称（可选）</span><span>地址（到 /v1）</span><span>模型（可空）</span><span>Key</span><span>谷时段</span><span></span>"
         : "<span></span><span>名称（可选）</span><span>接口地址</span><span>Key</span><span></span>";
       box.appendChild(head);
     }
@@ -1486,6 +1496,8 @@ function apiListEditor(f, val) {
       rowEl.appendChild(mk("base", isSearch ? "https://api.bochaai.com/v1/web-search" : "https://api.deepseek.com", "api-in api-base"));
       if (hasModel) rowEl.appendChild(mk("model", "留空自动选", "api-in api-model"));
       rowEl.appendChild(mk("key", "sk-… / tvly-… / 可留空", "api-in api-key"));
+      // 2027-01-01：峰谷调度——谷时可用窗（如 22:00-08:00），峰段这行不调用（等谷时或原优先 API 恢复）
+      if (hasModel) rowEl.appendChild(mk("hours", "22:00-08:00 可留空", "api-in api-hours"));
       const acts = el("div", "api-row-acts");
       if (hasModel) {
         const _vline = () => _apiSerializeRow(r, true);

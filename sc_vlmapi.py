@@ -149,8 +149,46 @@ def parse(cfg: dict | None = None) -> list:
         key = (key or "").strip()
         if not name:
             name = re.sub(r"^https?://", "", base).split("/")[0] or f"api{i}"
-        out.append({"name": name, "base": base.rstrip("/"), "model": model, "key": key})
+        # 可选「谷时可用窗」段：扫描第 2 段往后，长得像时间段的就是它（key 不会长这样）。
+        # 若它占了 key 的位置（名称|地址|模型|22:00-08:00），把 key 槽还回去。
+        hours = ""
+        for _seg in parts[1:]:
+            if _HOURS_RX.match(_seg.strip()):
+                hours = _seg.strip()
+                break
+        if hours and key == hours:
+            key = ""
+        out.append({"name": name, "base": base.rstrip("/"), "model": model,
+                    "key": key, "hours": hours})
     return out
+
+
+# 峰谷调度：可选的「谷时可用窗」段，如 22:00-08:00 / 22-08 / 9:00-18:00（2027-01-01）
+_HOURS_RX = re.compile(r"^(\d{1,2})(?::(\d{2}))?-(\d{1,2})(?::(\d{2}))?$")
+
+
+def in_hours(api: dict, now: float | None = None) -> bool:
+    """峰谷调度：这一家现在能不能调？api 行第 5 段填「谷时可用窗」才生效。
+
+    没填 = 全天可用；填错格式也当全天可用（绝不静默把人家 API 禁用）。
+    填了就严格按窗：峰段一律不调用——哪怕池子只剩它一家（峰段硬调只会烧一轮报错，
+    已抓好的本地数据保留，等谷时或原优先 API 恢复再说，见调用方的日志）。
+    """
+    h = str((api or {}).get("hours") or "").strip()
+    if not h:
+        return True
+    m = _HOURS_RX.match(h)
+    if not m:
+        return True
+    lt = time.localtime(time.time() if now is None else now)
+    cur = lt.tm_hour * 60 + lt.tm_min
+    a = int(m.group(1)) * 60 + int(m.group(2) or 0)
+    b = int(m.group(3)) * 60 + int(m.group(4) or 0)
+    if a == b:
+        return True  # 0 长度窗当全天，别把 API 变相禁用
+    if a < b:
+        return a <= cur < b
+    return cur >= a or cur < b  # 跨午夜（22:00-08:00）
 
 
 def note_failure(base: str, sec: float | None = None) -> None:
@@ -174,6 +212,8 @@ def call_order(cfg: dict | None = None) -> list:
     items = parse(cfg)
     if not items:
         return []
+    # 2027-01-01：给每家打上峰谷标记 _in_window（峰段的由调用方跳过，不发请求）
+    items = [dict(it, _in_window=in_hours(it)) for it in items]
     snap = {str(r.get("base") or ""): r for r in probe_snapshot(cfg)}
     now = time.time()
     def key(it):

@@ -6149,6 +6149,12 @@ def llm_score(text: str, images=None, extra: str = "", group_name: str = "",
     _o = sc_vlmapi.opts(_cfg)
     _pairs = []
     for api in cands:
+        # 2027-01-01：峰谷调度——峰段的候选本轮不调用（等谷时或原优先 API 恢复），
+        # 不硬调不烧报错；全在峰段时自然落到本地兜底，同「云端全挂」口径。
+        if not api.get("_in_window", True):
+            log(f"[llm] 峰谷调度：{api.get('name') or '?'}/{api.get('model') or '?'} 当前为峰段"
+                f"（可用窗 {api.get('hours') or '?'}）→ 本轮不调用")
+            continue
         _models = sc_vlmapi.resolve_models(api, _o, vision=bool(images))
         if not _models:
             log(f"[llm] {api.get('name')}：没写模型名、也问不到模型列表 → 跳过这一家")
@@ -7451,6 +7457,17 @@ def _link_cloud_chat(prompt: str, system: str, timeout: float = 8.0, max_tokens:
         model = str(api.get("model") or "")
         if not base:
             continue
+        # 2027-01-01：峰谷调度——API 行第 5 段填了「谷时可用窗」时，峰段一律不调用
+        # （哪怕池子只剩它）：峰段硬调只会烧一轮报错。已抓好的检索证据本地保留，
+        # 等谷时或原优先 API 恢复再判（_fact_gate_run 的检索缓存）。
+        if not api.get("_in_window", True):
+            _fail_n += 1
+            last_err = (f"{api.get('name') or '?'}/{model} 在峰段"
+                        f"（可用窗 {api.get('hours') or '?'}），按峰谷调度暂不调用")
+            log(f"[fact] 峰谷调度：{api.get('name') or '?'}/{model} 当前为峰段"
+                f"（可用窗 {api.get('hours') or '?'}）→ 本轮不调用"
+                "（等谷时或原优先 API 恢复；已抓好的检索证据保留待重判）")
+            continue
         headers = {"Content-Type": "application/json"}
         if api.get("key"):
             headers["Authorization"] = f"Bearer {api['key']}"
@@ -8527,9 +8544,93 @@ def _fact_cred_norm(raw) -> dict:
     return out
 
 
+def _fact_evidence_budget() -> int:
+    """查真假判定 prompt 的证据总字数预算（2027-01-01 起动态，不再写死 1900）。
+
+    · 本地（caller=local）：问 llama-server /props 要有效 ctx（sc_local.ctx_tokens），
+      减去预留（系统提示+指令+max_tokens 900+余量 ≈2500 token），天花板 6000 字——
+      4B 级小模型长文读过就忘，预算由「剩余上下文」和「质量」两头夹，不是越大越好。
+    · 云端（caller=cloud）：上下文远大于本地，直接按质量上限 6000。
+    · 本地但探测不到 ctx：退回 1900（2026-12-29 为 Gemma ctx=4096 定的保守老口粮）。
+    """
+    if _search_caller() == "local":
+        try:
+            import sc_local as _sl
+            _n = _sl.ctx_tokens(cfg=_cfg)
+            if _n:
+                return max(1900, min(6000, int(_n) - 2500))
+        except Exception:
+            pass
+        return 1900
+    return 6000
+
+
+def _fact_fetch_workers() -> int:
+    """并行抓正文的并发数：机器闲时 4 路，忙时逐级退回顺序。
+
+    抓网页本身是网络 I/O，几乎不吃 CPU/显存；但按用户要求「电脑压力大的时候别并行」，
+    用 psutil 看一眼整机：CPU >85% 或可用内存 <1.5G → 1（顺序）；CPU >60% 或
+    可用内存 <3G → 2 路；否则 4 路。psutil 不在/探测失败按保守 2 路。
+    """
+    try:
+        import psutil as _ps
+        _cpu = float(_ps.cpu_percent(interval=0.2) or 0.0)
+        _avail_gb = float(getattr(_ps.virtual_memory(), "available", 0)) / 1073741824.0
+        if _cpu > 85.0 or _avail_gb < 1.5:
+            return 1
+        if _cpu > 60.0 or _avail_gb < 3.0:
+            return 2
+        return 4
+    except Exception:
+        return 2
+
+
+def _fact_fetch_bodies_parallel(evidence: list, timeout: float | None = None) -> None:
+    """给全部证据抓正文（原地写 it["body"]）。2027-01-01 起：
+
+    · 不再按条数限预算——抓正文是本地 HTTP，不烧 token，烧的只是时间；旧逻辑
+      「每子问题第 1 条+共 5 条」是 #2806「判真却没读正文」的根因之一，纯属自缚。
+    · 并行抓（并发数按机器压力动态降档，压力大自然退回顺序，见 _fact_fetch_workers），
+      把顺序抓 5 条最多 30 秒压到 ~8 秒。
+    · 抓回来喂不喂由判定侧的惰性两遍决定（判「真/半真」才补喂正文）。
+    """
+    if not evidence:
+        return
+    _t = timeout if timeout is not None else _search_timeout()
+    _todo = [it for it in evidence if not str(it.get("body") or "").strip()]
+    _bodies = [""] * len(_todo)
+    if _todo:
+        _wk = min(_fact_fetch_workers(), len(_todo))
+        if _wk <= 1 or len(_todo) == 1:
+            _wk = 1
+            _bodies = [_fact_fetch_body(it["url"], timeout=_t) for it in _todo]
+        else:
+            log(f"[fact] 并行抓正文：{_wk} 路 × {len(_todo)} 条")
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=_wk) as _pool:
+                    _bodies = list(_pool.map(
+                        lambda it: _fact_fetch_body(it["url"], timeout=_t), _todo))
+            except Exception as exc:  # noqa: BLE001
+                log(f"[fact] 并行抓正文异常（{type(exc).__name__}）→ 退回顺序抓")
+                _bodies = [_fact_fetch_body(it["url"], timeout=_t) for it in _todo]
+    for it, body in zip(_todo, _bodies):
+        if body:
+            it["body"] = body
+            if not it.get("date_hint"):
+                it["date_hint"] = _fact_date_hint(body[:400])
+    _ok = sum(1 for it in evidence if str(it.get("body") or "").strip())
+    _n = len(evidence)
+    if _ok < _n:
+        log(f"[fact] 正文抓取：{_ok}/{_n} 条成功"
+            "（失败的见上方日志；抓不到就只能用标题+摘要，判「真」会被锚定闸拦）")
+    else:
+        log(f"[fact] 正文抓取：{_ok}/{_n} 条成功")
+
+
 def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
                      splittable: bool | None = None, content_links: list | None = None,
-                     claim_type: str = "") -> dict:
+                     claim_type: str = "", with_bodies: bool = True) -> dict:
     """把按子问题整理好的证据交给模型判定。
 
     返回 {"verdict": 真|半真半假|存疑|假|无法判断, ...} 或 unavailable。
@@ -8538,9 +8639,14 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
     """
     lines = []
     bad_ids: set = set()
-    # 2026-12-29：本地 Gemma 上下文只有 4096，8 条证据各带 700 字正文 → 实测 10255 token
-    # 直接被 llama-server 400 拒掉（cid 2362 查到了 8 条结果却判「未核验」）。按总字数预算裁剪证据。
-    _budget, _used = 1900, 0
+    # 证据投喂预算不再写死（2027-01-01）：本地按模型有效上下文动态算（_fact_evidence_budget），
+    # 探测不到退回 1900（2026-12-29 为 Gemma ctx=4096 定的老口粮——当时 8 条证据各带 700 字
+    # 正文实测 10255 token 被 llama-server 400 拒掉，cid 2362 查到了 8 条结果却判「未核验」）。
+    _budget, _used = _fact_evidence_budget(), 0
+    # 每条正文的字数上限也随总预算分摊（240 是老口粮下的挤法；预算宽了每条能喂到 ~600-800）
+    _per_body = max(240, min(800, _budget // max(1, len(evidence) or 1)))
+    _fed_ids: list = []         # 实际投喂进 prompt 的证据 id
+    _fed_body_ids: set = set()  # 实际投喂了正文的证据 id（锚定闸/已读纠正按这个算）
     for it in evidence:
         _kind = _fact_page_kind(it.get("url") or "")
         if _kind in _FACT_PAGE_KINDS:
@@ -8548,7 +8654,8 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
         _knote = (f"   页面类型：{_FACT_PAGE_KINDS[_kind]}（不能当直接证据，不得引用为支持/反驳）\n"
                   if _kind in _FACT_PAGE_KINDS else "")
         _dh = str(it.get("date_hint") or "").strip()
-        _body = str(it.get("body") or "").strip()[:240]
+        # with_bodies=False：本遍只喂标题+摘要（惰性两遍的第一遍，省 token）；正文已抓，该喂时再喂
+        _body = (str(it.get("body") or "").strip()[:_per_body] if with_bodies else "")
         _line = (
             f"[{it.get('id')}] 子问题：{str(it.get('goal') or '—')[:60]}\n"
             f"    标题：{str(it.get('title') or '—')[:60]}\n"
@@ -8563,6 +8670,9 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
             _line = _line[:_budget]
         lines.append(_line)
         _used += len(_line)
+        _fed_ids.append(str(it.get("id")))
+        if _body:
+            _fed_body_ids.add(str(it.get("id")))
     goals_txt = "\n".join(f"- {g}" for g in (goals or [])) or "（无）"
     if splittable is False or (splittable is None and len(goals or []) <= 1):
         _how = "未拆分（按核心事件整体核查，不要自行另起子事件）"
@@ -8599,7 +8709,8 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
     prompt = (f"{_date_head}【核心事件】{claim}\n【核查方式】{_how}\n\n"
               f"【需要核实的子问题】\n{goals_txt}\n\n"
               + cl_block
-              + f"【检索证据】\n" + ("\n".join(lines) if lines else "（无可用搜索结果）")
+              + ("【检索证据】（本遍只喂标题与摘要，正文未投喂）\n" if not with_bodies else "【检索证据】\n")
+              + ("\n".join(lines) if lines else "（无可用搜索结果）")
               + "\n\n请逐条核对后按 JSON 输出判定；记住：官网首页/列表页/直播页/搜索页不能当证据，"
                 "没有直接相关来源就判无法判断/存疑并写未核验；" + _tail_time + "；"
                 "内容自带链接读不到/被拦截/需登录的，必须写明「链接未读取/无法验证」，不得假装看过；"
@@ -8623,6 +8734,7 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
     v = _alias.get(v.lower(), _alias.get(v, v))
     if v not in _FACT_VERDICTS:
         v = "无法判断"
+    _v_raw = v  # 闸前原判：硬闸（锚定/引语/无直接来源）会把 v 降级，外层惰性两遍要看原判才知道该不该补喂正文
     sup = [str(x).strip()[:120] for x in (d.get("supported_parts") or []) if str(x).strip()][:4]
     uns = [str(x).strip()[:120] for x in (d.get("unsupported_parts") or []) if str(x).strip()][:4]
     if isinstance(d.get("supported_parts"), str):
@@ -8723,8 +8835,10 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
             v = "存疑"
         uns = [(x if str(x).startswith(("存疑", "未核验", "未证实")) else f"存疑/未证实：{x}") for x in uns][:4]
     _cred = _fact_cred_norm(d.get("credibility"))
-    # 2027-01-01：「已读正文」按实际抓到正文的证据纠正（模型自评常虚高：5 条链接只抓了 1 条正文也填 true）
-    _body_ids = {str(it.get("id")) for it in evidence if str(it.get("body") or "").strip()}
+    # 2027-01-01：「已读正文」按「实际投喂进 prompt 的正文」算——抓到了但没喂（惰性两遍的第一遍）
+    # 模型没看过，不能当已读；with_bodies=True 时投喂 ⊆ 抓到，口径只会更严不会放松。
+    # 模型自评常虚高（5 条链接只抓了 1 条正文也填 true），继续纠正。
+    _body_ids = set(_fed_body_ids)
     if sup_ids:
         _cred["read_full"] = all(i in _body_ids for i in sup_ids)
     elif not _body_ids and _cred.get("read_full") is True:
@@ -8756,6 +8870,7 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
     if _downgraded:
         _reason = (_downgraded + ("｜" + _reason if _reason else ""))[:260]
     return {"verdict": v,
+            "pre_gate_verdict": _v_raw,
             "supported_parts": sup, "unsupported_parts": uns,
             "reason": _reason,
             "supported_ids": sup_ids,
@@ -8763,6 +8878,8 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
             "link_matches": lm_out,
             "bad_ids": sorted(bad_ids),
             "unused_ids": unused_ids,
+            "fed_ids": _fed_ids,
+            "fed_body_ids": sorted(_fed_body_ids),
             "credibility": _cred,
             "judge_via": via}
 
@@ -8828,6 +8945,75 @@ def _fact_cloud_fallback(claim: str) -> dict:
             "links": links, "source": "\n".join(links), "results": 0,
             "mode": "云端知识复核（未联网）", "via_name": "云端模型（未联网）",
             "judge_via": "cloud", "silent": False, "search_failed": False}
+
+
+_FACT_RESEARCH_CACHE: dict = {}
+_FACT_RESEARCH_CACHE_TTL = 1800.0  # 检索结果（含已抓正文）本地保留 30 分钟
+
+
+def _fact_do_search(queries: list, fc: dict) -> tuple:
+    """按子问题逐个搜索 + 给全部证据并行抓正文。返回 (evidence, per_goal, modes, via_names)。"""
+    evidence: list = []
+    per_goal: dict = {}
+    modes: list = []
+    via_names: list = []
+    seen_urls: set = set()
+    for q in queries:
+        goal = str(q.get("goal") or "").strip()
+        query = str(q.get("query") or "").strip()
+        rs = _fact_goal_search(query, fc)
+        gres = []
+        for r in rs:
+            url = str(r.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                continue
+            _mode = _fact_mode_label(r.get("mode") or r.get("via"), r.get("via_name") or "")
+            _vname = str(r.get("via_name") or "").strip()
+            if _mode and _mode not in modes:
+                modes.append(_mode)
+            if _vname and _vname not in via_names:
+                via_names.append(_vname)
+            gres.append({"goal": goal, "query": query, "title": str(r.get("title") or "")[:120],
+                         "snippet": str(r.get("snippet") or "")[:260], "url": url,
+                         "mode": _mode, "via_name": _vname})
+            if url not in seen_urls and len(evidence) < 8:
+                seen_urls.add(url)
+                evidence.append({"id": len(evidence) + 1, "goal": goal, "title": str(r.get("title") or "")[:120],
+                                 "snippet": str(r.get("snippet") or "")[:260], "url": url,
+                                 "date_hint": _fact_date_hint(r.get("title"), r.get("snippet")),
+                                 "body": "", "mode": _mode, "via_name": _vname})
+        per_goal.setdefault(goal or query, []).extend(gres)
+        log(f"[fact] 子问题「{goal or query[:24]}」查询「{query[:40]}」→ {len(rs)} 条结果")
+    # 2027-01-01：抓正文不再按条数限预算——抓是本地 HTTP，不烧 token，烧的只是时间。
+    # 旧逻辑「每子问题第 1 条 + 总共最多 5 条」顺序抓是 #2806「判真却一条正文都没读」
+    # 的根因之一，纯属自缚。现在全部证据都抓、并行且按机器压力自动降档（忙时退回顺序），
+    # 抓回来喂不喂由判定侧的惰性两遍决定（判「真/半真」才补喂正文，token 花在刀刃上）。
+    _fact_fetch_bodies_parallel(evidence)
+    return evidence, per_goal, modes, via_names
+
+
+def _fact_research_cache_put(claim: str, evidence: list, per_goal: dict,
+                             modes: list, via_names: list) -> None:
+    """检索结果（含已抓正文）本地保留 30 分钟：峰段/云端不可用时不用重搜重抓，
+    等谷时或原优先 API 恢复后（重新触发 / 重投 / 人工 /查真假）直接进判定。"""
+    now = time.time()
+    if not evidence:
+        return
+    _j = lambda x: json.loads(json.dumps(x, ensure_ascii=False))
+    _FACT_RESEARCH_CACHE[str(claim or "")] = {
+        "at": now, "evidence": _j(evidence), "per_goal": _j(per_goal),
+        "modes": list(modes), "via_names": list(via_names)}
+    for k in [k for k, v in _FACT_RESEARCH_CACHE.items()
+              if now - float(v.get("at") or 0) > _FACT_RESEARCH_CACHE_TTL]:
+        _FACT_RESEARCH_CACHE.pop(k, None)
+
+
+def _fact_research_cache_get(claim: str) -> dict | None:
+    v = _FACT_RESEARCH_CACHE.get(str(claim or ""))
+    if v and time.time() - float(v.get("at") or 0) <= _FACT_RESEARCH_CACHE_TTL:
+        return v
+    _FACT_RESEARCH_CACHE.pop(str(claim or ""), None)
+    return None
 
 
 def _fact_gate_run(row, force: bool = False) -> dict:
@@ -8904,70 +9090,36 @@ def _fact_gate_run(row, force: bool = False) -> dict:
     log(f"[fact] 核心事件「{claim[:60]}」｜类型：{ex.get('claim_type') or '—'}"
         f"｜实体：{'、'.join(ex.get('key_entities') or []) or '—'}"
         f"｜核查方式：{_split_note}｜查询词 {len(queries)} 条（抽取：{ex.get('extract_via') or '规则'}）")
-    evidence: list = []
-    per_goal: dict = {}
-    modes: list = []
-    via_names: list = []
-    seen_urls: set = set()
-    for q in queries:
-        goal = str(q.get("goal") or "").strip()
-        query = str(q.get("query") or "").strip()
-        rs = _fact_goal_search(query, fc)
-        gres = []
-        for r in rs:
-            url = str(r.get("url") or "").strip()
-            if not url.startswith(("http://", "https://")):
-                continue
-            _mode = _fact_mode_label(r.get("mode") or r.get("via"), r.get("via_name") or "")
-            _vname = str(r.get("via_name") or "").strip()
-            if _mode and _mode not in modes:
-                modes.append(_mode)
-            if _vname and _vname not in via_names:
-                via_names.append(_vname)
-            gres.append({"goal": goal, "query": query, "title": str(r.get("title") or "")[:120],
-                         "snippet": str(r.get("snippet") or "")[:260], "url": url,
-                         "mode": _mode, "via_name": _vname})
-            if url not in seen_urls and len(evidence) < 8:
-                seen_urls.add(url)
-                evidence.append({"id": len(evidence) + 1, "goal": goal, "title": str(r.get("title") or "")[:120],
-                                 "snippet": str(r.get("snippet") or "")[:260], "url": url,
-                                 "date_hint": _fact_date_hint(r.get("title"), r.get("snippet")),
-                                 "body": "", "mode": _mode, "via_name": _vname})
-        per_goal.setdefault(goal or query, []).extend(gres)
-        log(f"[fact] 子问题「{goal or query[:24]}」查询「{query[:40]}」→ {len(rs)} 条结果")
-    # 高相关结果读正文：每个子问题取第 1 条 + 总共最多 5 条，抓不到就用摘要。
-    # 2027-01-01：3→5——#2806 判「真」的支持链接恰好全在预算外（锚定闸只能降级），
-    # 且实测这些页面都能抓到正文，预算太紧纯属自缚。
-    fetch_budget = 5
-    if evidence and fetch_budget > 0:
-        picked_ids = []
-        seen_goal = set()
-        for it in evidence:
-            if len(picked_ids) >= fetch_budget:
-                break
-            if it["id"] == 1 or it["goal"] not in seen_goal:
-                picked_ids.append(it["id"])
-                seen_goal.add(it["goal"])
-        for it in evidence:
-            if it["id"] in picked_ids:
-                body = _fact_fetch_body(it["url"], timeout=_search_timeout())
-                if body:
-                    it["body"] = body
-                    if not it.get("date_hint"):
-                        it["date_hint"] = _fact_date_hint(body[:400])
-        _fb_ok = sum(1 for it in evidence if it["body"])
-        _fb_try = min(fetch_budget, len(evidence))
-        if _fb_ok < _fb_try:
-            log(f"[fact] 正文抓取：预算 {_fb_try} 条只成功 {_fb_ok} 条"
-                "（失败的见上方日志；抓不到就只能用标题+摘要，判「真」会被锚定闸拦）")
-        elif _fb_try:
-            log(f"[fact] 正文抓取：{_fb_ok}/{_fb_try} 条成功")
+    # 检索缓存：同一主张 30 分钟内已搜过+抓过正文的直接复用（峰段/云端不可用期间
+    # 本地数据保留，等谷时或原优先 API 恢复后重触发不用重搜重抓）。
+    _rc = _fact_research_cache_get(claim)
+    if _rc:
+        _j = lambda x: json.loads(json.dumps(x, ensure_ascii=False))
+        evidence, per_goal = _j(_rc["evidence"]), _j(_rc["per_goal"])
+        modes, via_names = list(_rc["modes"]), list(_rc["via_names"])
+        log(f"[fact] 复用 30 分钟内保留的检索证据（{len(evidence)} 条含正文；未重搜重抓）")
+    else:
+        evidence, per_goal, modes, via_names = _fact_do_search(queries, fc)
+        _fact_research_cache_put(claim, evidence, per_goal, modes, via_names)
     _mode_top = modes[0] if modes else ""
     _vname_top = via_names[0] if via_names else ""
     _all_links = [it["url"] for it in evidence][:6]
     if evidence:
-        jd = _fact_judge_with(claim, evidence, goals, splittable=_split, content_links=content_links,
-                                  claim_type=str(ex.get("claim_type") or ""))
+        _ct = str(ex.get("claim_type") or "")
+        # 惰性两遍（2027-01-01）：第一遍只喂标题+摘要（最便宜）。判「真/半真半假」时才把
+        # 已抓好的正文补喂进去重判一遍——正文抓取免费，token 只花在「锚定需要正文」的场合；
+        # 假/存疑/无关第一遍就能定，不为它们买正文 token。锚定闸「已读正文」按投喂算，
+        # 所以判「真」必然经过第二遍（或被闸降级），D-020 口径不放松。
+        jd = _fact_judge_with(claim, evidence, goals, splittable=_split,
+                              content_links=content_links, claim_type=_ct, with_bodies=False)
+        # 触发按「闸前原判」：锚定/引语闸在 _fact_judge_with 内部会把第一遍的「真」降成存疑，
+        # 看 verdict 永远触发不了补喂——判真是否需要补喂只看模型原判。
+        if jd.get("pre_gate_verdict") in ("真", "半真半假"):
+            log("[fact] 第一遍只看摘要判「真/半真」→ 补喂已抓好的正文重判一遍（锚定要靠正文）")
+            _jd2 = _fact_judge_with(claim, evidence, goals, splittable=_split,
+                                    content_links=content_links, claim_type=_ct, with_bodies=True)
+            if _jd2 and _jd2.get("verdict") not in ("", "unavailable"):
+                jd = _jd2  # 第二遍彻底失败（unavailable）才保留第一遍结论；「无法判断」照取（诚实降级）
         if jd.get("verdict") not in ("unavailable", "无法判断"):
             by_id = {str(it["id"]): it for it in evidence}
             sup_links = [by_id[i]["url"] for i in (jd.get("supported_ids") or []) if i in by_id]

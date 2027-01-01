@@ -1160,6 +1160,70 @@ def _norm_text_safety(data: dict, model: str = "") -> dict:
     return out
 
 
+# ---- 动态字数预算（2027-01-01）：不再把「喂给模型的最大字数」写死 ----------------
+
+_CTX_CACHE: dict = {"at": 0.0, "base": "", "n": None}
+
+
+def ctx_tokens(cfg: dict | None = None, st: dict | None = None) -> int | None:
+    """推理服务的有效上下文长度（token）；问不到就 None。
+
+    llama.cpp：GET /props → default_generation_settings.n_ctx（按并行槽位分摊后的
+    单槽 ctx，就是一次请求真正能用的长度）。LM Studio / Ollama / 探测失败 → None。
+    结果按 base 缓存 60 秒：载入/卸载模型会换 ctx，60 秒内认定没变，够用。
+    """
+    try:
+        st = st or status_cached(cfg=cfg)
+        base = str(st.get("base") or "").rstrip("/")
+        if not base:
+            return None
+        now = time.time()
+        if _CTX_CACHE.get("base") == base and now - float(_CTX_CACHE.get("at") or 0) < 60:
+            return _CTX_CACHE.get("n")
+        n = None
+        try:
+            import urllib.request as _ur
+            with _ur.urlopen(base + "/props", timeout=1.5) as r:
+                d = json.loads(r.read(262144) or b"{}")
+            n = int(((d.get("default_generation_settings") or {}).get("n_ctx")) or 0) or None
+        except Exception:
+            n = None
+        _CTX_CACHE.update({"at": now, "base": base, "n": n})
+        return n
+    except Exception:
+        return None
+
+
+def text_budget_chars(cfg: dict | None = None, st: dict | None = None,
+                      reserve_tokens: int = 2600, quality_cap: int = 4000,
+                      floor: int = 600) -> int:
+    """喂给模型的正文/OCR 字数预算（2027-01-01 起动态，config max_chars 只当手动档）。
+
+    · `local_model.max_chars` > 0 → 手动档照旧；但问得到 ctx 时也不许超过剩余上下文
+      （手滑填太大不再把 prompt 撑爆成 400）。
+    · = 0 → 自动：按模型剩余上下文动态算，再压质量上限（4B 级模型长文读过就忘，
+      预算由「剩余上下文」和「质量」两头夹，不是越大越好）。
+    · 问不到 ctx → 手动档原值 / 自动档退 1200（2026-12-29 起的老默认，保守）。
+    reserve_tokens：系统提示+指令+输出 max_tokens+（看图时）图片 token 的预留，
+    调用方按场景给：看图判定 ~2600（图片 ~750 + 系统 ~500 + 指令 ~500 + 输出 560 + 余量），
+    纯文字预筛 ~1200。
+    """
+    lm = (cfg or {}).get("local_model") or {}
+    try:
+        cap = int(lm.get("max_chars") or 0)
+    except Exception:
+        cap = 0
+    _n = None
+    try:
+        _n = ctx_tokens(cfg=cfg, st=st)
+    except Exception:
+        _n = None
+    if _n:
+        _dyn = max(floor, min(quality_cap, int(_n) - max(600, reserve_tokens)))
+        return min(cap, _dyn) if cap > 0 else _dyn
+    return cap if cap > 0 else 1200
+
+
 def safety_text_review(text: str = "", ocr_text: str = "", cfg: dict | None = None,
                        extra_text: str = "") -> dict:
     """本地 VLM 文字类安全预筛（正文 + 图内文字/描述）。0 token。
@@ -1182,7 +1246,7 @@ def safety_text_review(text: str = "", ocr_text: str = "", cfg: dict | None = No
     if len(blob.strip()) < 8:
         out.update({"skipped": True, "error": "文字太短，跳过文字安全预筛"})
         return out
-    _mc = max(200, int(lm.get("max_chars", 1200)))
+    _mc = text_budget_chars(cfg=cfg, reserve_tokens=1200, quality_cap=3000)  # 纯文字：无图片占位
     blob = sc_text.clip_text(blob, _mc)
     st = status_cached(auto=True, cfg=cfg)
     if not st.get("ok"):
@@ -1350,7 +1414,9 @@ def joint_review(path: str, text: str = "", ocr_text: str = "", keywords=None,
                      if not k.startswith("_") and bool((v or {}).get("enabled", True))]
     sys_txt = _build_system(cat_names, rules, mode=_pmode)
     lm = cfg.get("local_model") or {}
-    max_chars = int(lm.get("max_chars", 1200))
+    # 2027-01-01：字数预算动态化——config max_chars=0 时按模型剩余上下文自动算，
+    # >0 当手动上限（也不会超过剩余上下文）。看图场景预留 ~2600 token（图片+系统+输出）。
+    max_chars = text_budget_chars(cfg=cfg, reserve_tokens=2600)
     text, ocr_text, _clean_note = _clean_judge_inputs(text or "", ocr_text or "")
     text, ocr_text = sc_text.clip_text(text, max_chars), sc_text.clip_text(ocr_text, max_chars)
     prompt = (
@@ -2225,7 +2291,9 @@ def judge(text: str, ocr_text: str = "", keywords=None, category_hint: str = "",
         out["ms"] = int((time.time() - t0) * 1000)
         return out
 
-    max_chars = int(lm.get("max_chars", 1200))
+    # 2027-01-01：字数预算动态化——config max_chars=0 时按模型剩余上下文自动算，
+    # >0 当手动上限（也不会超过剩余上下文）。看图场景预留 ~2600 token（图片+系统+输出）。
+    max_chars = text_budget_chars(cfg=cfg, reserve_tokens=2600)
     text, ocr_text, _clean_note = _clean_judge_inputs(text or "", ocr_text or "")
     text, ocr_text = sc_text.clip_text(text, max_chars), sc_text.clip_text(ocr_text, max_chars)
     prompt = (
