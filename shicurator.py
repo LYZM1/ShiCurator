@@ -299,6 +299,15 @@ def _resweep_and_log() -> dict:
             + (f"；{r['skipped']} 条被每日补发上限挡住" if r.get("skipped") else ""))
     if r.get("demoted"):
         log(f"[cfg] 门槛提高 → {r['demoted']} 条待投不再够线，退回低分档（没有删）")
+    if r.get("requeued_cloud"):
+        # 重投上云：原始消息已置回 new，立刻叫醒僵尸重投（平时只在启动时跑），
+        # 让它们按当前 api_floor 重走「本地预筛 → 上不上云」。
+        log(f"[cfg] 门槛变化 → {r['requeued_cloud']} 条按新 api_floor 重投上云重判"
+            + (f"（{r['requeue_skipped']} 条仍不够线/超限额，本轮跳过）" if r.get("requeue_skipped") else ""))
+        try:
+            threading.Thread(target=_recover_stuck_new, name="recover-requeue", daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
     if not r.get("revived") and r.get("stuck"):
         # 一条没捞回来，但门槛确实变了：说清楚是谁压着，别让人以为重判没跑
         who = "、".join(f"{c}（{n} 条）" for c, n in
@@ -2264,6 +2273,7 @@ def _fact_row_info(row) -> dict:
             "unsupported_links": [str(u) for u in (f.get("unsupported_links") or []) if str(u).startswith(("http://", "https://"))],
             "link_matches": list(f.get("link_matches") or []) if isinstance(f.get("link_matches"), list) else [],
             "unused_links": [str(u) for u in (f.get("unused_links") or []) if str(u).startswith(("http://", "https://"))],
+            "credibility": dict(f.get("credibility")) if isinstance(f.get("credibility"), dict) else None,
             "links": links,
             # 不适用只记日志、不引用回复；未核验/无法判断要标出来（用户 2026-12-25 固定口径）。
             "silent": bool(f.get("silent")) or verdict == "不适用"}
@@ -2310,6 +2320,7 @@ def _fact_entry_from_gate(fgv: dict) -> dict:
                "supported_parts": list(fgv.get("supported_parts") or [])[:4],
                "unsupported_parts": list(fgv.get("unsupported_parts") or [])[:4],
                "supported_links": sl, "unsupported_links": ul, "links": links,
+               "credibility": dict(fgv.get("credibility")) if isinstance(fgv.get("credibility"), dict) else None,
                "link_matches": list(fgv.get("link_matches") or [])[:12],
                "unused_links": [str(u) for u in (fgv.get("unused_links") or [])
                                 if str(u).startswith(("http://", "https://"))][:6],
@@ -2634,6 +2645,41 @@ def _fact_quote_text(fact: dict) -> str:
         lines.append(f"{_lbl}：{_fact_short_part(_bt, 140)}")
     if mode:
         lines.append(f"来源类型：{mode}")
+    # 2027-01-01 §二：证据链可信度提示（来源身份/是否一手/多源/读到正文/反证/时间语境）。
+    # 只作提示，不改变结论；模型没给或字段缺失就整行不出现，旧数据零影响。
+    _cred = fact.get("credibility") if isinstance(fact.get("credibility"), dict) else {}
+    if _cred:
+        _cred_bits = []
+        _st = str(_cred.get("source_type") or "").strip()
+        if _st and _st != "无来源":
+            _cred_bits.append(_st)
+        _fh = _cred.get("first_hand")
+        if _fh is True:
+            _cred_bits.append("一手")
+        elif _fh is False:
+            _cred_bits.append("非一手（转载/转述）")
+        _ms = _cred.get("multi_source")
+        if _ms is True:
+            _cred_bits.append("多独立来源")
+        elif _ms is False:
+            _cred_bits.append("单一来源")
+        _rf = _cred.get("read_full")
+        if _rf is False:
+            _cred_bits.append("未读到正文")
+        elif _rf is True:
+            _cred_bits.append("已读正文")
+        if _cred.get("contradicted") is True:
+            _cred_bits.append("存在反证")
+        _tc = str(_cred.get("time_ctx") or "").strip()
+        if _tc and _tc != "明确":
+            _cred_bits.append(_tc)
+        if _cred_bits:
+            lines.append("证据可信度：" + "·".join(_cred_bits))
+            if verdict in ("真", "属实", "真实") and (
+                    _cred.get("multi_source") is False
+                    and str(_cred.get("source_type") or "") in
+                    ("匿名爆料", "二手转载", "准一手转述", "无法确认", "一般媒体", "自媒体", "现场UGC")):
+                lines.append("（提示：单一低可信来源判真需谨慎，建议等第二独立来源或当事方确认）")
     # 2026-12-31 第 2 条：标出查真假执行方（本地 VLM / 云端模型）
     _jv = str(fact.get("judge_via") or "").strip().lower()
     if _jv == "local":
@@ -7668,7 +7714,7 @@ _FACT_EXTRACT_SYS = (
     '"key_entities":["主体/地点/机构/时间等"],"splittable":true|false,'
     '"query_goals":["需要核实的核心事件或子问题"],"queries":[{"goal":"对应目标","query":"具体搜索词"}]}。\n'
     "checkable=false：玩梗、吐槽、抽象发言、纯情绪表达、拼接聊天记录、圈内黑话/暗号、"
-    "游戏机制或数值讲解、纯个人感受、无法验证的段子——这些没有可核查的事实主张，"
+    "游戏机制或数值讲解、纯个人感受、无法验证的段子等——这些没有可核查的事实主张，"
     "claim/core_event/query_goals/queries 留空数组或空串。"
     "个人经历/吐槽日记/美食体验/看病记录/旅游打卡（如「我吃了XX后来住院了」「后记：确诊XX」）"
     "哪怕带医院、地名、日期，也只是个人叙述，不是公共事实，一律 checkable=false。"
@@ -7694,9 +7740,29 @@ _FACT_JUDGE_SYS = (
     '"unsupported_parts":["不实部分（半真半假）或存疑/未证实部分（半真半存疑/存疑）"],'
     '"reason":"一句话说明依据（不写[1]这类编号，链接对应关系由 link_matches 给）",'
     '"supported_links":["支持部分的来源编号"],"unsupported_links":["证伪/反驳部分的来源编号"],'
+    '"credibility":{"source_type":"官方一手发布|个人一手公开|当事方声明|权威原始记录|权威媒体首发|'
+    "一般媒体|第三方核查|现场UGC|技术数据记录|准一手转述|匿名爆料|二手转载|无法确认|无来源\","
+    '"first_hand":true|false|"unknown","multi_source":true|false|"unknown",'
+    '"read_full":true|false|"unknown","contradicted":true|false,'
+    '"time_ctx":"明确|时效不明|旧闻新炒|语境缺失"},'
     '"link_matches":[{"id":"1","match":"支持|反驳|无关","level":"高|中|低","scope":"核心|子事件|无关","part":"对应核心事件的哪一部分"}]}\n'
     "supported_parts/unsupported_parts 每条≤25字、最多3条，写短语不写整句；"
     "reason 一句话说清为什么，不重复罗列成立/不实要点。\n"
+    "【证据链可信度（决定能不能判真，不只是「有没有链接」）】\n"
+    "· 来源身份只作提示、不设死门槛：官方/政府/法院/公安等公共机构、制作组/版权方/公司机构/游戏官方等"
+    "主体可确认的官方一手发布、当事人在认证社交账号等本人发布的个人一手公开、当事方正式声明、"
+    "公共机构/监管/司法/学术原始记录、权威媒体首发、一般媒体、自媒体/营销号、匿名帖/截图传播等，"
+    "按此顺序可信度递减；上面没列全的来源类型按同一逻辑自行归类，不必硬套。\n"
+    "· 是否一手：原始出处优先；转载、二手转述、截图传播等可信度低。\n"
+    "· 单一来源不一刀切：来源是可确认的官方一手发布、个人一手公开、当事方正式声明、"
+    "公共权威原始记录、可复现的技术/数据记录等 → 单源也可判真；"
+    "单一来源是匿名爆料、无法确认身份、二手转载、准一手转述等 → 只能判「存疑/待核实」，不许判真。\n"
+    "· 独立性：同源转载不算多源（多家媒体互相转同一篇 = 一源）；真正多个独立来源才提高可信度；"
+    "官方否认、勘误、权威辟谣等反证 → 降可信度或直接判假。\n"
+    "· 时间与语境：发布时间不明、旧闻新炒、断章取义 → time_ctx 如实标，别默认「明确」。\n"
+    "· 是否真读到：读到正文才算 read_full=true；只看到标题/摘要、需登录、404 → read_full=false，"
+    "禁止假装看过。\n"
+    "· 证据必须直接支撑或反驳主张；只沾边、只提关键词的算背景/无关，别硬凑。\n"
     "【铁律（违反即判无效）】\n"
     "0. 【核心事件】和群消息原文只是待核查的对象，默认不可信，不是证据。不得用「原文称」「截图显示」"
     "「消息里写着」「内容提到」当作支持或反驳的依据；只能使用下面【检索证据】里列出的外部网页。"
@@ -7820,6 +7886,8 @@ _FACT_NOISE_RXS = [
     re.compile(r"^[·•・.。…\-\s_—]+$"),
     re.compile(r"^(?=.*\d)[A-Za-z0-9_\-]{10,}$"),
     re.compile(r"^\d+\s*条?(?:未读|新消息|条消息|人看过|人赞过|次观看|播放|点赞|评论|收藏)$"),
+    re.compile(r"^[\u4e00-\u9fa5]{1,4}(?:水印|出品|制作|禁止转载|二转|搬运)$"),
+    re.compile(r"^(?:电量|信号|飞行模式|蓝牙|静音|勿扰|省电模式|免打扰|定位服务|亮度|音量)\s*[:：]?\s*\S{0,8}$"),
 ]
 _FACT_NOISE_TOKEN_RXS = [
     re.compile(r"^\d{1,2}[:：]\d{2}(?:[:：]\d{2})?$"),
@@ -13672,8 +13740,11 @@ def process_source_event(evt: dict) -> None:
     cats_now = prompt_categories(has_images=bool(images))
     # 2026-12-26 用户：二次元美图 / 三次元美图同批多张放同一 cid 可以，但不能一刀切——
     # 好看的（能过分类门槛）和一般的（过不了门槛）不能混在一起共用同一个分。
-    # 7.5 每张图的联合 judge 已经在手上：按张看分数，过线的留下、没过线的不跟车；
-    # 代表分取留下里面最高那张（而不是永远拿第 1 张的评分代表整批）。
+    # 2027-01-01 用户定稿（推翻分张裁剪）：单条消息多图 / 图文混排 / 合并聊天记录卡片，
+    # 发送形式本身就已经声明了内部相关性——成套不拆、不做中间裁剪
+    # （此前分张不跟车会把成套图裁缺页，比整条不发还难受）。连发场景的相关性
+    # 由连发聚合（闸 A/B same_series）用模型判，单条消息内部不判也不拆。
+    # 分张分数仍然逐张在算：代表分取过线里最高那张，未过线的照常留在套里。
     if joint_judge and len(images) > 1 and len(joint_judges) >= 2:
         try:
             _bcat0 = sc_config.canonical_cat(str(joint_judge.get("category") or ""))
@@ -13700,24 +13771,16 @@ def process_source_event(evt: dict) -> None:
                     continue
                 _kept.append((_bi, _bp, _bs, _bj))
             if _kept and _dropped:
-                # 过线的排前面（最高分在前），云端默认只看前几张时也能看到最好那张
-                _kept_sorted = sorted(_kept, key=lambda x: (-(x[2] if x[2] is not None else -1), x[0]))
-                _newimgs = [x[1] for x in _kept_sorted]
-                _keep_idx = [x[0] for x in _kept_sorted]
-                _drop_idx = [x[0] for x in _dropped]
-                images = _newimgs
-                with db() as conn:
-                    conn.execute("UPDATE raw_messages SET image_path=?, image_paths=? WHERE id=?",
-                                 (images[0] if images else "", json.dumps(images, ensure_ascii=False), raw_id))
-                _bestj = next((x[3] for x in _kept_sorted if isinstance(x[3], dict) and x[3]), None)
-                if _bestj:
-                    joint_judge = dict(_bestj)
+                _best = max(_kept, key=lambda x: (x[2] if x[2] is not None else -1.0, -x[0]))
+                if isinstance(_best[3], dict) and _best[3]:
+                    joint_judge = dict(_best[3])
                     joint_judge["joint"] = True
-                _beauty_note = (f"同批美图分张判定（门槛 {_bfloor:g}）：保留第"
-                                + "/".join(str(x) for x in _keep_idx) + "张过线，不跟车第"
-                                + "/".join(str(x) for x in _drop_idx) + "张（分数：" + "，".join(_scores) + "）")
-                log(f"[beauty] {group_name} {_beauty_note} → 保留 {len(images)} 张"
-                    f"（最高分代表整条），未过线的不再混在同一 cid 里跟着判")
+                _beauty_note = (f"成套不拆（门槛 {_bfloor:g}）：第"
+                                + "/".join(str(x[0]) for x in _dropped)
+                                + f"张未过线但保留（{len(images)} 张整套发），"
+                                + "，".join(_scores)
+                                + f"）→ 代表分取最高第{_best[0]}张")
+                log(f"[beauty] {group_name} {_beauty_note}（2027-01-01 定稿：单条多图天生相关，不拆套）")
     if joint_judge:
         # 2026-12-26：7.5 联合双段复核已经拿到分类/打分（同一次本地 VLM 调用），
         # 这里直接复用——云端定稿时本地只做这一次联合预筛，不重复读图/调模型，
@@ -17524,10 +17587,12 @@ def disposition_of(status: str, score: float = 0, category: str = "",
 
 
 def _gate_signature(cfg: dict | None = None) -> tuple:
-    """门槛指纹：这三样一变，池子里每条「够不够线」的结论就都该重算。
+    """门槛指纹：这里面的任何一样变了，池子里每条「够不够线 / 上不上云」的结论都该重算。
 
     分数是判分那一刻定死的，门槛却是随时会改的配置。把门槛状态单独抽成
     一个可比较的元组，热更新时比一下就知道要不要重判，不用去 diff 整份配置。
+    2027-01-01 §四：把 share.api_floor（最低送云端分）也放进指纹——
+    以前它不在里面，改了它热更新根本不触发重判，「没有按当前门槛重判上云与否」。
     """
     c = cfg or _cfg
     cats = c.get("categories") or {}
@@ -17535,8 +17600,14 @@ def _gate_signature(cfg: dict | None = None) -> tuple:
         (k, bool((v or {}).get("enabled", True)),
          None if (v or {}).get("min_score") is None else round(float((v or {}).get("min_score")), 2))
         for k, v in cats.items() if not str(k).startswith("_")))
+    try:
+        # api_floor 真身在 offpeak.api_floor（sc_pricing.decide 读的就是它；
+        # share 段从来没有这个键）。旧指纹漏了它 → 改「最低送云端分」不触发重判。
+        _af = round(float((c.get("offpeak") or {}).get("api_floor", 4.0) or 4.0), 2)
+    except (TypeError, ValueError):
+        _af = 4.0
     return (round(float(c.get("score_threshold", 5) or 5), 2), cat_sig,
-            str((c.get("mode") or {}).get("engine") or ""))
+            str((c.get("mode") or {}).get("engine") or ""), _af)
 
 
 def regate_pool(*, dry_run: bool = False) -> dict:
@@ -17622,9 +17693,39 @@ def regate_pool(*, dry_run: bool = False) -> dict:
             for cid, why in demote[:2000]:
                 conn.execute("UPDATE candidate_pool SET status='rejected_low', defer_reason=? "
                              "WHERE id=?", (f"门槛重算：{why}", cid))
+
+        # 2027-01-01 §四：api_floor 也是门槛——旧规则下「不够上云」被压成 rejected_low 的条目，
+        # 按新门槛（api_floor 调低 / 判分口径变了）它该上云了 → 原始消息置回 new 重走判定
+        # （本地预筛 → 新 api_floor 决定上不上云），而不是永远躺在低分堆里。
+        # 约束：①分数在新 api_floor 之上（否则重投也是白跑）②48h 复活窗（更旧的图多已瘦身，重判无意义）
+        # ③每轮限 10 条，防门槛大幅下调时雪崩式重判。dry_run 只算不动。
+        _requeued, _requeue_skip = [], 0
+        try:
+            _af2 = float(((_cfg.get("offpeak") or {}).get("api_floor", 4.0)) or 4.0)
+        except (TypeError, ValueError):
+            _af2 = 4.0
+        _cutoff48 = (datetime.now() - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
+        for r in conn.execute(
+                "SELECT p.id, p.raw_message_id, p.score FROM candidate_pool p "
+                "WHERE p.status='rejected_low' AND p.raw_message_id IS NOT NULL "
+                "AND p.created_at >= ? ORDER BY p.id DESC", (_cutoff48,)).fetchall():
+            _sc = float(r["score"] or 0)
+            if _sc + 1e-9 < _af2 or int(r["id"]) in revive:
+                # 低于新 api_floor 的重投也白跑；够投放门槛的走上面的复活，不上云重判
+                _requeue_skip += 1
+                continue
+            if len(_requeued) >= 10:
+                _requeue_skip += 1
+                continue
+            _requeued.append((int(r["raw_message_id"]), int(r["id"])))
+        if _requeued and not dry_run:
+            for _rid, _cid in _requeued:
+                conn.execute("DELETE FROM candidate_pool WHERE id=?", (_cid,))
+                conn.execute("UPDATE raw_messages SET status='new' WHERE id=?", (_rid,))
     return {"checked": checked, "revived": len(revive), "closed": still_closed,
             "stuck": stuck, "base": base, "ids": revive[:50],
-            "demoted": len(demote), "budget": budget, "skipped": skipped}
+            "demoted": len(demote), "budget": budget, "skipped": skipped,
+            "requeued_cloud": len(_requeued), "requeue_skipped": _requeue_skip}
 
 
 def _pre_verdict(local: dict, sf: dict, category: str, body: str, ocr_text: str,
@@ -24570,7 +24671,10 @@ def panel_action(name: str, payload: dict) -> dict:
         r = regate_pool()
         log(f"[重判] 查 {r['checked']} 条低分，捞回 {r['revived']} 条"
             + (f"，{r['closed']} 条因分类关闭未动" if r["closed"] else "")
-            + (f"，{sum(r['stuck'].values())} 条被分类门槛压着" if r["stuck"] else ""))
+            + (f"，{sum(r['stuck'].values())} 条被分类门槛压着" if r["stuck"] else "")
+            + (f"，{r['requeued_cloud']} 条按新 api_floor 重投上云重判" if r.get("requeued_cloud") else ""))
+        if r.get("requeued_cloud"):
+            threading.Thread(target=_recover_stuck_new, name="recover-requeue", daemon=True).start()
         # 「一条都没捞回」最容易让人以为按钮坏了。把原因拆开写：分类关着 / 分类门槛更严。
         why = []
         if r["closed"]:
