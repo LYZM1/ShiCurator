@@ -40,6 +40,8 @@ _shot.py
 models/
 data/models/
 
-# 内部开发文档与测试不进分发仓库
+# 内部开发文档与单元测试不进分发仓库；tests/ 只保留给用户用的 model_bench/
 /docs/
-/tests/
+/tests/test_*.py
+/tests/demo_*.py
+/tests/__pycache__/
