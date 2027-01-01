@@ -9,18 +9,18 @@
 |---|---|---|---|
 | `nanodet-plus-m_416.onnx` | 人体检测（单类 person，判断「图里有没有人」） | 4.8 MB | Apache-2.0 |
 | `nudenet-320n.onnx` | 真人裸露检测（18 类部位框，`organ_real_model` 默认） | 12.1 MB | Apache-2.0 |
-| `censor_detect_v1.0_n.onnx` | 二次元裸露检测（3 类，`organ_anime_model` 默认） | 12.1 MB | Apache-2.0 |
+| `censor_detect_v1.0_n.onnx` | 二次元裸露检测（3 类，`organ_anime_model` 默认） | 12.1 MB | MIT |
 
 ## 可选大模型（不进仓库，按需下载）
 
 `python tools/fetch_organ_models.py --list` 查看全部，`--only <名字>` 下载（默认走 hf-mirror）：
 
-| 名字 | 文件 | 说明 |
-|---|---|---|
-| `nudenet640` | `nudenet-640m.onnx` | 真人更准（约 100 MB，超过 GitHub 单文件限制所以不随仓库） |
-| `anime_censor_s` | `censor_detect_v1.0_s.onnx` | 二次元更准（约 43 MB） |
-| `hotscreen_real` | `hs-real-y11n-640-fp32.onnx` | 真人第二意见（YOLO11n，16 类） |
-| `hotscreen_anime` | `hs-real-anime-y11n-640-fp32.onnx` | 二次元第二意见（YOLO11n，16 类） |
+| 名字 | 文件 | 说明 | 许可 |
+|---|---|---|---|
+| `nudenet640` | `nudenet-640m.onnx` | 真人更准（约 100 MB，超过 GitHub 单文件限制所以不随仓库） | MIT |
+| `anime_censor_s` | `censor_detect_v1.0_s.onnx` | 二次元更准（约 43 MB） | MIT |
+| `hotscreen_real` | `hs-real-y11n-640-fp32.onnx` | 真人第二意见（YOLO11n，16 类） | 模型页未声明，自行核对 |
+| `hotscreen_anime` | `hs-real-anime-y11n-640-fp32.onnx` | 二次元第二意见（YOLO11n，16 类） | 模型页未声明，自行核对 |
 
 ## 来源
 
@@ -30,6 +30,8 @@
 - 人体检测：`nouman/nanodet-plus-onnx` → `plus-m-416/nanodet-plus-m_416.onnx`
 - 裸露检测：`deepghs/nudenet_onnx` → `nudenet-320n.onnx`
 - 二次元检测：`deepghs/anime_censor_detection` → `censor_detect_v1.0_n/model.onnx`
+
+完整第三方来源、许可与按需下载模型清单见仓库根目录 `第三方声明.md`。
 
 ## 换模型
 

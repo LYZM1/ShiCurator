@@ -15,7 +15,7 @@
 判过标准：score >= 6.0 且 worth=true（即能过门槛判转发）。
 引擎口径：
   cloud = S.llm_score(...)，线上云端定稿链路；
-  local = sc_local.joint_review(..., prompt_mode="lite")，线上本地 VLM 预筛口径（与 tools/bench_prescreen.py 一致）；
+  local = sc_local.joint_review(..., prompt_mode="lite")，本地 VLM 判定口径（与 tools/bench_prescreen.py 一致）；
           单条多图逐张判、代表分取过线最高张（与 D-011 成套不拆一致）。
 只有 run 需要服务在跑；add/list 不用。run 会 noop 掉用量记账，不写库不发布。
 """
