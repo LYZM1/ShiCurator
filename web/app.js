@@ -7828,7 +7828,9 @@ function quarPass(it) {
   if (f.group && String(it.group_id || "") !== String(f.group)) return false;
   const sd = String(f.sender || "").trim().toLowerCase();
   if (sd) {
-    const hay = (String(it.sender_name || "") + " " + String(it.sender_uin || "")).toLowerCase();
+    // 昵称 / 脱敏 QQ / 完整 QQ（raw 字段只用于筛选匹配，卡片展示仍是脱敏号码）
+    const hay = (String(it.sender_name || "") + " " + String(it.sender_uin || "")
+      + " " + String(it.sender_uin_raw || "")).toLowerCase();
     if (!hay.includes(sd)) return false;
   }
   const kw = String(f.kw || "").trim().toLowerCase();

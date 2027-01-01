@@ -24262,8 +24262,9 @@ def _cand_haystack(it: dict, r, ev: dict) -> str:
     return "\n".join(p for p in parts if p).lower()
 
 
-def _cand_pass_filters(it: dict, flt: dict) -> bool:
-    """候选队列「筛选」：结构化条件（分类/状态/来源群/发送者/分数区间/达标/有图/时间/路由）。"""
+def _cand_pass_filters(it: dict, flt: dict, r=None) -> bool:
+    """候选队列「筛选」：结构化条件（分类/状态/来源群/发送者/分数区间/达标/有图/时间/路由）。
+    发送者条件同时匹配 昵称 / 脱敏 QQ / 完整 QQ（完整 QQ 只在后端比对，不回传前端）。"""
     flt = flt or {}
 
     def _s(k):
@@ -24291,8 +24292,14 @@ def _cand_pass_filters(it: dict, flt: dict) -> bool:
         return False
     sender = _s("sender").lower()
     if sender:
-        if (sender not in str(it.get("sender_name") or "").lower()
-                and sender not in str(it.get("sender_uin") or "").lower()):
+        hay = [str(it.get("sender_name") or ""), str(it.get("sender_uin") or "")]
+        if r is not None:
+            try:
+                hay.append(str(r["sender_uin"] or ""))
+                hay.append(str(r["sender_name"] or ""))
+            except (IndexError, KeyError, TypeError):
+                pass
+        if not any(sender in h.lower() for h in hay if h):
             return False
     try:
         mn = float(flt.get("min_score")) if flt.get("min_score") not in (None, "") else None
@@ -24396,7 +24403,7 @@ def candidates_page(offset: int = 0, limit: int = 20, q: str = "", filters: dict
                 it, ev = _cand_item(r, kw_panel)
                 if kws and not all(k in _cand_haystack(it, r, ev) for k in kws):
                     continue
-                if flt_on and not _cand_pass_filters(it, flt):
+                if flt_on and not _cand_pass_filters(it, flt, r):
                     continue
                 matched.append(it)
             total = len(matched)
@@ -25542,6 +25549,8 @@ def panel_action(name: str, payload: dict) -> dict:
                 "group_name": _group_name_of(r["source_group"]),
                 "sender_name": r["sender_name"] or "",
                 "sender_uin": _mask_uin(r["sender_uin"]),
+                # 完整 QQ 只给前端「筛选·发送者」做匹配用，卡片展示仍用脱敏的 sender_uin
+                "sender_uin_raw": str(r["sender_uin"] or ""),
                 "msg_id": r["source_msg_id"] or 0,
                 "source_group": r["source_group"],
                 # 卡上那句「附带内容·色情 → 已隔离」，鼠标悬停看命中哪条理由码
