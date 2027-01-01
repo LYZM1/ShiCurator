@@ -45,3 +45,7 @@ data/models/
 /tests/test_*.py
 /tests/demo_*.py
 /tests/__pycache__/
+
+# model_bench 个人样本数据（聊天截图/样本清单，属个人测试数据，不进分发仓库）
+/tests/model_bench/samples/
+/tests/model_bench/samples.json

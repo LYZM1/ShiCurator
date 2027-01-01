@@ -3,6 +3,7 @@
 
 用户认定的「能判转发」样本：当时被模型误压低分（rejected_low）。
 用途：换模型 / 调提示词后，把样本重新过一遍判定链路，看误判是否解决。
+样本数据属于个人测试数据，仓库/发行包不附带；首次用 add 从本机候选池收录后生成 samples.json 与 samples/。
 
 用法（在工作仓根目录跑）：
   python tests/model_bench/run_bench.py run                    # 全部样本，云端模型（默认）
@@ -28,16 +29,24 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 
 SAMPLES = os.path.join(HERE, "samples.json")
+SAMPLES_DIR = os.path.join(HERE, "samples")
 GATE = 6.0  # 与 share.appeal_min_score / 投放门槛一致
 ENGINES = ("cloud", "local", "both")
 
 
 def _load():
-    with open(SAMPLES, encoding="utf-8") as f:
-        return json.load(f)["samples"]
+    if not os.path.exists(SAMPLES):
+        return []
+    try:
+        with open(SAMPLES, encoding="utf-8") as f:
+            return json.load(f).get("samples") or []
+    except (OSError, ValueError) as exc:
+        print(f"读取样本库失败（{SAMPLES}）：{exc}")
+        return []
 
 
 def _save(samples):
+    os.makedirs(SAMPLES_DIR, exist_ok=True)
     with open(SAMPLES, "w", encoding="utf-8", newline="\n") as f:
         json.dump({"_说明": SAMPLES_DOC, "samples": samples}, f, ensure_ascii=False, indent=2)
 
@@ -48,7 +57,11 @@ SAMPLES_DOC = ("模型能力测试样本库：expect.shareable=true 表示「应
 
 
 def cmd_list():
-    for s in _load():
+    samples = _load()
+    if not samples:
+        print("样本库为空：先收录样本（run_bench.py add <cid>），cid 即本机候选队列里的 #cid。")
+        return
+    for s in samples:
         cur = s.get("current_model_verdict") or {}
         note = s.get("note") or ""
         print(f"cid {s['cid']} | {len(s['images'])} 图 | 当时: {cur.get('category')} "
@@ -56,10 +69,19 @@ def cmd_list():
 
 
 def cmd_add(cids):
+    import shutil
     import sqlite3
+    import time
+    if not cids:
+        print("请提供要收录的 cid，例如：python tests/model_bench/run_bench.py add 2817")
+        return
     db = os.path.join(ROOT, "data", "shicurator.db")
+    if not os.path.exists(db):
+        print(f"未找到数据库：{db}（请先启动过搬屎，产生候选池后再收录）")
+        return
     con = sqlite3.connect(db)
     con.row_factory = sqlite3.Row
+    os.makedirs(SAMPLES_DIR, exist_ok=True)
     samples = _load()
     have = {s["cid"] for s in samples}
     added = 0
@@ -81,11 +103,10 @@ def cmd_add(cids):
                 print(f"cid {cid} 图片缺失，跳过该图：{p}")
                 continue
             name = f"{cid}_{os.path.basename(p)}"
-            import shutil
-            shutil.copy2(p, os.path.join(HERE, "samples", name))
+            shutil.copy2(p, os.path.join(SAMPLES_DIR, name))
             saved.append(name)
         samples.append({
-            "cid": cid, "added_at": __import__("time").strftime("%Y-%m-%d"),
+            "cid": cid, "added_at": time.strftime("%Y-%m-%d"),
             "images": saved, "text": r["content_text"] or "",
             "forward_summary": r["forward_summary"] or "",
             "ocr_text": (c["ocr_text"] or "")[:400],
@@ -178,14 +199,20 @@ def _cell(out: dict) -> str:
 
 
 def cmd_run(only, engine: str = "cloud"):
-    import shicurator as S
     if engine not in ENGINES:
         raise SystemExit(f"未知引擎 {engine}，可选：{', '.join(ENGINES)}")
-    S._cfg = S.load_config()
-    S.record_usage = lambda *a, **k: None  # 跑测不记账
     samples = _load()
+    if not samples:
+        print("样本库为空：先收录样本（run_bench.py add <cid>），再跑测。")
+        return
     if only:
         samples = [s for s in samples if s["cid"] in {int(x) for x in only}]
+        if not samples:
+            print(f"未找到这些 cid 对应的样本：{' '.join(str(x) for x in only)}")
+            return
+    import shicurator as S
+    S._cfg = S.load_config()
+    S.record_usage = lambda *a, **k: None  # 跑测不记账
     cfg, cats, rules = S._cfg, None, None
     if engine in ("local", "both"):
         # 独立跑测进程：先接管正在服役的本地服务（不重拉、不杀主进程用的 llama-server），
