@@ -5992,6 +5992,77 @@ def is_low_quality(result: dict) -> bool:
     return not any(x in SHARE_REASON_SUBSTANTIVE for x in (r.get("why_share") or []))
 
 
+# ---------------------------------------------------------------- 低质/知识闸「复核放行」（2027-01-01，双向豁免）
+# 通用不一刀切：规则仍是默认压分，但争议件（定稿分本来够高、却因 worth=false / 无娱乐向
+# 理由被闸压下去）先让云端复核一次「有没有内容里实际存在的笑点/反转/共鸣/信息量」，
+# 拿得出具体依据就放行，拿不出或复核不可用就维持原判——规则不被削弱，只给真有梗的留出口。
+_SHARE_APPEAL_SYS = (
+    "你是分享价值复核员。一道自动规则想压低这条内容的分数（判它「没有实质分享点」），现在给它一次申诉复核。"
+    "只看内容本身：正文/图内文字里有没有具体的笑点、反转、荒诞细节、共鸣点或有用的信息量。"
+    "有 → 给出具体依据（引用内容里的原话或画面细节，不超过30字）；没有或只是泛泛而谈 → 维持不值得。"
+    "不要因为「可能有梗」「大概有趣」就放行，依据必须是内容里实际存在的点。"
+    '只回 JSON：{"worth":true|false,"why_share":["笑点|信息量|荒诞|争议|共鸣|猎奇 中的一个或多个"],'
+    '"score":0到10的数,"evidence":"具体依据，没有就给空串"}'
+)
+_SHARE_APPEAL_FUN = frozenset({"笑点", "荒诞", "争议", "共鸣", "猎奇"})
+
+
+def _share_appeal_enabled() -> bool:
+    sh = (_cfg.get("share") or {}) if isinstance(_cfg, dict) else {}
+    return bool(sh.get("appeal_enabled", True))
+
+
+def _share_appeal_min_score() -> float:
+    sh = (_cfg.get("share") or {}) if isinstance(_cfg, dict) else {}
+    try:
+        return float(sh.get("appeal_min_score", 6.0) or 0)
+    except Exception:  # noqa: BLE001
+        return 6.0
+
+
+def _appeal_passes(appeal: dict | None) -> bool:
+    """复核结论是否足以放行：worth=true 且 why_share 里有实质分享理由。"""
+    if not isinstance(appeal, dict) or not appeal.get("worth"):
+        return False
+    ws = _clean_why_share(appeal.get("why_share"))
+    return any(x in SHARE_REASON_SUBSTANTIVE for x in ws)
+
+
+def _share_appeal(body: str, ocr_text: str, result: dict,
+                  group_name: str = "", raw_id: int | None = None) -> dict | None:
+    """低质/知识闸扣分前的云端复核。返回
+    {"worth":bool,"why_share":[...],"score":float|None,"evidence":str}；
+    云端不可用/输出不可解析/正文全空 → None（调用方维持原判）。"""
+    txt = " ".join(str(body or "").split())[:400]
+    ocr = " ".join(str(ocr_text or "").split())[:600]
+    if not txt and not ocr:
+        return None
+    _r = result or {}
+    prompt = (
+        f"【正文】{txt or '（无）'}\n【图内文字】{ocr or '（无）'}\n"
+        f"原判定：worth={_r.get('worth')}、分数 {_r.get('score')}、"
+        f"理由 {str(_r.get('reason') or '')[:120]}。请按口径复核这条内容值不值得分享。"
+    )
+    try:
+        raw = _link_cloud_chat(prompt, _SHARE_APPEAL_SYS, timeout=20.0, max_tokens=220)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[share-appeal] {group_name} #{raw_id or '-'} 复核不可用（{type(exc).__name__}）→ 维持原判")
+        return None
+    d = _fact_json(raw)
+    if not isinstance(d, dict) or "worth" not in d:
+        log(f"[share-appeal] {group_name} #{raw_id or '-'} 复核输出不可解析 → 维持原判")
+        return None
+    try:
+        _sc = float(d.get("score"))
+        _sc = max(0.0, min(10.0, _sc))
+    except Exception:  # noqa: BLE001
+        _sc = None
+    return {"worth": bool(d.get("worth")),
+            "why_share": _clean_why_share(d.get("why_share")),
+            "score": _sc,
+            "evidence": str(d.get("evidence") or "").strip()[:60]}
+
+
 # ---------------------------------------------------------------- 始终思考模型适配
 # 智谱 glm-5.x 这类「始终思考」模型会 400 拒绝 thinking={"type":"disabled"}
 # （code 1210：「该模型始终思考，不支持关闭思考；请使用 low、high 或 max」）。
@@ -14579,15 +14650,31 @@ def process_source_event(evt: dict) -> None:
     # 2026-12-26：本地 VLM 也输出 worth / why_share——本地定稿同样吃这一刀，
     # 不再出现「本地 6 分看着能发、其实没笑点没信息量」还落成待投的情况。
     low_quality = False
+    _appeal = None          # 低质/知识闸共用的「复核放行」结论（一次复核两处复用）
     _lq_src = result if route["route"] == "api" else local
     if not kw_hit and is_low_quality(_lq_src):
-        low_quality = True
-        _lq_old = score
-        score = min(int(score), 4)
-        reason = f"低质（worth=false，无实质分享理由）{_lq_old}→{score} 分｜{reason}"
-        fact = {}          # 低质不查真假：不是值得核实的见闻/知识，不留「无法判断」噪音
-        log(f"[low] {group_name} worth=false 且无实质分享理由 → 低质，{_lq_old}→{score} 分"
-            + ("（本地裁判判出，未花云端）" if route["route"] != "api" else ""))
+        # 2027-01-01 复核放行（通用不一刀切）：定稿分本来够高却被 worth=false 压下去的争议件，
+        # 先问一次云端有没有内容里实际存在的分享点；拿不出依据/复核不可用 → 维持低质。
+        if _share_appeal_enabled() and float(score) >= _share_appeal_min_score():
+            _appeal = _share_appeal(body, ocr_text, result,
+                                    group_name=group_name, raw_id=raw_id)
+        if _appeal_passes(_appeal):
+            _ev = str(_appeal.get("evidence") or "") or "、".join(_appeal.get("why_share") or [])
+            if _appeal.get("score") is not None:
+                score = float(_appeal["score"])
+            reason = f"复核放行（{_ev[:50]}）｜{reason}"
+            log(f"[low] {group_name} #{raw_id or '-'} 复核放行（定稿分够高、复核给出了具体分享点：{_ev[:60]}）"
+                f"→ 不判低质，按 {score:g} 分继续")
+        else:
+            low_quality = True
+            _lq_old = score
+            score = min(int(score), 4)
+            if _appeal is not None:
+                reason += "｜复核维持（没给出内容里实际存在的分享点）"
+            reason = f"低质（worth=false，无实质分享理由）{_lq_old}→{score} 分｜{reason}"
+            fact = {}          # 低质不查真假：不是值得核实的见闻/知识，不留「无法判断」噪音
+            log(f"[low] {group_name} worth=false 且无实质分享理由 → 低质，{_lq_old}→{score} 分"
+                + ("（本地裁判判出，未花云端）" if route["route"] != "api" else ""))
 
     # 9.24 画面糊成一片的：先量一下清晰度（0 token）。只记着，等最终分定了再压——
     #   本地分压了没用，云端一给高分照样过线。
@@ -14729,6 +14816,19 @@ def process_source_event(evt: dict) -> None:
             _fun_reasons = [x for x in _clean_why_share(_ws_src.get("why_share"))
                             if x in ("笑点", "荒诞", "争议", "共鸣", "猎奇")]
             _k_old = float(score)
+            if not _fun_reasons:
+                # 2027-01-01 复核放行：争议件（定稿分够高却被知识闸压）先问一次云端；
+                # 复核必须给出娱乐向理由（信息量在知识闸不算数），否则维持扣分。
+                if _appeal is None and _share_appeal_enabled() and _k_old >= _share_appeal_min_score():
+                    _appeal = _share_appeal(body, ocr_text, result,
+                                            group_name=group_name, raw_id=raw_id)
+                if _appeal_passes(_appeal) and any(x in _SHARE_APPEAL_FUN
+                                                   for x in (_appeal.get("why_share") or [])):
+                    _fun_reasons = [x for x in _appeal["why_share"] if x in _SHARE_APPEAL_FUN]
+                    _ev = str(_appeal.get("evidence") or "") or "、".join(_fun_reasons)
+                    reason = f"复核放行（{_ev[:50]}）｜{reason}"
+                    log(f"[knowledge] {group_name} #{raw_id or '-'} 复核放行：知识类但复核找到了具体梗点"
+                        f"（{_ev[:60]}）→ 不扣分，保持 {_k_old:g}")
             if not _fun_reasons:
                 if _worth_false(_ws_src.get("worth")):
                     _kb_cap = float(_ksh.get("knowledge_no_fun_cap", 4) or 4)
