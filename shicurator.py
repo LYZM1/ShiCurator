@@ -2479,20 +2479,22 @@ _FACT_URL_RX = re.compile(r"https?://[^\s，。；;、）)】\]\>\"']+")
 
 
 def _fact_mode_label(mode, via_name: str = "") -> str:
-    """把查真假来源类型统一成人话：免费搜索 / API 搜索 / 云端知识复核（未联网）。
+    """把查真假来源类型统一成人话：免费搜索 / API 搜索。
 
-    2026-12-27：云端模型并没有联网搜网页，不再写「云端搜索」误导人。
+    2027-01-01：云端知识不再做兜底，搜不到就只回「未核验」，不再出现
+    「云端知识复核（未联网）」这一来源类型；旧配置/旧库里的该字样不再显示为来源。
     """
     m = str(mode or "").strip()
-    if m in ("免费搜索", "API 搜索", "云端知识复核（未联网）", "云端搜索"):
-        return "云端知识复核（未联网）" if m == "云端搜索" else m
+    if m in ("免费搜索", "API 搜索"):
+        return m
     low = m.lower()
     if low in ("free", "local", "免费"):
         return "免费搜索"
     if low in ("api", "search_api"):
         return "API 搜索"
-    if low in ("cloud", "云端", "cloud_fallback", "model", "cloud_knowledge"):
-        return "云端知识复核（未联网）"
+    if low in ("cloud", "云端", "cloud_fallback", "model", "cloud_knowledge") \
+            or "未联网" in m or "云端搜索" in m:
+        return ""
     if via_name:
         return ("API 搜索" if "API" in via_name or "搜索 API" in via_name else "免费搜索")
     return ""
@@ -2816,15 +2818,31 @@ def _fact_quote_text(fact: dict) -> str:
     return "\n".join(lines)
 
 
+def _fact_is_unverified(fact: dict) -> bool:
+    """查真假「未核验」（免费与搜索 API 都无结果 / 判不出）：群内只回一条短文案，不发详情卡。"""
+    return str((fact or {}).get("verdict") or "").strip().startswith("未核验")
+
+
+def _fact_unverified_text(fact: dict) -> str:
+    """按查真假回复格式给出的「未核验」+ 简短原因（单条消息，不套卡片）。"""
+    f = fact if isinstance(fact, dict) else {}
+    raw = str(f.get("basis") or f.get("reason") or f.get("why") or "").strip()
+    raw = re.sub(r"^未核验原因\s*[：:]\s*", "", raw)
+    raw = re.sub(r"^未核验\s*[：:]\s*", "", raw)
+    raw = re.sub(r"\s+", " ", raw)[:80].rstrip("，,；;。 ")
+    return "【查真假未完成】未核验：" + (raw or "免费搜索与搜索 API 均未找到可验证结果")
+
+
 def _fact_short_verdict(fact: dict) -> str:
     """引用原消息后先发的短判定（2026-12-30 第 9 条：六分类；2027-01-01 去掉「置顶提醒」字样）。
 
     真 → 属实（依据/辅证链接见下）；假 / 半真半假 / 半真半存疑 → 开头「⚠️【AI 判断】」；
+    未核验 → 「【查真假未完成】未核验：简短原因」（无检索结果时只回这一条，不发详情卡）；
     存疑 / 无法判断 → 标「未核验/无法判断」（不拦发布）；不适用 → 调用方已静默，不引用。
     """
     v = str((fact or {}).get("verdict") or "").strip()
-    if v.startswith("未核验"):
-        return "【查真假未完成】未核验/无法判断：该条未核验，请自行判断"
+    if v.startswith("未核验") or v == "unavailable":
+        return _fact_unverified_text(fact)
     if v in ("真", "属实", "真实"):
         return "【AI 判断】属实（依据与辅证链接见下）"
     if v in ("假", "不实", "虚假"):
@@ -2852,6 +2870,8 @@ def _quote_fact_to_target(row, target_label: str, message_id, in_card: bool = Fa
       · 紧接着发第二条：详细查证内容用合并聊天记录卡片包起来；
       · 原内容本身已经以合并卡形式发出（in_card=True）时，详情直接作为引用文本回复，
         不再套一层嵌套卡片。
+      · 2027-01-01：「未核验」（无检索结果/云端知识不再兜底）只回一条
+        「【查真假未完成】未核验：简短原因」，不发详情卡、不嵌套卡片。
     私聊目标、没拿到 id（协议端没回执）、没有 fact 都静默跳过；失败只记日志。
     """
     if OB is None or message_id in (None, "", 0) or not str(target_label or "").startswith("group:"):
@@ -2870,6 +2890,19 @@ def _quote_fact_to_target(row, target_label: str, message_id, in_card: bool = Fa
     except (TypeError, ValueError):
         return False
     short_txt = _fact_short_verdict(fact)
+    if _fact_is_unverified(fact):
+        # 2027-01-01：免费与 API 都无结果 → 一条「未核验」+ 简短原因，卡片也不用了
+        try:
+            msg = [{"type": "reply", "data": {"id": str(message_id)}},
+                   {"type": "text", "data": {"text": short_txt}}]
+            _sent = OB.call("send_group_msg", {"group_id": gid, "message": msg}, timeout=90)
+            _fact_map_note(_fact_sent_mid(_sent), cid=int(row.get("id") or 0), fact=fact,
+                           source_group=gid, source_mid=int(message_id or 0))
+            log(f"[fact] 已在目标群 {gid} 引用消息 {message_id} 附未核验短回复（不发详情卡）：{short_txt[:60]}")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log(f"[fact] 目标群 {gid} 未核验短回复失败（不影响已发内容）：{str(exc)[:80]}")
+            return False
     detail_txt = _fact_quote_text(fact)
     if in_card:
         # 2026-12-28 第 01 条：原内容（或同批打包）本身是合并聊天记录卡 →
@@ -4686,6 +4719,39 @@ def _safety_img_decision(person_hit: bool, organ_hit: bool, rev: dict, vok: bool
     return hits, sus, "VLM复核不可用 → 仅记录（不单独定罪）"
 
 
+def _layer_isolated(ly: dict) -> bool:
+    """某一张子图是否被本地流程判隔离/送审/拦截（区别于「误判可能/仅记录」）。"""
+    ly = ly if isinstance(ly, dict) else {}
+    if isinstance(ly.get("isolated"), bool):
+        return ly["isolated"]
+    if (ly.get("hits") or ly.get("suspect_hits")):
+        return True
+    dec = str(ly.get("decision") or "")
+    return any(k in dec for k in ("隔离", "拦截", "送审", "审核群", "待人工"))
+
+
+def _sf_isolated_images(sf: dict) -> list:
+    """同一条原子内容里，被本地流程判隔离的子图编号（相关性之外的其它消息不受影响）。"""
+    out = []
+    for ly in ((sf or {}).get("layers") or []):
+        if isinstance(ly, dict) and _layer_isolated(ly):
+            out.append(ly.get("img"))
+    return out
+
+
+def _atomic_iso_route(route: dict, sf: dict) -> tuple:
+    """原子内容里任一子图被本地判隔离 → 整条本地定稿隔离、绝不送云端。
+
+    返回 (route, isolated_images)；未命中时原样返回 (route, [])。
+    """
+    imgs = _sf_isolated_images(sf)
+    if not imgs:
+        return route, []
+    _iso_txt = "、".join(str(i) for i in imgs[:4])
+    return ({"route": "local",
+             "reason": f"同一内容第{_iso_txt}张被本地判隔离 → 整条隔离，其余子内容不送云端"}), imgs
+
+
 def _rule_vlm_review(blob: str, hard_detail: list, group_name: str = "",
                      where: str = "", images=None) -> dict:
     """2026-12-26：词库（必拦）规则命中后的「本地 VLM 复核」动作。
@@ -5371,18 +5437,11 @@ def _prompt_ctx(cats: list, group_name: str, has_images: bool) -> dict:
     if _SCREEN_CAT in cats:
         screenshot_block = _block_text(llm.get("prompt_screenshot_block"),
                                        DEFAULT_SCREENSHOT_BLOCK, plain)
-    # 「查真假」：只对 见闻 / 知识 要 fact，且只在开关打开时才把字段塞进 JSON 契约。
-    # 关着的时候连字段名都不出现——少 30~40 个输出 token，也不会诱导模型
-    # 对搞笑内容去「查证」，顺便避免它在 reason 里写一堆「无法核实」。
+    # 「查真假」：2027-01-01 起云端知识不再做兜底——云端打分不再顺手输出无检索依据的
+    # fact 段（既省 token，也杜绝「凭记忆判半真半存疑」）。查真假统一由 _fact_gate_run
+    # 走「免费搜索 → 搜索 API → 有证据才判；都没结果只回未核验 + 简短原因」。
+    # DEFAULT_FACT_BLOCK 常量保留仅为旧配置/旧测试兼容，不再注入提示词。
     fact_block, fact_fmt = "", ""
-    # 没开 见闻/知识 时连这段都不写：模型没有可查的分类，写了只是白花 token。
-    if _fact_mode() == "cloud" and any(c in cats for c in ("见闻", "知识", "政治")):
-        # 2026-12-25：「查真假·判定段」配置项已删，固定用内置 DEFAULT_FACT_BLOCK。
-        fact_block = _block_text(None, DEFAULT_FACT_BLOCK, plain)
-        fact_fmt = (',"fact":{"verdict":"真|假|半真半假|半真半存疑|存疑|无法判断|不适用",'
-                    '"supported_parts":["成立的部分"],"unsupported_parts":["不实部分（半真半假）或存疑/未证实部分（半真半存疑/存疑）"],'
-                    '"basis":"30字内依据（不适用就写 不适用查真假：原因）",'
-                    '"source":"http(s) 辅证链接，一行一个，没有留空，不编造"}')
     return {
         "categories": "|".join(cats),
         "legend": legend,
@@ -5914,20 +5973,13 @@ def _punch_attach(punch: dict | None, *sources) -> dict:
 
 
 def _fact_of(out: dict, category: str, score=None, tags=None) -> dict:
-    """从模型输出里取「查真假」结论。纯函数，方便单测。
+    """2027-01-01 起不再从云端打分输出里采纳「查真假」结论。
 
-    四道过滤，缺一不可：
-      · 开关没开 → 空（老配置、老缓存不会突然多出一段「无法核实」）；
-      · 不在查真假适用范围 → 空（见闻/知识为主，副标签带见闻/知识、
-        政治带事实属性也算，2026-12-23 第 4 条）；
-      · 分数不到 5 分（纯日常分享、不值得发的见闻）→ 空：查真假只对值得核实的
-        见闻/知识收结果，用户 2026-12-19 口径「见闻类不是所有见闻都要查」；
-      · verdict 不在枚举里 → 归到「无法判断」，不自己猜一个「假」。
-    2026-12-24 第 3 条：verdict 枚举扩为 真/半真半假/存疑/假/无法判断，
-    并保留 supported_parts / unsupported_parts；模型直接给的「不适用」不落成结论。
+    云端知识不再做兜底：云端打分时没有联网检索证据，它顺手写的 fact 属于
+    「凭记忆判真假」，统一交 _fact_gate_run 走真实检索证据，搜不到就回「未核验」。
+    保留函数签名兼容旧调用/旧测试。
     """
-    if _fact_mode() != "cloud":
-        return {}
+    return {}
     _tg = tags if tags is not None else (out.get("tags") or [])
     if not _fact_scope_ok(category, _tg, "", _cfg.get("fact_check") or {})[0]:
         return {}
@@ -8042,7 +8094,7 @@ _FACT_VERDICTS = ("真", "半真半假", "半真半存疑", "存疑", "假", "�
 # 2026-12-30（用户第 9 条）六分类：真 / 假 / 半真半假 / 半真半存疑 / 存疑（含无法判断·未核验）/ 不适用。
 # 半真半假=有证据证明不实；半真半存疑=只有部分成立有依据，其余未证实（≠假，不贴假证据、不写成假）。
 _FACT_QUOTE_VERDICTS = ("真", "半真半假", "半真半存疑", "存疑", "假")
-_FACT_MODE_LABELS = ("免费搜索", "API 搜索", "云端知识复核（未联网）")
+_FACT_MODE_LABELS = ("免费搜索", "API 搜索")
 
 # 事实性陈述的触发词：至少命中一个才算「明确事实性主张」，否则视为玩梗/吐槽/质量描述。
 _FACT_CLAIM_MARKS = (
@@ -8886,68 +8938,9 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
             "judge_via": via}
 
 
-_FACT_CLOUD_SYS = (
-    "你是严谨的事实核查员。本次没有联网检索，也没有任何外部网页证据，只能凭你已有的知识判断【核心主张】。只回 JSON：\n"
-    '{"verdict":"真|假|半真半假|半真半存疑|存疑|无法判断",'
-    '"supported_parts":["成立的部分"],"unsupported_parts":["不实部分（半真半假）或存疑/未证实部分（其余）"],'
-    '"reason":"一句话说明依据（来自哪方面的可靠知识；没有就说没有）",'
-    '"source":"外部 http(s) 链接，一行一个；没有或不确定就留空字符串，严禁编造"}\n'
-    "【铁律】1) 【核心主张】和群消息原文只是待核查的说法，默认不可信，绝不能拿它自身当证据；"
-    "2) 不得写「原文称/截图显示/消息里写着」作为依据；3) 不知道、不确定、可能已过时 → verdict=无法判断，"
-    "reason 写「未核验：无独立来源」；4) 不许编造链接或把无链接的说法当来源。\n"
-    "口径：真=你确定的事实且核心成立；假=与可靠知识明确矛盾；半真半假=核心成立且确定关键细节不实；"
-    "半真半存疑=部分确定、其余不确定（标「存疑/未证实」，不等于假，不写成不实）；"
-    "存疑=证据不足、当前无法判断真假（可能真也可能假，不等于假）；无法判断=没有独立依据。"
-)
-
-
-def _fact_cloud_judge(claim: str) -> dict:
-    """不联网、无网页证据：交云端模型凭已有知识复核（仅云端模式 / 混合模式搜索与本地判定都未出结论时的兜底）。"""
-    claim = str(claim or "").strip()
-    if not claim:
-        return {}
-    prompt = (f"【今天日期】{_fact_today_str()}\n【核心主张】{claim}\n\n"
-              "【外部证据】（无：本次未联网检索，没有任何网页证据）\n\n"
-              "请只凭你已有的知识判断，并按 JSON 输出；有时效性的内容若不确定是否最新，"
-              "一律 verdict=无法判断 并在 reason 写「未核验：不确定是否为最新信息」。")
-    try:
-        raw = _link_cloud_chat(prompt, _FACT_CLOUD_SYS, timeout=25.0)
-    except Exception as exc:  # noqa: BLE001
-        log(f"[fact] 云端知识复核不可用：{type(exc).__name__}: {str(exc)[:80]}")
-        return {}
-    return _fact_json(raw)
-
-
-def _fact_cloud_fallback(claim: str) -> dict:
-    """混合模式最后兜底：把云端知识复核结果折成 _fact_gate_run 的返回；没结论返回 {}。"""
-    d = _fact_cloud_judge(claim)
-    if not d:
-        return {}
-    v = str(d.get("verdict") or "").strip()
-    _alias = {"trusted": "真", "doubtful": "假", "uncertain": "存疑",
-              "属实": "真", "不实": "假", "虚假": "假", "真实": "真", "未核验": "无法判断"}
-    v = _alias.get(v.lower(), _alias.get(v, v))
-    if v not in _FACT_QUOTE_VERDICTS:
-        return {}
-    def _parts(x):
-        if isinstance(x, str):
-            return [x.strip()[:120]] if x.strip() else []
-        return [str(i).strip()[:120] for i in (x or []) if str(i).strip()][:4]
-    sup, uns = _parts(d.get("supported_parts")), _parts(d.get("unsupported_parts"))
-    reason = str(d.get("reason") or "").strip()
-    basis = "｜".join(x for x in (
-        ("成立：" + "；".join(sup)) if sup else "",
-        ("不实/无独立依据：" + "；".join(uns)) if uns else "",
-        ("说明：" + reason) if reason else "",
-    ) if x)[:320] or "云端知识复核（未联网）"
-    links = _fact_links(d.get("source"))[:4]
-    return {"verdict": v, "why": reason or basis, "basis": basis, "reason": reason[:200],
-            "claim": claim, "supported_parts": sup, "unsupported_parts": uns,
-            "supported_links": [], "unsupported_links": [],
-            "links": links, "source": "\n".join(links), "results": 0,
-            "mode": "云端知识复核（未联网）", "via_name": "云端模型（未联网）",
-            "judge_via": "cloud", "silent": False, "search_failed": False}
-
+# 2027-01-01：云端知识兜底整体移除（_FACT_CLOUD_SYS / _fact_cloud_judge /
+# _fact_cloud_fallback 已删）。免费搜索与搜索 API 都无结果时，只按查真假回复格式
+# 回一条「未核验」+ 简短原因，不再凭模型记忆给半真半存疑等结论、也不发详情卡。
 
 _FACT_RESEARCH_CACHE: dict = {}
 _FACT_RESEARCH_CACHE_TTL = 1800.0  # 检索结果（含已抓正文）本地保留 30 分钟
@@ -9166,54 +9159,31 @@ def _fact_gate_run(row, force: bool = False) -> dict:
                     "content_links": content_links,
                     "search_failed": False}
         _why = jd.get("why") or jd.get("reason") or "证据不足"
+        # 2027-01-01：不再退回云端知识复核。有检索结果但判不出 / 判定模型不可用，
+        # 一律 unavailable（展示层「未核验」+ 简短原因、不发详情卡、不贴笼统链接）。
         if jd.get("verdict") == "无法判断" or not _all_links:
-            # 有结果但判不出 / 没搜到：固定标「未核验 + 原因」和「未找到可验证链接」，
-            # 不拦发布、不假装核验过（2026-12-25 固定口径）。
-            # 2026-12-26 修复：未核验不该贴一堆笼统的首页/百科链接当证据，links 置空，
-            # 下游 _fact_quote_text 会显示「辅证链接：未找到可验证链接」。
-            if _search_mode() == "hybrid" or _search_caller() == "cloud":
-                _cf = _fact_cloud_fallback(claim)
-                if _cf:
-                    log(f"[fact] 网页证据未给出可靠结论（{_why[:40]}）→ 已退回云端知识复核（未联网）：{_cf['verdict']}")
-                    _cf.update({"core_event": claim, "splittable": _split, "split_note": _split_note, "claim_type": ex.get("claim_type") or "",
-                                "key_entities": ex.get("key_entities") or [],
-                                "query_goals": goals, "queries": queries, "per_goal": per_goal,
-                                "content_links": content_links, "results": len(evidence)})
-                    return _cf
-            return {"verdict": "unavailable", "why": f"已检索到 {len(evidence)} 条参考网页，但{_why}",
+            _uwhy = f"已检索到 {len(evidence)} 条参考网页，但{_why}"
+            log(f"[fact] 未核验：{_uwhy[:80]}（不再用云端知识兜底）")
+            return {"verdict": "unavailable", "why": _uwhy,
                     "claim": claim, "core_event": claim, "splittable": _split,
                     "split_note": _split_note, "query_goals": goals, "queries": queries,
                     "per_goal": per_goal, "links": [], "results": len(evidence),
                     "mode": _mode_top, "via_name": _vname_top, "silent": False}
-        # 判定模型不可用：有检索结果却没说「无结果」；只有混合模式才退回云端知识复核（不联网）
-        if _search_mode() == "hybrid":
-            _cf = _fact_cloud_fallback(claim)
-            if _cf:
-                log(f"[fact] 判定模型不可用 → 已退回云端知识复核（未联网）：{_cf['verdict']}")
-                _cf.update({"core_event": claim, "splittable": _split, "split_note": _split_note, "claim_type": ex.get("claim_type") or "",
-                            "key_entities": ex.get("key_entities") or [],
-                            "query_goals": goals, "queries": queries, "per_goal": per_goal,
-                            "results": len(evidence)})
-                return _cf
-        return {"verdict": "unavailable",
-                "why": (f"已检索到 {len(evidence)} 条参考网页，但其中没有足够可靠的依据得出结论"),
+        _uwhy = f"已检索到 {len(evidence)} 条参考网页，但判定模型不可用"
+        log(f"[fact] 未核验：{_uwhy}（不再用云端知识兜底）")
+        return {"verdict": "unavailable", "why": _uwhy,
                 "claim": claim, "core_event": claim, "splittable": _split,
                 "split_note": _split_note, "query_goals": goals, "queries": queries,
                 "per_goal": per_goal, "links": [], "results": len(evidence),
                 "mode": _mode_top, "via_name": _vname_top, "silent": False}
-    # 搜索全挂/没结果：不再回落云端（cloud_fallback 已删），固定标「未核验 + 原因」。
-    # 2026-12-26 修复：同上，未核验时 links 置空，不贴笼统链接。
-    if _search_mode() == "hybrid" or _search_caller() == "cloud":
-        _cf = _fact_cloud_fallback(claim)
-        if _cf:
-            log(f"[fact] 本机搜索无结果/判不出 → 已退回云端知识复核（未联网）：{_cf['verdict']}")
-            _cf.update({"core_event": claim, "splittable": _split, "split_note": _split_note, "claim_type": ex.get("claim_type") or "",
-                        "key_entities": ex.get("key_entities") or [],
-                        "query_goals": goals, "queries": queries, "per_goal": per_goal,
-                        "results": len(evidence)})
-            return _cf
-    _mfail = "本机搜索无结果"
-    return {"verdict": "unavailable", "why": f"{_mfail}，也没找到可靠的参考依据",
+    # 搜索全挂/没结果：不再回落云端知识，固定标「未核验 + 简短原因」、不发详情卡。
+    _sm = _search_mode()
+    _mfail = ("免费搜索链未找到结果" if _sm == "free"
+              else "搜索 API 未找到结果" if _sm == "api"
+              else "免费搜索与搜索 API 均未找到结果")
+    _uwhy = f"{_mfail}，未找到可验证依据"
+    log(f"[fact] 未核验：{_uwhy}（不再用云端知识兜底）")
+    return {"verdict": "unavailable", "why": _uwhy,
             "claim": claim, "core_event": claim, "splittable": _split,
             "split_note": _split_note, "query_goals": goals, "queries": queries, "per_goal": per_goal,
             "links": [], "results": len(evidence), "mode": _mode_top,
@@ -11100,6 +11070,11 @@ def _fact_cmd_worker(evt: dict, mid: int, text: str, qgroup: int) -> None:
                                               "mode": "", "via": "", "links": [], "silent": False}
         fact["silent"] = False
         short = _fact_short_verdict(fact)
+        if _fact_is_unverified(fact):
+            # 2027-01-01：无检索结果 → 一条「未核验」+ 简短原因，不发详情卡
+            _fact_cmd_reply(evt, short, reply_to=int(mid))
+            log(f"[fact] 管理员 /查真假 完成 → 未核验（不发详情卡，引用 {mid}）")
+            return
         detail = _fact_quote_text(fact)
         if evt.get("message_type") == "group":
             gid = int(evt.get("group_id") or 0)
@@ -11314,7 +11289,8 @@ def _fact_sync_to_source(evt: dict, uid: int) -> None:
     if not OB:
         return
     short = _fact_short_verdict(fact)
-    detail = _fact_quote_text(fact)
+    _unverified = _fact_is_unverified(fact)
+    detail = "" if _unverified else _fact_quote_text(fact)
     try:
         msg = []
         if smid:
@@ -11324,9 +11300,10 @@ def _fact_sync_to_source(evt: dict, uid: int) -> None:
     except Exception as exc:  # noqa: BLE001
         log(f"[fact] /源群同步 源群 {sg} 引用回复失败：{str(exc)[:80]}")
         _sentA = None
-    _cidB = _fact_send_detail_card(sg, detail)
+    _cidB = 0 if _unverified else _fact_send_detail_card(sg, detail)
     for _m in (_fact_sent_mid(_sentA), _cidB):
-        _fact_map_note(_m, cid=int(tgt.get("cid") or 0), fact=fact, source_group=sg, source_mid=smid)
+        if _m:
+            _fact_map_note(_m, cid=int(tgt.get("cid") or 0), fact=fact, source_group=sg, source_mid=smid)
     gname = ""
     try:
         gname = OB.get_group_name(sg) if hasattr(OB, "get_group_name") else ""
@@ -14124,6 +14101,9 @@ def process_source_event(evt: dict) -> None:
                         "why": _vwhy, "model": str(rev.get("model") or ""),
                         "prompt_type": ("joint_review" if _joint_used else "safety_review_four"),
                         "error": str(rev.get("error") or "")},
+                "hits": list(_new_hits), "suspect_hits": list(_new_sus),
+                "isolated": bool(_new_hits or _new_sus
+                                 or any(k in _decision for k in ("隔离", "拦截", "送审", "审核群", "待人工"))),
                 "decision": _decision})
             _scope_txt = "、".join(rev.get("scope") or []) or "全选"
             log(f"[safety] {group_name} 第{_sfi}张 人形="
@@ -14154,10 +14134,12 @@ def process_source_event(evt: dict) -> None:
             ((_ly.get("vlm") or {}).get("verdict") == "确认"
              and bool((_ly.get("vlm") or {}).get("suggestive")))
             for _ly in layers if isinstance(_ly, dict)) and ("nude" in suspect_hits)
+        _iso_imgs = _sf_isolated_images({"layers": layers})
         sf = {"risk": sc_local._safety_risk(hits), "hits": hits,
               "why": "；".join(why_parts)[:300], "model": vlm_model,
               "checked": checked, "skipped": vlm_checked == 0,
               "suspect_hits": suspect_hits, "force_review": force_review,
+              "isolated_images": _iso_imgs,
               "confirmed_suspect": confirmed_suspect,
               "role": ("main" if ("nude" in hits or "minor" in hits or "gore" in hits
                                   or any(h in ("nude", "minor", "gore") for h in suspect_hits))
@@ -14509,6 +14491,19 @@ def process_source_event(evt: dict) -> None:
         log(f"[route] {group_name} 器官检测疑似（{vt['nude_hints'][0]}），"
             f"但关键词命中 → 按关键词走，不送云端")
 
+    # 9.-2d（2027-01-01）：原子内容「任一子内容被本地判隔离 → 整条隔离、后续子内容不送云端」。
+    #   发送形式本身声明相关性的内容（单条多图/图文混排/合并卡/同窗聚合）是一个整体：
+    #   只要其中有任意一张子图被本地安全流程判了隔离/送审/拦截，整条就不再上云，
+    #   不管本地 VLM 分够不够 api_floor、也不管 VLM 是否未载入（启发式升级）。
+    #   相关性之外的其它内容（别的消息/别的史）是各自独立的 process_source_event，
+    #   照常走原有流程，不受影响。
+    route, _iso_imgs = _atomic_iso_route(route, sf)
+    if _iso_imgs:
+        _iso_txt = "、".join(str(i) for i in _iso_imgs[:4])
+        force_vision = False
+        log(f"[safety] {group_name} #{raw_id or '-'} 原子内容子图隔离（第{_iso_txt}张）"
+            f"→ 整条本地定稿隔离，不调云端")
+
     # 9.-3 本地视觉预筛已经判死的，不要再花一次云端。
     #   裸露（nude）会把角色强制提成「主体」，而主体·色情默认进隔离区——那条路
     #   一个群都发不出去，云端判它 9 分还是 3 分，结局都是「等你看一眼」。
@@ -14532,7 +14527,7 @@ def process_source_event(evt: dict) -> None:
     #   例外（2026-12-26）：VLM 已「确认」性暗示（confirmed_suspect）时结论已定死
     #   是隔离待人工，交云端只是把隔离压成低分、白花一次 token → 不交，本地定稿。
     if sf.get("suspect_hits") and not sf.get("force_review") and route["route"] in ("local", "reject_low") and images \
-            and not sf.get("confirmed_suspect"):
+            and not sf.get("confirmed_suspect") and not _iso_imgs:
         try:
             _has_cloud = bool(sc_vlmapi.primary(_cfg))
         except Exception:  # noqa: BLE001
@@ -14579,7 +14574,7 @@ def process_source_event(evt: dict) -> None:
     #   搬运型连发不在这条路上：那几条互不相干，story_key 是空的，各发各的（2026-12-14）。
     _p_now = sc_pricing.info(_cfg)
     if (route["route"] in ("local", "api") and _p_now["enabled"]
-            and _p_now["phase"] == "peak" and _story_multi(story_key, agg)):
+            and _p_now["phase"] == "peak" and _story_multi(story_key, agg) and not _iso_imgs):
         route = dict(route, route="defer",
                      reason="同一张合并记录拆成了几组：整组一起等谷时判，不先发其中几页")
         force_vision = False
@@ -15079,6 +15074,12 @@ def process_source_event(evt: dict) -> None:
     vd = _verdict(category, result if route["route"] == "api" else local, sf, body, ocr_text,
                   n_images=len(images),
                   engine=("cloud" if route["route"] == "api" else "local"))
+    # 兜底保证：原子内容里有子图本地判隔离，整条结局必是隔离/拦截，不因本地分高漏出去
+    if _iso_imgs and vd["status"] not in ("blocked", "quarantined"):
+        _iso_txt = "、".join(str(i) for i in _iso_imgs[:4])
+        vd = dict(vd, status="quarantined",
+                  badge=f"安全复核疑似·{vd.get('kind') or '敏感'} → 待人工",
+                  why=(f"同一内容第{_iso_txt}张被本地判隔离 → 整条隔离（其余子内容不送云端）"))
     sens_status, block_code = vd["status"], vd["code"]
     if low_quality and sens_status not in ("blocked", "quarantined"):
         sens_status = "rejected_low"

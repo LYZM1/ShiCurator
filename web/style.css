@@ -678,10 +678,15 @@ input::placeholder { color: #4e5b6d; }
 .mhead b { font-size: 12px; color: var(--text-2); }
 .mhead small { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+/* 2027-01-01：全局 .chip 有固定 height:22px，模型上限这类长文案在窄栏里换行后
+   第二行会掉出显示框（「256k」压到下一枚「33 层」上）。这里取消固定高并禁换行，
+   让 chip 按内容宽度自适应，放不下就整枚折到下一行。 */
 .chip {
+  height: auto; min-height: 22px; white-space: nowrap;
   font-size: 10px; padding: 0 5px; border-radius: 4px; font-family: var(--mono);
   background: #16202e; color: var(--muted); line-height: 16px;
 }
+.model-row .mq .chip { flex: 0 0 auto; }
 .chip.v { color: var(--teal); }
 /* 「已加载」：和「有文件」是两件事——一个在显存里，一个只是硬盘上有 */
 .chip.live { color: var(--green); background: rgba(63, 185, 122, .14); }

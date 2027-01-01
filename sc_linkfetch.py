@@ -814,7 +814,8 @@ def search_web(query: str, timeout: float = 5.0,
 
       free   = 只走免费搜索链（chain；0 元）
       api    = 只走配置的搜索 API（apis / bocha_key；没配就是没结果）
-      hybrid = 先免费（chain）→ 没结果/失败 → 再走 API（配了才走）→ 都没有返回 []（调用方再走云端兜底）
+      hybrid = 先免费（chain）→ 没结果/失败 → 再走 API（配了才走）→ 都没有返回 []
+               （2027-01-01：调用方不再走云端知识兜底，只回「未核验」+ 简短原因）
 
     注：旧的 cloud（仅云端/不搜）已删除——云端普通对话接口不能联网，它不是搜索方式；
     「谁去判定」改由 search.caller（本地 VLM/云端）单独配。
