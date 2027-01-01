@@ -312,7 +312,16 @@ def _current_cfg():
         cfg = getattr(S, "_cfg", None)
         if cfg:
             return S, cfg
-        return S, S.load_config()
+        cfg = S.load_config()
+        # 独立进程（CLI 跑测）：shicurator._cfg 导入时是空 dict，必须把读到的配置
+        # 塞回模块全局——prompt_categories / cat_rules_map / llm_score 等一大片函数
+        # 读的都是 _cfg 全局而不是传入的 cfg；不塞回去，分类枚举会塌缩成
+        # ALWAYS_VISIBLE_CATS（只剩「影视截图」），模型被迫全判这一个分类。
+        try:
+            S._cfg = cfg
+        except Exception:  # noqa: BLE001
+            pass
+        return S, cfg
     except Exception:  # noqa: BLE001
         import sc_config
         return None, sc_config.load()
@@ -408,8 +417,10 @@ def _execute(engine: str, run_cids: list, labels: dict = None, cfg: dict = None,
     keys = {e: _mkey(e, labels.get(e) or "") for e in engs}
     cats = rules = None
     if "local" in engs:
-        cats = S.prompt_categories(has_images=True)
-        rules = S.cat_rules_map(cats)
+        # 显式传 cfg：prompt_categories 不传 cfg 时读 S._cfg 全局，独立进程里是空的
+        # （会塌缩成只剩「影视截图」一个分类）。双保险——_current_cfg 已把 cfg 塞回 _cfg。
+        cats = S.prompt_categories(cfg=cfg, has_images=True)
+        rules = S.cat_rules_map(cats, cfg=cfg)
     items = []
     for cid in run_cids:
         with _LOCK:

@@ -10692,8 +10692,8 @@ function placeFilterPop(btn, pop) {
   const vh = window.innerHeight || document.documentElement.clientHeight || 720;
   const w = pop.offsetWidth || 320;
   const h = pop.offsetHeight || 260;
-  // 主视图靠右：弹窗默认贴视口右缘（视觉中心），窄窗口兜底贴左
-  let left = Math.max(8, vw - w - 20);
+  // 视觉居中：弹窗水平居中于视口（窄窗口兜底贴左），纵向仍跟按钮
+  let left = Math.max(8, Math.round((vw - w) / 2));
   let top = r.bottom + 6;
   if (top + h > vh - 8) {
     const above = r.top - h - 6;
@@ -10950,7 +10950,7 @@ function _benchCell(r, expect) {
       <span class="bench-pill ${good ? "ok" : "bad"}">${rel}</span>
       <b>${esc(r.category || "?")} ${esc(String(r.score))}分</b>${delta}
     </div>
-    <div class="rwhy">门槛 ${r.floor != null ? Number(r.floor).toFixed(1) : "?"} · ${r.elapsed_ms || 0}ms${r.model ? ` · <span title="${esc(r.model)}">${esc(_benchShortName(r.model))}</span>` : ""}${when ? " · " + esc(when) : ""}</div>
+    <div class="rwhy">门槛 ${r.floor != null ? Number(r.floor).toFixed(1) : "?"} · ${r.elapsed_ms || 0}ms${r.model ? ` · <span title="${esc(r.model)}">${esc(shortModel(r.model))}</span>` : ""}${when ? " · " + esc(when) : ""}</div>
     ${r.reason ? `<div class="rwhy" title="${esc(r.reason)}">${esc(String(r.reason).slice(0, 90))}</div>` : ""}
   </div>`;
 }
@@ -10973,7 +10973,7 @@ function _benchRow(s, selKey, multi, selKeys, models) {
   if (multi) {
     resCell = (selKeys || []).map((k) => {
       const mm = (models || []).find((x) => x.key === k);
-      return `<div class="bm-res"><div class="bm-res-name" title="${esc(mm ? mm.model : k)}">${esc((mm ? mm.engine_label : "") + " · " + _benchShortName(mm ? mm.model : k))}</div>${_benchCell((s.model_results || {})[k], exp)}</div>`;
+      return `<div class="bm-res"><div class="bm-res-name" title="${esc(mm ? mm.model : k)}">${esc((mm ? mm.engine_label : "") + " · " + shortModel(mm ? mm.model : k))}</div>${_benchCell((s.model_results || {})[k], exp)}</div>`;
     }).join("") || `<span class="bench-note">在上方模型条勾选要对比的模型</span>`;
   } else {
     resCell = _benchCell((s.model_results || {})[selKey], exp);
@@ -11037,7 +11037,7 @@ function _benchModelChips(models, selKey, multiSel) {
   }
   const multi = Array.isArray(multiSel);
   return models.map((m) => {
-    const nm = _benchShortName(m.model);
+    const nm = shortModel(m.model);
     const on = multi ? (!multiSel || !multiSel.length || multiSel.includes(m.key)) : (m.key === selKey);
     return `<span class="bm-chip${on ? " on" : ""}" data-mkey="${esc(m.key)}" title="${esc(m.engine_label)} · ${esc(m.model || "")}（最近 ${esc(m.last_at || "")}）${multi ? " · 点击勾选 / 取消对比" : " · 点击切换查看"}">
       <span class="bm-eng">${esc(m.engine_label)}</span><b class="bm-name">${esc(nm)}</b>
@@ -11098,7 +11098,7 @@ async function renderBenchPage() {
     S.benchModel = selKey;
   }
   const selModel = models.find((m) => m.key === selKey) || null;
-  const selName = selModel ? _benchShortName(selModel.model) : "";
+  const selName = selModel ? shortModel(selModel.model) : "";
   const selLabel = selModel ? `${selModel.engine_label} · ${selName}` : "选中模型";
   const sc = _benchStats(samples, multi ? null : selKey);
   const multiSel = (multi && Array.isArray(S.benchMultiSel) && S.benchMultiSel.length) ? S.benchMultiSel : (multi ? models.map((m) => m.key) : null);
@@ -11118,7 +11118,7 @@ async function renderBenchPage() {
         <div class="bench-pbar"><i style="width:${st.total ? Math.round((st.done / st.total) * 100) : 0}%"></i></div>
         <span>${running
           ? `正在跑测（${esc(String(st.engine || ""))}）· 当前 ${st.current_cid ? "#" + esc(String(st.current_cid)) : "准备中"} · 已完成 ${st.done}/${st.total} · 已用 ${st.elapsed_s || 0}s`
-          : `上次跑测${st.stopped ? "已手动停止" : "完成"}：${st.done}/${st.total}${st.error ? " · 出错：" + esc(st.error) : ""}`}${st.model ? ` · 模型：<span title="${esc(st.model)}">${esc(_benchShortName(st.model))}</span>` : ""}</span>
+          : `上次跑测${st.stopped ? "已手动停止" : "完成"}：${st.done}/${st.total}${st.error ? " · 出错：" + esc(st.error) : ""}`}${st.model ? ` · 模型：<span title="${esc(st.model)}">${esc(shortModel(st.model))}</span>` : ""}</span>
       </div>`
     : "";
   const ladder = _benchLadderRows(samples, models);
@@ -11127,6 +11127,13 @@ async function renderBenchPage() {
   const badge = lc
     ? `应当转 ${lc["应当转"] || 0} · 不应转 ${lc["不应转"] || 0} · 不应隔离 ${lc["不应隔离"] || 0} · 应当隔离 ${lc["应当隔离"] || 0}`
     : `应当转 ${counts.yes || 0} · 不应转 ${counts.no || 0}`;
+  const bestLine = (x, tag) => x
+    ? `<div><span class="bench-note">${tag}</span> <span title="${esc(x.model || "")}">${esc(shortModel(x.model))}</span> <b>${Math.round(x.rate * 100)}%</b> <span class="bench-note">符合期望 · 已测 ${x.st.n} 条${x.st.err ? ` · 出错 ${x.st.err}` : ""}</span></div>`
+    : `<div><span class="bench-note">${tag}：还没跑出结果</span></div>`;
+  const bestCard = (bc || bl)
+    ? `<div class="bench-kpi bench-best"><b>最优模型</b> <button type="button" class="btn xs ghost" id="bench-ladder-btn">天梯榜 ▾</button><br>
+        ${bestLine(bc, "云端")}${bestLine(bl, "本地 VLM")}</div>`
+    : `<div class="bench-kpi"><b>最优模型</b><br><span class="bench-note">还没有模型跑出结果：选引擎跑一次后，这里会给出云端 / 本地各自最优，并有天梯榜入口</span></div>`;
   host.innerHTML = `
     <div class="cp-banner bench-banner">
       <h3>🧪 模型准确性测试 <span class="badge-sm">${counts.total || 0} 条样本 · ${badge}</span>
@@ -11150,7 +11157,7 @@ async function renderBenchPage() {
             <li class="warn"><b>云端模型会真实消耗 API 配额</b>：每条样本按线上同样方式请求一次云端（带图还会算图片 token）。样本越多，花费和耗时越长；建议先用「只重跑上次没达标的」或单条「重跑」控制量。跑测不计入今日 token 用量统计。</li>
             <li class="warn"><b>本地 VLM 跑测时线上判定会变慢</b>：面板与搬屎共用同一个本机模型服务，跑测是单线程逐条请求，每条通常几秒；可随时点「停止」，会在当前这条跑完后停下。</li>
             <li><b>不影响线上</b>：跑测不写候选池、不发布、不改任何候选或隔离条目状态，只把结果记到样本库（按模型分开存档）。</li>
-            <li><b>判过线口径</b>：分数达到当前配置的投放门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且模型 <code>worth ≠ false</code>，与线上投放一致；改门槛后重跑即可看影响。注意分类不同门槛也不同——小模型把内容归到高门槛分类（如影视截图）也会拉低符合率，这正是跑测要暴露的偏差。</li>
+            <li><b>判过线口径</b>：分数达到当前配置的投放门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且模型 <code>worth ≠ false</code>，与线上投放一致；改门槛后重跑即可看影响。注意分类不同门槛也不同——同一内容归到不同分类，过线门槛就不一样，跑测会把这类偏差暴露出来。</li>
             <li>纯文字样本（无图）只能用云端模型跑，本地 VLM 判不了；已拦截条目没有原文和图，不能当样本。</li>
           </ul>
         </div>
@@ -11186,7 +11193,7 @@ async function renderBenchPage() {
       ${multi
         ? selKeys.map((k) => {
             const mm = models.find((x) => x.key === k);
-            return mm ? _benchKpi(`${mm.engine_label} · ${_benchShortName(mm.model)}`, _benchStats(samples, k)) : "";
+            return mm ? _benchKpi(`${mm.engine_label} · ${shortModel(mm.model)}`, _benchStats(samples, k)) : "";
           }).join("")
         : _benchKpi(selLabel, sc)}
       <div class="bench-kpi"><b>结果存档</b> <span class="bench-note">${models.length ? `已存档 ${models.length} 个模型（云端 ${nc} · 本地 ${nl}）` : "还没有存档"}</span><br>

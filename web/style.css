@@ -2404,9 +2404,14 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .bench-table th:nth-child(3) { width: 92px; }
 .bench-table th:nth-child(5) { width: 96px; }
 .bench-table th, .bench-table td { word-break: break-word; }
-.bench-exp { white-space: nowrap; }
+/* 期望两个按钮竖排（横排 109px 超过 92px 列宽，会压到结果列上） */
+.bench-exp { flex-direction: column; align-items: flex-start; }
 .bench-exp .btn { margin: 1px 0; display: inline-block; }
-.bm-chip .bm-name { max-width: none; }
+/* 结果 pill 允许换行：nowrap 会在窄列里溢出压到相邻列 */
+.bench-pill { white-space: normal; display: inline-block; max-width: 100%; line-height: 1.5; }
+/* 操作按钮竖排本来就够宽，min-width:92px 反而把 96px 列撑爆被裁 */
+.bench-ops { min-width: 0; }
+/* 模型条：短名 + 恢复宽度上限；.bench-models 已 flex-wrap，多了自动换行不会横向炸 */
 .bench-models { flex-wrap: wrap; }
 .bm-res { padding: 4px 0; border-bottom: 1px dashed var(--line-soft); }
 .bm-res:last-child { border-bottom: 0; }

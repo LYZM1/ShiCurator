@@ -5188,13 +5188,14 @@ def prompt_categories(cfg: dict | None = None, has_images: bool = True) -> list:
     return names
 
 
-def cat_rules_map(cats=None) -> dict:
+def cat_rules_map(cats=None, cfg: dict | None = None) -> dict:
     """各分类的判定口径 {分类名: 规则文本}。
 
     自定义分类优先用配置里的 rule（用户在面板上填的），没填才回落到内置表。
     AI 提示词（云端定稿）和本地模型裁判共用这一份口径，避免两边漂移。
+    cfg 不传时读模块全局 _cfg；独立进程（CLI 跑测等）应显式传入已加载的配置。
     """
-    cat_cfg = _cfg.get("categories") or {}
+    cat_cfg = ((cfg if cfg is not None else _cfg) or {}).get("categories") or {}
     names = cats if cats is not None else prompt_categories()
     out = {}
     for c in names:
@@ -9591,6 +9592,53 @@ def _gif_style_probe(path: str) -> dict:
                 pass
 
 
+def _gif_organ_probe(gif_path: str) -> dict:
+    """三次元动图转审前过一遍器官检测（2027-01-02）：中段 3 帧逐张 sc_organ（real 轨）。
+
+    organ 在线上定位是「高召回疑似报警器、不单独定罪」——这里也一样：结果只附进审核
+    证据帮人工复核，不改变「整条转审」的处置。返回 {ok, checked, level, parts, error}；
+    level 取 3 帧里最重的一级（explicit > suggestive > hint），没有命中为 ""。
+    """
+    _LV_ORDER = ("hint", "suggestive", "explicit")
+    out = {"ok": False, "checked": 0, "level": "", "parts": [], "error": ""}
+    try:
+        import sc_gif as _sg
+        import tempfile
+        pics, _idxs = _sg.middle_frames(gif_path, _GIF_STYLE_FRAMES)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:60]}"
+        return out
+    worst = ""
+    parts_best: list = []
+    for im in (pics or []):
+        fd, tmp = tempfile.mkstemp(prefix="scorgan_", suffix=".png")
+        os.close(fd)
+        try:
+            im.save(tmp, format="PNG")
+            og = sc_organ.detect(tmp, _cfg, "real") or {}
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = f"{type(exc).__name__}: {str(exc)[:60]}"
+            og = {}
+        finally:
+            try:
+                _rm_file(tmp)
+            except OSError:
+                pass
+        if not og.get("ok"):
+            continue
+        out["checked"] += 1
+        lv = str(og.get("level") or "")
+        if lv in _LV_ORDER and (not worst or _LV_ORDER.index(lv) > _LV_ORDER.index(worst)):
+            worst = lv
+            parts_best = [{"cls": x.get("cls"), "score": round(float(x.get("score") or 0), 3),
+                           "area": round(float(x.get("area") or 0), 3)}
+                          for x in (og.get("parts") or [])[:3] if isinstance(x, dict)]
+    out["ok"] = out["checked"] > 0
+    out["level"] = worst
+    out["parts"] = parts_best
+    return out
+
+
 def _handle_real_gif_review(raw_id: int, evt: dict, group: int, group_name: str,
                             sender: int, nickname: str, sent_at: str, gate: dict,
                             segments: list, fwd_nodes: list, images: list,
@@ -9607,13 +9655,39 @@ def _handle_real_gif_review(raw_id: int, evt: dict, group: int, group_name: str,
     _vt = ((hits[0] or {}).get("votes") or {}) if hits else {}
     _nf = int(_vt.get("frames") or 0) or 3
     _nr = int(_vt.get("real") or 0) or 1
+    # 2027-01-02：转审前过本地判定流程的器官检测（中段 3 帧、real 轨，只报警不定罪）；
+    # 结果附进审核证据。本地 VLM 复核对 GIF 先不接（未处理项，见 docs/更新要点日志.md）。
+    organ_rows = []
+    for _h in hits[:3]:
+        _gp = str((_h or {}).get("path") or "")
+        if _gp and os.path.isfile(_gp):
+            organ_rows.append({"gif": os.path.basename(_gp), **_gif_organ_probe(_gp)})
+    _organ_txt = ""
+    if organ_rows:
+        _lv_show = {"explicit": "explicit·直接命中", "suggestive": "suggestive·疑似", "hint": "hint·弱线索"}
+        _lv_ord = {"hint": 0, "suggestive": 1, "explicit": 2}
+        _worst = ""
+        for _r in organ_rows:
+            _lv = str(_r.get("level") or "")
+            if _lv in _lv_ord and (_worst == "" or _lv_ord[_lv] > _lv_ord[_worst]):
+                _worst = _lv
+        if _worst:
+            _pt = organ_rows[0].get("parts") or []
+            _pt_txt = "、".join(f"{p.get('cls')} {p.get('score'):.2f}" for p in _pt) if _pt else ""
+            _organ_txt = f"器官检测：{_lv_show.get(_worst, _worst)}" + (f"（{_pt_txt}）" if _pt_txt else "")
+        else:
+            _organ_txt = ("器官检测：" + ("、".join(f"{_r.get('checked')}帧未见异常" for _r in organ_rows)
+                                        if all(_r.get("ok") for _r in organ_rows)
+                                        else "不可用"))
     why = (f"检测到三次元动图 {len(hits)} 张{extra}（中段 {_nf} 帧里 {_nr} 帧判 real，"
-           f"最低置信度 {conf:.2f}，联系表复核也是 real）→ 不调云端/本地模型，整条打包直接转审核群")
+           f"最低置信度 {conf:.2f}，联系表复核也是 real）→ 不调云端/本地模型，整条打包直接转审核群"
+           + (f"；{_organ_txt}" if _organ_txt else ""))
     cat = "三次元动图"
     cid = save_candidate(raw_id, group, category=cat, score=0, reason=why, roast="",
                          local={}, keywords=[], ocr_text="", route="quarantined",
                          engine="gif_style_gate", status="quarantined",
-                         defer_reason=why[:120], extra={"gif_gate": {"gifs": hits}},
+                         defer_reason=why[:120],
+                         extra={"gif_gate": {"gifs": hits, "organ": organ_rows}},
                          story_key=story_key or "")
     with db() as conn:
         conn.execute("UPDATE raw_messages SET status='quarantined', image_path=?, image_paths=? WHERE id=?",
@@ -9625,7 +9699,8 @@ def _handle_real_gif_review(raw_id: int, evt: dict, group: int, group_name: str,
                        title="三次元动图", cid=cid, sent_at=sent_at,
                        layer="本地风格模型（三次元动图检测）",
                        rule="三次元动图 → 整条转审",
-                       evidence=f"GIF {len(hits)} 张；中段 {_nf} 帧里 {_nr} 帧判 real，最低置信 {conf:.2f}")
+                       evidence=(f"GIF {len(hits)} 张；中段 {_nf} 帧里 {_nr} 帧判 real，最低置信 {conf:.2f}"
+                                 + (f"；{_organ_txt}" if _organ_txt else "")))
     if fwd_nodes:
         # 原本是合并记录卡 → 保持卡片（由 notify_review 按审核通知模式决定：content 也发原卡）
         nodes = _nodes_from_fwd_nodes(fwd_nodes, images)
