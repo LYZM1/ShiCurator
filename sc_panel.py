@@ -1515,7 +1515,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not cids and body.get("cid"):
                         cids = [body.get("cid")]
                     return _json(self, sc_bench.add_samples(cids or [], bool(body.get("expect", True)),
-                                                           str(body.get("note") or "")))
+                                                           str(body.get("note") or ""),
+                                                           label=str(body.get("label") or "")))
                 if act == "set_expect":
                     return _json(self, sc_bench.set_expect(body.get("cid"), bool(body.get("expect", True))))
                 if act == "delete":

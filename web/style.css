@@ -2396,3 +2396,45 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .bench-delta.down { color: var(--red); }
 .bench-ops { display: flex; flex-direction: column; gap: 3px; min-width: 92px; }
 .bench-note { font-size: 11px; color: var(--muted); line-height: 1.55; }
+
+/* ---- D-039c 跑测页：整页滚动 + 列宽定比 + 多模型对比/最优卡/天梯榜 ---- */
+.bench-page .bench-wrap { flex: none; overflow: hidden; }   /* 不再被压成表内纵向滚动条 */
+.bench-table { table-layout: fixed; }
+.bench-table th:nth-child(1) { width: 86px; }
+.bench-table th:nth-child(3) { width: 92px; }
+.bench-table th:nth-child(5) { width: 96px; }
+.bench-table th, .bench-table td { word-break: break-word; }
+.bench-exp { white-space: nowrap; }
+.bench-exp .btn { margin: 1px 0; display: inline-block; }
+.bm-chip .bm-name { max-width: none; }
+.bench-models { flex-wrap: wrap; }
+.bm-res { padding: 4px 0; border-bottom: 1px dashed var(--line-soft); }
+.bm-res:last-child { border-bottom: 0; }
+.bm-res-name { font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 2px; }
+.bench-best { border-color: var(--accent-line); }
+.bench-best .bm-name { color: var(--accent); }
+.bench-best > div { margin: 2px 0; }
+/* 天梯榜弹层 */
+.ladder-pop {
+  position: fixed; right: 20px; top: 72px; z-index: 300;
+  width: min(880px, calc(100vw - 40px)); max-height: calc(100vh - 120px); overflow: auto;
+  background: #0e141d; border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .5); padding: 10px 12px; text-align: left;
+}
+.ladder-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.ladder-head .bench-note { flex: 1; }
+.ladder-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.ladder-table th, .ladder-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line-soft); }
+.ladder-table tbody tr { cursor: pointer; }
+.ladder-table tbody tr:hover { background: rgba(255, 255, 255, .04); }
+.ladder-table tr.dim { opacity: .5; cursor: default; }
+.ladder-name { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 回到顶部（除实时日志页） */
+#backtop {
+  position: fixed; right: 18px; bottom: 64px; z-index: 800;
+  width: 44px; height: 44px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text-2); font-size: 10.5px; line-height: 1.2;
+  cursor: pointer; box-shadow: 0 4px 14px rgba(0, 0, 0, .4);
+}
+#backtop:hover { color: var(--accent); border-color: var(--accent-line); }
+#backtop[hidden] { display: none; }

@@ -258,7 +258,7 @@
               <button class="btn sm ghost bench-batch" id="c-bench-no" type="button"
                       title="把勾选的候选加入「模型准确性测试」样本库，期望标为「不应转」（你认为模型不该判它过线）">加入跑测：不应转</button>
               <button class="btn sm ghost bench-batch" id="c-bench-yes" type="button"
-                      title="把勾选的候选加入「模型准确性测试」样本库，期望标为「应转」（你认为模型该判它过线）">加入跑测：应转</button>
+                      title="把勾选的候选加入「模型准确性测试」样本库，期望标为「应当转」（你认为模型该判它过线）">加入跑测：应当转</button>
               <button class="btn sm danger" id="c-destroy"
                       title="直接删掉选中的候选（连带本地图片），今天已投放的会保留给日报">删除选中</button>
               <button class="btn sm ghost" id="c-clean"
@@ -289,9 +289,9 @@
               <div class="fpop" id="q-filter-pop" hidden></div>
             </span>
             <button class="btn sm ghost bench-batch" id="q-bench-no" type="button"
-                    title="把勾选的条目加入「模型准确性测试」样本库，期望标为「不应转」">加入跑测：不应转</button>
+                    title="把勾选的条目加入「模型准确性测试」样本库，期望标为「应当隔离」（你认为它该被拦下、不判转）">加入跑测：应当隔离</button>
             <button class="btn sm ghost bench-batch" id="q-bench-yes" type="button"
-                    title="把勾选的条目加入「模型准确性测试」样本库，期望标为「应转」">加入跑测：应转</button>
+                    title="把勾选的条目加入「模型准确性测试」样本库，期望标为「不应隔离」（你认为它不该被隔离、其实能判转）">加入跑测：不应隔离</button>
             <button class="btn sm danger" id="q-destroy">销毁选中</button>
             <button class="btn sm" id="q-stage" title="把选中的条目发进中转群（逐条气泡，和正常投放同一种格式）。判定上被隔离、但你看过觉得能发的，用这里。发完再点「发到目标群」就能合并成一张卡">发到中转群</button>
             <button class="btn sm" id="q-send" title="把选中的「仅中转」条目按批次合并成卡片发到目标群；用的是中转群已有的消息，不会重复发送。没有中转记录的老数据会用本地内容拼一张卡（多条合成同一张）">发到目标群</button>

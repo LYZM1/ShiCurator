@@ -572,6 +572,12 @@ def payload() -> dict:
     samples = _load()
     views = [_view(s) for s in samples]
     yes = sum(1 for v in views if v["expect"])
+    lc = {"应当转": 0, "不应转": 0, "不应隔离": 0, "应当隔离": 0}
+    for s in samples:
+        e = s.get("expect") if isinstance(s.get("expect"), dict) else {}
+        lab = str(e.get("label") or "") or ("应当转" if _expect_of(s) else "不应转")
+        if lab in lc:
+            lc[lab] += 1
     hist = _history_lines()[-20:]
     last_by_engine = {}
     for h in reversed(hist):
@@ -582,6 +588,7 @@ def payload() -> dict:
         "samples": views,
         "models": _models_index(samples),
         "counts": {"total": len(views), "yes": yes, "no": len(views) - yes,
+                   "labels": lc,
                    "cloud": sum(1 for v in views if "cloud" in v["last_results"]),
                    "local": sum(1 for v in views if "local" in v["last_results"])},
         "state": state(),
@@ -641,7 +648,17 @@ def stop_run() -> dict:
 
 
 # ------------------------------------------------------------------ 对外：样本维护
-def add_samples(cids, expect: bool = True, note: str = "") -> dict:
+EXPECT_LABELS = ("应当转", "不应转", "应当隔离", "不应隔离")
+
+
+def _norm_label(label, expect: bool) -> str:
+    """期望来源标签：候选区标「应当转/不应转」，隔离区标「应当隔离/不应隔离」。
+    传了不认识的值按 expect 兜底。"""
+    s = str(label or "").strip()
+    return s if s in EXPECT_LABELS else ("应当转" if expect else "不应转")
+
+
+def add_samples(cids, expect: bool = True, note: str = "", label: str = "") -> dict:
     ids = []
     for x in (cids or []):
         try:
@@ -652,7 +669,7 @@ def add_samples(cids, expect: bool = True, note: str = "") -> dict:
     if not ids:
         return {"ok": False, "error": "没有提供候选编号 cid"}
     expect = bool(expect)
-    label = "应转" if expect else "不应转"
+    lab = _norm_label(label, expect)
     if not os.path.exists(DB_FILE):
         return {"ok": False, "error": f"未找到数据库：{DB_FILE}（先启动过搬屎、有了候选池再收录）"}
     con = sqlite3.connect(DB_FILE)
@@ -668,7 +685,8 @@ def add_samples(cids, expect: bool = True, note: str = "") -> dict:
                     s = by_cid[cid]
                     e = s.get("expect") if isinstance(s.get("expect"), dict) else {"shareable": _expect_of(s)}
                     e["shareable"] = expect
-                    e["note"] = f"用户标注：{label}"
+                    e["label"] = lab
+                    e["note"] = f"用户标注：{lab}"
                     s["expect"] = e
                     updated.append(cid)
                     continue
@@ -701,7 +719,7 @@ def add_samples(cids, expect: bool = True, note: str = "") -> dict:
                     "images": saved, "text": text,
                     "forward_summary": (r["forward_summary"] if r else "") or "",
                     "ocr_text": (c["ocr_text"] or "")[:400],
-                    "expect": {"shareable": expect, "note": f"用户标注：{label}"},
+                    "expect": {"shareable": expect, "label": lab, "note": f"用户标注：{lab}"},
                     "note": note or "",
                     "current_model_verdict": {
                         "category": c["category"], "score": c["score"], "reason": c["reason"],
@@ -796,17 +814,22 @@ def set_expect(cid, expect: bool) -> dict:
     except (TypeError, ValueError):
         return {"ok": False, "error": "cid 无效"}
     expect = bool(expect)
-    label = "应转" if expect else "不应转"
     with _LOCK:
         samples = _load()
         for s in samples:
             if int(s.get("cid") or 0) == cid:
                 e = s.get("expect") if isinstance(s.get("expect"), dict) else {}
+                # 原来标的是隔离区语义（应当隔离/不应隔离）→ 切期望时保持隔离语义；
+                # 否则按候选语义（应当转/不应转）
+                old = str(e.get("label") or "")
+                lab = ("不应隔离" if expect else "应当隔离") if old in ("应当隔离", "不应隔离") \
+                    else ("应当转" if expect else "不应转")
                 e["shareable"] = expect
-                e["note"] = f"用户标注：{label}"
+                e["label"] = lab
+                e["note"] = f"用户标注：{lab}"
                 s["expect"] = e
                 _save(samples)
-                return {"ok": True, "message": f"#{cid} 期望已改为「{label}」"}
+                return {"ok": True, "message": f"#{cid} 期望已改为「{lab}」"}
     return {"ok": False, "error": f"样本库里没有 #{cid}"}
 
 
