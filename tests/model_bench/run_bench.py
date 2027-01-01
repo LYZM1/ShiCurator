@@ -199,7 +199,7 @@ def cmd_run(only, engine: str = "cloud"):
             print(f"[本地 VLM] 接管探测失败：{exc}")
         cats = S.prompt_categories(has_images=True)
         rules = S.cat_rules_map(cats)
-    label = {"cloud": "云端模型（线上定稿）", "local": "本地 VLM（线上预筛）",
+    label = {"cloud": "云端模型（线上定稿）", "local": "本地 VLM",
              "both": "云端 + 本地 VLM 对比"}[engine]
     print(f"=== 跑测引擎：{label} | 样本 {len(samples)} 条 | 判过线 {GATE} 分且 worth ===")
     ok_c = ok_l = 0

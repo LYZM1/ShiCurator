@@ -8091,7 +8091,12 @@ _FACT_EXTRACT_SYS = (
     "【先剥杂项，只盯核心事件】图片/截图 OCR 里常混着手机状态栏（时间、电量、信号、VPN）、按钮、菜单、"
     "水印、页码、无意义编号等，一律无视，绝不当核查对象，也不能因为 OCR 里出现「电量/返回/普通词」就去查它；"
     "只取这条内容真正想让别人相信的核心事件/核心主张（谁、何时、何地、做了什么/发生了什么）。\n"
+    "【群友N 是匿名占位，不是人名/主体】「群友1」「某群友」「用户2」等只是聊天记录/截图里的匿名代称，"
+    "严禁写进 core_event/claim/key_entities/queries；也严禁把「某人发了一张截图/转发了这段话」当作核心事件——"
+    "要核查的是截图/配文所声称的事实本身（谁、何时、何地、发生了什么），不是「谁发了图」；"
+    "只有内容本身就在说「某账号造谣/发布了这张图」时，发布行为才是主张。\n"
     "【时间只写内容里有的】core_event 里的「何时」只能是消息正文/图片文字明确写出的时间；"
+    "只有月份+日、没有年份的日期（如「8月29日」）不算今年或最近，不得据此在搜索词里加当前年月或「最新」；"
     "消息没写时间就整句不写时间，严禁把消息开头的【今天日期】、发帖日期或截图日期当成事件发生时间写进去"
     "（例如配图只是旧视频截图、正文只写「名人名言：……」时，core_event 应为「某某说过/做过某事」，"
     "不能写成「某某于今天表示」）。core_event 只写核心断言（谁、说了/做了什么）；画面里的演播室、"
@@ -8179,6 +8184,10 @@ _FACT_JUDGE_SYS = (
     "也不能因此把整体降为半真半存疑。\n"
     "1. 辅证链接必须与核心事件（或可回溯的核心子问题）直接相关：网页本身必须明确写出关键事实"
     "（谁/何时/何地/做了什么），才能作为支持或反驳的证据；每条链接的 part 写清它对应核心事件的哪一部分。\n"
+    "1-补. 【成立部分不能是传播行为】supported_parts 只能写内容声称的实质事实被证据证实（谁/何时/何地/"
+    "发生了什么）；「某人发布了这张截图/转了这段话/发了这张图」只是信息载体，不算成立部分——"
+    "不得写成 supported_parts，也不得据此判半真半存疑或半真半假；实质主张没有直接证据就判存疑/无法判断，"
+    "并在 unsupported_parts 写明实质主张未证实。\n"
     "2. 官网首页、频道页、节目单/节目列表页、直播页、搜索结果页、导航页、栏目索引页、聚合页，"
     "即使来自央视/政府/官方站点，也不能当证据——match 标「无关」、scope 标「无关」、level 标「低」，"
     "绝不可以填进 supported_links / unsupported_links。\n"
@@ -8204,6 +8213,8 @@ _FACT_JUDGE_SYS = (
     "   · 对「某人曾说过/曾做过/旧视频出自某节目/名人名言」这类不带时间的主张：旧闻、旧视频、往年报道"
     "只要是直接证据就照常支持，不得因「是旧闻」「不是今年」判存疑或标时效不符；来源新旧只写进"
     "credibility.time_ctx，不影响 verdict。\n"
+    "   · 带时效的主张：证据日期线索明显早于今年的往年旧闻不能算支持（哪怕标题/摘要看着像同一件事），"
+    "只能作背景或无关；只找到往年旧闻时判存疑/无法判断并写明时效不符/仅有旧闻。\n"
     "口径：证据一致直接支持全部核心事实 → 真（断言性引语/表态类还须满足上面的原始出处门槛，"
     "没有一手出处就判存疑，不能判真）；核心部分有直接来源支持、且另有直接证据证明某关键细节/数字/归因不实 → 半真半假；"
     "部分核心事实有直接来源支持，其余当前找不到直接证据、也无法证伪 → 半真半存疑"
@@ -8331,6 +8342,10 @@ def _fact_clean_text(text: str) -> tuple:
     s = re.sub(r"\[CQ:record[^\]]*\]", "（语音）", s)
     s = re.sub(r"\[CQ:video[^\]]*\]", "（视频）", s)
     s = CQ_RE.sub("", s)
+    # 2027-01-02：合并转发展开/聊天截图 OCR 里的「群友1：」「某群友：」「用户2：」只是匿名编号占位，
+    # 不是人名。留在正文里会被抽取模型当成事件主体（出现过「群友1发布一张聊天截图…」还被拿去搜索）→ 剥前缀。
+    s = re.sub(r"(?m)^[ \t]*(?:群友\d+|群友[A-Z]|某群友|用户\d+|QQ用户|匿名(?:用户|者)?)[ \t]*[：:][ \t]*",
+               "", s)
     # 2026-12-30（第 9 条）第三轮修正：IP 属地 / 发布来源 等平台元信息只在「独立成行」或
     # 「行尾附带」时剥掉（正则要求行首或分隔符开头、一直匹配到行尾）。正文里把 IP 属地
     # 当信息内容的句子（「该博主IP属地为山东，却自称在广东」「属地：山东的网友…」）
@@ -8859,11 +8874,13 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
     # 证据投喂预算不再写死（2027-01-01）：本地按模型有效上下文动态算（_fact_evidence_budget），
     # 探测不到退回 1900（2026-12-29 为 Gemma ctx=4096 定的老口粮——当时 8 条证据各带 700 字
     # 正文实测 10255 token 被 llama-server 400 拒掉，cid 2362 查到了 8 条结果却判「未核验」）。
-    _budget, _used = _fact_evidence_budget(), 0
-    # 每条正文的字数上限也随总预算分摊（240 是老口粮下的挤法；预算宽了每条能喂到 ~600-800）
-    _per_body = max(240, min(800, _budget // max(1, len(evidence) or 1)))
+    _budget = _fact_evidence_budget()
     _fed_ids: list = []         # 实际投喂进 prompt 的证据 id
     _fed_body_ids: set = set()  # 实际投喂了正文的证据 id（锚定闸/已读纠正按这个算）
+    # 2027-01-02：先保证每条证据的「标题+摘要+链接」都进 prompt，再把剩余预算均分给正文。
+    # 旧逻辑按「总预算/条数」逐条加正文、超预算就 break → 8 条证据常常只喂到前 5-6 条，
+    # 后几条（可能正好是支持链接）连标题都没进 prompt 被丢掉，模型只凭印象判。
+    _heads = []
     for it in evidence:
         _kind = _fact_page_kind(it.get("url") or "")
         if _kind in _FACT_PAGE_KINDS:
@@ -8871,18 +8888,30 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
         _knote = (f"   页面类型：{_FACT_PAGE_KINDS[_kind]}（不能当直接证据，不得引用为支持/反驳）\n"
                   if _kind in _FACT_PAGE_KINDS else "")
         _dh = str(it.get("date_hint") or "").strip()
-        # with_bodies=False：本遍只喂标题+摘要（惰性两遍的第一遍，省 token）；正文已抓，该喂时再喂
-        _body = (str(it.get("body") or "").strip()[:_per_body] if with_bodies else "")
-        _line = (
+        _head = (
             f"[{it.get('id')}] 子问题：{str(it.get('goal') or '—')[:60]}\n"
             f"    标题：{str(it.get('title') or '—')[:60]}\n"
             f"    摘要：{str(it.get('snippet') or '—')[:110]}\n"
             f"    链接：{it.get('url') or '—'}\n"
             + (f"    日期线索：{_dh}\n" if _dh else "")
-            + _knote
-            + (f"    正文节选：{_body}" if _body else ""))
+            + _knote)
+        _heads.append((it, _head))
+    _head_total = sum(len(h) for _, h in _heads)
+    _n_ev = max(1, len(_heads))
+    # 每条正文的可用字数：预算扣掉全部头部后均分，上限 800（头部都放不下时只放头部）
+    _per_body = 0 if _head_total >= _budget else min(800, max(0, (_budget - _head_total) // _n_ev))
+    _used = 0
+    for it, _head in _heads:
+        # with_bodies=False：本遍只喂标题+摘要（惰性两遍的第一遍，省 token）；正文已抓，该喂时再喂
+        _body = (str(it.get("body") or "").strip()[:_per_body]
+                 if with_bodies and _per_body > 0 else "")
+        _line = _head + (f"    正文节选：{_body}" if _body else "")
         if lines and _used + len(_line) > _budget:
-            break
+            # 预算只差在正文上 → 丢正文保留头部（不能因为正文把证据整条挤没）；头部都放不下才停
+            if _body:
+                _line, _body = _head, ""
+            if _used + len(_line) > _budget:
+                break
         if not lines and len(_line) > _budget:
             _line = _line[:_budget]
         lines.append(_line)
@@ -9021,6 +9050,27 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
 
     sup_ids = [i for i in sup_ids if _direct_ok(i)]
     uns_ids = [i for i in uns_ids if _direct_ok(i) and i not in sup_ids]
+    # 2027-01-02：带时效的主张，日期线索明显是往年旧闻（比主张/今年早两年以上）的链接不能当支持——
+    # 正文没读到/读不到时，模型爱凭标题相似把旧闻（如 2018 年同题旧帖旧报道）标成「支持·高」。
+    # 参照年份：主张里写了 20xx 年就按该年，否则按今年。
+    if _ts and sup_ids:
+        _cur_y = int(_fact_today_str()[:4])
+        _ym_claim = re.search(r"(20\d{2})\s*年", claim or "")
+        _ref_y = int(_ym_claim.group(1)) if _ym_claim else _cur_y
+        _old_ids = []
+        for _i in list(sup_ids):
+            _ev_it = _by_id.get(str(_i)) or {}
+            _dh_ = str(_ev_it.get("date_hint") or "").strip()
+            _blob = _dh_ or (str(_ev_it.get("title") or "") + " " + str(_ev_it.get("snippet") or ""))
+            if not _blob.strip():
+                _blob = str(_ev_it.get("url") or "")
+            _ym = re.search(r"(20\d{2})", _blob)
+            if _ym and int(_ym.group(1)) < _ref_y - 1:
+                _old_ids.append(_i)
+                sup_ids.remove(_i)
+        if _old_ids:
+            log(f"[fact] 剔除 {len(_old_ids)} 条往年旧闻链接（日期明显早于主张时间，不能锚定本次事件）："
+                f"{','.join(_old_ids)}")
     _used_set = set(sup_ids) | set(uns_ids)
     unused_ids = [str(it.get("id")) for it in evidence if str(it.get("id")) not in _used_set]
     # 硬口径：判「真」却没有任何一条直接相关来源 → 不能硬推成立，降为存疑（未核验）
@@ -9048,7 +9098,7 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
             _downgraded = "未核验：成立部分没有直接相关来源链接，按存疑处理"
             uns = (uns + [f"存疑/未核验：{x}" for x in sup])[:4]
             sup = []
-        if not sup and not uns:
+        if not sup:
             v = "存疑"
         uns = [(x if str(x).startswith(("存疑", "未核验", "未证实")) else f"存疑/未证实：{x}") for x in uns][:4]
     _cred = _fact_cred_norm(d.get("credibility"))
@@ -9060,16 +9110,23 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
         _cred["read_full"] = all(i in _body_ids for i in sup_ids)
     elif not _body_ids and _cred.get("read_full") is True:
         _cred["read_full"] = False
-    # 2027-01-01（第四例）：判「真」至少要有一条支持链接真的读到过正文。只凭标题/摘要
-    # （主题像就判支持）锚不到事件本身——AI 复活技术综述 ≠ 这次具体事件 → 降为存疑。
+    # 2027-01-01（第四例），2027-01-02 扩展：判「真」或「半真半存疑」的成立部分至少要有一条
+    # 支持链接真的读到过正文。只凭标题/摘要（主题像就判支持）锚不到事件本身——
+    # AI 复活技术综述 ≠ 这次具体事件；2018 年同题旧闻 ≠ 这次的「AI 复活视频」→ 成立部分不能采信。
     _anchor_gate_hit = False
-    if v == "真" and sup and sup_ids and not any(i in _body_ids for i in sup_ids):
-        _downgraded = "未核验：支持链接都没读到正文（只凭标题/摘要，锚不到事件本身），不足以认定属实"
-        uns = (uns + [f"未核验：{x}" for x in sup] + ["未核验：支持链接都没读到正文（只有标题/摘要）"])[:4]
+    if v in ("真", "半真半存疑") and sup and sup_ids and not any(i in _body_ids for i in sup_ids):
+        _anchor_gate_hit = True
+        if v == "真":
+            _downgraded = "未核验：支持链接都没读到正文（只凭标题/摘要，锚不到事件本身），不足以认定属实"
+            uns = (uns + [f"未核验：{x}" for x in sup]
+                   + ["未核验：支持链接都没读到正文（只有标题/摘要）"])[:4]
+        else:
+            _downgraded = "未核验：成立部分的支持链接没读到正文（只凭标题/摘要，锚不到事件本身），按存疑处理"
+            uns = (uns + [f"存疑/未核验：{x}" for x in sup]
+                   + ["未核验：支持链接都没读到正文（只有标题/摘要）"])[:4]
         sup = []
         sup_ids = []
         v = "存疑"
-        _anchor_gate_hit = True
     # 2027-01-01（第三例）：断言性引语没有一手出处时不能判「真」（或算成立）——模型被多篇互相转述的
     # 帖子带偏给出「属实」时，按模型自己填的 credibility 兜底降为存疑（已有测试见 test_20270101_fact_quote_gate.py）。
     _quote_gate_hit = False
@@ -9266,15 +9323,15 @@ def _fact_gate_run(row, force: bool = False) -> dict:
     _all_links = [it["url"] for it in evidence][:6]
     if evidence:
         _ct = str(ex.get("claim_type") or "")
-        # 惰性两遍（2027-01-01）：第一遍只喂标题+摘要（最便宜）。判「真/半真半假」时才把
-        # 已抓好的正文补喂进去重判一遍——正文抓取免费，token 只花在「锚定需要正文」的场合；
-        # 假/存疑/无关第一遍就能定，不为它们买正文 token。锚定闸「已读正文」按投喂算，
-        # 所以判「真」必然经过第二遍（或被闸降级），D-020 口径不放松。
+        # 惰性两遍（2027-01-01，2027-01-02 扩到半真半存疑）：第一遍只喂标题+摘要（最便宜）。
+        # 判「真/半真半假/半真半存疑」时才把已抓好的正文补喂进去重判一遍——正文抓取免费，
+        # token 只花在「锚定需要正文」的场合；假/存疑/无关第一遍就能定，不为它们买正文 token。
+        # 锚定闸「已读正文」按投喂算，判「真/半真半存疑」必然经过第二遍（或被闸降级）。
         jd = _fact_judge_with(claim, evidence, goals, splittable=_split,
                               content_links=content_links, claim_type=_ct, with_bodies=False)
         # 触发按「闸前原判」：锚定/引语闸在 _fact_judge_with 内部会把第一遍的「真」降成存疑，
         # 看 verdict 永远触发不了补喂——判真是否需要补喂只看模型原判。
-        if jd.get("pre_gate_verdict") in ("真", "半真半假"):
+        if jd.get("pre_gate_verdict") in ("真", "半真半假", "半真半存疑"):
             log("[fact] 第一遍只看摘要判「真/半真」→ 补喂已抓好的正文重判一遍（锚定要靠正文）")
             _jd2 = _fact_judge_with(claim, evidence, goals, splittable=_split,
                                     content_links=content_links, claim_type=_ct, with_bodies=True)
