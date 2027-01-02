@@ -1594,7 +1594,8 @@ class Handler(BaseHTTPRequestHandler):
                 if act == "rel_group_members":
                     return _json(self, sc_bench.rel_group_members(body.get("gid"),
                                                                   add_cids=body.get("add_cids"),
-                                                                  remove_cid=body.get("remove_cid")))
+                                                                  remove_cid=body.get("remove_cid"),
+                                                                  expect_rel=body.get("expect_rel", False)))
                 if act == "rel_group_delete":
                     return _json(self, sc_bench.rel_group_delete(body.get("gid")))
                 if act == "rel_group_run":

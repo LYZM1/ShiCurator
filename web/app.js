@@ -11207,15 +11207,38 @@ function _benchSelBarBind() {
   bar.querySelector("[data-bsel-rel]").onclick = async () => {
     const cids = selArr();
     if (cids.length < 2) return toast("至少勾 2 条样本", "warn", "相关性组至少要 2 名成员", 4000);
-    if (!window.confirm(`把勾选的 ${cids.length} 条样本建成一个新的相关性测试组？\n\n· 成员默认全部标「属于」（本就相关的一组）\n· 要混入不相关内容，建好后再到「⛓ 相关性组」弹窗里加\n· 之后点「跑探针」测模型能不能逐条判准`)) return;
+    if (!window.confirm(`把勾选的 ${cids.length} 条样本建成一个新的相关性测试组？\n\n· 成员默认都标「相关」（本来就属于这组的内容）\n· 要加不相关的诱饵：再勾选它们，用批量条上的「＋加入·混入」塞进这个组\n· 之后点「跑探针」测模型能不能逐条判准`)) return;
     try {
       const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_add", cids }) });
       if (r.ok === false) return toast("建组失败", "err", r.error || "", 6000);
       S.benchSel = new Set();
-      _benchSelUi();
-      toast("建组成功", "ok", (r.message || "") + "；到「⛓ 相关性组」标混入 / 跑探针", 6000);
+      S._benchRowsStale = true;
+      await loadBench(true);
+      toast("建组成功", "ok", (r.message || "") + "；到「⛓ 相关性组」核对 / 跑探针", 6000);
     } catch (e) { toast("建组失败", "err", String((e && e.message) || e), 6000); }
   };
+  const addToGroup = async (relVal) => {
+    const cids = selArr();
+    if (!cids.length) return;
+    const sel = document.getElementById("bench-sel-grp");
+    const gid = sel ? Number(sel.value) : 0;
+    const opt = sel && sel.options && sel.options[sel.selectedIndex];
+    const gname = opt ? opt.textContent : `组 #${gid}`;
+    if (!gid) return toast("没有可用组", "warn", "先勾选 ≥2 条样本点「⛓ 建新组」建一个组", 4000);
+    const lab = relVal ? "相关" : "混入";
+    if (!window.confirm(`把勾选的 ${cids.length} 条样本加入「${gname}」，标为「${lab}」？\n\n· 已经在组里的不会重复加\n· 一组最多 8 名成员`)) return;
+    try {
+      const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_members", gid, add_cids: cids, expect_rel: relVal }) });
+      if (r.ok === false) return toast("加入失败", "err", r.error || "", 6000);
+      S.benchSel = new Set();
+      S._benchRowsStale = true;
+      await loadBench(true);
+      toast("已加入", "ok", `${r.message || ""}（新成员标「${lab}」）`, 6000);
+    } catch (e) { toast("加入失败", "err", String((e && e.message) || e), 6000); }
+  };
+  bar.querySelectorAll("[data-bsel-grp]").forEach((b) => {
+    b.onclick = () => addToGroup(b.dataset.bselGrp === "1");
+  });
   bar.querySelector("[data-bsel-del]").onclick = async () => {
     const cids = selArr();
     if (!cids.length) return;
@@ -11383,7 +11406,6 @@ async function benchImportMessages(ids, split, prejudge) {
 /* ---- 相关性测试组（拆开 + 混入不相关内容，逐条判准） ---- */
 function _benchRelPop() {
   const groups = (S.bench && S.bench.rel_groups) || [];
-  const samples = (S.bench && S.bench.samples) || [];
   const gList = groups.length ? groups.map((g) => {
     const members = (g.members || []).map((m) => {
       let v = null;
@@ -11395,11 +11417,11 @@ function _benchRelPop() {
       return `<span class="rel-mem" title="${esc(String(m.text || "（无文字）").slice(0, 120))}（${m.n_imgs || 0} 图）">
         <img class="rel-mem-thumb" src="/api/bench_img?cid=${encodeURIComponent(String(m.cid))}&i=0&w=80" loading="lazy" alt="" onerror="this.style.display='none'">
         <b>#${esc(String(m.cid))}</b>
-        <button type="button" class="btn xs ghost${m.expect_rel ? " on-yes" : ""}" data-relmem="1" data-gid="${g.gid}" data-mcid="${m.cid}" title="标为「属于这组」（本就相关的内容）">属于</button>
-        <button type="button" class="btn xs ghost${m.expect_rel === false ? " on-no" : ""}" data-relmem="0" data-gid="${g.gid}" data-mcid="${m.cid}" title="标为「混入」（故意塞进来的不相关内容）">混入</button>
+        <button type="button" class="btn xs ghost${m.expect_rel ? " on-yes" : ""}" data-relmem="1" data-gid="${g.gid}" data-mcid="${m.cid}" title="标为「相关」：这是本组该有的内容（和组里其它内容是一回事）">相关</button>
+        <button type="button" class="btn xs ghost${m.expect_rel === false ? " on-no" : ""}" data-relmem="0" data-gid="${g.gid}" data-mcid="${m.cid}" title="标为「混入」：故意塞进来的无关诱饵，模型应该识别出来">混入</button>
         <button type="button" class="btn xs ghost" data-relrm data-gid="${g.gid}" data-mcid="${m.cid}" title="从组里移出该成员（样本不受影响）">×</button>
         ${v != null
-          ? `<span class="bench-pill ${good ? "ok" : "bad"}" title="模型逐条探针判${v ? "属于这组" : "不相关"}；${good ? "与你标的期望一致 ✓" : "与你标的期望相反 ✗"}">${v ? "判属于" : "判混入"}${good ? " ✓" : " ✗"}</span>`
+          ? `<span class="bench-pill ${good ? "ok" : "bad"}" title="模型逐条探针判${v ? "相关（属于这组）" : "混入（不相关）"}；${good ? "与你标的期望一致 ✓" : "与你标的期望相反 ✗"}">${v ? "判相关" : "判混入"}${good ? " ✓" : " ✗"}</span>`
           : `<span class="bench-note">未测</span>`}
       </span>`;
     }).join("");
@@ -11410,52 +11432,32 @@ function _benchRelPop() {
         <span class="bench-pill ${(r.rate || 0) >= 0.8 ? "ok" : "bad"}">逐条判准 ${r.ok}/${r.n}${r.rate != null ? `（${Math.round(r.rate * 100)}%）` : ""}</span>
         ${r.why ? `<span class="bench-note" title="${esc(r.why)}">依据：${esc(String(r.why).slice(0, 50))}</span>` : ""}
         <span class="bench-note">${esc(String(r.at || "").slice(5, 16))} · ${r.elapsed_ms || 0}ms</span></div>`;
-    }).join("") || `<div class="bench-note">还没跑过探针：把混入的标好，点「跑探针」</div>`;
+    }).join("") || `<div class="bench-note">还没跑过探针：把诱饵标成「混入」，点「跑探针」</div>`;
     return `<div class="rel-card" data-gid="${g.gid}">
       <div class="rel-card-head"><b>${esc(g.name || "组 #" + g.gid)}</b>
         <span class="bench-note">${(g.members || []).length} 名成员 · ${esc(g.added_at || "")}</span>
         <span style="flex:1"></span>
-        <button type="button" class="btn xs primary" data-relrun="${g.gid}" title="把组内成员（首图+配文）一起发给本地 VLM，逐条判「属于/混入」，按成员期望算准确率">跑探针</button>
+        <button type="button" class="btn xs primary" data-relrun="${g.gid}" title="把组内成员（首图+配文）一起发给本地 VLM，逐条判「相关 / 混入」，按成员期望算准确率">跑探针</button>
         <button type="button" class="btn xs danger" data-reldel="${g.gid}" title="删除这个组（成员样本与它们的跑测结果不受影响）">删除</button></div>
       <div class="rel-members">${members}</div>
       ${results}
     </div>`;
-  }).join("") : `<div class="bench-note">还没有相关性组。在下面勾选样本建组（≥2 条）。</div>`;
-  const picker = samples.length
-    ? `<div class="imp-sec">
-        <b>建组 / 加成员</b>
-        <div class="bench-note">勾选下面带缩略图的样本（候选区 / 隔离区「加入跑测」进来的，或「⬆ 导入样本」导进来的），然后<b>建组</b>（全员默认「属于」）或<b>加入已有组</b>（默认「混入」——正好用来塞不相关内容）。建好组后逐条核对「属于 / 混入」，再点组卡片上的「跑探针」。</div>
-        <div class="rel-pick-bar"><input type="text" id="rel-pick-q" placeholder="按编号 / 文字筛选样本（空格分隔多词）">
-          ${groups.length ? `<select id="rel-pick-g">${groups.map((g) => `<option value="${g.gid}">${esc(g.name || "组 #" + g.gid)}</option>`).join("")}</select>` : ""}
-        </div>
-        <div class="rel-pick-list">${samples.map((s) => {
-          const nImgs = (s.images || []).length;
-          const thumb = nImgs
-            ? `<img class="rel-pick-thumb" src="/api/bench_img?cid=${encodeURIComponent(String(s.cid))}&i=0&w=80" loading="lazy" alt="" onerror="this.style.display='none'">`
-            : `<span class="rel-pick-thumb rel-pick-noimg" title="纯文字样本（无图）">文</span>`;
-          return `<label class="rel-pick-it">${thumb} <input type="checkbox" value="${esc(String(s.cid))}"> <b>#${esc(String(s.cid))}</b> <span class="rel-pick-txt">${nImgs ? nImgs + "图 " : ""}${esc(String(s.text || s.forward_summary || s.ocr_text || "").slice(0, 40))}</span></label>`;
-        }).join("")}</div>
-        <div class="rel-pick-bar">
-          <button type="button" class="btn sm primary" id="rel-pick-new">用选中样本建组</button>
-          <button type="button" class="btn sm ghost" id="rel-pick-add"${groups.length ? "" : " disabled"}>加入选中组（作为混入）</button>
-        </div>
-      </div>`
-    : `<div class="imp-sec"><b>建组</b><div class="bench-note">样本库还是空的：先去候选区 / 隔离区把内容「加入跑测」，或用「⬆ 导入样本」导进来。</div></div>`;
+  }).join("") : "";
   return `<div class="imp-head"><b>相关性测试组</b>
-      <span class="bench-note">测模型能不能认出「谁和谁是一组」：本就相关的一组内容拆开成员 + 故意混入不相关的，跑探针逐条判「属于 / 混入」，算判准率</span>
+      <span class="bench-note">测模型能不能认出「谁和谁是一组」：本来就是一组的内容标「相关」，故意混进去的不相关内容标「混入」，跑探针逐条判，算判准率</span>
       <button type="button" class="btn xs ghost" id="bench-rel-close">关闭</button></div>
     <div class="rel-how">
-      <b>三步用法：</b>
-      ① <b>建组</b>——在下方勾选样本点「用选中样本建组」（也可直接在样本表勾选多条点「⛓ 建相关组」）；
-      ② <b>标期望</b>——组内逐条核对「属于 / 混入」（本就相关的标属于；故意塞进来的不相关内容标混入）；
-      ③ <b>跑探针</b>——点组卡片上的「跑探针」，模型逐条判「属于 / 混入」，与你的期望比对出判准率。
+      <b>怎么用：</b>
+      ① <b>建组</b>——关掉这个弹窗，在下方样本表勾选 ≥2 条样本，点批量条上的「<b>⛓ 建新组</b>」（成员默认都标「相关」）；
+      ② <b>加诱饵 / 加成员</b>——再勾选别的样本，在批量条的下拉里选一个已有组，点「<b>＋加入·混入</b>」（故意塞进去的无关内容）或「<b>＋加入·相关</b>」（补进组的内容）；
+      ③ <b>核对 / 改标</b>——组卡片里每个成员都能点「相关 / 混入」来回改，点 × 移出；
+      ④ <b>跑探针</b>——点组卡片上的「跑探针」，模型逐条判「相关 / 混入」，与你标的期望比对出判准率。
       <div class="bench-note" style="margin-top:4px">
-      · <b>QQ 端导入</b>：QQ 里引用消息发「/加 4」= 属于、「/加 5」= 混入，会自动进常驻「<b>QQ导入</b>」组（没有组时自动创建），不用手动建组；这里能直接看到并继续管理。
-      · <b>一个 #编号 = 一条内容</b>（一张图+配文 / 一段文字）。多图消息想逐条测，导入时选「拆分」每张一条；想整组测相关性就不拆分（全部图同存一条）。跑测按样本逐条跑，不会自动拆。
-      · 探针只是<b>跑测专用压测</b>，线上没有独立的「相关性」输出；组删除后成员样本与它们的跑测结果不受影响。</div>
+      · <b>QQ 端</b>：QQ 里引用消息发「/加 4」= 相关、「/加 5」= 混入，会自动进常驻「<b>QQ导入</b>」组（没有组时自动创建），不用手动建组；这里能直接看到并继续管理。
+      · <b>一个 #编号 = 一条内容</b>（一张图+配文 / 一段文字）。多图消息想逐条测，导入时选「拆分」每张一条；想整组测相关性就不拆分（全部图同存一条）。探针按成员逐条判，不会自动拆。
+      · 探针只是<b>跑测专用压测</b>，线上没有独立的「相关性」输出；删组后成员样本与它们的跑测结果不受影响。</div>
     </div>
-    ${gList}
-    ${picker}`;
+    ${groups.length ? gList : `<div class="rel-card"><span class="bench-note">还没有相关性组：关掉弹窗，到下面样本表勾选 ≥2 条样本，点批量条上的「⛓ 建新组」；或者在 QQ 里引用消息发「/加 4」相关、「/加 5」混入（会自动建常驻「QQ导入」组）。</span></div>`}`;
 }
 
 function _bindRelPop(rpop) {
@@ -11499,40 +11501,6 @@ function _bindRelPop(rpop) {
       } catch (e) { toast("删除失败", "err", String((e && e.message) || e), 5000); }
     };
   });
-  const q = $("rel-pick-q");
-  if (q) q.oninput = () => {
-    const words = String(q.value || "").trim().split(/\s+/).filter(Boolean);
-    rpop.querySelectorAll(".rel-pick-it").forEach((it) => {
-      const hay = (it.textContent || "").toLowerCase();
-      it.hidden = !!words.length && !words.every((w) => hay.includes(w.toLowerCase()));
-    });
-  };
-  const collect = () => Array.prototype.slice.call(rpop.querySelectorAll(".rel-pick-it input:checked")).map((i) => Number(i.value));
-  const bn = $("rel-pick-new");
-  if (bn) bn.onclick = async () => {
-    const cids = collect();
-    if (cids.length < 2) return toast("至少勾 2 条样本", "warn", "建组至少要 2 名成员", 4000);
-    try {
-      const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_add", cids }) });
-      if (r.ok === false) return toast("建组失败", "err", r.error || "", 6000);
-      toast("建组成功", "ok", r.message || "", 6000);
-      _relPopRefresh();
-    } catch (e) { toast("建组失败", "err", String((e && e.message) || e), 6000); }
-  };
-  const ba = $("rel-pick-add");
-  if (ba) ba.onclick = async () => {
-    const cids = collect();
-    const gsel = $("rel-pick-g");
-    const gid = gsel ? Number(gsel.value) : 0;
-    if (!cids.length) return toast("没勾样本", "warn", "先勾选要加入的样本", 4000);
-    if (!gid) return toast("没有组", "warn", "先建一个组", 4000);
-    try {
-      const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_members", gid, add_cids: cids }) });
-      if (r.ok === false) return toast("加入失败", "err", r.error || "", 6000);
-      toast("已加入", "ok", (r.message || "") + "；新成员默认「混入」，本就属于这组的改回「属于」", 7000);
-      _relPopRefresh();
-    } catch (e) { toast("加入失败", "err", String((e && e.message) || e), 6000); }
-  };
 }
 
 async function _relPopRefresh() {
@@ -11620,7 +11588,7 @@ async function renderBenchPage() {
           <h4>期望怎么标（两条轴）</h4>
           <ul>
             <li><b>转发轴</b>（四选一）：候选区来的标 <b>应当转 / 不应转</b>；隔离区来的标 <b>不应隔离 / 应当隔离</b>。「不应隔离」= 你认为隔离错了、其实能发；「应当隔离」= 你认为隔离对了。判过线 = 分数达到当前门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且 <code>worth ≠ false</code>；期望「能发」的样本过线算符合，期望「不能发」的没过线算符合。</li>
-            <li><b>相关性轴</b>（可叠加，不影响转发轴）：≥2 图样本可直接标 <b>相关 / 不相关</b>（行内按钮），本地跑测时用相关性探针实测整组；也可勾选样本批量建「⛓ 相关性组」，再混入不相关样本（成员标「属于 / 混入」），跑探针逐条判准。天梯榜与 KPI 的「相关判定」列就是这两部分的判准率。QQ 端「/加 4 / /加 5」会自动进常驻「QQ导入」组（4=属于、5=混入）。</li>
+            <li><b>相关性轴</b>（可叠加，不影响转发轴）：≥2 图样本可直接标 <b>相关 / 不相关</b>（行内按钮），本地跑测时用相关性探针实测整组；也可勾选样本用批量条「⛓ 建新组」建「相关性组」，成员默认标「相关」（本就是一组的内容），再勾选无关样本用「＋加入·混入」塞进组里当诱饵，跑探针逐条判准。天梯榜与 KPI 的「相关判定」列就是这两部分的判准率。QQ 端「/加 4 / /加 5」会自动进常驻「QQ导入」组（4=相关、5=混入）。</li>
             <li>期望分类可单独更正（行内下拉「分类不限」）：改过之后判过线按更正后分类的门槛重算，模型归错类会标「改判」。</li>
           </ul>
           <h4>怎么加样本（三种途径）</h4>
@@ -11633,7 +11601,7 @@ async function renderBenchPage() {
           <ul>
             <li>每个 <code>#编号</code> 就是一个<b>内容单元</b>：一张图（+配文/OCR）、一段文字，或多图整条——跑测按样本逐条跑，<b>不会自动再拆</b>。</li>
             <li>想把一条多图消息拆开逐条测：导入时选<b>「拆分」</b>（每张图一条，配文挂第一张）；想整组测相关性：选<b>「不拆分」</b>（全部图同存一条，可标「相关 / 不相关」）。QQ 端 /加 是整条收（不拆）。</li>
-            <li>样本表左侧勾选框支持<b>多选批量</b>：批量改期望（四选一）、批量删除、一键建相关性组；表头勾选框全选当前已加载的行。</li>
+            <li>样本表左侧勾选框支持<b>多选批量</b>：批量改期望（四选一）、批量删除、建相关性组（「⛓ 建新组」）/ 把勾选样本加进已有相关性组（选组后「＋加入·混入 / ＋加入·相关」）；表头勾选框全选当前已加载的行。</li>
           </ul>
         </div>
         <div>
@@ -11668,7 +11636,7 @@ async function renderBenchPage() {
       <button class="btn sm ghost" id="bench-stop" type="button"${running ? "" : " disabled"}>停止</button>`}
       <button class="btn sm ghost" id="bench-refresh" type="button">刷新</button>
       <button class="btn sm ghost" id="bench-import-open" type="button" title="批量导入样本：本地图片每张一条；原始消息（图文/多图/合并卡/连发）按消息号导入，可拆分逐条或整条一条">⬆ 导入样本</button>
-      <button class="btn sm ghost" id="bench-rel-open" type="button" title="相关性测试组：把本就相关的内容拆开、混入不相关的，测模型能不能逐条判准谁属于这组">⛓ 相关性组${groups.length ? `（${groups.length}）` : ""}</button>
+      <button class="btn sm ghost" id="bench-rel-open" type="button" title="相关性测试组：把本就相关的内容拆开、混入不相关的，测模型能不能逐条判准哪些相关哪些是诱饵">⛓ 相关性组${groups.length ? `（${groups.length}）` : ""}</button>
       <span class="bench-tip">${esc(tip)}</span>
       ${prog}
     </div>
@@ -11707,7 +11675,10 @@ async function renderBenchPage() {
       <button type="button" class="btn xs ghost" data-bsel-exp="不应转" title="把勾选样本的期望批量改为「不应转」（你认为模型不该判它们过线）">不应转</button>
       <button type="button" class="btn xs ghost" data-bsel-exp="应当隔离" title="批量标「应当隔离」（你认为当时隔离对了的隔离区样本）">应当隔离</button>
       <button type="button" class="btn xs ghost" data-bsel-exp="不应隔离" title="批量标「不应隔离」（你认为隔离错了、其实能发的隔离区样本）">不应隔离</button>
-      <button type="button" class="btn xs ghost" data-bsel-rel title="把勾选样本（≥2 条）建成一个新的相关性测试组，成员默认全部「属于」；要混入不相关的再到「⛓ 相关性组」里加">⛓ 建相关组</button>
+      <button type="button" class="btn xs ghost" data-bsel-rel title="把勾选样本（≥2 条）建成一个新的相关性测试组，成员默认都标「相关」；诱饵再勾选后加入标「混入」">⛓ 建新组</button>
+      ${groups.length ? `<select id="bench-sel-grp" title="选一个已有的相关性组（把勾选样本加进去）">${groups.map((g) => `<option value="${g.gid}">${esc(g.name || "组 #" + g.gid)}（${(g.members || []).length}）</option>`).join("")}</select>
+      <button type="button" class="btn xs ghost" data-bsel-grp="0" title="把勾选样本加进上面选中的组，标为「混入」（故意塞进去的无关诱饵）">＋加入·混入</button>
+      <button type="button" class="btn xs ghost" data-bsel-grp="1" title="把勾选样本加进上面选中的组，标为「相关」（组内内容）">＋加入·相关</button>` : ""}
       <button type="button" class="btn xs danger" data-bsel-del title="删除勾选样本（连同图片副本与各模型结果）">删除选中</button>
       <button type="button" class="btn xs ghost" data-bsel-clear title="清空勾选">取消勾选</button>
     </div>

@@ -2400,11 +2400,17 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 /* ---- D-039c 跑测页：整页滚动 + 列宽定比 + 多模型对比/最优卡/天梯榜 ---- */
 .bench-page .bench-wrap { flex: none; overflow: hidden; }   /* 不再被压成表内纵向滚动条 */
 .bench-table { table-layout: fixed; }
-.bench-table th:nth-child(1) { width: 86px; }
-.bench-table th:nth-child(2) { width: 30%; }   /* 样本列定比，别让结果列独吞剩余空间 */
-.bench-table th:nth-child(3) { width: 160px; } /* 期望列加宽：按钮横排 + 分类下拉 + 相关性期望 */
-.bench-table th:nth-child(5) { width: 96px; }
+/* 列序：①勾选 ②#编号 ③样本 ④期望 ⑤结果 ⑥操作（加勾选列后整体右移一位，别错位） */
+.bench-table th:nth-child(1) { width: 34px; }
+.bench-table th:nth-child(2) { width: 82px; }
+.bench-table th:nth-child(3) { width: 29%; }   /* 样本列定比，别让结果列独吞剩余空间 */
+.bench-table th:nth-child(4) { width: 158px; } /* 期望列：按钮横排 + 分类下拉 + 相关性期望 */
+.bench-table th:nth-child(6) { width: 92px; }  /* 操作列：重跑 / 删除竖排 */
 .bench-table th, .bench-table td { word-break: break-word; }
+.bench-table th.bsel-td, .bench-table td.bsel-td { padding-left: 10px; padding-right: 2px; text-align: center; }
+/* 定比列内别再被 min-width 撑破压到邻列 */
+.bench-samp { min-width: 0; max-width: none; }
+.bench-res { min-width: 0; max-width: none; }
 /* 期望列 160px：两个按钮横排放得下，不再竖排硬挤 */
 .bench-exp { white-space: nowrap; display: flex; gap: 4px; }
 .bench-exp .btn { display: inline-block; }
@@ -2471,6 +2477,12 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .bsel-td { width: 26px; text-align: center; }
 .bsel-td input { accent-color: var(--accent); }
 .bench-sel-bar { border: 1px solid rgba(240, 180, 41, .35); background: rgba(240, 180, 41, .06); border-radius: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+/* .bench-bar 是 display:flex，会把 hidden 属性盖掉（选中 0 条时批量条还露着）→ 必须显式压掉 */
+.bench-sel-bar[hidden] { display: none !important; }
+.bench-sel-bar select {
+  height: 24px; font-size: 11px; color: var(--text-1); background: #0c1420;
+  border: 1px solid var(--line); border-radius: 6px; padding: 0 4px; max-width: 170px;
+}
 .ladder-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .ladder-table th, .ladder-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line-soft); }
 .ladder-table tbody tr { cursor: pointer; }

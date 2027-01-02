@@ -1403,7 +1403,7 @@ def _qq_rel_group_ensure(sid: int, belong: bool) -> int:
     """把样本归入常驻「QQ导入」相关性组（没有就建，单成员也允许）。
 
     rel_group_add 面板入口要求 ≥2 条，但 QQ 端是一条一条加的——这里直接维护组文件，
-    opt=4 → 属于（expect_rel=True），opt=5 → 混入（False）。已在组内的只更新期望。
+    opt=4 → 相关（expect_rel=True），opt=5 → 混入（False）。已在组内的只更新期望。
     """
     with _LOCK:
         groups = _groups_load()
@@ -1411,7 +1411,7 @@ def _qq_rel_group_ensure(sid: int, belong: bool) -> int:
         if g is None:
             gid = max([int(x.get("gid") or 0) for x in groups] or [0]) + 1
             g = {"gid": gid, "name": QQ_REL_GROUP_NAME,
-                 "note": "QQ 指令导入的相关性测试组（/加 4 属于 · /加 5 混入）",
+                 "note": "QQ 指令导入的相关性测试组（/加 4 相关 · /加 5 混入）",
                  "added_at": time.strftime("%Y-%m-%d %H:%M"),
                  "members": [], "results": {}}
             groups.append(g)
@@ -1485,7 +1485,7 @@ def add_from_qq(text: str, img_paths: list, ocr_text: str = "", opt: int = 0,
             samples.append(s)
             _save(samples)
             r = {"ok": True, "cid": sid, "label": label, "updated": False}
-    # 4/5：相关性轴 → 归入常驻「QQ导入」相关性组（属于/混入），≥2 图顺带标整组 rel 期望
+    # 4/5：相关性轴 → 归入常驻「QQ导入」相关性组（相关/混入），≥2 图顺带标整组 rel 期望
     if opt in (4, 5):
         gid = _qq_rel_group_ensure(sid, belong=(opt == 4))
         r["rel"] = {"gid": gid, "expect_rel": (opt == 4), "name": QQ_REL_GROUP_NAME}
@@ -1536,7 +1536,7 @@ def _groups_save(groups: list) -> None:
     p = _groups_path()
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        json.dump({"_说明": "相关性测试组：members 逐条标 expect_rel（True=属于这组 / False=混入的不相关内容），"
+        json.dump({"_说明": "相关性测试组：members 逐条标 expect_rel（True=相关·本组内容 / False=混入·不相关诱饵），"
                             "results 按「引擎|模型名」存探针判定（verdicts 按成员 cid）。",
                    "groups": groups}, f, ensure_ascii=False, indent=2)
     os.replace(tmp, p)
@@ -1550,7 +1550,7 @@ def _sample_brief(s: dict) -> dict:
 
 
 def rel_group_add(cids, name: str = "", note: str = "") -> dict:
-    """把几条样本建成一个相关性测试组：全部成员默认「属于这组」，之后逐条改标「混入」。"""
+    """把几条样本建成一个相关性测试组：全部成员默认标「相关」，之后逐条把诱饵改标「混入」。"""
     ids = []
     for x in (cids or []):
         try:
@@ -1577,11 +1577,11 @@ def rel_group_add(cids, name: str = "", note: str = "") -> dict:
                        "results": {}})
         _groups_save(groups)
     return {"ok": True, "gid": gid, "members": members,
-            "message": f"已建「组 #{gid}」：{len(members)} 名成员全部默认「属于这组」，把混入的改标「混入」后再跑探针"}
+            "message": f"已建「组 #{gid}」：{len(members)} 名成员默认都标「相关」，把要当诱饵的改标「混入」后再跑探针"}
 
 
 def rel_group_set(gid, cid, expect_rel) -> dict:
-    """改组内某个成员的期望：True=属于这组 / False=混入的不相关内容。"""
+    """改组内某个成员的期望：True=相关（本组内容） / False=混入（故意塞进来的不相关诱饵）。"""
     try:
         gid, cid = int(gid), int(cid)
     except (TypeError, ValueError):
@@ -1589,7 +1589,7 @@ def rel_group_set(gid, cid, expect_rel) -> dict:
     val = True if expect_rel in (True, "true", "1", "属于", "相关", "成套") else \
         False if expect_rel in (False, "false", "0", "混入", "不相关") else None
     if val is None:
-        return {"ok": False, "error": "expect_rel 取值：属于 / 混入"}
+        return {"ok": False, "error": "expect_rel 取值：相关 / 混入"}
     with _LOCK:
         groups = _groups_load()
         for g in groups:
@@ -1598,17 +1598,18 @@ def rel_group_set(gid, cid, expect_rel) -> dict:
                     if int(m.get("cid") or 0) == cid:
                         m["expect_rel"] = val
                         _groups_save(groups)
-                        return {"ok": True, "message": f"组 #{gid} 成员 #{cid} 已标「{'属于这组' if val else '混入'}」"}
+                        return {"ok": True, "message": f"组 #{gid} 成员 #{cid} 已标「{'相关' if val else '混入'}」"}
                 return {"ok": False, "error": f"组 #{gid} 里没有成员 #{cid}"}
     return {"ok": False, "error": f"没有相关性组 #{gid}"}
 
 
-def rel_group_members(gid, add_cids=None, remove_cid=None) -> dict:
-    """往组里加成员（混入样本/补充成员）或移除成员；后加进来的默认「混入」。"""
+def rel_group_members(gid, add_cids=None, remove_cid=None, expect_rel=False) -> dict:
+    """往组里加成员或移除成员；后加进来的默认标「混入」诱饵，expect_rel=True 则标「相关」。"""
     try:
         gid = int(gid)
     except (TypeError, ValueError):
         return {"ok": False, "error": "gid 无效"}
+    add_val = expect_rel in (True, "true", "1", "相关", "属于")
     with _LOCK:
         groups = _groups_load()
         g = next((x for x in groups if int(x.get("gid") or 0) == gid), None)
@@ -1629,7 +1630,7 @@ def rel_group_members(gid, add_cids=None, remove_cid=None) -> dict:
                     continue
                 if len(members) >= REL_GROUP_MAX_MEMBERS:
                     return {"ok": False, "error": f"一组最多 {REL_GROUP_MAX_MEMBERS} 名成员"}
-                members.append({"cid": c, "expect_rel": False})   # 后加进来的默认「混入」
+                members.append({"cid": c, "expect_rel": add_val})
         if remove_cid is not None:
             try:
                 rc = int(remove_cid)
