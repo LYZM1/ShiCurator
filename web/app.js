@@ -9936,9 +9936,79 @@ document.addEventListener("DOMContentLoaded", () => {
     custom_policy: { tab: "cp", name: "定制化内容处理策略" },
     lex: { tab: "lex", name: "词库与提示词" },
   };
+  // 2027-01-02：跑测页按钮 / 入口也纳入左侧搜索（搜「导入 / 相关 / 停止 / 天梯 / 说明」等能直接找到按钮，
+  // 点击切到「模型准确性测试」页并滚动高亮；弹窗内按钮会先打开对应弹窗再定位）。
+  // kw = 同义词/别名（只用于搜索匹配，不展示）；openSel = 弹窗内按钮需先点开的入口。
+  const _BENCH_ENTRIES = [
+    { label: "展开 / 收起说明（用法与注意事项）", path: "bench.help", sel: "#bench-help-toggle",
+      kw: "说明 帮助 用法 注意事项 提示 折叠 展开 收起 help" },
+    { label: "天梯榜（模型排行）", path: "bench.ladder", sel: "#bench-ladder-btn",
+      kw: "天梯榜 排行 排名 榜单 最优模型 ladder" },
+    { label: "刷新（重新载入样本与结果）", path: "bench.refresh", sel: "#bench-refresh",
+      kw: "刷新 重载 重新加载 更新 refresh" },
+    { label: "引擎：云端模型", path: "bench.engine.cloud", sel: '#bench-engine button[data-engine="cloud"]',
+      kw: "引擎 云端 云端模型 cloud 切换 选择" },
+    { label: "引擎：本地 VLM", path: "bench.engine.local", sel: '#bench-engine button[data-engine="local"]',
+      kw: "引擎 本地 本地vlm vlm local 切换 选择" },
+    { label: "引擎：两者对比", path: "bench.engine.both", sel: '#bench-engine button[data-engine="both"]',
+      kw: "引擎 对比 两者对比 both 切换" },
+    { label: "引擎：多模型对比", path: "bench.engine.multi", sel: '#bench-engine button[data-engine="multi"]',
+      kw: "多模型 对比 并排 对比多模型 multi" },
+    { label: "只重跑上次没达标的", path: "bench.onlyfailed", sel: "#bench-only-failed",
+      kw: "只重跑 没达标 未达标 失败 failed 跳过达标" },
+    { label: "开始跑测（按所选引擎重判全部样本）", path: "bench.start", sel: "#bench-start",
+      kw: "开始 开始跑测 跑测 测试 运行 启动 run start" },
+    { label: "停止跑测", path: "bench.stop", sel: "#bench-stop",
+      kw: "停止 停止跑测 中断 暂停 stop" },
+    { label: "导入样本（批量导入图片 / 原始消息）", path: "bench.import", sel: "#bench-import-open",
+      kw: "导入 导入样本 批量导入 上传 图片导入 原始消息导入 import" },
+    { label: "导入：导入所选图片（弹窗内）", path: "bench.import.imgs", sel: "#bench-imp-go1",
+      openSel: "#bench-import-open", kw: "导入图片 导入所选图片 确认导入 本地图片 上传" },
+    { label: "导入：按消息号导入原始消息（弹窗内）", path: "bench.import.msgs", sel: "#bench-imp-go2",
+      openSel: "#bench-import-open", kw: "原始消息 消息号 消息导入 导入原始消息 raw" },
+    { label: "导入：多图拆成单图样本（拆分开关）", path: "bench.import.split", sel: "#bench-imp-split",
+      openSel: "#bench-import-open", kw: "拆分 多图 子内容 拆成单图 split" },
+    { label: "相关性组（相关性测试组）", path: "bench.rel", sel: "#bench-rel-open",
+      kw: "相关性 相关性组 相关性测试组 相关 混入 探针 组 relation rel" },
+    { label: "搜索样本（编号 / 文字 / OCR / 期望 / 分类 / 模型名）", path: "bench.search", sel: "#bench-q",
+      kw: "搜索 搜索样本 查找 筛选 样本搜索 search" },
+    { label: "来源筛选：全部来源", path: "bench.src.all", sel: '#bench-src-chips button[data-src="all"]',
+      kw: "来源 筛选 全部来源 全部" },
+    { label: "来源筛选：面板收录", path: "bench.src.panel", sel: '#bench-src-chips button[data-src="panel"]',
+      kw: "来源 筛选 面板收录 候选 隔离 面板" },
+    { label: "来源筛选：QQ指令", path: "bench.src.qq", sel: '#bench-src-chips button[data-src="qq"]',
+      kw: "来源 筛选 qq指令 qq 指令 /加" },
+    { label: "来源筛选：原始消息", path: "bench.src.raw", sel: '#bench-src-chips button[data-src="raw"]',
+      kw: "来源 筛选 原始消息 raw" },
+    { label: "来源筛选：图片导入", path: "bench.src.image", sel: '#bench-src-chips button[data-src="image"]',
+      kw: "来源 筛选 图片导入 image" },
+    { label: "批量：应当转（勾选后显示）", path: "bench.sel.exp0", sel: '#bench-sel-bar [data-bsel-exp="应当转"]',
+      kw: "批量 批量改期望 应当转 勾选 选中" },
+    { label: "批量：不应转（勾选后显示）", path: "bench.sel.exp1", sel: '#bench-sel-bar [data-bsel-exp="不应转"]',
+      kw: "批量 批量改期望 不应转 勾选 选中" },
+    { label: "批量：应当隔离（勾选后显示）", path: "bench.sel.exp2", sel: '#bench-sel-bar [data-bsel-exp="应当隔离"]',
+      kw: "批量 批量改期望 应当隔离 隔离 勾选" },
+    { label: "批量：不应隔离（勾选后显示）", path: "bench.sel.exp3", sel: '#bench-sel-bar [data-bsel-exp="不应隔离"]',
+      kw: "批量 批量改期望 不应隔离 隔离 勾选" },
+    { label: "批量：⛓ 建新组（勾选 ≥2 条后显示）", path: "bench.sel.rel", sel: "#bench-sel-bar [data-bsel-rel]",
+      kw: "批量 建新组 建组 相关性组 相关 勾选" },
+    { label: "批量：＋加入·混入（勾选后显示）", path: "bench.sel.grp0", sel: '#bench-sel-bar [data-bsel-grp="0"]',
+      kw: "批量 加入已有组 加入组 混入 诱饵 勾选" },
+    { label: "批量：＋加入·相关（勾选后显示）", path: "bench.sel.grp1", sel: '#bench-sel-bar [data-bsel-grp="1"]',
+      kw: "批量 加入已有组 加入组 相关 勾选" },
+    { label: "批量：删除选中（勾选后显示）", path: "bench.sel.del", sel: "#bench-sel-bar [data-bsel-del]",
+      kw: "批量 批量删除 删除选中 删除 勾选" },
+    { label: "批量：取消勾选", path: "bench.sel.clear", sel: "#bench-sel-bar [data-bsel-clear]",
+      kw: "批量 取消勾选 清空勾选 勾选" },
+  ];
   const _paramIndex = () => {
     if (S._paramIndexCache) return S._paramIndexCache;
     const out = [];
+    _BENCH_ENTRIES.forEach((b) => out.push({
+      kind: "button", path: b.path, label: b.label, hint: b.hint || "", kw: b.kw || "",
+      group: "按钮 / 入口", secId: "bench", secTitle: "模型准确性测试 · 按钮与入口",
+      page: "bench", pageName: "模型准确性测试", anchor: "", sel: b.sel, openSel: b.openSel || "",
+    }));
     ((S.schema && S.schema.sections) || []).forEach((sec) => {
       if (sec.hidden && !_PARAM_PAGES[sec.id]) return;   // 纯隐藏且无页面的分节（如 keywords）不参与
       const pg = _PARAM_PAGES[sec.id] || { tab: "left", name: String(sec.title || "").split("（")[0] };
@@ -9961,7 +10031,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return out;
   };
   const _paramMatch = (it, terms) => {
-    const hay = [it.label, it.path, it.hint, it.group, it.secTitle, it.pageName].join(" ").toLowerCase();
+    const hay = [it.label, it.path, it.hint, it.group, it.secTitle, it.pageName, it.kw || ""].join(" ").toLowerCase();
     return terms.every((t) => hay.indexOf(t) >= 0);
   };
   // 关键字高亮（联合关键字每段都标；先切原文再转义，避免破坏 HTML）
@@ -10036,8 +10106,54 @@ document.addEventListener("DOMContentLoaded", () => {
     setTimeout(() => { if (!userMoved) go("smooth"); }, 120);
     setTimeout(() => { if (!userMoved) go("auto"); }, 420);
   };
+  // 2027-01-02：定位跑测页按钮/入口（切到跑测页 → 等渲染 → 弹窗类先点开对应弹窗 → 滚动 + 高亮）
+  const _benchLocateVisible = (el) => !!(el && el.offsetParent !== null && !(el.closest && el.closest("[hidden]")));
+  const _benchLocateFlash = (el) => {
+    document.querySelectorAll(".bench-locate").forEach((n) => n.classList.remove("bench-locate"));
+    try { el.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
+    void el.offsetWidth;
+    el.classList.add("bench-locate");
+    setTimeout(() => { try { el.classList.remove("bench-locate"); } catch (e) {} }, 4200);
+  };
+  const locateBenchEntry = async (it, terms) => {
+    try {
+      // 已经在跑测页时不再整页重渲染（避免点一次搜索结果就重新拉数据/重画表格）
+      const onBench = S.tab === "bench" && document.querySelector("#pane-bench.active");
+      if (!onBench) switchTabTo("bench");
+    } catch (e) {}
+    try { const p = S._tabRenderPromise; if (p && typeof p.then === "function") await p; } catch (e) {}
+    const find = () => document.querySelector(it.sel);
+    // 弹窗内按钮（导入弹窗 / 相关性组弹窗）：弹窗还没开 → 先点入口打开（入口名 -open ↔ 弹窗 -pop）
+    if (it.openSel) {
+      const popEl = document.querySelector(it.openSel.replace(/-open$/, "-pop"));
+      if (popEl && popEl.hidden) {
+        const opener = document.querySelector(it.openSel);
+        if (opener) { try { opener.click(); } catch (e) {} }
+      }
+    }
+    let el = null;
+    for (let i = 0; i < 30; i++) {
+      el = find();
+      if (el) break;                      // 元素在就停（可见性下面单独提示，不为隐藏按钮空等 3 秒）
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!el) {
+      toast("跑测页找不到该按钮", "warn", `${it.label}：当前状态下不显示（可能要等样本加载完、或切到对应引擎模式）`, 4600);
+      return;
+    }
+    if (!_benchLocateVisible(el)) {
+      const why = /勾选/.test(it.label)
+        ? "先在样本表勾选样本，该按钮才会出现"
+        : "当前状态下隐藏或不可用（例如没有样本 / 跑测进行中 / 多模型对比模式）";
+      toast("按钮当前不显示", "warn", `${it.label} —— ${why}`, 5000);
+      return;
+    }
+    _benchLocateFlash(el);
+    toast("已定位到按钮", "", `模型准确性测试 · ${it.label}`, 2600);
+  };
   const locateParam = async (it, terms) => {
     if (!it) return;
+    if (it.kind === "button") { await locateBenchEntry(it, terms); return; }
     // 只保留当前定位这一个参数上的关键字高亮：先清掉其它分节里的旧 mark
     document.querySelectorAll("#sections .section").forEach((s) => smClear(s));
     document.querySelectorAll(".field.param-locate").forEach((n) => n.classList.remove("param-locate"));
@@ -10112,19 +10228,22 @@ document.addEventListener("DOMContentLoaded", () => {
     const CAP = 120;
     const shown = hits.slice(0, CAP);
     const rows = shown.map((it) => {
-      const pgTag = it.page === "left" ? "" : `<span class="pr-pg">${esc(it.pageName)}</span>`;
-      return `<div class="pr-row" role="button" tabindex="0" data-pr-path="${esc(it.path)}" data-pr-sec="${esc(it.secTitle)}" data-pr-page="${esc(it.pageName)}" data-pr-anchor="${esc(it.anchor)}" title="点击定位到完整参数">
+      const isBtn = it.kind === "button";
+      const pgTag = it.page === "left" ? ""
+        : `<span class="pr-pg${isBtn ? " pr-pg-btn" : ""}">${esc(it.pageName)}${isBtn ? " · 按钮" : ""}</span>`;
+      const goTip = isBtn ? "点击定位到该按钮（切到跑测页并高亮）" : "点击定位到完整参数";
+      return `<div class="pr-row" role="button" tabindex="0" data-pr-path="${esc(it.path)}" data-pr-sec="${esc(it.secTitle)}" data-pr-page="${esc(it.pageName)}" data-pr-anchor="${esc(it.anchor || "")}" title="${goTip}">
         <div class="pr-main">
           <div class="pr-line1"><span class="pr-label">${_hlTerms(it.label, terms)}</span>${pgTag}</div>
           <div class="pr-path"><code>${_hlTerms(it.path, terms)}</code><span class="pr-sec">${_hlTerms(it.secTitle + (it.group ? " · " + it.group : ""), terms)}</span></div>
         </div>
-        <span class="pr-go" title="点击定位到完整参数">定位 ›</span>
+        <span class="pr-go" title="${goTip}">定位 ›</span>
       </div>`;
     }).join("");
     host.hidden = false;
-    host.innerHTML = `<div class="pr-head"><b>搜索结果</b><span class="pr-cnt">${hits.length ? `共 ${hits.length} 个匹配参数` : "0 个匹配参数"}</span>`
-      + `<span class="pr-tip">点击整行定位到完整参数（自动展开大类/分组并高亮）${hits.length > CAP ? ` · 仅显示前 ${CAP} 条，继续输入可缩小范围` : ""}</span></div>`
-      + (rows || '<div class="pr-empty">没有匹配的参数；多个关键词用空格分隔（需同时命中）</div>');
+    host.innerHTML = `<div class="pr-head"><b>搜索结果</b><span class="pr-cnt">${hits.length ? `共 ${hits.length} 个匹配项` : "0 个匹配项"}</span>`
+      + `<span class="pr-tip">点击整行定位：参数 → 展开分组并高亮；按钮 → 切到对应页面并高亮该按钮${hits.length > CAP ? ` · 仅显示前 ${CAP} 条，继续输入可缩小范围` : ""}</span></div>`
+      + (rows || '<div class="pr-empty">没有匹配的参数或按钮；多个关键词用空格分隔（需同时命中）</div>');
     host.querySelectorAll(".pr-row").forEach((elx, i) => { elx._paramHit = shown[i]; });
     return Array.from(host.querySelectorAll(".pr-row"));
   };
@@ -10147,6 +10266,7 @@ document.addEventListener("DOMContentLoaded", () => {
       S._prAutoOpened = [];
       document.querySelectorAll("#sections .section").forEach((sec) => smClear(sec));
       document.querySelectorAll(".field.param-locate").forEach((n) => n.classList.remove("param-locate"));
+      document.querySelectorAll(".bench-locate").forEach((n) => n.classList.remove("bench-locate"));
       if (typeof syncFoldButtons === "function") syncFoldButtons();
       _paramNav.clear();
       return;

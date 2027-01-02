@@ -2171,6 +2171,13 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
   animation: param-locate-pulse 1.6s ease-out 2;
   border-radius: 8px; outline: 2px solid rgba(240, 180, 41, .55); outline-offset: 2px;
 }
+/* 2027-01-02：左侧搜索定位到跑测页按钮时的闪烁高亮 + 搜索结果「按钮」标签 */
+.bench-locate {
+  animation: param-locate-pulse 1.6s ease-out 2;
+  border-radius: 8px; outline: 2px solid rgba(240, 180, 41, .75); outline-offset: 2px;
+  position: relative; z-index: 5;
+}
+.pr-pg-btn { color: var(--accent); border-color: rgba(240, 180, 41, .45); background: rgba(240, 180, 41, .10); }
 
 /* 2026-12-31 第 5/9 条 */
 .cthumbs img.extra, .qthumbs img.extra { display: none; }
