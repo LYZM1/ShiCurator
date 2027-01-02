@@ -11035,6 +11035,7 @@ function _benchRow(s, selKey, multi, selKeys, models) {
         <button class="btn xs danger" data-bdel type="button" title="从样本库删除（连同复制的图片）">删除</button>
       </div>`;
   return `<tr data-cid="${esc(String(s.cid))}">
+    <td class="bsel-td"><input type="checkbox" class="bsel" data-cid="${esc(String(s.cid))}" title="勾选这条样本；勾选后上方出现批量操作条"${(S.benchSel && S.benchSel.has(String(s.cid))) ? " checked" : ""}></td>
     <td><b>#${esc(String(s.cid))}</b><div class="bench-note">${esc(s.added_at || "")}</div></td>
     <td class="bench-samp">
       <div class="bench-text" title="点击展开 / 收起全文">${esc(txt)}</div>
@@ -11087,6 +11088,13 @@ async function benchLoadRows(reset, opts) {
       tb.querySelectorAll(".bench-thumbs img").forEach((im) => {
         im.onclick = (e) => { e.stopPropagation(); qLightbox(im.dataset.full, im.alt); };
       });
+      tb.querySelectorAll(".bsel").forEach((cb) => {
+        cb.onchange = () => {
+          if (!S.benchSel) S.benchSel = new Set();
+          if (cb.checked) S.benchSel.add(cb.dataset.cid); else S.benchSel.delete(cb.dataset.cid);
+          _benchSelBarUi();
+        };
+      });
     }
     const sen = document.getElementById("bench-sentinel");
     if (sen) sen.hidden = S.benchRowsDone;
@@ -11134,6 +11142,95 @@ function _benchRowsUi() {
       };
     });
   }
+  _benchSelUi();
+}
+
+/* ---- 样本表多选：勾选 → 批量标期望 / 建相关组 / 删除（2027-01-02）---- */
+function _benchSelUi() {
+  if (!S.benchSel) S.benchSel = new Set();
+  const bar = document.getElementById("bench-sel-bar");
+  const selAll = document.getElementById("bench-sel-all");
+  const cbs = Array.from(document.querySelectorAll("#bench-tbody .bsel"));
+  // 已删除/已滚走的 cid 清出去，保持勾选集合与当前列表一致
+  const live = new Set(cbs.map((c) => String(c.dataset.cid)));
+  S.benchSel.forEach((c) => { if (!live.has(c)) S.benchSel.delete(c); });
+  cbs.forEach((c) => { c.checked = S.benchSel.has(String(c.dataset.cid)); });
+  if (selAll) {
+    selAll.checked = cbs.length > 0 && cbs.every((c) => c.checked);
+    selAll.indeterminate = !selAll.checked && cbs.some((c) => c.checked);
+    if (!selAll._bnd) {
+      selAll._bnd = true;
+      selAll.onchange = () => {
+        if (!S.benchSel) S.benchSel = new Set();
+        cbs.forEach((c) => {
+          c.checked = selAll.checked;
+          if (selAll.checked) S.benchSel.add(String(c.dataset.cid)); else S.benchSel.delete(String(c.dataset.cid));
+        });
+        _benchSelUi();
+      };
+    }
+  }
+  if (bar) {
+    bar.hidden = S.benchSel.size === 0;
+    const cnt = document.getElementById("bench-sel-count");
+    if (cnt) cnt.textContent = `已勾选 ${S.benchSel.size} 条：`;
+  }
+}
+
+function _benchSelBarBind() {
+  const bar = document.getElementById("bench-sel-bar");
+  if (!bar || bar._bnd) return;
+  bar._bnd = true;
+  const selArr = () => Array.from(S.benchSel || []).map(Number);
+  const after = async (msg) => {
+    S.benchSel = new Set();
+    S._benchRowsStale = true;
+    await loadBench(true);
+    if (msg) toast("批量操作完成", "ok", msg, 4000);
+  };
+  bar.querySelectorAll("[data-bsel-exp]").forEach((b) => {
+    b.onclick = async () => {
+      const cids = selArr();
+      if (!cids.length) return;
+      const lab = b.dataset.bselExp;
+      if (!window.confirm(`把勾选的 ${cids.length} 条样本期望批量改为「${lab}」？`)) return;
+      let okN = 0, errN = 0;
+      for (const cid of cids) {
+        try {
+          const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "set_expect", cid, expect: (lab === "应当转" || lab === "不应隔离"), label: lab }) });
+          (r.ok === false) ? errN++ : okN++;
+        } catch (e) { errN++; }
+      }
+      after(`成功 ${okN} 条${errN ? `，失败 ${errN} 条` : ""}（期望 → ${lab}）`);
+    };
+  });
+  bar.querySelector("[data-bsel-rel]").onclick = async () => {
+    const cids = selArr();
+    if (cids.length < 2) return toast("至少勾 2 条样本", "warn", "相关性组至少要 2 名成员", 4000);
+    if (!window.confirm(`把勾选的 ${cids.length} 条样本建成一个新的相关性测试组？\n\n· 成员默认全部标「属于」（本就相关的一组）\n· 要混入不相关内容，建好后再到「⛓ 相关性组」弹窗里加\n· 之后点「跑探针」测模型能不能逐条判准`)) return;
+    try {
+      const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "rel_group_add", cids }) });
+      if (r.ok === false) return toast("建组失败", "err", r.error || "", 6000);
+      S.benchSel = new Set();
+      _benchSelUi();
+      toast("建组成功", "ok", (r.message || "") + "；到「⛓ 相关性组」标混入 / 跑探针", 6000);
+    } catch (e) { toast("建组失败", "err", String((e && e.message) || e), 6000); }
+  };
+  bar.querySelector("[data-bsel-del]").onclick = async () => {
+    const cids = selArr();
+    if (!cids.length) return;
+    if (!window.confirm(`删除勾选的 ${cids.length} 条样本？\n\n· 连同图片副本与各模型跑测结果一起删\n· 不影响候选 / 隔离区原条目`)) return;
+    try {
+      const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "delete", cids }) });
+      if (r.ok === false) return toast("删除失败", "err", r.error || "", 6000);
+      after(r.message || `已删除 ${cids.length} 条`);
+    } catch (e) { toast("删除失败", "err", String((e && e.message) || e), 6000); }
+  };
+  bar.querySelector("[data-bsel-clear]").onclick = () => {
+    S.benchSel = new Set();
+    document.querySelectorAll("#bench-tbody .bsel").forEach((c) => { c.checked = false; });
+    _benchSelUi();
+  };
 }
 
 async function benchRunSubmit(body) {  try {
@@ -11296,6 +11393,7 @@ function _benchRelPop() {
       });
       const good = (v != null) ? (v === m.expect_rel) : null;
       return `<span class="rel-mem" title="${esc(String(m.text || "（无文字）").slice(0, 120))}（${m.n_imgs || 0} 图）">
+        <img class="rel-mem-thumb" src="/api/bench_img?cid=${encodeURIComponent(String(m.cid))}&i=0&w=80" loading="lazy" alt="" onerror="this.style.display='none'">
         <b>#${esc(String(m.cid))}</b>
         <button type="button" class="btn xs ghost${m.expect_rel ? " on-yes" : ""}" data-relmem="1" data-gid="${g.gid}" data-mcid="${m.cid}" title="标为「属于这组」（本就相关的内容）">属于</button>
         <button type="button" class="btn xs ghost${m.expect_rel === false ? " on-no" : ""}" data-relmem="0" data-gid="${g.gid}" data-mcid="${m.cid}" title="标为「混入」（故意塞进来的不相关内容）">混入</button>
@@ -11326,11 +11424,17 @@ function _benchRelPop() {
   const picker = samples.length
     ? `<div class="imp-sec">
         <b>建组 / 加成员</b>
-        <div class="bench-note">勾选样本（候选区 / 隔离区「加入跑测」进来的，或「⬆ 导入样本」导进来的），然后<b>建组</b>（全员默认「属于」）或<b>加入已有组</b>（默认「混入」——正好用来塞不相关内容）。</div>
+        <div class="bench-note">勾选下面带缩略图的样本（候选区 / 隔离区「加入跑测」进来的，或「⬆ 导入样本」导进来的），然后<b>建组</b>（全员默认「属于」）或<b>加入已有组</b>（默认「混入」——正好用来塞不相关内容）。建好组后逐条核对「属于 / 混入」，再点组卡片上的「跑探针」。</div>
         <div class="rel-pick-bar"><input type="text" id="rel-pick-q" placeholder="按编号 / 文字筛选样本（空格分隔多词）">
           ${groups.length ? `<select id="rel-pick-g">${groups.map((g) => `<option value="${g.gid}">${esc(g.name || "组 #" + g.gid)}</option>`).join("")}</select>` : ""}
         </div>
-        <div class="rel-pick-list">${samples.map((s) => `<label class="rel-pick-it"><input type="checkbox" value="${esc(String(s.cid))}"> <b>#${esc(String(s.cid))}</b> ${(s.images || []).length}图 ${esc(String(s.text || s.forward_summary || s.ocr_text || "").slice(0, 40))}</label>`).join("")}</div>
+        <div class="rel-pick-list">${samples.map((s) => {
+          const nImgs = (s.images || []).length;
+          const thumb = nImgs
+            ? `<img class="rel-pick-thumb" src="/api/bench_img?cid=${encodeURIComponent(String(s.cid))}&i=0&w=80" loading="lazy" alt="" onerror="this.style.display='none'">`
+            : `<span class="rel-pick-thumb rel-pick-noimg" title="纯文字样本（无图）">文</span>`;
+          return `<label class="rel-pick-it">${thumb} <input type="checkbox" value="${esc(String(s.cid))}"> <b>#${esc(String(s.cid))}</b> <span class="rel-pick-txt">${nImgs ? nImgs + "图 " : ""}${esc(String(s.text || s.forward_summary || s.ocr_text || "").slice(0, 40))}</span></label>`;
+        }).join("")}</div>
         <div class="rel-pick-bar">
           <button type="button" class="btn sm primary" id="rel-pick-new">用选中样本建组</button>
           <button type="button" class="btn sm ghost" id="rel-pick-add"${groups.length ? "" : " disabled"}>加入选中组（作为混入）</button>
@@ -11338,8 +11442,18 @@ function _benchRelPop() {
       </div>`
     : `<div class="imp-sec"><b>建组</b><div class="bench-note">样本库还是空的：先去候选区 / 隔离区把内容「加入跑测」，或用「⬆ 导入样本」导进来。</div></div>`;
   return `<div class="imp-head"><b>相关性测试组</b>
-      <span class="bench-note">本就相关的一组内容，拆开 + 故意混入不相关的，测模型能不能逐条判准谁属于这组</span>
+      <span class="bench-note">测模型能不能认出「谁和谁是一组」：本就相关的一组内容拆开成员 + 故意混入不相关的，跑探针逐条判「属于 / 混入」，算判准率</span>
       <button type="button" class="btn xs ghost" id="bench-rel-close">关闭</button></div>
+    <div class="rel-how">
+      <b>三步用法：</b>
+      ① <b>建组</b>——在下方勾选样本点「用选中样本建组」（也可直接在样本表勾选多条点「⛓ 建相关组」）；
+      ② <b>标期望</b>——组内逐条核对「属于 / 混入」（本就相关的标属于；故意塞进来的不相关内容标混入）；
+      ③ <b>跑探针</b>——点组卡片上的「跑探针」，模型逐条判「属于 / 混入」，与你的期望比对出判准率。
+      <div class="bench-note" style="margin-top:4px">
+      · <b>QQ 端导入</b>：QQ 里引用消息发「/加 4」= 属于、「/加 5」= 混入，会自动进常驻「<b>QQ导入</b>」组（没有组时自动创建），不用手动建组；这里能直接看到并继续管理。
+      · <b>一个 #编号 = 一条内容</b>（一张图+配文 / 一段文字）。多图消息想逐条测，导入时选「拆分」每张一条；想整组测相关性就不拆分（全部图同存一条）。跑测按样本逐条跑，不会自动拆。
+      · 探针只是<b>跑测专用压测</b>，线上没有独立的「相关性」输出；组删除后成员样本与它们的跑测结果不受影响。</div>
+    </div>
     ${gList}
     ${picker}`;
 }
@@ -11506,7 +11620,7 @@ async function renderBenchPage() {
           <h4>期望怎么标（两条轴）</h4>
           <ul>
             <li><b>转发轴</b>（四选一）：候选区来的标 <b>应当转 / 不应转</b>；隔离区来的标 <b>不应隔离 / 应当隔离</b>。「不应隔离」= 你认为隔离错了、其实能发；「应当隔离」= 你认为隔离对了。判过线 = 分数达到当前门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且 <code>worth ≠ false</code>；期望「能发」的样本过线算符合，期望「不能发」的没过线算符合。</li>
-            <li><b>相关性轴</b>（可叠加，不影响转发轴）：≥2 图样本可直接标 <b>相关 / 不相关</b>（行内按钮），本地跑测时用相关性探针实测整组；也可把本就相关的一组内容勾选进「⛓ 相关性组」，再混入不相关样本（成员标「属于 / 混入」），跑探针逐条判准。天梯榜与 KPI 的「相关判定」列就是这两部分的判准率。QQ 端「/加 4 / /加 5」会自动进常驻「QQ导入」组（4=属于、5=混入）。</li>
+            <li><b>相关性轴</b>（可叠加，不影响转发轴）：≥2 图样本可直接标 <b>相关 / 不相关</b>（行内按钮），本地跑测时用相关性探针实测整组；也可勾选样本批量建「⛓ 相关性组」，再混入不相关样本（成员标「属于 / 混入」），跑探针逐条判准。天梯榜与 KPI 的「相关判定」列就是这两部分的判准率。QQ 端「/加 4 / /加 5」会自动进常驻「QQ导入」组（4=属于、5=混入）。</li>
             <li>期望分类可单独更正（行内下拉「分类不限」）：改过之后判过线按更正后分类的门槛重算，模型归错类会标「改判」。</li>
           </ul>
           <h4>怎么加样本（三种途径）</h4>
@@ -11515,14 +11629,20 @@ async function renderBenchPage() {
             <li><b>跑测页导入</b>：工具栏「⬆ 导入样本」——本地图片每张一条；原始消息（图文混排 / 单条多图 / 合并卡 / 连发）按消息号导入，可拆分逐条测也可整条一条。导入后自动初判（本地 VLM 在线用本地；不在线用云端代劳，不计线上用量）。</li>
             <li><b>QQ 端指令</b>（仅管理员）：引用一条消息发「/加 选项」——<code>0.应当转 1.不应转 2.不应隔离 3.应当隔离 4.相关 5.混入</code>，例如「/加 1」。文件/视频不能加，链接分享卡片可以（自动抽标题摘要），单条多图整条收；本地 VLM 在线自动初判，不在线用云端代劳并在回执里说明。同一条消息重复加 = 更新期望。发「/加」不带选项会回用法。</li>
           </ol>
+          <h4>样本粒度与拆分（一个编号 = 一条内容）</h4>
+          <ul>
+            <li>每个 <code>#编号</code> 就是一个<b>内容单元</b>：一张图（+配文/OCR）、一段文字，或多图整条——跑测按样本逐条跑，<b>不会自动再拆</b>。</li>
+            <li>想把一条多图消息拆开逐条测：导入时选<b>「拆分」</b>（每张图一条，配文挂第一张）；想整组测相关性：选<b>「不拆分」</b>（全部图同存一条，可标「相关 / 不相关」）。QQ 端 /加 是整条收（不拆）。</li>
+            <li>样本表左侧勾选框支持<b>多选批量</b>：批量改期望（四选一）、批量删除、一键建相关性组；表头勾选框全选当前已加载的行。</li>
+          </ul>
+        </div>
+        <div>
           <h4>怎么跑与看结果</h4>
           <ol>
             <li><b>选引擎</b>：<b>云端模型</b>（线上云端定稿链路，真实消耗 API 配额）/ <b>本地 VLM</b>（本机模型，与线上同一口径）/ <b>两者对比</b>（同一批各跑一遍看分歧）/ <b>多模型对比</b>（不跑测不花 token，把已跑过的多个模型存档并排比）。</li>
             <li><b>看结果</b>：每个跑过的模型结果<b>各存一份</b>（「已跑过的模型」条里切换查看）；每行显示「符合·应当转过线 / 符合·不应转没过 / 误杀 / 误放 / 出错」，并标出与<b>同一模型</b>上次相比的 ↑进步 / ↓退步。「最优模型」卡给出云端 / 本地各自最优，「天梯榜」看全部排行。</li>
             <li><b>找样本</b>：样本列表上方搜索框（空格分词联合查编号 / 文字 / OCR / 备注 / 期望 / 分类 / 模型名），来源 chips 一键筛出「面板收录 / QQ指令 / 原始消息 / 图片导入」；列表<b>滚动触底自动加载</b>下一批（左下角有已显示 / 总数计数）。</li>
           </ol>
-        </div>
-        <div>
           <h4>注意</h4>
           <ul>
             <li class="warn"><b>云端会真实消耗 API 配额</b>：云端跑测每条样本真实请求一次（带图算图片 token）；样本多时先「只重跑上次没达标的」或单条「重跑」控量。跑测不计入今日 token 用量统计。初判走云端代劳时同样不计数。</li>
@@ -11581,9 +11701,19 @@ async function renderBenchPage() {
         .map(([v, t]) => `<button type="button" class="btn xs ghost${(S.benchSrc || "all") === v ? " on" : ""}" data-src="${v}">${t}</button>`).join("")}</span>
       <span class="bench-note" id="bench-rows-line"></span>
     </div>
+    <div class="bench-bar bench-sel-bar" id="bench-sel-bar" hidden>
+      <span class="bench-note" id="bench-sel-count"></span>
+      <button type="button" class="btn xs ghost" data-bsel-exp="应当转" title="把勾选样本的期望批量改为「应当转」（你认为模型该判它们过线）">应当转</button>
+      <button type="button" class="btn xs ghost" data-bsel-exp="不应转" title="把勾选样本的期望批量改为「不应转」（你认为模型不该判它们过线）">不应转</button>
+      <button type="button" class="btn xs ghost" data-bsel-exp="应当隔离" title="批量标「应当隔离」（你认为当时隔离对了的隔离区样本）">应当隔离</button>
+      <button type="button" class="btn xs ghost" data-bsel-exp="不应隔离" title="批量标「不应隔离」（你认为隔离错了、其实能发的隔离区样本）">不应隔离</button>
+      <button type="button" class="btn xs ghost" data-bsel-rel title="把勾选样本（≥2 条）建成一个新的相关性测试组，成员默认全部「属于」；要混入不相关的再到「⛓ 相关性组」里加">⛓ 建相关组</button>
+      <button type="button" class="btn xs danger" data-bsel-del title="删除勾选样本（连同图片副本与各模型结果）">删除选中</button>
+      <button type="button" class="btn xs ghost" data-bsel-clear title="清空勾选">取消勾选</button>
+    </div>
     <div class="bench-wrap" id="bench-rows-wrap">
       <table class="bench-table">
-        <thead><tr><th>#</th><th>样本（当时内容）</th><th>期望</th><th>结果 · ${multi ? `对比 ${selKeys.length} 个模型` : (selModel ? esc(selLabel) : "（还没跑过模型）")}</th><th>操作</th></tr></thead>
+        <thead><tr><th class="bsel-td"><input type="checkbox" id="bench-sel-all" title="全选 / 全不选当前已加载的行"></th><th>#</th><th>样本（当时内容）</th><th>期望</th><th>结果 · ${multi ? `对比 ${selKeys.length} 个模型` : (selModel ? esc(selLabel) : "（还没跑过模型）")}</th><th>操作</th></tr></thead>
         <tbody id="bench-tbody"></tbody>
       </table>
       <div id="bench-sentinel" hidden style="height:1px"></div>
@@ -11750,6 +11880,7 @@ async function renderBenchPage() {
     im.onclick = (e) => { e.stopPropagation(); qLightbox(im.dataset.full, im.alt); };
   });
   _benchRowsUi();
+  _benchSelBarBind();
   scheduleBenchPoll();
 }
 

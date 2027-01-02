@@ -2438,7 +2438,7 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 /* ---- D-039f 导入样本 / 相关性组弹层（视觉居中） ---- */
 .bench-pop {
   position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 310;
-  width: min(680px, calc(100vw - 40px)); max-height: calc(100vh - 100px); overflow: auto;
+  width: min(880px, calc(100vw - 40px)); max-height: calc(100vh - 80px); overflow: auto;
   background: #0e141d; border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, .5); padding: 12px 14px; text-align: left;
 }
@@ -2459,9 +2459,18 @@ mark.sm-hl.cur { background: var(--accent); color: #0c1118; box-shadow: 0 0 0 2p
 .rel-pick-bar { display: flex; gap: 6px; margin: 6px 0; align-items: center; }
 .rel-pick-bar input[type="text"], .rel-pick-bar select { font-size: 12px; background: var(--bg-2, #141b26); color: var(--text-1); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
 .rel-pick-bar input[type="text"] { flex: 1; }
-.rel-pick-list { max-height: 200px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; margin: 4px 0; }
-.rel-pick-it { display: block; font-size: 11.5px; color: var(--text-2); padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.rel-pick-it input { accent-color: var(--accent); }
+.rel-pick-list { max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; margin: 4px 0; }
+.rel-pick-it { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-2); padding: 3px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rel-pick-it input { accent-color: var(--accent); flex: 0 0 auto; }
+.rel-pick-thumb { width: 34px; height: 26px; object-fit: cover; border-radius: 4px; flex: 0 0 auto; background: rgba(255,255,255,.05); }
+.rel-pick-noimg { display: inline-flex; align-items: center; justify-content: center; font-size: 10px; color: var(--text-2); }
+.rel-pick-txt { overflow: hidden; text-overflow: ellipsis; }
+.rel-how { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 6px 0 8px; font-size: 12px; color: var(--text-2); line-height: 1.7; }
+.rel-how b { color: var(--accent); }
+.rel-mem-thumb { width: 22px; height: 18px; object-fit: cover; border-radius: 3px; flex: 0 0 auto; }
+.bsel-td { width: 26px; text-align: center; }
+.bsel-td input { accent-color: var(--accent); }
+.bench-sel-bar { border: 1px solid rgba(240, 180, 41, .35); background: rgba(240, 180, 41, .06); border-radius: 8px; margin-bottom: 8px; flex-wrap: wrap; }
 .ladder-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .ladder-table th, .ladder-table td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line-soft); }
 .ladder-table tbody tr { cursor: pointer; }

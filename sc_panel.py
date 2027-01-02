@@ -1523,7 +1523,8 @@ class Handler(BaseHTTPRequestHandler):
                                                            str(body.get("note") or ""),
                                                            label=str(body.get("label") or "")))
                 if act == "set_expect":
-                    return _json(self, sc_bench.set_expect(body.get("cid"), bool(body.get("expect", True))))
+                    return _json(self, sc_bench.set_expect(body.get("cid"), bool(body.get("expect", True)),
+                                                           str(body.get("label") or "")))
                 if act == "delete":
                     cids = body.get("cids")
                     if not cids and body.get("cid"):

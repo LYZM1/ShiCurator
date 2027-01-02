@@ -886,23 +886,32 @@ def delete_model(key: str) -> dict:
             "message": f"已删除该模型在 {removed} 条样本上的跑测结果（样本和其它模型的结果都还在）"}
 
 
-def set_expect(cid, expect: bool) -> dict:
+def set_expect(cid, expect: bool, label: str = "") -> dict:
     try:
         cid = int(cid)
     except (TypeError, ValueError):
         return {"ok": False, "error": "cid 无效"}
     expect = bool(expect)
+    label = str(label or "").strip()
+    if label not in ("应当转", "不应转", "应当隔离", "不应隔离"):
+        label = ""
     with _LOCK:
         samples = _load()
         for s in samples:
             if int(s.get("cid") or 0) == cid:
                 e = s.get("expect") if isinstance(s.get("expect"), dict) else {}
-                # 原来标的是隔离区语义（应当隔离/不应隔离）→ 切期望时保持隔离语义；
-                # 否则按候选语义（应当转/不应转）
-                old = str(e.get("label") or "")
-                lab = ("不应隔离" if expect else "应当隔离") if old in ("应当隔离", "不应隔离") \
-                    else ("应当转" if expect else "不应转")
-                e["shareable"] = expect
+                if label:
+                    # 显式指定标签（批量操作用）：直接落，转发/隔离语义都允许；
+                    # shareable 由标签本身推导（应当转 / 不应隔离 = 能发）
+                    lab = label
+                    e["shareable"] = lab in ("应当转", "不应隔离")
+                else:
+                    # 原来标的是隔离区语义（应当隔离/不应隔离）→ 切期望时保持隔离语义；
+                    # 否则按候选语义（应当转/不应转）
+                    old = str(e.get("label") or "")
+                    lab = ("不应隔离" if expect else "应当隔离") if old in ("应当隔离", "不应隔离") \
+                        else ("应当转" if expect else "不应转")
+                    e["shareable"] = expect
                 e["label"] = lab
                 e["note"] = f"用户标注：{lab}"
                 s["expect"] = e
