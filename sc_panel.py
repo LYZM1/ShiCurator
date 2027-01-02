@@ -1501,6 +1501,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bench":
                 body = _read_json(self)
                 act = str(body.get("action") or "")
+                if act == "samples_page":
+                    return _json(self, sc_bench.samples_page(str(body.get("q") or ""),
+                                                             str(body.get("src") or "all"),
+                                                             body.get("page") or 0,
+                                                             body.get("size") or 30))
                 if act == "run":
                     if not HOOKS.get("action"):
                         return _json(self, {"ok": False, "error": "引擎未就绪（面板孤立运行），没法调模型跑测"})

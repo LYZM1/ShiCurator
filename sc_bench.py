@@ -641,6 +641,41 @@ def payload() -> dict:
     }
 
 
+def samples_page(q: str = "", src: str = "all", page: int = 0, size: int = 30) -> dict:
+    """样本列表分页 + 搜索 + 来源筛选（2027-01-02）：跑测页滚动触底动态载入下一批。
+
+    q：空格分词多词 AND，匹配样本全部可读字段（编号/文字/OCR/备注/期望/分类/模型名…）。
+    src：all / panel（候选或隔离区收录）/ qq（QQ 指令导入）/ raw（原始消息导入）/ image（图片导入）。
+    """
+    samples = _load()
+
+    def _hay(s: dict) -> str:
+        e = s.get("expect") if isinstance(s.get("expect"), dict) else {}
+        v = s.get("current_model_verdict") or {}
+        parts = [s.get("cid"), s.get("text"), s.get("forward_summary"), s.get("ocr_text"),
+                 s.get("note"), s.get("added_at"), e.get("label"), e.get("note"),
+                 e.get("category"), v.get("category"), v.get("reason"),
+                 ("" if v.get("score") is None else v.get("score")),
+                 (s.get("src") or {}).get("kind")]
+        for r in (s.get("model_results") or {}).values():
+            if isinstance(r, dict):
+                parts += [r.get("model"), r.get("category"), r.get("reason")]
+        return " ".join(str(x) for x in parts if x is not None).lower()
+
+    terms = [t.lower() for t in str(q or "").split() if t.strip()]
+    rows = [s for s in samples if all(t in _hay(s) for t in terms)]
+    if src and str(src) != "all":
+        want = str(src)
+        rows = [s for s in rows
+                if str((s.get("src") or {}).get("kind") or "panel") == want]
+    page = max(0, int(page or 0))
+    size = max(1, min(200, int(size or 30)))
+    start = page * size
+    chunk = rows[start:start + size]
+    return {"ok": True, "rows": [_view(s) for s in chunk], "total": len(rows),
+            "page": page, "size": size, "has_more": start + len(chunk) < len(rows)}
+
+
 def start_run(engine: str = "cloud", cids=None, only_failed: bool = False) -> dict:
     engine = str(engine or "cloud").strip().lower()
     if engine not in ENGINES:
@@ -1087,11 +1122,31 @@ def _copy_bench_img(src_path: str, sid: int) -> str:
     return f"{sid}_{base}"
 
 
+def _prejudge_store(sid: int, engine: str, model: str, out: dict) -> None:
+    """初判结果写进该样本的模型存档（local/cloud 各自独立 key）。"""
+    with _LOCK:
+        cur = _load()
+        cs = next((x for x in cur if int(x.get("cid") or 0) == int(sid)), None)
+        if cs is not None:
+            mr = cs.get("model_results")
+            if not isinstance(mr, dict):
+                mr = _model_results(cs)
+                cs["model_results"] = mr
+            mk = _mkey(engine, out.get("model") or model)
+            mr[mk] = out
+            cs.setdefault("last_results", {})[engine] = out
+            _save(cur)
+
+
 def _prejudge(samples_new: list) -> dict:
-    """导入后用本地 VLM 初跑一遍（分类/判分，与跑测同一口径）：结果进「本地 VLM」模型存档，
-    用户照着结果改期望 / 更正分类即可。不写候选池、不计用量。"""
+    """导入后初跑一遍（分类/判分，与跑测同一口径）：结果进模型存档，
+    用户照着结果改期望 / 更正分类即可。不写候选池、不计用量。
+
+    2027-01-02：本地 VLM 没载入 → 自动用云端代劳初判（QQ 指令导入与批量导入同逻辑，
+    用户要求）。返回里带 engine 字段让调用方提示「本地初判 / 云端代劳」。
+    """
     if not samples_new:
-        return {"ok": True, "done": 0, "failed": 0}
+        return {"ok": True, "engine": "local", "done": 0, "failed": 0}
     S, cfg = _current_cfg()
     if S is None:
         return {"ok": False, "error": "引擎模块没就绪，没法初判", "skipped": len(samples_new)}
@@ -1108,8 +1163,8 @@ def _prejudge(samples_new: list) -> dict:
     except Exception:  # noqa: BLE001
         model = ""
     if not model:
-        return {"ok": False, "error": "本地 VLM 没在跑，跳过初判（样本已入库，稍后手动重跑即可）",
-                "skipped": len(samples_new)}
+        # 本地 VLM 没在跑 → 云端代劳（不再直接放弃初判）
+        return _prejudge_cloud(samples_new)
     try:
         cats = S.prompt_categories(cfg=cfg, has_images=True)
         rules = S.cat_rules_map(cats, cfg=cfg)
@@ -1126,23 +1181,47 @@ def _prejudge(samples_new: list) -> dict:
             if muted:
                 muted(False)
         out = _norm_result(res, "local", cfg, model)
-        with _LOCK:
-            cur = _load()
-            cs = next((x for x in cur if int(x.get("cid") or 0) == int(s.get("cid") or 0)), None)
-            if cs is not None:
-                mr = cs.get("model_results")
-                if not isinstance(mr, dict):
-                    mr = _model_results(cs)
-                    cs["model_results"] = mr
-                mk = _mkey("local", out.get("model") or model)
-                mr[mk] = out
-                cs.setdefault("last_results", {})["local"] = out
-                _save(cur)
+        _prejudge_store(int(s.get("cid") or 0), "local", model, out)
         if out.get("error"):
             failed += 1
         else:
             done += 1
-    return {"ok": True, "model": model, "done": done, "failed": failed}
+    return {"ok": True, "engine": "local", "model": model, "done": done, "failed": failed}
+
+
+def _prejudge_cloud(samples_new: list) -> dict:
+    """本地 VLM 不在线时的云端代劳初判（跑测口径、usage_muted 不计线上用量）。"""
+    S, cfg = _current_cfg()
+    if S is None:
+        return {"ok": False, "error": "引擎模块没就绪，没法初判", "skipped": len(samples_new)}
+    try:
+        import sc_vlmapi
+        order = [x for x in (sc_vlmapi.call_order(cfg) or []) if isinstance(x, dict)]
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"读取云端 API 配置失败：{exc}", "skipped": len(samples_new)}
+    if not order:
+        return {"ok": False, "error": "本地 VLM 不在线且未配置云端 API：初判没法代劳"
+                                      "（样本已入库，稍后载入模型或配上 API 再手动跑测）",
+                "skipped": len(samples_new)}
+    it0 = order[0]
+    model = f"{it0.get('name') or '?'}/{it0.get('model') or '自动选择'}"
+    muted = getattr(S, "usage_muted", None)
+    done = failed = 0
+    for s in samples_new:
+        if muted:
+            muted(True)
+        try:
+            res = _run_cloud(S, s, cfg, model)
+        finally:
+            if muted:
+                muted(False)
+        out = _norm_result(res, "cloud", cfg, model)
+        _prejudge_store(int(s.get("cid") or 0), "cloud", model, out)
+        if out.get("error"):
+            failed += 1
+        else:
+            done += 1
+    return {"ok": True, "engine": "cloud", "model": model, "done": done, "failed": failed}
 
 
 def import_images(paths, prejudge: bool = True, note: str = "") -> dict:
@@ -1303,6 +1382,114 @@ def import_messages(id_text, split_multi: bool = True, prejudge: bool = True, no
         r["prejudge"] = pj
         r["message"] = msg + (f"，本地 VLM 初判完成 {pj.get('done', 0)} 条（失败 {pj.get('failed', 0)}）"
                               if pj.get("ok") else f"；初判没跑成：{pj.get('error') or '未知原因'}")
+    return r
+
+
+# ------------------------------------------------------------------ QQ 指令导入（/加 选项）
+QQ_OPT_LABELS = {0: "应当转", 1: "不应转", 2: "不应隔离", 3: "应当隔离"}
+QQ_REL_GROUP_NAME = "QQ导入"
+
+
+def _qq_rel_group_ensure(sid: int, belong: bool) -> int:
+    """把样本归入常驻「QQ导入」相关性组（没有就建，单成员也允许）。
+
+    rel_group_add 面板入口要求 ≥2 条，但 QQ 端是一条一条加的——这里直接维护组文件，
+    opt=4 → 属于（expect_rel=True），opt=5 → 混入（False）。已在组内的只更新期望。
+    """
+    with _LOCK:
+        groups = _groups_load()
+        g = next((x for x in groups if str(x.get("name") or "") == QQ_REL_GROUP_NAME), None)
+        if g is None:
+            gid = max([int(x.get("gid") or 0) for x in groups] or [0]) + 1
+            g = {"gid": gid, "name": QQ_REL_GROUP_NAME,
+                 "note": "QQ 指令导入的相关性测试组（/加 4 属于 · /加 5 混入）",
+                 "added_at": time.strftime("%Y-%m-%d %H:%M"),
+                 "members": [], "results": {}}
+            groups.append(g)
+        gid = int(g.get("gid") or 0)
+        members = g.setdefault("members", [])
+        hit = next((m for m in members if int(m.get("cid") or 0) == int(sid)), None)
+        if hit is not None:
+            hit["expect_rel"] = belong
+        else:
+            members.append({"cid": int(sid), "expect_rel": bool(belong)})
+        _groups_save(groups)
+        return gid
+
+
+def add_from_qq(text: str, img_paths: list, ocr_text: str = "", opt: int = 0,
+                message_id: int = 0, note: str = "") -> dict:
+    """QQ 端「/加 选项」导入：把引用的一条消息存成样本（2027-01-02）。
+
+    opt：0 应当转 / 1 不应转 / 2 不应隔离 / 3 应当隔离 / 4 相关（进「QQ导入」相关性组·属于）/
+    5 混入（同组·混入）。4/5 的主期望仍记「应当转」（相关性是另一条轴，不占转发期望）。
+    初判引擎自动选：本地 VLM 在线用本地；不在线用云端代劳（usage_muted 不计线上用量）。
+    同一条 QQ 消息（message_id）重复导入 = 更新期望，不重复建样本。
+    """
+    text = str(text or "").strip()
+    img_paths = [p for p in (img_paths or []) if p and os.path.isfile(p)][:IMPORT_MAX_FILES]
+    if not text and not img_paths:
+        return {"ok": False, "error": "这条消息既没有可存的文字也没有可下载的图"}
+    try:
+        opt = int(opt)
+    except (TypeError, ValueError):
+        opt = 0
+    if opt not in (0, 1, 2, 3, 4, 5):
+        return {"ok": False, "error": "选项取值 0~5（0.应当转 1.不应转 2.不应隔离 3.应当隔离 4.相关 5.混入）"}
+    shareable = opt in (0, 2, 4, 5)
+    # 4/5：主期望仍记「应当转」（相关性是另一条轴，不占转发期望）
+    label = QQ_OPT_LABELS.get(opt, "应当转")
+    with _LOCK:
+        samples = _load()
+        # 同一条 QQ 消息重复加 → 更新期望
+        existing = None
+        if message_id:
+            for s in samples:
+                src = s.get("src") or {}
+                if src.get("kind") == "qq" and int(src.get("message_id") or 0) == int(message_id):
+                    existing = s
+                    break
+        if existing is not None:
+            e = existing.get("expect") if isinstance(existing.get("expect"), dict) else {}
+            e["shareable"] = shareable
+            e["label"] = label
+            e["note"] = note or f"QQ 指令导入：{label}"
+            existing["expect"] = e
+            sid = int(existing.get("cid") or 0)
+            _save(samples)
+            r = {"ok": True, "cid": sid, "label": label, "updated": True}
+        else:
+            sid = _next_import_id(samples)
+            os.makedirs(_img_dir(), exist_ok=True)
+            saved = []
+            for p in img_paths:
+                try:
+                    saved.append(_copy_bench_img(p, sid))
+                except OSError:
+                    pass
+            if not saved and not text.strip():
+                return {"ok": False, "error": "图片都没保存下来，没法当样本"}
+            s = _import_sample(sid, saved, text, "", (ocr_text or "")[:400], note,
+                               {"kind": "qq", "message_id": int(message_id or 0), "opt": opt}, {})
+            s["expect"] = {"shareable": shareable, "label": label,
+                           "note": note or f"QQ 指令导入：{label}"}
+            samples.append(s)
+            _save(samples)
+            r = {"ok": True, "cid": sid, "label": label, "updated": False}
+    # 4/5：相关性轴 → 归入常驻「QQ导入」相关性组（属于/混入），≥2 图顺带标整组 rel 期望
+    if opt in (4, 5):
+        gid = _qq_rel_group_ensure(sid, belong=(opt == 4))
+        r["rel"] = {"gid": gid, "expect_rel": (opt == 4), "name": QQ_REL_GROUP_NAME}
+        with _LOCK:
+            _n_imgs = len(next((x.get("images") or [] for x in _load()
+                                if int(x.get("cid") or 0) == sid), []) or [])
+        if _n_imgs >= 2:
+            set_rel(sid, opt == 4)
+    # 初判：传入真实样本（_run_local/_run_cloud 要读 images/text）
+    with _LOCK:
+        _cur = _load()
+        _s_now = next((x for x in _cur if int(x.get("cid") or 0) == sid), None)
+    r["prejudge"] = _prejudge([_s_now] if _s_now else [])
     return r
 
 

@@ -11055,8 +11055,88 @@ function _benchRow(s, selKey, multi, selKeys, models) {
   </tr>`;
 }
 
-async function benchRunSubmit(body) {
+/* ---- 样本列表：搜索 / 来源筛选 / 滚动触底动态载入（2027-01-02）---- */
+function _benchRowsLine() {
+  const el = document.getElementById("bench-rows-line");
+  if (el) el.textContent = `已显示 ${(S.benchRows || []).length} / 共 ${S.benchRowsTotal || 0} 条`
+    + (S.benchRowsDone ? "" : " · 向下滚动自动加载");
+}
+
+async function benchLoadRows(reset, opts) {
+  opts = opts || {};
+  if (S._benchRowsBusy) { S._benchRowsQueued = reset; return; }
+  S._benchRowsBusy = true;
   try {
+    if (reset) { S.benchPage = 0; S.benchRowsDone = false; }
+    const r = await api("/api/bench", { method: "POST", body: JSON.stringify({
+      action: "samples_page", q: S.benchQ || "", src: S.benchSrc || "all",
+      page: S.benchPage || 0, size: 30 }) });
+    if (r.ok === false) throw new Error(r.error || "读取失败");
+    const rows = r.rows || [];
+    S.benchRows = reset ? rows : (S.benchRows || []).concat(rows);
+    S.benchRowsDone = !r.has_more;
+    S.benchRowsTotal = r.total || 0;
+    S.benchPage = (S.benchPage || 0) + 1;
+    const ctx = S._btCtx || {};
+    const tb = document.getElementById("bench-tbody");
+    if (tb && document.contains(tb)) {
+      const html = rows.map((s) => _benchRow(s, ctx.selKey, ctx.multi, ctx.selKeys, ctx.models)).join("");
+      if (reset) tb.innerHTML = html; else tb.insertAdjacentHTML("beforeend", html);
+      tb.querySelectorAll("tr[data-cid]").forEach((tr) => _bindBenchRow(tr, ctx));
+      tb.querySelectorAll(".bench-text").forEach((el2) => { el2.onclick = () => el2.classList.toggle("open"); });
+      tb.querySelectorAll(".bench-thumbs img").forEach((im) => {
+        im.onclick = (e) => { e.stopPropagation(); qLightbox(im.dataset.full, im.alt); };
+      });
+    }
+    const sen = document.getElementById("bench-sentinel");
+    if (sen) sen.hidden = S.benchRowsDone;
+    const emp = document.getElementById("bench-rows-empty");
+    if (emp) emp.hidden = S.benchRowsTotal !== 0;
+    _benchRowsLine();
+  } catch (e) {
+    if (opts.showErr) toast("样本读取失败", "err", String((e && e.message) || e), 5000);
+  } finally {
+    S._benchRowsBusy = false;
+    if (S._benchRowsQueued) { const q = S._benchRowsQueued; S._benchRowsQueued = false; benchLoadRows(q, opts); }
+  }
+}
+
+function _benchRowsUi() {
+  _benchRowsLine();
+  const sen = document.getElementById("bench-sentinel");
+  if (sen) {
+    sen.hidden = !!S.benchRowsDone;
+    if (!S._benchIO) {
+      S._benchIO = new IntersectionObserver((ents) => {
+        ents.forEach((en) => { if (en.isIntersecting && !S.benchRowsDone) benchLoadRows(false); });
+      }, { rootMargin: "120px" });
+    }
+    S._benchIO.disconnect();
+    S._benchIO.observe(sen);
+  }
+  const bq = document.getElementById("bench-q");
+  if (bq && !bq._bnd) {
+    bq._bnd = true;
+    let _t = 0;
+    bq.oninput = () => {
+      clearTimeout(_t);
+      _t = setTimeout(() => { S.benchQ = (bq.value || "").trim(); benchLoadRows(true); }, 350);
+    };
+  }
+  const chips = document.getElementById("bench-src-chips");
+  if (chips && !chips._bnd) {
+    chips._bnd = true;
+    chips.querySelectorAll("button").forEach((b) => {
+      b.onclick = () => {
+        S.benchSrc = b.dataset.src || "all";
+        chips.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+        benchLoadRows(true);
+      };
+    });
+  }
+}
+
+async function benchRunSubmit(body) {  try {
     const payload = Object.assign({ action: "run" }, body || {});
     const samples = (S.bench && S.bench.samples) || [];
     if ((payload.engine === "cloud" || payload.engine === "both") && !payload.cids && samples.length > 10) {
@@ -11066,6 +11146,7 @@ async function benchRunSubmit(body) {
     if (r.ok === false) return toast("没法开始跑测", "err", r.error || "", 7000);
     toast("已开始跑测", "ok", r.message || "", 4000);
     S.benchModel = null;   // 跑完/跑的过程中默认切到这次新模型的存档（旧模型的结果还在列表里）
+    S._benchRowsStale = true;
     await loadBench(true);
   } catch (e) {
     toast("跑测请求失败", "err", String((e && e.message) || e), 7000);
@@ -11175,6 +11256,7 @@ async function benchImportImages(fileList, prejudge) {
     const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "import_images", items, prejudge }) });
     if (r.ok === false) return toast("导入失败", "err", r.error || "", 7000);
     toast("导入完成", "ok", r.message || "", 6000);
+    S._benchRowsStale = true;
     await loadBench(true);
   } catch (e) {
     toast("导入失败", "err", String((e && e.message) || e), 7000);
@@ -11192,6 +11274,7 @@ async function benchImportMessages(ids, split, prejudge) {
     const sk = (r.skipped || []).map((x) => `#${x.id}：${x.reason}`).join("；");
     if (r.ok === false) toast("导入失败", "err", (r.error || "") + (sk ? "；" + sk : ""), 9000);
     else toast("导入完成", "ok", (r.message || "") + (sk ? "；" + sk : ""), 8000);
+    S._benchRowsStale = true;
     await loadBench(true);
   } catch (e) {
     toast("导入失败", "err", String((e && e.message) || e), 7000);
@@ -11416,28 +11499,37 @@ async function renderBenchPage() {
       <h3>🧪 模型准确性测试 <span class="badge-sm">${counts.total || 0} 条样本 · ${badge}</span>
         <button type="button" class="btn xs ghost bh-toggle" id="bench-help-toggle" title="收起 / 展开用法与注意事项（状态会记住）">${helpOpen ? "收起说明 ▴" : "展开说明 ▾"}</button>
       </h3>
-      <div class="bench-intro${helpOpen ? "" : " closed"}">把你认为「模型判错了」或「判对了」的候选内容存成样本，标上期望（候选来的标 <b>应当转 / 不应转</b>，隔离区来的标 <b>不应隔离 / 应当隔离</b>）；
-      换模型、改提示词、调门槛之后，让模型按<b>线上同一套判定口径</b>把这些样本重判一遍，看误判有没有变好。
-      它也是<b>按你口味筛模型的工具</b>：多个候选模型用同一批样本挨个跑，谁误杀少、误放少、符合期望比例高，数字见分晓——选模型不再凭感觉。</div>
+      <div class="bench-intro${helpOpen ? "" : " closed"}">把「模型判错了」或「判对了」的内容<b>存成样本并标期望</b>，换模型、改提示词、调门槛之后让模型按<b>线上同一套判定口径</b>重判一遍，看误判有没有变好；多个候选模型用同一批样本挨个跑，谁误杀少、误放少、符合期望比例高，数字见分晓——选模型不再凭感觉。
+      期望分两条轴：<b>转发轴</b>（应当转 / 不应转 / 不应隔离 / 应当隔离——前两条管候选、后两条管隔离区）与<b>相关性轴</b>（相关 / 混入，测模型能不能认出谁和谁是一组）。收录途径三种：候选 / 隔离区卡片「加入跑测」、跑测页「⬆ 导入样本」（本地图片 / 原始消息）、QQ 端引用消息发「<b>/加 0~5</b>」（仅管理员，本地 VLM 在线自动初判、不在线云端代劳）。</div>
       ${helpOpen ? `<div class="bench-help">
         <div>
-          <h4>怎么用（三步）</h4>
+          <h4>期望怎么标（两条轴）</h4>
+          <ul>
+            <li><b>转发轴</b>（四选一）：候选区来的标 <b>应当转 / 不应转</b>；隔离区来的标 <b>不应隔离 / 应当隔离</b>。「不应隔离」= 你认为隔离错了、其实能发；「应当隔离」= 你认为隔离对了。判过线 = 分数达到当前门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且 <code>worth ≠ false</code>；期望「能发」的样本过线算符合，期望「不能发」的没过线算符合。</li>
+            <li><b>相关性轴</b>（可叠加，不影响转发轴）：≥2 图样本可直接标 <b>相关 / 不相关</b>（行内按钮），本地跑测时用相关性探针实测整组；也可把本就相关的一组内容勾选进「⛓ 相关性组」，再混入不相关样本（成员标「属于 / 混入」），跑探针逐条判准。天梯榜与 KPI 的「相关判定」列就是这两部分的判准率。QQ 端「/加 4 / /加 5」会自动进常驻「QQ导入」组（4=属于、5=混入）。</li>
+            <li>期望分类可单独更正（行内下拉「分类不限」）：改过之后判过线按更正后分类的门槛重算，模型归错类会标「改判」。</li>
+          </ul>
+          <h4>怎么加样本（三种途径）</h4>
           <ol>
-            <li><b>加样本</b>：到「候选队列」或「隔离区」，在卡片上点「加入跑测」（候选区：应当转 / 不应转；隔离区：不应隔离 / 应当隔离）；也可以先勾选多条，再用顶部工具栏的按钮批量加入。同一个 cid 再加入一次 = 更新期望；样本会记住它来自候选还是隔离区。</li>
-            <li><b>选引擎</b>：<b>云端模型</b>（线上云端定稿链路）/ <b>本地 VLM</b>（本机视觉语言模型，与线上同一口径）/ <b>两者对比</b>（同一批样本各跑一遍，看分歧）/ <b>多模型对比</b>（不跑测、不花 token，把已跑过的多个模型存档并排比）。</li>
-            <li><b>看结果</b>：每个跑过的模型（含换过的云端 / 本地模型）<b>结果各存一份</b>，在「已跑过的模型」条里切换查看；每行显示「符合·应当转过线 / 符合·不应转没过 / 误杀 / 误放 / 出错」，并标出与<b>同一模型</b>上次跑测相比的 ↑进步 / ↓退步。不要的模型存档点它右边的 × 删除。「最优模型」卡直接告诉你哪个云端 / 本地模型表现最好，点「天梯榜」看全部排行。</li>
+            <li><b>候选 / 隔离区</b>：卡片上点「加入跑测」，或勾选多条用顶部工具栏批量加；同一个 cid 再加一次 = 更新期望。</li>
+            <li><b>跑测页导入</b>：工具栏「⬆ 导入样本」——本地图片每张一条；原始消息（图文混排 / 单条多图 / 合并卡 / 连发）按消息号导入，可拆分逐条测也可整条一条。导入后自动初判（本地 VLM 在线用本地；不在线用云端代劳，不计线上用量）。</li>
+            <li><b>QQ 端指令</b>（仅管理员）：引用一条消息发「/加 选项」——<code>0.应当转 1.不应转 2.不应隔离 3.应当隔离 4.相关 5.混入</code>，例如「/加 1」。文件/视频不能加，链接分享卡片可以（自动抽标题摘要），单条多图整条收；本地 VLM 在线自动初判，不在线用云端代劳并在回执里说明。同一条消息重复加 = 更新期望。发「/加」不带选项会回用法。</li>
+          </ol>
+          <h4>怎么跑与看结果</h4>
+          <ol>
+            <li><b>选引擎</b>：<b>云端模型</b>（线上云端定稿链路，真实消耗 API 配额）/ <b>本地 VLM</b>（本机模型，与线上同一口径）/ <b>两者对比</b>（同一批各跑一遍看分歧）/ <b>多模型对比</b>（不跑测不花 token，把已跑过的多个模型存档并排比）。</li>
+            <li><b>看结果</b>：每个跑过的模型结果<b>各存一份</b>（「已跑过的模型」条里切换查看）；每行显示「符合·应当转过线 / 符合·不应转没过 / 误杀 / 误放 / 出错」，并标出与<b>同一模型</b>上次相比的 ↑进步 / ↓退步。「最优模型」卡给出云端 / 本地各自最优，「天梯榜」看全部排行。</li>
+            <li><b>找样本</b>：样本列表上方搜索框（空格分词联合查编号 / 文字 / OCR / 备注 / 期望 / 分类 / 模型名），来源 chips 一键筛出「面板收录 / QQ指令 / 原始消息 / 图片导入」；列表<b>滚动触底自动加载</b>下一批（左下角有已显示 / 总数计数）。</li>
           </ol>
         </div>
         <div>
           <h4>注意</h4>
           <ul>
-            <li class="warn"><b>云端模型会真实消耗 API 配额</b>：每条样本按线上同样方式请求一次云端（带图还会算图片 token）。样本越多，花费和耗时越长；建议先用「只重跑上次没达标的」或单条「重跑」控制量。跑测不计入今日 token 用量统计。</li>
-            <li class="warn"><b>本地 VLM 跑测时线上判定会变慢</b>：面板与搬屎共用同一个本机模型服务，跑测是单线程逐条请求，每条通常几秒；可随时点「停止」，会在当前这条跑完后停下。</li>
-            <li><b>不影响线上</b>：跑测不写候选池、不发布、不改任何候选或隔离条目状态，只把结果记到样本库（按模型分开存档）。</li>
-            <li><b>判过线口径</b>：分数达到当前配置的投放门槛（max(全局 <code>score_threshold</code>, 分类 <code>min_score</code>)）且模型 <code>worth ≠ false</code>，与线上投放一致；改门槛后重跑即可看影响。注意分类不同门槛也不同——同一内容归到不同分类，过线门槛就不一样，跑测会把这类偏差暴露出来。</li>
-            <li>纯文字样本（无图）只能用云端模型跑，本地 VLM 判不了；已拦截条目没有原文和图，不能当样本。</li>
-            <li><b>批量导入</b>：工具栏「⬆ 导入样本」——本地图片每张一条；原始消息（图文混排 / 单条多图 / 合并卡 / 连发）按消息号导入，可拆分逐条测，也可整条一条。导入后可选本地 VLM <b>初判</b>：分类 / 判分按跑测同一口径进模型存档，照着结果改期望、更正分类就行。导入样本编号从 #10000000 起，与候选样本不混。</li>
-            <li><b>相关性测试</b>：工具栏「⛓ 相关性组」——把本就相关的一组内容勾选建组（成员默认「属于这组」），再把混入的不相关样本加进组（默认「混入」），点「跑探针」后模型逐条判「属于 / 混入」，按成员期望算准确率；≥2 图的样本也可以直接标「相关 / 不相关」，本地跑测时顺带测整组相关性。天梯榜与 KPI 里的「相关判定」就是这两部分的判准率。</li>
+            <li class="warn"><b>云端会真实消耗 API 配额</b>：云端跑测每条样本真实请求一次（带图算图片 token）；样本多时先「只重跑上次没达标的」或单条「重跑」控量。跑测不计入今日 token 用量统计。初判走云端代劳时同样不计数。</li>
+            <li class="warn"><b>本地 VLM 跑测时线上判定会变慢</b>：面板与搬屎共用同一个本机模型服务，单线程逐条请求，每条几秒；可随时点「停止」，当前这条跑完即停。</li>
+            <li><b>不影响线上</b>：跑测不写候选池、不发布、不改候选 / 隔离条目状态，只把结果记进样本库（按模型分开存档）。</li>
+            <li>纯文字样本（无图）只能用云端模型跑，本地 VLM 判不了；已拦截条目没有原文和图，不能当样本（QQ 端导入也会拒收文件 / 视频）。</li>
+            <li><b>样本列表</b>：删除样本连图片副本与各模型结果一起删，不影响候选 / 隔离区原条目；样本编号 #10000000 起为导入样本，与候选样本不混。</li>
           </ul>
         </div>
       </div>` : ""}
@@ -11483,12 +11575,20 @@ async function renderBenchPage() {
           : "跑过的模型（含以后换的云端 / 本地模型）会各自存档，随时切回来看。"}<br>
         <span class="bench-note">判过线口径不变：分数达当前门槛且 worth≠false</span></div>
     </div>
-    ${samples.length
-      ? `<div class="bench-wrap"><table class="bench-table">
-          <thead><tr><th>#</th><th>样本（当时内容）</th><th>期望</th><th>结果 · ${multi ? `对比 ${selKeys.length} 个模型` : (selModel ? esc(selLabel) : "（还没跑过模型）")}</th><th>操作</th></tr></thead>
-          <tbody>${samples.map((s) => _benchRow(s, selKey, multi, selKeys, models)).join("")}</tbody>
-        </table></div>`
-      : `<div class="callout">样本库还是空的。到「候选队列」或「隔离区」的卡片上点「加入跑测」（也可以先勾选多条批量加入），再回到这里开始跑测。</div>`}
+    <div class="bench-bar bench-rows-bar">
+      <input id="bench-q" class="bq-input" type="text" placeholder="搜索样本：编号 / 文字 / OCR / 备注 / 期望 / 分类 / 模型名…（空格分词联合查）" value="${esc(S.benchQ || "")}">
+      <span class="bench-src-chips" id="bench-src-chips">${[["all", "全部来源"], ["panel", "面板收录"], ["qq", "QQ指令"], ["raw", "原始消息"], ["image", "图片导入"]]
+        .map(([v, t]) => `<button type="button" class="btn xs ghost${(S.benchSrc || "all") === v ? " on" : ""}" data-src="${v}">${t}</button>`).join("")}</span>
+      <span class="bench-note" id="bench-rows-line"></span>
+    </div>
+    <div class="bench-wrap" id="bench-rows-wrap">
+      <table class="bench-table">
+        <thead><tr><th>#</th><th>样本（当时内容）</th><th>期望</th><th>结果 · ${multi ? `对比 ${selKeys.length} 个模型` : (selModel ? esc(selLabel) : "（还没跑过模型）")}</th><th>操作</th></tr></thead>
+        <tbody id="bench-tbody"></tbody>
+      </table>
+      <div id="bench-sentinel" hidden style="height:1px"></div>
+      <div class="callout" id="bench-rows-empty" hidden>样本库还是空的。到「候选队列」或「隔离区」的卡片上点「加入跑测」（也可以先勾选多条批量加入），或在 QQ 里引用消息发「/加 0~5」直接收录，再回到这里开始跑测。</div>
+    </div>
     <div class="ladder-pop" id="bench-ladder" hidden></div>
     <div class="bench-pop" id="bench-import-pop" hidden></div>
     <div class="bench-pop" id="bench-rel-pop" hidden></div>
@@ -11547,6 +11647,7 @@ async function renderBenchPage() {
         const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "delete_model", key }) });
         if (r.ok === false) return toast("删除失败", "err", r.error || "", 5000);
         toast("已删除模型结果", "ok", r.message || "", 3500);
+        S._benchRowsStale = true;
         if (S.benchModel === key) S.benchModel = null;
         if (Array.isArray(S.benchMultiSel)) S.benchMultiSel = S.benchMultiSel.filter((x) => x !== key);
         loadBench(true);
@@ -11634,14 +11735,35 @@ async function renderBenchPage() {
       rpop.hidden = true;
     });
   }
-  host.querySelectorAll("tr[data-cid]").forEach((tr) => {
-    const cid = Number(tr.dataset.cid);
+  S._btCtx = { selKey, multi, selKeys, models, running };
+  const _tb = $("bench-tbody");
+  if (_tb && !S._benchRowsStale) {
+    _tb.innerHTML = (S.benchRows || []).map((s) => _benchRow(s, selKey, multi, selKeys, models)).join("");
+  }
+  if (S._benchRowsStale || S.benchRows == null) {
+    S._benchRowsStale = false;
+    benchLoadRows(true, { showErr: true });
+  }
+  host.querySelectorAll("tr[data-cid]").forEach((tr) => _bindBenchRow(tr, { running }));
+  host.querySelectorAll(".bench-text").forEach((el2) => { el2.onclick = () => el2.classList.toggle("open"); });
+  host.querySelectorAll(".bench-thumbs img").forEach((im) => {
+    im.onclick = (e) => { e.stopPropagation(); qLightbox(im.dataset.full, im.alt); };
+  });
+  _benchRowsUi();
+  scheduleBenchPoll();
+}
+
+/* 单行事件绑定（动态加载追加的行也走这里；2027-01-02 从 renderBenchPage 抽出） */
+function _bindBenchRow(tr, ctx) {
+  const running = !!(ctx && ctx.running);
+  const cid = Number(tr.dataset.cid);
     const bcat = tr.querySelector("[data-bcat]");
     if (bcat) bcat.onchange = async () => {
       try {
         const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "set_category", cid, category: bcat.value }) });
         if (r.ok === false) return toast("没改成", "err", r.error || "", 5000);
         toast("期望分类已更正", "ok", r.message || "", 3500);
+        S._benchRowsStale = true;
         loadBench(true);
       } catch (e) { toast("没改成", "err", String((e && e.message) || e), 5000); }
     };
@@ -11652,6 +11774,7 @@ async function renderBenchPage() {
           const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "set_rel", cid, rel }) });
           if (r.ok === false) return toast("没改成", "err", r.error || "", 5000);
           toast("相关性期望已更新", "ok", r.message || "", 3500);
+          S._benchRowsStale = true;
           loadBench(true);
         } catch (e) { toast("没改成", "err", String((e && e.message) || e), 5000); }
       };
@@ -11665,6 +11788,7 @@ async function renderBenchPage() {
           });
           if (r.ok === false) return toast("没改成", "err", r.error || "", 5000);
           toast("期望已改", "ok", r.message || "", 3000);
+          S._benchRowsStale = true;
           loadBench(true);
         } catch (e) { toast("没改成", "err", String((e && e.message) || e), 5000); }
       };
@@ -11681,19 +11805,15 @@ async function renderBenchPage() {
         const r = await api("/api/bench", { method: "POST", body: JSON.stringify({ action: "delete", cids: [cid] }) });
         if (r.ok === false) return toast("删除失败", "err", r.error || "", 5000);
         toast("已删除", "ok", r.message || "", 3500);
+        S._benchRowsStale = true;
         loadBench(true);
       } catch (e) { toast("删除失败", "err", String((e && e.message) || e), 5000); }
     };
-  });
-  host.querySelectorAll(".bench-text").forEach((el2) => { el2.onclick = () => el2.classList.toggle("open"); });
-  host.querySelectorAll(".bench-thumbs img").forEach((im) => {
-    im.onclick = (e) => { e.stopPropagation(); qLightbox(im.dataset.full, im.alt); };
-  });
-  scheduleBenchPoll();
 }
 
-
-/* ---- 回到顶部（除实时日志页外，各页右下角悬浮按钮）---- */
+/* ---- 回到顶部（除实时日志页外，各页右下角悬浮按钮）----
+   2027-01-02：参数页（pane-cp）与 本机模型页（pane-models）各自在页面右下角放
+   **页内**按钮（跟随页面而非视口），绑到它们自己的滚动容器上；全局按钮对这两页隐藏。 */
 (function () {
   const bt = document.createElement("button");
   bt.id = "backtop";
@@ -11721,8 +11841,56 @@ async function renderBenchPage() {
     return h;
   }
   document.addEventListener("scroll", () => {
-    if (S.tab === "log") { bt.hidden = true; return; }
+    if (S.tab === "log" || S.tab === "cp" || S.tab === "models") { bt.hidden = true; return; }
     const host = _backtopHost();
     bt.hidden = !(host && host.scrollTop > 260);
   }, true);
+})();
+
+/* ---- 参数页 / 本机模型页：页内右下角「▲ 顶部」（各自独立，2027-01-02）---- */
+(function () {
+  const PANE_BT = { "pane-cp": ".config-body", "pane-models": "#models" };
+  function init(paneId, sel) {
+    const pane = document.getElementById(paneId);
+    if (!pane || pane._btInit) return;
+    const bt = document.createElement("button");
+    bt.className = "pane-backtop";
+    bt.type = "button";
+    bt.hidden = true;
+    bt.innerHTML = "▲<br>顶部";
+    bt.title = "回到本页顶部";
+    bt.onclick = () => {
+      const sc = pane._btSc || pane;
+      sc.scrollTo({ top: 0, behavior: "smooth" });
+    };
+    pane.appendChild(bt);
+    pane._btBtn = bt;
+    pane._btUpdate = () => {
+      const sc = pane._btSc;
+      bt.hidden = !(sc && sc.scrollTop > 260 && pane.classList.contains("active"));
+    };
+    pane._btInit = true;
+  }
+  function tick() {
+    Object.keys(PANE_BT).forEach((id) => {
+      const pane = document.getElementById(id);
+      if (!pane) return;
+      init(id, PANE_BT[id]);
+      if (!pane._btSc || !document.contains(pane._btSc)) {
+        const cand = pane.querySelector(PANE_BT[id]) || pane;
+        // 内容还没渲染时 scrollHeight 可能不大于 clientHeight，但滚动容器身份不变，直接认
+        pane._btSc = (getComputedStyle(cand).overflowY === "auto" || getComputedStyle(cand).overflowY === "scroll")
+          ? cand : pane;
+      }
+      pane._btUpdate();
+    });
+  }
+  document.addEventListener("scroll", () => {
+    Object.keys(PANE_BT).forEach((id) => {
+      const pane = document.getElementById(id);
+      if (pane && pane._btUpdate) pane._btUpdate();
+    });
+  }, true);
+  window.addEventListener("resize", tick);
+  setInterval(tick, 800);
 })();

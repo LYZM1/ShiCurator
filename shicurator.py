@@ -2703,10 +2703,16 @@ def _fact_quote_text(fact: dict) -> str:
         elif _ms is False:
             _cred_bits.append("单一来源")
         _rf = _cred.get("read_full")
+        # 2027-01-02：按「支持链接读到正文几条」细分（read_stats 由判定侧真实投喂算出）；
+        # 部分读到就说部分，别把「有一条没抓到」说成「未读到正文」。
+        _rs = _cred.get("read_stats") if isinstance(_cred.get("read_stats"), dict) else {}
         if _rf is False:
-            _cred_bits.append("未读到正文")
+            _fed, _tot = int(_rs.get("fed") or 0), int(_rs.get("total") or 0)
+            _cred_bits.append(f"支持链接读到正文 {_fed}/{_tot}"
+                              if _fed > 0 and _tot > 0 else "未读到正文")
         elif _rf is True:
-            _cred_bits.append("已读正文")
+            _tot = int(_rs.get("total") or 0)
+            _cred_bits.append("已读正文" + (f"（全部 {_tot} 条支持链接）" if _tot else ""))
         if _cred.get("contradicted") is True:
             _cred_bits.append("存在反证")
         _tc = str(_cred.get("time_ctx") or "").strip()
@@ -2740,7 +2746,7 @@ def _fact_quote_text(fact: dict) -> str:
                 lines.append(f"{_i}. {_c.get('url')}（链接未读取/无法验证：{_c.get('reason') or '无法访问'}）")
 
     # 链接段：按整行预算拼，宁可不放也不切半截；链接本身完整保留。
-    footer = f"（AI 判断，仅供参考；核查日期 {_fact_today_str()}，时效性内容以最新来源为准）"
+    footer = f"（AI 判断，仅供参考；核查时间 {_fact_now_str()}，时效性内容以最新来源为准）"
     fixed = "\n".join(lines)
     budget = 1000
     _lm = {}
@@ -8027,6 +8033,11 @@ def _fact_today_str() -> str:
     return time.strftime("%Y-%m-%d")
 
 
+def _fact_now_str() -> str:
+    """当前时间（YYYY-MM-DD HH:MM:SS），给查真假结论卡标注核查时间用（2027-01-02 用户要求精确到秒）。"""
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 _FACT_TIME_MARKS = (
     "今天", "今日", "昨天", "昨日", "前天", "刚刚", "近日", "日前", "本周", "这周", "本月",
     "今年", "最新", "目前", "现在", "当前", "突发", "通报", "截至", "当日", "目前", "近期",
@@ -9109,6 +9120,10 @@ def _fact_judge_with(claim: str, evidence: list, goals: list | None = None,
     _body_ids = set(_fed_body_ids)
     if sup_ids:
         _cred["read_full"] = all(i in _body_ids for i in sup_ids)
+        # 2027-01-02：带上「几条支持链接真的读到了正文」，展示层按此细分
+        # （此前只要有任何一条支持链接抓取失败就整行显示「未读到正文」，用户误以为一条都没读）。
+        _cred["read_stats"] = {"fed": sum(1 for i in sup_ids if i in _body_ids),
+                               "total": len(sup_ids)}
     elif not _body_ids and _cred.get("read_full") is True:
         _cred["read_full"] = False
     # 2027-01-01（第四例），2027-01-02 扩展：判「真」或「半真半存疑」的成立部分至少要有一条
@@ -10674,7 +10689,7 @@ def _handle_flood_bundle(evt: dict, agg: dict, group: int, group_name: str, send
         + (f"；条目 #{cid} 已入隔离区待 /发" if cid else ""))
 
 
-def _notify_quarantined(cid: int, note: str = "") -> bool:
+def _notify_quarantined(cid: int, note: str = "", text_only: bool = False) -> bool:
     """条目一落进隔离区就推一份到审核群。
 
     为什么要有这个统一入口：进隔离区的路不止一条，以前只有「判定时就判隔离」
@@ -10684,6 +10699,10 @@ def _notify_quarantined(cid: int, note: str = "") -> bool:
 
     所以规矩改成：**任何路径把状态写成 quarantined，就调这个函数。**
     失败只记日志，绝不影响主流程（审核群没配、机器人不在群、被风控都不该卡住）。
+
+    text_only=True：只推文字摘要、原图不随通知发——给「图里只提到敏感词、
+    没有攻击动作 → 先留档」这类隔离用（2026-12-27 用户不想让这种原图甩进审核群；
+    2027-01-02 用户反馈「隔离了怎么审核群看不见」→ 折中：看得见条目、不发原图）。
     """
     if not int(_cfg.get("review_group") or 0):
         return False
@@ -10726,10 +10745,52 @@ def _notify_quarantined(cid: int, note: str = "") -> bool:
     # 2026-12-26：隔离条目写入「已处理内容」去重仓（target=__handled__，跨群）。
     #   同一段文字/图换个来源群再来，OCR 后就能 0 token 识别、不再重复进审核群。
     _remember_handled(int(cid))
-    ok = notify_review(text, pics, bundle=len(pics) > 3, cid=int(cid))
+    ok = notify_review(text, [] if text_only else pics,
+                       bundle=(len(pics) > 3 if not text_only else False), cid=int(cid))
     if ok:
-        log(f"[review] #{cid} 进隔离区，已推审核群")
+        log(f"[review] #{cid} 进隔离区，已推审核群" + ("（文字摘要·原图不发）" if text_only else ""))
     return ok
+
+
+def _archive_push_catchup() -> None:
+    """补推最近 24h 内「先留档」进隔离区、却没推过文字摘要的条目（修复 #2910 类旧条目）。
+
+    幂等：推成功就在 extra 里写 archive_pushed，重启重扫不会重复推。
+    """
+    if not int(_cfg.get("review_group") or 0):
+        return
+    cut = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT id, extra FROM candidate_pool WHERE status='quarantined' "
+                "AND category='敏感' AND created_at >= ? AND reason LIKE '%先留档%'",
+                (cut,)).fetchall()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[review] 留档摘要补推扫描失败：{exc}")
+        return
+    n = 0
+    for r in rows:
+        try:
+            ex = json.loads(r["extra"]) if r["extra"] else {}
+        except Exception:  # noqa: BLE001
+            ex = {}
+        if not isinstance(ex, dict):
+            ex = {}
+        if ex.get("archive_pushed"):
+            continue
+        if _notify_quarantined(int(r["id"]), "留档补推（原图不随通知发）", text_only=True):
+            ex["archive_only"] = True
+            ex["archive_pushed"] = now_str()
+            try:
+                with db() as conn:
+                    conn.execute("UPDATE candidate_pool SET extra=? WHERE id=?",
+                                 (json.dumps(ex, ensure_ascii=False), int(r["id"])))
+                n += 1
+            except Exception:  # noqa: BLE001
+                pass
+    if n:
+        log(f"[review] 留档摘要补推：{n} 条旧隔离条目的文字摘要已补进审核群")
 
 
 def _bundle_review_nodes(evt: dict, budget: int = 200) -> list:
@@ -11434,7 +11495,7 @@ def _fact_cmd_worker(evt: dict, mid: int, text: str, qgroup: int) -> None:
 def _fact_cmd_manual(evt: dict, uid: int) -> None:
     mid = _fact_quote_mid(evt)
     if not mid:
-        _fact_cmd_reply(evt, "用法：引用一条消息（群友/管理员/搬史 bot 的都可以）再发「查真假」（带不带 / 都行）")
+        _fact_cmd_reply(evt, "用法：引用一条消息（群友/管理员/搬史 bot 的都可以）再发「/查真假」（必须带斜杠）")
         return
     data = _fact_get_msg(mid)
     qtxt = _fact_msg_text(data)
@@ -11646,20 +11707,27 @@ def _fact_sync_to_source(evt: dict, uid: int) -> None:
     log(f"[fact] 管理员 {uid} /源群同步 → 源群 {sg}（源消息 {smid}，结论 {fact.get('verdict')}）")
 
 
+# 2027-01-02：查真假必须带斜杠（/查真假）——纯文字「查真假/查一下」闲聊里太容易
+# 撞车误触发，一次硬核查就是一轮检索+判定，误触发既花资源又刷屏。同义词句保留，
+# 但全部要求斜杠前缀（/查 /查一下 /核验 …）。
 _FACT_CMD_RX = re.compile(
-    r"[/／]?\s*(?:查|查下|查一下|查真假|查一下真假|查真假一下|查询真假|核验|核验一下|核验真假|"
+    r"[/／]\s*(?:查|查下|查一下|查真假|查一下真假|查真假一下|查询真假|核验|核验一下|核验真假|"
     r"核实|核实一下|核实真假|查证|查证一下|验证|验证一下|验证真假|验一下)\s*")
 
 
 def _admin_fact_cmd(evt: dict, uid: int) -> bool:
-    """管理员 QQ 的 查真假 与 /源群同步（查真假带不带斜杠都行）。返回 True=已消费。"""
+    """管理员 QQ 的 /查真假 与 /源群同步（2027-01-02 起 /查真假 必须带斜杠）。返回 True=已消费。"""
     segs = evt.get("message") or []
     if not isinstance(segs, list):
         return False
     if not any(isinstance(x, dict) and x.get("type") == "reply" for x in segs):
         _t = str(seg_text(segs) or "").strip().replace("／", "/")
+        if _t.lstrip("/").strip() and not _t.startswith("/") and _FACT_CMD_RX.fullmatch("/" + _t):
+            # 引用了消息但发的命令没带斜杠 → 提醒带斜杠（不再当误触发直接吞）
+            _fact_cmd_reply(evt, "查真假必须带斜杠：引用一条消息再发「/查真假」（需管理员 QQ）")
+            return True
         if _FACT_CMD_RX.fullmatch(_t):
-            _fact_cmd_reply(evt, "用法：引用一条消息再发「查真假」（带不带 / 都行，需管理员 QQ）")
+            _fact_cmd_reply(evt, "用法：引用一条消息再发「/查真假」（需管理员 QQ）")
             return True
         return False
     text = _review_cmd_text(segs).replace("／", "/").strip()
@@ -11670,6 +11738,147 @@ def _admin_fact_cmd(evt: dict, uid: int) -> bool:
         _fact_cmd_manual(evt, uid)
         return True
     return False
+
+
+# ---------------------------- QQ 端「/加样本」（2027-01-02，仅管理员） ----------------------------
+_BENCH_CMD_RX = re.compile(
+    r"[/／]\s*(?:加样本|加入样本|加跑测|存样本|加)\s*([0-5])?\s*$")
+_BENCH_CMD_HINT = (
+    "用法：引用一条消息发「/加 选项」，把这条消息存进模型准确性测试样本库：\n"
+    "0.应当转  1.不应转  2.不应隔离  3.应当隔离\n"
+    "4.相关（进「QQ导入」相关性组·属于）  5.混入（同组·混入）\n"
+    "文件/视频不能加；链接分享卡片可以；本地 VLM 在线自动初判，不在线用云端代劳。"
+    "同一条消息重复加 = 更新期望。")
+
+
+def _json_card_texts(obj, out: list, depth: int = 0) -> None:
+    """QQ 链接分享卡片（json 段）里抽可读文字：递归收集 title/desc/prompt 的值。"""
+    if depth > 6 or len(out) >= 8:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("title", "desc", "prompt") and isinstance(v, str) and v.strip():
+                out.append(v.strip())
+            else:
+                _json_card_texts(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            _json_card_texts(v, out, depth + 1)
+
+
+def _bench_cmd_worker(evt: dict, uid: int, opt: int) -> None:
+    """/加 选项 的执行线程：取引用消息 → 校验格式 → 存样本 → 初判 → 回执。"""
+    segs = evt.get("message") or []
+    mid = 0
+    for x in segs:
+        if isinstance(x, dict) and x.get("type") == "reply":
+            try:
+                mid = int((x.get("data") or {}).get("id") or 0)
+            except (TypeError, ValueError):
+                mid = 0
+            break
+    if not mid:
+        _fact_cmd_reply(evt, _BENCH_CMD_HINT)
+        return
+    data = _fact_get_msg(mid)
+    if not data:
+        _fact_cmd_reply(evt, "引用的消息取不到了（可能已撤回或过期），没法加入样本", reply_to=mid)
+        return
+    qsegs = data.get("message") or []
+    if not isinstance(qsegs, list):
+        qsegs = []
+    if any(isinstance(x, dict) and x.get("type") in ("file", "video") for x in qsegs):
+        _fact_cmd_reply(evt, "文件/视频不能加入样本库（跑测只支持文字和图片）", reply_to=mid)
+        return
+    if any(isinstance(x, dict) and x.get("type") in ("forward", "node") for x in qsegs):
+        _fact_cmd_reply(evt, "合并聊天记录卡请到面板跑测页用「⬆ 导入样本 → 原始消息」按消息号导入"
+                             "（可拆分逐条测），QQ 端不整卡收", reply_to=mid)
+        return
+    text = _fact_msg_text(data) or ""
+    text = re.sub(r"\[CQ:[^\]]+\]", "", text).strip()
+    # 链接分享卡片（json 段）：抽 title/desc 当可读文字（链接卡片能进样本）
+    for x in qsegs:
+        if isinstance(x, dict) and x.get("type") == "json":
+            out = []
+            try:
+                _json_card_texts((x.get("data") or {}), out)
+            except Exception:  # noqa: BLE001
+                out = []
+            if out:
+                text = (text + "\n[链接卡片] " + " ｜ ".join(out[:4])).strip()
+    # 下载图片（≤9 张，与 max_images_publish 一致）
+    img_urls = _fact_msg_image_urls(data)[:9]
+    tmp_keep, ocr_parts = [], []
+    for u in img_urls:
+        pth = _fact_dl_temp(u)
+        if not pth:
+            continue
+        tmp_keep.append(pth)
+        try:
+            ocr, _known = _ocr_for_image(pth)
+            if ocr:
+                ocr_parts.append(str(ocr))
+        except Exception:  # noqa: BLE001
+            pass
+    ocr_all = "\n".join(ocr_parts)[:400]
+    if not tmp_keep and not text.strip():
+        _fact_cmd_reply(evt, "这条消息没有可存的文字、图也全没下载下来，没法当样本"
+                             "（图片链接可能已失效）", reply_to=mid)
+        return
+    import sc_bench
+    try:
+        r = sc_bench.add_from_qq(text, tmp_keep, ocr_all, opt=opt, message_id=mid)
+    except Exception as exc:  # noqa: BLE001
+        _fact_cmd_reply(evt, f"加入样本失败：{str(exc)[:120]}", reply_to=mid)
+        log(f"[bench] /加 执行出错（引用 {mid}）：{exc}")
+        return
+    finally:
+        for p in tmp_keep:
+            try:
+                _rm_file(p)
+            except Exception:  # noqa: BLE001
+                pass
+    if not r.get("ok"):
+        _fact_cmd_reply(evt, str(r.get("error") or "加入样本失败"), reply_to=mid)
+        return
+    _upd = "，已更新期望" if r.get("updated") else ""
+    lines = [f"已加入样本 #{r.get('cid')}（期望：{r.get('label')}{_upd}）"]
+    rel = r.get("rel") or {}
+    if rel:
+        lines.append(f"相关性：已进「{rel.get('name')}」组并标为{'「属于」' if rel.get('expect_rel') else '「混入」'}"
+                     f"（面板跑测页可跑探针）")
+    pj = r.get("prejudge") or {}
+    if pj.get("ok"):
+        if pj.get("engine") == "cloud":
+            lines.append(f"初判：本地 VLM 不在线，已用云端代劳（{pj.get('model') or '云端'}），"
+                         f"完成 {pj.get('done', 0)} 条（失败 {pj.get('failed', 0)}）；结果在跑测页该样本的存档里")
+        else:
+            lines.append(f"初判：本地 VLM 完成 {pj.get('done', 0)} 条（失败 {pj.get('failed', 0)}）")
+    elif pj.get("error"):
+        lines.append(f"初判没跑成：{str(pj.get('error'))[:80]}")
+    _fact_cmd_reply(evt, "\n".join(lines), reply_to=mid)
+    log(f"[bench] 管理员 {uid} /加 {opt}（引用 {mid}）→ 样本 #{r.get('cid')}（{r.get('label')}）"
+        + ("，云端代劳初判" if (pj.get("ok") and pj.get("engine") == "cloud") else ""))
+
+
+def _admin_bench_cmd(evt: dict, uid: int) -> bool:
+    """管理员 QQ 的 /加样本（2027-01-02）。返回 True=已消费。"""
+    segs = evt.get("message") or []
+    if not isinstance(segs, list):
+        return False
+    text = _review_cmd_text(segs).replace("／", "/").strip()
+    if not text or not text.startswith("/"):
+        return False
+    m = _BENCH_CMD_RX.fullmatch(text)
+    if not m:
+        return False
+    if not any(isinstance(x, dict) and x.get("type") == "reply" for x in segs) or m.group(1) is None:
+        # 没引用消息 / 没带选项 → 只回用法，不入库
+        _fact_cmd_reply(evt, _BENCH_CMD_HINT)
+        return True
+    threading.Thread(target=_bench_cmd_worker, args=(dict(evt), uid, int(m.group(1) or 0)),
+                     daemon=True).start()
+    return True
 
 
 def handle_event(evt: dict) -> None:
@@ -11730,8 +11939,12 @@ def handle_event(evt: dict) -> None:
     # 2026-12-31 第 4 条：管理员 QQ 的 /查真假、/源群同步（任何群/私聊，必须带斜杠）
     try:
         _f_uid = int(_cfg.get("admin_qq") or 0) or int(_cfg.get("review_admin") or 0)
-        if _f_uid and sender == _f_uid and _admin_fact_cmd(evt, sender):
-            return
+        if _f_uid and sender == _f_uid:
+            if _admin_fact_cmd(evt, sender):
+                return
+            # 2027-01-02：管理员 QQ 的 /加样本（引用消息 + 选项 → 存进跑测样本库）
+            if _admin_bench_cmd(evt, sender):
+                return
     except Exception as exc:  # noqa: BLE001
         log(f"[fact] 管理员查真假指令处理失败: {exc}")
     # 急停（/急停）：业务全停，但 WS 还挂着（控制台在上面已经处理过，/恢复 /重启 仍可用）。
@@ -12427,8 +12640,12 @@ def _record_blocked(group: int, group_name: str, sender: int, nickname: str,
             (_cfg.get("privacy") or {}).get("anonymize_sender", True)) else (text or "")[:2000]
         notify_review(_rv, [], cid=cid, orig_text=_otxt)
     else:
-        log(f"[quarantine] {group_name} #{cid} 短句只留档 → 不推审核群"
-            f"（隔离区能看到；想推可调敏感内容页的说明）")
+        # 2027-01-02：短句留档也推一条**文字摘要**（原文/原图不随通知发）——
+        # 用户反馈「隔离了怎么审核群看不见」；摘要只带命中词与理由，不刷屏也不泄原文。
+        if _notify_quarantined(cid, "短句只留档（原文不随通知发）", text_only=True):
+            log(f"[quarantine] {group_name} #{cid} 短句只留档 → 文字摘要已推审核群（原文不发）")
+        else:
+            log(f"[quarantine] {group_name} #{cid} 短句只留档 → 摘要推送失败，只在隔离区/面板记录")
     sc_bus.emit("score", {"id": cid, "group_name": group_name, "source_group": group,
                           "category": "敏感", "score": 0, "share": 0, "keywords": hits[:5],
                           "reason": reason, "status": status,
@@ -13860,6 +14077,7 @@ def process_source_event(evt: dict) -> None:
                                where=f"{group_name} 图内文字规则")
         _txt_worth_ok = bool(_w.get("worth"))
     _archive_only = False
+    _archive_extra = None
     if (sens_ocr or (_hard_ocr_all and not _minor_text_pass)) and not _txt_worth_ok:
         code = hard_ocr[0] if hard_ocr else ""
         _flag_only = bool(_hard_ocr_flag and not code)
@@ -13900,11 +14118,12 @@ def process_source_event(evt: dict) -> None:
         if not code and not _flag_only and sens_ocr and sens["level"] != "blocked":
             # 图里只提到专名/品类词、没有配套动作（禁毒宣传图、新闻截图）→ 隔离，
             # 别删图；真在卖东西或煽动的图通常带着二维码、口号，会被组合条件拦下来。
-            # 2026-12-27：这种「只提到、先留档」只留隔离区/日志，不推审核群——
-            # 之前它走审核通知模式（content=只发原内容）会把原图直接甩审核群，用户问
-            # 「只是图里出现个词，为什么进审核群」。真要发/删在隔离区手势操作即可。
+            # 2026-12-27：这种「只提到、先留档」只留隔离区——之前它走审核通知模式
+            # （content=只发原内容）会把原图直接甩审核群，用户问「只是图里出现个词，
+            # 为什么进审核群」。2027-01-02 改为推**文字摘要**（原图不随通知发）。
             st = "quarantined"
             _archive_only = True
+            _archive_extra = {"archive_only": True}
             if sens["layer"] == "redline":
                 reason += "（只提到红线专名、没有攻击/煽动动作，先留档）"
             elif sens["layer"] in ("leader", "figure"):
@@ -13922,7 +14141,8 @@ def process_source_event(evt: dict) -> None:
                              local={}, keywords=[str(h) for h in (hit_words or sens_ocr)[:5]],
                              ocr_text="", route="blocked", engine="ocr_keyword",
                              status=st, defer_reason=reason, block_reason=_code_show,
-                             sensitive_kind=kind, safety_role=("main" if _code_show else ""))
+                             sensitive_kind=kind, safety_role=("main" if _code_show else ""),
+                             extra=(_archive_extra if _archive_only else None))
         with db() as conn:
             conn.execute("UPDATE raw_messages SET status=? WHERE id=?", (st, raw_id))
         sc_bus.bump("blocked" if not keep else "quarantined")
@@ -13941,7 +14161,13 @@ def process_source_event(evt: dict) -> None:
         # 连发聚合里只要有一条被隔离 → 整包拼卡推审核群（不截断图片）。
         _is_agg_pkg = int((evt.get("_agg") or {}).get("parts") or 0) > 1 and not fwd_seg
         if _archive_only and keep:
-            log(f"[隔离] {group_name} #{cid} 先留档（只提到关键词/无动作）→ 不推审核群，只在隔离区/面板记录")
+            # 2027-01-02：不再「完全不推」——推一条**文字摘要**到审核群（原图不随通知发），
+            # 既能看见有条目进了隔离区，又不把「只是图里出现个词」的原图甩群里。
+            if _notify_quarantined(cid, "图内文字只提到敏感词、先留档（原图不随通知发，隔离区可看原图）",
+                                   text_only=True):
+                log(f"[隔离] {group_name} #{cid} 先留档 → 文字摘要已推审核群（原图不发）")
+            else:
+                log(f"[隔离] {group_name} #{cid} 先留档 → 摘要推送失败，只在隔离区/面板记录")
         elif _is_agg_pkg and keep:
             _notify_agg_bundle(_rv, evt, images, cid=cid)
         else:
@@ -27041,6 +27267,15 @@ def main() -> None:
     # 谷时补判守护：峰段 defer 的查真假未核验，谷时/原优先 API 恢复后自动重判补发结论
     threading.Thread(target=_fact_retry_loop, daemon=True, name="fact-retry").start()
     log("[fact] 谷时补判守护已启动（每 60s 检查一次队列）")
+
+    # 留档摘要补推：等协议端连上再跑（25s 后一次性扫描最近 24h）
+    def _archive_catchup_later():
+        time.sleep(25)
+        try:
+            _archive_push_catchup()
+        except Exception as exc:  # noqa: BLE001
+            log(f"[review] 留档摘要补推异常：{exc}")
+    threading.Thread(target=_archive_catchup_later, daemon=True, name="archive-catchup").start()
 
     if not (args.once or args.dry_run):
         threading.Thread(target=index_refresher, daemon=True).start()
