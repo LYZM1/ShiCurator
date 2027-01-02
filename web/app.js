@@ -12069,50 +12069,77 @@ function _bindBenchRow(tr, ctx) {
   }, true);
 })();
 
-/* ---- 参数页 / 本机模型页：页内右下角「▲ 顶部」（各自独立，2027-01-02）---- */
+/* ---- 页内右下角「▲ 顶部」（2027-01-02）----
+   用户要的两个位置是「本地模型页」的左右两栏：右栏=本地模型参数、左栏=本机模型/体检/判图漏斗，
+   两栏各自独立滚动 → 各放一个按钮贴各自栏的右下角。
+   另：定制化内容处理策略页（pane-cp）内容在 #cp-page 里滚动，也给一个。
+   （旧版把「参数页」误当成 pane-cp 且滚动容器写成 .config-body——那是左栏参数配置；
+     models 页只认 #models（宽屏 overflow:hidden，真正滚的是 .lm-left/.lm-right）→ 两处都不显示，已修） */
 (function () {
-  const PANE_BT = { "pane-cp": ".config-body", "pane-models": "#models" };
-  function init(paneId, sel) {
-    const pane = document.getElementById(paneId);
-    if (!pane || pane._btInit) return;
+  function mkBtn(title) {
     const bt = document.createElement("button");
     bt.className = "pane-backtop";
     bt.type = "button";
     bt.hidden = true;
     bt.innerHTML = "▲<br>顶部";
-    bt.title = "回到本页顶部";
-    bt.onclick = () => {
-      const sc = pane._btSc || pane;
-      sc.scrollTo({ top: 0, behavior: "smooth" });
+    bt.title = title || "回到顶部";
+    return bt;
+  }
+  const _scrollable = (el) => {
+    if (!el) return false;
+    const ov = getComputedStyle(el).overflowY;
+    return (ov === "auto" || ov === "scroll") && el.scrollHeight > el.clientHeight + 2;
+  };
+  const _top = (el) => {
+    if (!el) return;
+    try { el.scrollTo({ top: 0, behavior: "smooth" }); } catch (e) { el.scrollTop = 0; }
+  };
+  // ---- 本地模型页：左栏 / 右栏各一个（窄屏单列整页滚动时用右侧兜底按钮）----
+  const mpane = document.getElementById("pane-models");
+  if (mpane) {
+    const bL = mkBtn("回到本机模型栏顶部");
+    const bR = mkBtn("回到本地模型参数栏顶部");
+    const bM = mkBtn("回到本页顶部");
+    mpane.appendChild(bL); mpane.appendChild(bR); mpane.appendChild(bM);
+    // 把按钮贴到某一栏的右下角（相对 pane 定位；栏是滚动容器，其外框不随内容滚动，位置只在 resize 时变）
+    const place = (bt, box) => {
+      const pr = mpane.getBoundingClientRect(), r = box.getBoundingClientRect();
+      bt.style.right = "auto";
+      bt.style.left = Math.round(r.right - pr.left - 14 - 44) + "px";
+      bt.style.bottom = Math.round(pr.bottom - r.bottom + 16) + "px";
     };
-    pane.appendChild(bt);
-    pane._btBtn = bt;
-    pane._btUpdate = () => {
-      const sc = pane._btSc;
-      bt.hidden = !(sc && sc.scrollTop > 260 && pane.classList.contains("active"));
+    mpane._btUpdate = () => {
+      const L = mpane.querySelector(".lm-left"), R = mpane.querySelector(".lm-right"), M = mpane.querySelector("#models");
+      if (!mpane.classList.contains("active")) { bL.hidden = bR.hidden = bM.hidden = true; return; }
+      const lOk = _scrollable(L), rOk = _scrollable(R), mOk = _scrollable(M);
+      if (lOk) place(bL, L); bL.hidden = !(lOk && L.scrollTop > 300);
+      if (rOk) place(bR, R); bR.hidden = !(rOk && R.scrollTop > 300);
+      bM.style.left = "auto"; bM.style.right = "14px"; bM.style.bottom = "16px";
+      bM.hidden = !(mOk && M.scrollTop > 300);
     };
-    pane._btInit = true;
+    bL.onclick = () => _top(mpane.querySelector(".lm-left"));
+    bR.onclick = () => _top(mpane.querySelector(".lm-right"));
+    bM.onclick = () => _top(mpane.querySelector("#models"));
+  }
+  // ---- 定制化内容处理策略页（pane-cp）：内容在 #cp-page 里滚 ----
+  const cpane = document.getElementById("pane-cp");
+  if (cpane) {
+    const bt = mkBtn("回到页面顶部");
+    cpane.appendChild(bt);
+    cpane._btUpdate = () => {
+      const sc = cpane.querySelector("#cp-page");
+      bt.hidden = !(cpane.classList.contains("active") && _scrollable(sc) && sc.scrollTop > 300);
+    };
+    bt.onclick = () => _top(cpane.querySelector("#cp-page"));
   }
   function tick() {
-    Object.keys(PANE_BT).forEach((id) => {
-      const pane = document.getElementById(id);
-      if (!pane) return;
-      init(id, PANE_BT[id]);
-      if (!pane._btSc || !document.contains(pane._btSc)) {
-        const cand = pane.querySelector(PANE_BT[id]) || pane;
-        // 内容还没渲染时 scrollHeight 可能不大于 clientHeight，但滚动容器身份不变，直接认
-        pane._btSc = (getComputedStyle(cand).overflowY === "auto" || getComputedStyle(cand).overflowY === "scroll")
-          ? cand : pane;
-      }
-      pane._btUpdate();
+    ["pane-models", "pane-cp"].forEach((id) => {
+      const p = document.getElementById(id);
+      if (p && p._btUpdate) { try { p._btUpdate(); } catch (e) {} }
     });
   }
-  document.addEventListener("scroll", () => {
-    Object.keys(PANE_BT).forEach((id) => {
-      const pane = document.getElementById(id);
-      if (pane && pane._btUpdate) pane._btUpdate();
-    });
-  }, true);
+  document.addEventListener("scroll", tick, true);
   window.addEventListener("resize", tick);
   setInterval(tick, 800);
+  tick();
 })();
